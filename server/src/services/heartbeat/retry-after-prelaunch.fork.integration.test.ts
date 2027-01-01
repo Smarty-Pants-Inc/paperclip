@@ -4,8 +4,10 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { expect } from "vitest";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { agentService } from "../agents.js";
+import { aiConnectionService } from "../ai-connections.js";
 import { boardAuthService } from "../board-auth.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../fresh-continuation-fallback.js";
@@ -90,21 +92,35 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
       expect((await opens()).slice(1)).toEqual([`thread/resume:thread-${writer!.nativeSessionId}`]);
     }, 90_000);
 
+  /** The agent gets a second account of the company's. Returns the way back to the first. */
+  const useAnotherAccount = async () => {
+    const { db, companyId, agentId, owner } = box.current();
+    const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    const grant = await aiConnectionService(db).save(companyId, owner, { provider: "openai", method: "api_key", ownership: "shared",
+      name: "Second company key", apiKey: "fixture-second", agentIds: [], allAgents: true }, `second-${agentId}`);
+    await agentService(db).update(agentId, { runtimeConfig: { ...agent!.runtimeConfig, aiConnection: { provider: "openai", method: "api_key", mode: "shared", ...grant } } });
+    return () => agentService(db).update(agentId, { runtimeConfig: agent!.runtimeConfig });
+  };
+
+  // "account restored": the first try found another account and was to begin a new conversation. The next one finds the first account again.
   realProcessIt.each(["task", "detail"].flatMap(route => ["setup", "directory"].flatMap(reason =>
-    ["late turn", "another author", "unchanged"].map(change => ({ route, reason, change })))))(
+    ["late turn", "another author", "unchanged", "another account", "account restored", "account restored, late turn", "account restored, another author"]
+      .map(change => ({ route, reason, change })))))(
     "the replacement of a $route Retry after $reason checks the whole interval: $change", async ({ route, reason, change }) => {
       const { db, companyId, agentId, owner, commenter } = box.current();
       const { issueId, runId, prior } = await lostUpload(owner, 1, true);
       const browser = await openBoard(owner, true);
       const queued = await press(route, browser, issueId, runId);
       box.checkRetryWriter(queued, prior);
-      const note = "Check the cedar ledger.";
+      const note = "Check the cedar ledger.", goesOn = change === "unchanged" || change === "account restored";
+      const restore = change.includes("account") ? await useAnotherAccount() : null;
       box.beforeSelection = async id => {
         box.beforeSelection = undefined;
         if (id !== queued.id) throw new Error("Unexpected first receiver");
-        if (change === "late turn") await appendHeartbeatRunEvent(db, { companyId, agentId, runId,
+        if (change !== "another account") await restore?.();
+        if (change.endsWith("late turn")) await appendHeartbeatRunEvent(db, { companyId, agentId, runId,
           eventType: "turn.accepted", stream: "provider", level: "info", message: "The earlier opening was accepted." });
-        if (change === "another author") await issueService(db).addComment(issueId, note, { userId: commenter }, { authorType: "user" });
+        if (change.endsWith("another author")) await issueService(db).addComment(issueId, note, { userId: commenter }, { authorType: "user" });
         if (reason === "directory") waitForDirectory();
         throw new Error("The workspace could not be prepared");
       };
@@ -115,18 +131,42 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
       expect(history).toHaveLength(4);
       const [receiver, next] = history.slice(2);
       expect(receiver).toMatchObject({ id: queued.id, status: reason === "directory" ? "cancelled" : "failed" });
-      if (change === "late turn") {
+      if (change.endsWith("late turn")) {
         expect(next).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
         expect(await opens()).toHaveLength(1);
       } else {
-        expect(next?.status).toBe("succeeded");
-        expect(next!.nativeSessionId === prior.nativeSessionId).toBe(change === "unchanged");
-        expect((await opens()).slice(1)).toEqual([`${change === "unchanged" ? "thread/resume" : "thread/start"}:thread-${next!.nativeSessionId}`]);
-        if (change === "another author") expect(await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+        expect(next?.status, next?.error ?? "the next try").toBe("succeeded");
+        expect(next!.nativeSessionId === prior.nativeSessionId).toBe(goesOn);
+        expect((await opens()).slice(1)).toEqual([`${goesOn ? "thread/resume" : "thread/start"}:thread-${next!.nativeSessionId}`]);
+        if (change.endsWith("another author")) expect(await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
           eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
           sql`position(${note} in ${heartbeatRunEvents.payload}::text) > 0`))).toEqual([{ run: next!.id }]);
       }
     }, 90_000);
+
+  // The server then prepares this same run again. What it had decided for the other account does not bind it.
+  realProcessIt.each(["task", "detail"])("a %s Retry goes on in the saved conversation when the first account is back before its launch", async route => {
+    const { db, companyId, agentId, owner } = box.current();
+    // A changed environment of the agent is what makes the server prepare a run again. Its account alone would count from the next message.
+    const [{ adapterConfig }] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))) as [typeof agents.$inferSelect];
+    const ledger = (value: string) => agentService(db).update(agentId, { adapterConfig: { ...adapterConfig, env: { LEDGER: { type: "plain", value } } } });
+    await ledger("march");
+    const { issueId, runId, prior } = await lostUpload(owner, 1, true);
+    const queued = await press(route, await openBoard(owner, true), issueId, runId);
+    const restore = await useAnotherAccount();
+    await ledger("april");
+    box.beforeSelection = async () => {
+      box.beforeSelection = undefined;
+      await restore();
+      await ledger("march");
+    };
+    await drain();
+    await drain();
+    const history = await runs(issueId);
+    expect(history).toHaveLength(3);
+    expect(history.at(-1)).toMatchObject({ id: queued.id, status: "succeeded", nativeSessionId: prior.nativeSessionId, resultJson: { configurationSupersession: { attempt: 1 } } });
+    expect((await opens()).slice(1)).toEqual([`thread/resume:thread-${prior.nativeSessionId}`]);
+  }, 90_000);
 
   realProcessIt.each([...box.common, ...box.taskControls].map(cause => ({ route: "task", cause })))(
     "the $route continuation after $cause respects the current conversation", box.checkContinuation, 60_000);

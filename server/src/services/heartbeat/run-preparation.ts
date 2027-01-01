@@ -2127,6 +2127,7 @@ export function mergeCoalescedContextSnapshot(
   ) {
     merged.forceFreshSession = true;
     mergeFreshSession(merged, existing, incoming); // Fork: a new conversation that was asked for wins.
+    if (incoming.forceFreshSession === true && merged.replacesSavedSession) merged.replacesSavedSession = { ...parseObject(merged.replacesSavedSession), stays: true };
   }
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;

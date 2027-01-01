@@ -180,7 +180,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const pinnedBinding = issueRef && agent.adapterType === "paperclip_runner"
     ? { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id } : null;
   const undecidedRecord = pinnedBinding ? await (await import("../native-runtime/pre-turn-session.js"))
-    .carryReplacedSession(db, pinnedBinding, run.retryOfRunId ?? null, context) : null;
+    .carryReplacedSession(db, pinnedBinding, { retryOfRunId: run.retryOfRunId ?? null, openedSessionId: run.nativeSessionId ?? null }, context) : null;
   const preTurn = parseObjectValue(context.preTurnRetrySession);
   if (issueRef && preTurn.failedStartId && preTurn.receivingRunId === run.id) {
     const { checkPreTurnOpening } = await import("../native-runtime/pre-turn-session.js");
