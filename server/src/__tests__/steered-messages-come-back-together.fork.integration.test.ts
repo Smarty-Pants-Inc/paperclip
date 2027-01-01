@@ -168,6 +168,7 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
       /** Another worker's look at what waits. */
       look: () => heartbeatService(db).resumeDeferredExecutionReceipts({ companyId }),
       putAway: (cardId: string) => person.post(`/api/issues/${issueId}/interactions/${cardId}/dismiss`).send({}).expect(200),
+      skip: (cardId: string) => person.post(`/api/issues/${issueId}/interactions/${cardId}/skip`).send({}).expect(200),
       async answer(cardId: string) {
         await person.post(`/api/issues/${issueId}/interactions/${cardId}/respond`).send({ answers: [{ questionId: "bed", optionIds: ["north"] }] }).expect(200);
         await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(cardId);
@@ -244,12 +245,12 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
     expect(next.waiting).toEqual([]);
   }, 60_000);
 
-  it.each(["answered", "put away"])("are kept when they opened a turn together and its question is %s while the turn still works", async then => {
+  it.each(["answered", "put away", "skipped", "taken back"])("are kept when they opened a turn together and its question is %s while the turn still works", async then => {
     const c = await chat(), t = await c.turn(await c.comment("one"));
     await t.steer("two");
     await t.ends();
     const both = await c.turn(null, (await c.next()).runs[0]!.id), card = await both.card();
-    await (then === "answered" ? c.answer(card) : c.putAway(card));
+    await (then === "answered" ? c.answer(card) : then === "skipped" ? c.skip(card) : then === "taken back" ? both.withdraw(card) : c.putAway(card));
     await both.ends();
     await c.look();
     const next = await c.next(), heard = [...next.runs.flatMap(run => [...run.messages, ...run.carried]), ...next.waiting.flat()];
