@@ -146,7 +146,7 @@ describe("Cursor Cloud replay bundle treatment", () => {
     await withCursorCloudReplayFault({ bundlePath, evidenceDirectory }, async manifest => {
       const execute = (runId: string) => new Promise<{ code: number | null; output: string }>((resolve, reject) => {
         const child = spawn(process.execPath, ["--require", peerPath, bundlePath, runId], { stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH } });
-        let output = ""; child.stdout.on("data", value => { output += value; }); child.stderr.on("data", value => { output += value; }); child.once("error", reject); child.once("exit", code => resolve({ code, output }));
+        let output = ""; child.stdout.on("data", value => { output += value; }); child.stderr.on("data", value => { output += value; }); child.once("error", reject); child.once("close", code => resolve({ code, output })); // Fork design difference (Ruling C, signed): "exit" can arrive before the last output, "close" cannot.
       });
       const outcomes = await Promise.all([execute(run), execute(secondRun)]);
       expect(outcomes.map(outcome => outcome.code)).toEqual([0, 0]);
@@ -174,7 +174,7 @@ describe("Cursor Cloud replay bundle treatment", () => {
       expect(manifest.originalProxySha256).toBe(digest(original)); expect(manifest.instrumentedProxySha256).toBe(digest(treated));
       const result = await new Promise<{ code: number | null; output: string }>((resolve, reject) => {
         const child = spawn(process.execPath, [bundlePath], { stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH } });
-        let output = ""; child.stdout.on("data", value => { output += value; }); child.stderr.on("data", value => { output += value; }); child.once("error", reject); child.once("exit", code => resolve({ code, output }));
+        let output = ""; child.stdout.on("data", value => { output += value; }); child.stderr.on("data", value => { output += value; }); child.once("error", reject); child.once("close", code => resolve({ code, output })); // Fork design difference (Ruling C, signed): "exit" can arrive before the last output, "close" cannot.
       });
       expect(result).toEqual({ code: 0, output: "proxy body ran" });
       expect(await readCursorCloudReplayFaultProofs(evidenceDirectory, manifest)).toEqual([]);
@@ -203,7 +203,7 @@ describe("Cursor Cloud replay bundle treatment", () => {
       }); process.stdout.write("tsx passed");`;
     const result = await new Promise<{ code: number | null; output: string }>((resolve, reject) => {
       const child = spawn(process.execPath, ["--import", new URL("../../cli/node_modules/tsx/dist/loader.mjs", import.meta.url).href, "--input-type=module", "--eval", code], { stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH } });
-      let output = ""; child.stdout.on("data", value => { output += value; }); child.stderr.on("data", value => { output += value; }); child.once("error", reject); child.once("exit", code => resolve({ code, output }));
+      let output = ""; child.stdout.on("data", value => { output += value; }); child.stderr.on("data", value => { output += value; }); child.once("error", reject); child.once("close", code => resolve({ code, output })); // Fork design difference (Ruling C, signed): "exit" can arrive before the last output, "close" cannot.
     });
     expect(result).toEqual({ code: 0, output: "tsx passed" }); expect(await readFile(bundlePath, "utf8")).toBe(original);
   });
