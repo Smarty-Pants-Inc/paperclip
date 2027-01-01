@@ -48,4 +48,4 @@ Write it through `guide-unslop`, cite real code, and strip anything private befo
 
 ---
 
-From pstack, https://github.com/cursor/plugins at `317409ed175db476b48faf419dd5625b6c140201`, MIT licence, Copyright (c) 2026 Lauren Tan; the notice is in `LICENSE.txt`. Changed here: the description, step 6, and one paragraph less.
+From pstack, https://github.com/cursor/plugins at `317409ed175db476b48faf419dd5625b6c140201`, MIT licence, Copyright (c) 2026 Lauren Tan; the notice is in `LICENSE.txt`. Changed here: the name, the description, step 6, the name of the other skill that it uses, and one paragraph less.

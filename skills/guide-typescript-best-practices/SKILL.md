@@ -28,4 +28,4 @@ Examples: `references/patterns.md`.
 
 ---
 
-From pstack, https://github.com/cursor/plugins at `317409ed175db476b48faf419dd5625b6c140201`, MIT licence, Copyright (c) 2026 Lauren Tan; the notice is in `LICENSE.txt`. Changed here: the description, and references to skills we don't have.
+From pstack, https://github.com/cursor/plugins at `317409ed175db476b48faf419dd5625b6c140201`, MIT licence, Copyright (c) 2026 Lauren Tan; the notice is in `LICENSE.txt`. Changed here: the name, the description, and the references to skills that are not here, in `references/patterns.md` too.

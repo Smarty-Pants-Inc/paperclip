@@ -35,4 +35,4 @@ For a quick ballpark the user asked for, one run is enough. Still check question
 
 ---
 
-From pstack, https://github.com/cursor/plugins at `317409ed175db476b48faf419dd5625b6c140201`, MIT licence, Copyright (c) 2026 Lauren Tan; the notice is in `LICENSE.txt`. Changed here: the description, and the last part is left out.
+From pstack, https://github.com/cursor/plugins at `317409ed175db476b48faf419dd5625b6c140201`, MIT licence, Copyright (c) 2026 Lauren Tan; the notice is in `LICENSE.txt`. Changed here: the name, the description, the wording of questions 1, 2 and 6, a new question 8, some words around them, and the last part is left out.
