@@ -7,7 +7,8 @@ import { activityService, normalizeActivityLimit } from "../services/activity.js
 import { MAX_ISSUE_ACTIVITY_ROWS } from "../services/activity-issue-queries.js";
 import { ISSUE_RUN_PREVIEW_LIMIT } from "../services/heartbeat/run-work-preview.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
-import { readableTaskIds } from "./task-reader-gate.fork.js";
+import { readableTasks } from "./task-reader-gate.fork.js";
+import { redactActivityTasks } from "../services/activity-task-references.fork.js";
 import {
   accessService,
   heartbeatService,
@@ -168,10 +169,7 @@ export function activityRoutes(db: Db) {
     // The all-actors list and its export name connections as the company feed does: same rule for hidden drafts.
     const visible = await withoutHiddenDraftConnectionActivity(db, req.actor, query.companyId, recordRedacted);
     const items = await redactQuarantinedActivityRowsForAgent(db, req.actor, query.companyId, visible);
-    // Fork: what happened on a task the reader may not open stays listed, without its text.
-    const readable = await readableTaskIds(db, req, items.map((item) => item.entity?.issue?.id));
-    return { ...page, items: items.map((item) => !item.entity?.issue || readable.has(item.entity.issue.id) ? item
-      : { ...item, details: null, entity: { issue: null, comment: null, document: null } }) };
+    return { ...page, items: await redactActivityTasks(db, query.companyId, items, () => readableTasks(db, req)) };
   }
 
   function hasAttributionFilters(query: z.infer<typeof agentActionAuditQuerySchema>) {
@@ -446,7 +444,8 @@ export function activityRoutes(db: Db) {
       );
       if (!parsed.success) throw badRequest("commentIds must contain at most 100 UUIDs");
       const inputFacts = await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data);
-      res.json(await redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, inputFacts));
+      const safe = await redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, inputFacts);
+      res.json(await redactActivityTasks(db, issue.companyId, safe, () => readableTasks(db, req)));
       return;
     }
     const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
@@ -463,7 +462,8 @@ export function activityRoutes(db: Db) {
         )
         .then((recordRedacted) =>
           redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, recordRedacted),
-        ),
+        )
+        .then((safe) => redactActivityTasks(db, issue.companyId, safe, () => readableTasks(db, req))),
       svc.withActorNames(rows),
     ]);
     res.json(
