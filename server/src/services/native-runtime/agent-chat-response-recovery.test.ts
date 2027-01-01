@@ -1266,7 +1266,9 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
 
       await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
       expect(await comments(f.runId)).toEqual([
-        expect.objectContaining({ body: f.reply, authorAgentId: f.agentId, createdByRunId: f.runId }),
+        // The closing summary follows the final message: a question may stand only there.
+        expect.objectContaining({ body: `${f.reply}\n\nA completed hire, with its final message preserved separately.`,
+          authorAgentId: f.agentId, createdByRunId: f.runId }),
       ]);
       expect(await issue(f.issueId)).toMatchObject({ status: expectedStatus });
       // Idempotent: a second pass must never duplicate the comment.
