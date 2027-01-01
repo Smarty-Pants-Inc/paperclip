@@ -348,7 +348,8 @@ export function buildNativeContinuationPrompt(input: {
   const earlierRead = new Set(wake.comments.filter(comment => comment.readByEarlierTurn && comment.id
     && carried.has(comment.id)).map(comment => comment.id!));
   // Steers read during the previous turn are in the delta, not the new wake's comment batch.
-  for (const id of delta.readByEarlierTurnIds ?? []) if (carried.has(id) && !wake.commentIds.includes(id)) earlierRead.add(id);
+  const readWhileAtWork = new Set((delta.readByEarlierTurnIds ?? []).filter((id) => !wake.commentIds.includes(id)));
+  for (const id of readWhileAtWork) if (carried.has(id)) earlierRead.add(id);
   if (earlierRead.size) Object.assign(events, { readByEarlierTurn: { messageIds: [...earlierRead], note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
   // Wake comments this turn does not carry (cut from the wake's batch, or no longer found): the session reads them.
   const notCarried = [...new Set([...wake.cutCommentIds, ...wake.commentIds])].filter((id) => !carried.has(id));
@@ -384,6 +385,14 @@ export function buildNativeContinuationPrompt(input: {
   // delta is serialized twice more (model envelope, then the PRP command), and
   // each layer escapes quotes and backslashes again, so measure that form.
   if (commandBytes(compact) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return compact;
+  // Fork: the conversation has read these, so they are the first to go (opening-history-receipt.ts takes them for told).
+  if (readWhileAtWork.size) {
+    const readNow = [...earlierRead].filter((id) => !readWhileAtWork.has(id));
+    Object.assign(events, { messages: events.messages.filter((message) => !readWhileAtWork.has(message.id)),
+      readByEarlierTurn: readNow.length ? { messageIds: readNow, note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } : undefined });
+    const unread = render(events.messages);
+    if (commandBytes(unread) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return unread;
+  }
   // Fork: when the conversation knows of everything else, the long form would only tell it the same history again, and
   // cut these same messages. The short turn cuts them instead. A delta that still holds history it was never told of
   // (an older server's receipt) takes the long form, once.
