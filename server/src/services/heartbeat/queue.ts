@@ -4792,6 +4792,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       full = true;
       for (const runs of [line, spare]) for (let at = runs.length - 1; at >= 0; at--) if (!runs[at]!.placeFree) runs.splice(at, 1);
     };
+    // A look can begin on a full server: then a guaranteed start is none of the line's places either.
+    if ([...line, ...spare].some(run => run.placeFree) && await serverRunAtCapacity(db)) onlyGuaranteed();
     while ((line.length || spare.length) && !isRunAdmissionClosed() && memory.open.size < RUN_SLOT_OPEN_STARTS) {
       if (!line.length) line.push(...lineUpForSlots(spare.splice(0), asks.agentIds));
       // After a refusal the next one is first asked whether its budget lets it start, a small part of a whole try; the more

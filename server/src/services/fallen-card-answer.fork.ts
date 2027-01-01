@@ -138,6 +138,18 @@ export async function holdFallenAnswersAtStop(tx: Tx, stopped: Task & { runId: s
   for (const answer of await owedAnswers(tx, stopped, stopped.runId)) if (answer.answeredAt! <= at) await hold(tx, stopped, answer, at);
 }
 
+/** The task goes to somebody else. What a Stop had held in the way of the server before this one, or had left with the stopped run, is held on the
+ * card's delivery first: that goes along with the task (answerCustody.reproject), and no turn is given it before its person writes. */
+export async function holdStoppedAnswersAtHandOver(tx: Tx, task: { companyId: string; issueId: string; agentId: string | null }) {
+  if (!task.agentId) return;
+  const from = { companyId: task.companyId, issueId: task.issueId, agentId: task.agentId };
+  for (const answer of await owedAnswers(tx, from)) {
+    const result = record(answer.fallen?.resultJson), legacy = record(answer.wake.payload).heldByPersonStop !== undefined;
+    if (legacy || (answer.fallen?.status === "cancelled" && (result.personStop || result.personStopHeld || result.cancelledByUserId || ["user", "board"].includes(String(result.cancelledByActorType)))))
+      await hold(tx, from, answer, new Date());
+  }
+}
+
 /** A run of the task is about to be admitted. The person's own message or Retry takes such an answer along: held here, reserved for the run right
  * after. Another person's run does not get to see it (answersStartingAfter for one that waits in line). The person's other runs are given it by the task's history (answers-not-brought.fork.ts). */
 export async function holdFallenAnswers(tx: Tx, next: Task & { userId: string | null | undefined; continuation?: { userId: string; commentId?: string } }) {

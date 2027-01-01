@@ -464,10 +464,14 @@ describe("an answer given to a card just before the person's Stop", () => {
     await turn(f.ann, "failed", 1, yes);
     const his = await turn(f.bob, "queued", 2), owed = (run: typeof his) => answersNotBrought(db, { companyId, issueId, agentId, runId: run.id, personId: run.responsibleUserId });
     expect((await owed(his)).cardIds, "Bob's turn, with Bob's access").toEqual([]);
+    const history = async (run: typeof his) => ((await buildExecutionContinuation({ db, companyId, issueId, agentId, runId: run.id, context: run.contextSnapshot ?? {}, summary: null,
+      exposeLowTrustRaw: false })).humanResponses ?? []).map(({ id }) => id);
+    expect(await history(his), "nor in his turn's history").not.toContain(yes);
     await db.insert(heartbeatRunEvents).values({ companyId, runId: his.id, agentId, seq: 1, eventType: "turn.started", sourceEventId: "turn-2", payload: { prpEvent: { turnId: "turn-2" } } });
     await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: at, finishedAt: new Date() }).where(eq(heartbeatRuns.id, his.id));
     const hers = await turn(f.ann, "queued", 3);
     expect((await owed(hers)).cardIds).toEqual([yes]);
+    expect(await history(hers)).toContain(yes);
     await db.insert(heartbeatRunEvents).values({ companyId, runId: hers.id, agentId, seq: 1, eventType: "turn.started", sourceEventId: "turn-3", payload: { prpEvent: { turnId: "turn-3" } } });
     await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: at, finishedAt: new Date() }).where(eq(heartbeatRuns.id, hers.id));
     expect((await owed(await turn(f.ann, "queued", 4))).cardIds, "once").toEqual([]);
