@@ -143,7 +143,7 @@ import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
-import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
+import { assertPreTurnRetrySession, missedRunnerSignIns, saysPortTaken, silentRunnerSignIn } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
@@ -21405,6 +21405,8 @@ async function executePaperclipNativeSessionAttempt(
       const sanitizedStderrTail = originalMessage.slice(-4_096);
       const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
       const runnerIngressSignIn = readRunnerIngressSignInProgress(error);
+      const portTakenBox = input.execution.provider.kind === "pi_rpc" && !recoveryEvidence.providerEventsExist && nativeRunnerExitedBeforeSessionOpen(error)
+        && saysPortTaken(executionFailureMessage) ? sandboxProviderLeaseId(input.runnerExecutionTarget) : null;
       // Set inside the transaction only when the write below genuinely
       // transitions the run into "failed". Read after the transaction
       // commits, so a rolled-back write never reports a false failure.
@@ -21516,6 +21518,8 @@ async function executePaperclipNativeSessionAttempt(
           checkpointExists: recoveryEvidence.checkpointExists,
           ...(startupFailureSignature ? { startupFailureSignature } : {}),
           ...(runnerIngressSignIn ? { runnerIngressSignIn } : {}),
+          // Fork: read from the words, the code does not say it. It names the sandbox: a fall in one says nothing about the next.
+          ...(portTakenBox ? { runnerPortTaken: { providerLeaseId: portTakenBox } } : {}),
         };
         const stripRunnerIngressSignIn = runnerIngressSignIn
           ? sql` - 'runnerIngressSignIn'` : sql``;
