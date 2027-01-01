@@ -4,7 +4,7 @@ import type { ComponentProps, ReactElement } from "react";
 import { act, forwardRef, useImperativeHandle, type ForwardedRef } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
@@ -251,7 +251,7 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     ]);
   };
 
-  it.each([true, false].flatMap(streamlined => ["done", "cancelled"].map(issueStatus => ({ streamlined, issueStatus }))))("keeps answer endings without active recovery notices on $issueStatus tasks (streamlined=$streamlined)", ({ streamlined, issueStatus }) => {
+  it.each([true, false].flatMap(streamlined => ["done", "cancelled"].map(issueStatus => ({ streamlined, issueStatus }))))("removes failures, stops, waits and stored notices on $issueStatus tasks (streamlined=$streamlined)", ({ streamlined, issueStatus }) => {
     streamlinedState.enabled = streamlined;
     setTranscript("failed");
     const pausedAgent = { id: "agent", name: "Assistant", status: "paused", pauseReason: "manual" } as Agent;
@@ -279,17 +279,8 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     expect(container.textContent).toContain("Saved the useful response.");
     expect(container.textContent).toContain("Please keep this message.");
     expect(container.textContent).toContain("New session");
-    for (const status of ["Run failed", "Stopped", "Worked", "Waiting to resume", "Recovery pending", "Run completed", "previous execution needs"]) {
+    for (const status of ["Run failed", "Stopped", "Worked", "Run cancelled", "Waiting to resume", "Recovery pending", "Run completed", "previous execution needs"]) {
       expect(container.textContent).not.toContain(status);
-    }
-    if (runtimeMode === "native") {
-      // Keep the recorded outcome of each turn, not a new error or retry action.
-      const endings = [...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')];
-      expect(endings.map(node => node.textContent)).toEqual(["Couldn't finish after 29s", "Run cancelled after 29s"]);
-      expect(container.textContent?.match(/Run cancelled/g)).toHaveLength(1);
-      expect(container.querySelector('[data-testid="task-chat-run-failed-try-again"]')).toBeNull();
-    } else {
-      expect(container.textContent).not.toContain("Run cancelled");
     }
     if (runtimeMode === "legacy") {
       const activity = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.startsWith("Activity"));
@@ -345,11 +336,11 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     const wait = { ...run("wait", "cancelled", 1), startedAt: null, errorCode: "execution_reconciliation_required" };
     const props = { comments: [notice, comment("response", "Saved the useful response.", "old")], onAdd: async () => {}, issueStatus: "in_progress" };
     render(<TaskChatThread {...props} linkedRuns={[run("old", "failed", 0), wait]} />);
-    expect(container.textContent).toContain(runtimeMode === "native" ? "Run failed" : "Couldn't finish");
+    expect(container.textContent).toContain("Run failed");
     expect(container.textContent).toContain("Waiting to resume");
     for (const linkedRuns of [[run("new", "succeeded", 2), wait, run("old", "failed", 0)], [run("old", "failed", 0), wait, run("new", "succeeded", 2)]]) {
       render(<TaskChatThread {...props} linkedRuns={linkedRuns} />);
-      expect(container.textContent).not.toContain(runtimeMode === "native" ? "Run failed" : "Couldn't finish");
+      expect(container.textContent).not.toContain("Run failed");
       expect(container.textContent).not.toContain("Waiting to resume");
       expect(container.textContent).not.toContain("Stopped");
       expect(container.querySelector('[data-testid="task-chat-system-notice"]')).toBeNull();
@@ -361,7 +352,7 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     const retry = vi.fn();
     const linkedRuns = [run("new-failure", "failed", 2), run("old-failure", "failed", 0)];
     render(<TaskChatThread comments={[]} onAdd={async () => {}} issueStatus="blocked" linkedRuns={linkedRuns} onRetryFailedRun={retry} />);
-    expect(container.textContent?.match(runtimeMode === "native" ? /Run failed/g : /Couldn't finish/g)).toHaveLength(1);
+    expect(container.textContent?.match(/Run failed/g)).toHaveLength(1);
     const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-run-failed-try-again"]');
     expect(button).not.toBeNull();
     flushSync(() => button!.click());
@@ -658,11 +649,10 @@ it("shows activity during admission and clears it when the saved follow-up enter
     agentMap={new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]])} />);
   show(false);
   expect(container.textContent).toContain("Confirm the existing result.");
-  expect(container.textContent).toContain("Sending…");
-  expect(taskStatusLine()).toBeNull();
+  expect(container.textContent).toContain("Working");
+  expect(container.textContent).toContain("Getting ready");
   expect(container.textContent).not.toContain("Queued");
   show(true);
-  expect(container.textContent).not.toContain("Sending…");
   expect(container.textContent).not.toContain("Thinking");
   expect(container.textContent).not.toContain("Getting ready");
   expect(container.textContent).not.toContain("Working");
@@ -689,23 +679,6 @@ it.each([["task", TaskChatThread], ["classic", IssueChatThread]] as const)(
   },
 );
 
-// The task dock names the recipient; classic chat shows only progress until there is content.
-function startupIndicator(surface: string) {
-  return surface === "task" ? taskStatusAvatar() : container.querySelector('[data-testid="task-chat-turn-status-header"]');
-}
-
-function taskStatusAvatar() {
-  return container.querySelector('[data-testid="task-chat-status-avatar"] [role="img"]');
-}
-
-function taskStatusLine() {
-  return container.querySelector('[data-testid="task-chat-status-line"]');
-}
-
-function taskActivity() {
-  return taskStatusLine()?.querySelector('[role="status"]');
-}
-
 it.each((["task", "legacy"] as const).flatMap(surface =>
   ([null, "failed", "resolved"] as const).map(previousState => ({ surface, previousState })),
 ))("keeps $surface admission identity through an old $previousState projection and comment acknowledgement", async ({ surface, previousState }) => {
@@ -730,30 +703,24 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
   try {
     await act(async () => { send!.click(); });
     expect(onAdd).toHaveBeenCalledTimes(1);
-    if (surface === "task") expect(taskStatusLine()?.getAttribute("data-state")).toBe("working");
-    else expect(container.textContent).toContain("Working");
+    expect(container.textContent).toContain("Working");
     expect(container.textContent).toContain("Getting ready");
     expect(container.textContent).not.toContain("Queued");
-    const responder = () => startupIndicator(surface);
-    const identity = responder();
-    expect(identity).not.toBeNull();
-    if (surface === "task") expect(identity?.getAttribute("aria-label")).toBe("Worker");
+    const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
     render(<Component {...props} composerDisabledReason="Could not load task pause state." />);
-    expect(responder()).toBe(identity);
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    if (surface === "task") expect(taskActivity()?.textContent).toBe("Getting ready");
-    else expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Taking longer than usual…");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Taking longer than usual…");
     expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
     expect(refresh).toHaveBeenCalledTimes(1);
     await act(async () => { acknowledge(); });
-    expect(responder()).toBe(identity);
-    if (surface === "task") expect(taskActivity()?.textContent).toBe("Getting ready");
-    else expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Taking longer than usual…");
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Taking longer than usual…");
     expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
     render(<Component {...props} interruption={{ intentId: "new-intent", responsibility: "system", state: "retry_scheduled",
       nextRetryAt: new Date(Date.now() + 30_000).toISOString(), canRetry: true, userAction: null,
       sourceRunIds: [], observedRunId: null }} />);
-    expect(responder()).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
   } finally {
     vi.useRealTimers();
   }
@@ -770,7 +737,7 @@ it("marks a message the server recorded as a /swarm request, and no other", () =
   expect(markers[0]!.closest("[data-conversation-message]")?.textContent).toContain("Create u1.txt and u2.txt");
 });
 
-it("explains a refused send under the composer until dismissed, and clears the optimistic status line", async () => {
+it("explains a refused send under the composer until dismissed, and clears the optimistic Working row", async () => {
   let refuse!: (error: unknown) => void;
   const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>(() => new Promise<void>((_, reject) => { refuse = reject; }));
   const message = "Swarm is not available while the task is in Plan mode: helpers change files. Approve the plan first, then send /swarm.";
@@ -778,10 +745,10 @@ it("explains a refused send under the composer until dismissed, and clears the o
     agentMap={new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]])} />);
   await act(async () => { editorCallbacks.change("do something"); });
   await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click(); });
-  // Sends stay instant: the status line appears before the server answers.
-  expect(taskStatusLine()?.getAttribute("data-state")).toBe("working");
+  // Sends stay instant: the Working row appears before the server answers.
+  expect(container.textContent).toContain("Working");
   await act(async () => { refuse(new ApiError(message, 422, { error: message })); });
-  expect(taskStatusLine()).toBeNull();
+  expect(container.textContent).not.toContain("Working");
   const error = () => container.querySelector('[data-testid="task-chat-goal-error"]');
   expect(error()?.textContent).toBe(message);
   await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-error-dismiss"]')!.click(); });
@@ -801,38 +768,24 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
     agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]) };
   render(<Component {...props} />);
   await act(async () => { editorCallbacks.change("Please check again."); });
-  // Cancelled tasks default to a note. Only an explicit reopen starts a reply.
-  if (surface === "task" && previous === "cancelled") {
-    const menu = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send-menu"]')!;
-    await act(async () => { menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
-    const reopen = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Reopen and send");
-    await act(async () => { reopen!.click(); });
-  } else {
-    const label = previous === "cancelled" ? "Reopen and send" : "Send";
-    const send = surface === "task" ? container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')
-      : [...container.querySelectorAll<HTMLButtonElement>('[data-testid="issue-chat-composer"] button')].find(button => button.textContent === label);
-    await act(async () => { send!.click(); });
-  }
+  const send = surface === "task" ? container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')
+    : [...container.querySelectorAll<HTMLButtonElement>('[data-testid="issue-chat-composer"] button')].find(button => button.textContent === "Send");
+  await act(async () => { send!.click(); });
   expect(onAdd).toHaveBeenCalledTimes(1);
-  const responder = () => startupIndicator(surface);
-  const identity = responder();
-  if (surface === "task") expect(identity?.getAttribute("aria-label")).toBe("Worker");
-  else {
-    expect(identity?.textContent).toBe("Working");
-    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
-  }
+  const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
+  expect(identity?.textContent).toBe("Worker");
   const saved = { id: "saved-message", companyId: "company", issueId: "issue", authorType: "user" as const,
     authorUserId: "board", authorAgentId: null, body: "Please check again.", presentation: null, metadata: null,
     clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(), updatedAt: new Date() };
   render(<Component {...props} comments={[saved]}
     interruption={previous === "old-intent" ? { ...interruption, state: "resolved" } : null} />);
-  expect(responder()).toBe(identity);
+  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
   render(<Component {...props} comments={[saved]} issueStatus="in_progress" interruption={null} />);
-  expect(responder()).toBe(identity);
+  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
   if (surface === "task") {
     const run = { ...nativeRunningRun(), agentId: "agent", agentName: "Worker" };
     render(<Component {...props} comments={[saved]} issueStatus="in_progress" interruption={null} activeRun={run} />);
-    expect(responder()).toBe(identity);
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
   }
 });
 
@@ -855,15 +808,11 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
     : [...container.querySelectorAll<HTMLButtonElement>('[data-testid="issue-chat-composer"] button')].find(button => button.textContent === "Send");
   await act(async () => { send!.click(); });
   expect(onAdd).toHaveBeenCalledTimes(1);
-  const responder = startupIndicator(surface)!;
+  const identity = container.querySelectorAll('[data-testid="task-chat-agent-identity"]');
+  const responder = identity[identity.length - 1];
   const avatar = responder?.querySelector("img");
-  if (surface === "task") {
-    expect(responder?.getAttribute("aria-label")).toBe("Worker");
-    expect(avatar).not.toBeNull();
-  } else {
-    expect(responder?.textContent).toBe("Working");
-    expect(container.textContent).toContain(prior.body);
-  }
+  expect(responder?.textContent).toBe("Worker");
+  expect(avatar).not.toBeNull();
   const saved = { ...prior, id: "saved-message", authorType: "user" as const, authorAgentId: null, authorUserId: "board",
     body: "Please check again.", clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(serverTime), updatedAt: new Date(serverTime) };
   render(<Component {...props} comments={[prior, saved]} />);
@@ -921,24 +870,24 @@ it.each([null, "previous-agent"].flatMap(previousAgentId => ["paperclip_runner",
   await act(async () => editorCallbacks.change("Please check this."));
   await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
   expect(onAdd.mock.calls[0]?.[2]).toEqual({ assigneeAgentId: "next-agent", assigneeUserId: null });
-  const identity = taskStatusAvatar();
-  expect(identity?.getAttribute("aria-label")).toBe("Next worker");
+  const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
+  expect(identity?.textContent).toBe("Next worker");
   const saved = { id: "saved-message", companyId: "company", issueId: "issue", authorType: "user" as const,
     authorAgentId: null, authorUserId: "board", body: "Please check this.", presentation: null, metadata: null,
     clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(), updatedAt: new Date() };
   render(<TaskChatThread {...props} comments={[saved]} issueAssigneeAgentId="next-agent" currentAssigneeValue="agent:next-agent" />);
   await act(async () => acknowledge());
-  expect(taskStatusAvatar()).toBe(identity);
-  expect(taskStatusLine()?.getAttribute("data-state")).toBe("working");
+  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+  expect(container.textContent).toContain("Working");
   expect(container.textContent).toContain("Getting ready");
   expect(container.textContent).not.toContain("Queued");
   // Choosing a recipient for the next draft does not change the sent request.
   await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!.click());
   await act(async () => document.querySelector('[data-assignee-identity="agent:previous-agent"]')!.closest("button")!.click());
-  expect(taskStatusAvatar()).toBe(identity);
+  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
   const live = { ...nativeRunningRun(), runtimeMode: adapterType === "paperclip_runner" ? "native" as const : "legacy" as const, adapterType, agentId: "next-agent", agentName: "Next worker" };
   render(<TaskChatThread {...props} comments={[saved]} issueStatus="in_progress" issueAssigneeAgentId="next-agent" currentAssigneeValue="agent:next-agent" activeRun={live} liveRuns={[live]} />);
-  expect(taskStatusAvatar()).toBe(identity);
+  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
 });
 
 it("prepares comment-link history and its composer before reveal", async () => {
@@ -2136,15 +2085,12 @@ describe("TaskChatThread runtime transcript selection", () => {
   it.each([false, true])("keeps the runner identity and activity mounted through startup (mobile=%s)", async (mobile) => {
     sidebarState.isMobile = mobile;
     const run = nativeRunningRun();
-    const sentAt = new Date(Date.parse(run.createdAt) - 1_000);
-    vi.useFakeTimers({ now: sentAt });
-    onTestFinished(() => { vi.useRealTimers(); });
     const comment = {
       id: "startup-message", companyId: "company", issueId: "issue",
       authorType: "user" as const, authorUserId: "board", authorAgentId: null,
       body: "Check the sandbox configuration.",
       presentation: null, metadata: null,
-      createdAt: sentAt, updatedAt: sentAt,
+      createdAt: new Date(), updatedAt: new Date(),
     };
     const props = {
       comments: [comment], onAdd: async () => {}, issueStatus: "in_progress",
@@ -2157,33 +2103,30 @@ describe("TaskChatThread runtime transcript selection", () => {
       container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
     });
     renderThread({ ...props, comments: [{ ...comment, clientStatus: "pending" }] });
-    const identity = taskStatusAvatar();
-    const header = taskStatusLine();
-    const activity = taskActivity();
-    expect(identity?.getAttribute("aria-label")).toBe("Runner");
+    const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
+    const header = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
+    const activity = container.querySelector('[data-testid="task-chat-current-activity-label"]');
+    expect(identity?.textContent).toBe("Runner");
     expect(identity?.querySelector("svg, img")).not.toBeNull();
     expect(activity?.textContent).toBe("Getting ready");
 
     renderThread(props);
-    expect(taskStatusAvatar()).toBe(identity);
-    expect(taskStatusLine()).toBe(header);
-    expect(taskActivity()).toBe(activity);
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBe(header);
+    expect(container.querySelector('[data-testid="task-chat-current-activity-label"]')).toBe(activity);
 
-    // The same line shows Starting while queued and the startup stage after the claim.
+    // The server's first stage after the claim is getting_ready, so the line does not change.
     for (const startup of [
       { ...run, runtimeMode: undefined, status: "queued", startedAt: null },
       { ...run, runtimeMode: "legacy" as const, currentStatusMessage: "run started", startupStage: "getting_ready" as const },
       { ...run, startupStage: "getting_ready" as const },
     ]) {
       renderThread({ ...props, activeRun: startup });
-      if (startup.status === "running") {
-        await act(async () => { await vi.advanceTimersByTimeAsync(STARTUP_LABEL_SHOW_DELAY_MS); });
-      }
-      expect(taskStatusAvatar()).toBe(identity);
-      expect(taskStatusLine()).toBe(header);
-      expect(taskActivity()).toBe(activity);
-      expect(activity?.textContent).toBe(startup.status === "queued" ? "Starting" : "Getting ready");
-      expect(header?.getAttribute("data-state")).toBe("working");
+      expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+      expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBe(header);
+      expect(container.querySelector('[data-testid="task-chat-current-activity-label"]')).toBe(activity);
+      expect(activity?.textContent).toBe("Getting ready");
+      expect(header?.textContent).toContain("Working");
       expect(container.textContent).not.toContain("Queued");
       expect(container.querySelector('[data-testid="task-chat-live-run-pill"]')).toBeNull();
       expect(container.textContent).not.toContain("run started");
@@ -2193,8 +2136,8 @@ describe("TaskChatThread runtime transcript selection", () => {
       { kind: "thinking", ts: "2026-08-25T18:00:01.000Z", text: "", lifecycle: "started", itemId: "reasoning-1" },
     ]);
     renderThread({ ...props, activeRun: run });
-    expect(taskStatusAvatar()).toBe(identity);
-    expect(taskStatusLine()).toBe(header);
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBe(header);
     expect(container.textContent).toContain("Thinking");
   });
 
@@ -2205,10 +2148,11 @@ describe("TaskChatThread runtime transcript selection", () => {
       currentUserId: "board", issueAssigneeAgentId: "agent-1",
       agentMap: new Map([["agent-1", { id: "agent-1", name: "Runner", adapterType: "paperclip_runner", icon: "code" } as Agent]]),
     };
-    const activity = taskActivity;
+    const activity = () => container.querySelector('[data-testid="task-chat-current-activity-label"]');
     renderThread({ ...props, activeRun: { ...run, startupStage: "connecting_tools" } });
     expect(activity()?.textContent).toBe("Connecting tools");
-    expect(taskStatusLine()?.getAttribute("data-state")).toBe("working");
+    // The stage is the activity line; the header keeps its usual Working status.
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Working");
 
     // A shown stage stays up long enough to read; the next one shows once it has stayed current for the show delay.
     await act(async () => { await new Promise(resolve => setTimeout(resolve, startupLabelHoldMs("Connecting tools"))); });
@@ -3111,7 +3055,7 @@ describe("TaskChatThread runtime transcript selection", () => {
 
     expect(container.textContent).toContain("Started the provider request.");
     const marker = container.querySelector(
-      '[data-testid="task-chat-answer-footer"]',
+      '[data-testid="task-chat-collapsible-marker"]',
     );
     expect(marker?.textContent).toContain("Run failed");
     const retry = container.querySelector<HTMLButtonElement>(
@@ -3190,10 +3134,10 @@ describe("TaskChatThread runtime transcript selection", () => {
         createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z", finishedAt: "2026-08-25T18:00:02.000Z",
       }],
     });
-    const marker = container.querySelector('[data-testid="task-chat-answer-footer"]');
+    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
     expect(marker?.textContent).toContain("Disk full");
     flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
-    const details = container.querySelector('[data-testid="task-chat-answer-details"]');
+    const details = container.querySelector('[data-testid="task-chat-collapsible-marker-details"]');
     expect(details?.textContent).toContain("Ask the agent to use less disk space");
     expect(details?.textContent).not.toContain("sandbox_disk_full");
   });
@@ -3241,7 +3185,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     });
 
     const marker = container.querySelector(
-      '[data-testid="task-chat-answer-footer"]',
+      '[data-testid="task-chat-collapsible-marker"]',
     );
     expect(marker?.textContent).toContain("Usage limit reached");
     expect(marker?.textContent).not.toContain("Run failed");
@@ -3251,7 +3195,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(disclosure).not.toBeNull();
     flushSync(() => disclosure!.click());
     const details = container.querySelector(
-      '[data-testid="task-chat-answer-details"]',
+      '[data-testid="task-chat-collapsible-marker-details"]',
     );
     expect(details?.textContent).toContain(
       "The model provider has reached its current usage limit. Try again after the limit resets.",
@@ -3302,8 +3246,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     });
     expect(container.textContent?.match(/Waiting to resume/g)).toHaveLength(2);
     expect(container.textContent).not.toContain("Couldn't start");
-    expect(container.textContent).toContain(runtimeMode === "native" ? "Run cancelled" : "Couldn't finish");
-    expect(container.textContent).not.toContain("Stopped");
+    expect(container.textContent).toContain(runtimeMode === "native" ? "Run cancelled" : "Stopped");
   });
 
   it("shows cancellation after native progress without offering a retry", () => {
@@ -3330,10 +3273,12 @@ describe("TaskChatThread runtime transcript selection", () => {
     });
 
     expect(container.textContent).toContain("Work was in progress.");
-    const footer = container.querySelector('[data-testid="task-chat-answer-footer"]');
-    expect(footer?.querySelector('[data-testid="task-chat-answer-end-state"]')?.textContent).toContain("Run cancelled");
-    expect(footer?.querySelector(".text-destructive")).toBeNull();
-    expect(footer?.querySelector('[data-testid="task-chat-answer-footer-line"]')?.classList).toContain("text-muted-foreground");
+    expect(container.querySelector('[data-testid="task-chat-collapsible-marker"] button')?.classList).toContain("text-muted-foreground");
+    expect(container.querySelector('[data-testid="task-chat-collapsible-marker"] .text-destructive')).toBeNull();
+    expect(
+      container.querySelector('[data-testid="task-chat-collapsible-marker"]')
+        ?.textContent,
+    ).toContain("Run cancelled");
     expect(
       container.querySelector('[data-testid="task-chat-run-failed-try-again"]'),
     ).toBeNull();
@@ -3384,25 +3329,20 @@ describe("TaskChatThread runtime transcript selection", () => {
       );
 
       const marker = container.querySelector(
-        '[data-testid="task-chat-answer-footer"]',
+        '[data-testid="task-chat-collapsible-marker"]',
       );
       expect(marker?.textContent).toContain(expectedLabel);
-      if (status === "cancelled") {
-        // A cancellation has a neutral ending, not a second failure notice.
-        expect(marker?.querySelector('button[aria-expanded]')).toBeNull();
-      } else {
-        const markerToggle = marker?.querySelector<HTMLButtonElement>(
-          'button[aria-expanded="false"]',
-        );
-        expect(markerToggle).not.toBeNull();
-        flushSync(() => markerToggle!.click());
+      const markerToggle = marker?.querySelector<HTMLButtonElement>(
+        'button[aria-expanded="false"]',
+      );
+      expect(markerToggle).not.toBeNull();
+      flushSync(() => markerToggle!.click());
 
-        const detail = container.querySelector(
-          '[data-testid="task-chat-answer-details"]',
-        );
-        expect(detail?.textContent).toContain("after returning a final response");
-        expect(detail?.textContent).not.toContain("before returning an answer");
-      }
+      const detail = container.querySelector(
+        '[data-testid="task-chat-collapsible-marker-details"]',
+      );
+      expect(detail?.textContent).toContain("after returning a final response");
+      expect(detail?.textContent).not.toContain("before returning an answer");
       expect(container.textContent).not.toContain(
         "The runner returned no user-facing response.",
       );
@@ -3421,7 +3361,7 @@ describe("TaskChatThread runtime transcript selection", () => {
         finishedAt: "2026-09-14T15:00:02.000Z",
       }],
     });
-    const marker = container.querySelector('[data-testid="task-chat-answer-footer"]');
+    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
     expect(marker?.textContent).toContain("Approval required");
     flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
     expect(container.textContent).toContain("Review the operation and update the agent's permission setting before retrying");
@@ -3452,7 +3392,7 @@ describe("TaskChatThread runtime transcript selection", () => {
         finishedAt: "2026-08-25T18:00:02.000Z",
       }],
     });
-    const marker = container.querySelector('[data-testid="task-chat-answer-footer"]');
+    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
     expect(marker?.textContent).toContain("Model unavailable");
     flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
     expect(container.textContent).toContain(error);
@@ -3478,7 +3418,7 @@ describe("TaskChatThread runtime transcript selection", () => {
         finishedAt: "2026-08-25T18:00:02.000Z",
       }],
     });
-    const marker = container.querySelector('[data-testid="task-chat-answer-footer"]');
+    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
     expect(marker?.textContent).toContain("Model unavailable");
     const retry = marker?.querySelector<HTMLButtonElement>('[data-testid="task-chat-run-failed-try-again"]');
     expect(retry).not.toBeNull();
@@ -3502,7 +3442,7 @@ describe("TaskChatThread runtime transcript selection", () => {
         finishedAt: "2026-08-25T18:00:02.000Z",
       }],
     });
-    const marker = container.querySelector('[data-testid="task-chat-answer-footer"]');
+    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
     expect(marker?.textContent).toContain("Model unavailable");
     flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
     expect(container.textContent).toContain('The provider rejected the model "chaos-missing-model-1234".');
@@ -3622,8 +3562,9 @@ describe("TaskChatThread runtime transcript selection", () => {
           },
         ],
       });
-      expect(container.textContent).toContain("Run cancelled");
-      expect(container.textContent).not.toContain("Stopped");
+      expect(container.textContent).toContain(
+        runtimeMode === "native" ? "Run cancelled" : "Stopped",
+      );
     },
   );
 
@@ -3641,10 +3582,10 @@ describe("TaskChatThread runtime transcript selection", () => {
         createdAt: "2026-11-24T18:00:00.000Z", startedAt: "2026-11-24T18:00:00.000Z", finishedAt: "2026-11-24T18:00:08.000Z",
       }],
     } as Parameters<typeof renderThread>[0]);
-    const marker = container.querySelector('[data-testid="task-chat-answer-footer"]');
+    const marker = container.querySelector('[data-testid="task-chat-collapsible-marker"]');
     expect(marker?.textContent).toContain("Swarm did not start");
     flushSync(() => marker!.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click());
-    const details = container.querySelector('[data-testid="task-chat-answer-details"]')?.textContent ?? "";
+    const details = container.querySelector('[data-testid="task-chat-collapsible-marker-details"]')?.textContent ?? "";
     expect(details).toContain(plain);
     expect(container.textContent).not.toMatch(/antigravity_swarm_unavailable|The runner stopped/);
     expect(container.textContent).not.toMatch(/Try again|Retry/);
@@ -3720,7 +3661,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     });
 
     const marker = container.querySelector(
-      '[data-testid="task-chat-answer-footer"]',
+      '[data-testid="task-chat-collapsible-marker"]',
     );
     const markerToggle = marker?.querySelector<HTMLButtonElement>(
       'button[aria-expanded="false"]',
@@ -3729,7 +3670,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     flushSync(() => markerToggle!.click());
     expect(
       container.querySelector(
-        '[data-testid="task-chat-answer-details"]',
+        '[data-testid="task-chat-collapsible-marker-details"]',
       )?.textContent,
     ).toContain("The runner stopped (provider_transport_failed).");
     expect(
@@ -4600,8 +4541,7 @@ describe("TaskChatThread runtime transcript selection", () => {
         ],
       });
 
-      expect(container.textContent).toContain(status === "cancelled" ? "Run cancelled" : "Couldn't finish");
-      expect(container.textContent).not.toContain("Stopped");
+      expect(container.textContent).toContain(status === "cancelled" ? "Stopped" : "Run failed");
       if (status !== "cancelled") {
         expect(container.textContent).toContain("You can retry this message now.");
       }
@@ -4909,10 +4849,13 @@ describe("TaskChatThread runtime transcript selection", () => {
         },
       });
 
-      expect(taskStatusLine()?.getAttribute("data-state")).toBe("working");
-      expect(container.querySelector('[data-testid="task-chat-live-run-pill"]')).toBeNull();
-      expect(container.querySelector('[data-testid="task-chat-live-transcript"]')?.textContent)
-        .toContain(`Active ${adapterType} output`);
+      expect(
+        container.querySelector('[data-testid="task-chat-live-run-pill"]'),
+      ).not.toBeNull();
+      expect(
+        container.querySelector('[data-testid="task-chat-phase-interstitial"]')
+          ?.textContent,
+      ).toContain(`Active ${adapterType} output`);
       expect(
         container.querySelector('[data-testid="task-chat-runner-turn"]'),
       ).toBeNull();
@@ -5002,9 +4945,10 @@ describe("TaskChatThread runtime transcript selection", () => {
           },
       });
 
-      expect(taskActivity()?.textContent).toBe("Starting");
-      expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
-      expect(container.textContent).not.toContain("Preparing direct runtime");
+      const tail = container.querySelector(
+        '[data-testid="task-chat-live-transcript"]',
+      );
+      expect(tail?.textContent).toContain("Preparing direct runtime");
       expect(
         container.querySelector('[data-testid="task-chat-runner-turn"]'),
       ).toBeNull();
@@ -6026,8 +5970,7 @@ describe("TaskChatThread no-live-execution-path recovery", () => {
           errorCode: "runner_exited",
         }]}
       />);
-      const failureLabel = runtimeMode === "native" ? "Run failed" : "Couldn't finish";
-      expect(container.textContent?.includes(failureLabel)).toBe(!recoveryIsLatest);
+      expect(container.textContent?.includes("Run failed")).toBe(!recoveryIsLatest);
       expect(container.textContent?.includes("No live execution path")).toBe(recoveryIsLatest);
       expect(container.querySelector(".border-dashed")).toBeNull();
       expect(container.querySelectorAll('button[data-testid$="try-again"]')).toHaveLength(1);
@@ -7202,7 +7145,7 @@ describe("TaskChatThread live transcript", () => {
     ).not.toBeNull();
   });
 
-  it("shows one startup status instead of raw runtime text before a transcript arrives", () => {
+  it("surfaces the live runtime status while no transcript has streamed yet", () => {
     // Sandbox runs spend their first minutes in preparation phases (config
     // seed, workspace sync) with zero transcript entries. The tail must show
     // the run's runtime-progress status instead of an opaque wait message.
@@ -7230,21 +7173,25 @@ describe("TaskChatThread live transcript", () => {
       },
     });
 
-    expect(taskActivity()?.textContent).toBe("Starting");
-    expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
-    expect(container.textContent).not.toContain("Syncing workspace to environment");
-    expect(container.textContent).not.toContain("Waiting for transcript...");
+    const tail = container.querySelector(
+      '[data-testid="task-chat-live-transcript"]',
+    );
+    expect(tail).not.toBeNull();
+    expect(tail!.textContent).toContain("Syncing workspace to environment");
+    expect(tail!.textContent).not.toContain("Waiting for transcript...");
 
-    // A new run without a runtime message has the same single status.
+    // Without a runtime status, the working indicator remains the only visible activity.
     renderThread({
       comments: [],
       onAdd: async () => {},
       issueStatus: "in_progress",
       activeRun: { ...baseRun, id: "run-prep-2" },
     });
-    expect(taskActivity()?.textContent).toBe("Starting");
-    expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
-    expect(container.textContent).not.toContain("Waiting for transcript...");
+    const tail2 = container.querySelector(
+      '[data-testid="task-chat-live-transcript"]',
+    );
+    expect(tail2!.textContent).toContain("Working");
+    expect(tail2!.textContent).not.toContain("Waiting for transcript...");
   });
 
   it("does not send a workspace bootstrap failure to connection settings", () => {
@@ -7891,7 +7838,7 @@ it("explains a missing provider runtime with an installation repair", () => {
     }],
   });
   expect(container.textContent).toContain("Runtime missing");
-  const toggle = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-answer-footer"] button[aria-expanded]')!;
+  const toggle = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-collapsible-marker"] button[aria-expanded]')!;
   flushSync(() => toggle.click());
   expect(container.textContent).toContain("Reinstall or rebuild Paperclip");
   expect(container.textContent).toContain("test the agent's runtime");
