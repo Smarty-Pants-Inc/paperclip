@@ -75,17 +75,22 @@ Even length, as pairs:
 type Pairs<T> = [T, T][];
 ```
 
-A time range, as start plus duration:
+Some rules fit no shape. TypeScript has no type for "zero or more", so `{ start: Date; durationMs: number }` still accepts `-1`. Then pick the representation that leaves one value to check, and give that value a brand (per Branded types):
 
 ```ts
-// Don't: a comment holds the invariant
+// Don't: a comment holds a rule between two fields
 type TimeRange = { start: Date; end: Date }; // start <= end
 
-// Do: a negative range can't be written; derive end when needed
-type TimeRange = { start: Date; durationMs: number };
+// Do: one field to check, once, where it comes in; derive end when needed
+type DurationMs = number & { readonly __brand: "DurationMs" };
+type TimeRange = { start: Date; duration: DurationMs };
+
+function isDurationMs(input: number): input is DurationMs {
+  return Number.isFinite(input) && input >= 0;
+}
 ```
 
-Keep `durationMs` a plain number. Brand it (per Branded types) only if a raw number could be passed where a duration is expected, not by reflex. Pick the representation that makes the bad state unconstructable, then expose the reading you need on top (`pairs.flat()`, a `rangeEnd()` helper).
+Expose the reading you need on top (`pairs.flat()`, a `rangeEnd()` helper).
 
 ## Simplest total type
 
@@ -222,7 +227,7 @@ Prefer discriminant narrowing when possible.
 
 ## Exhaustiveness
 
-In default arms, assign the discriminant to a `never`-typed local.
+In default arms, assign the switched value to a `never`-typed local. With every variant handled, nothing is left of it, and the assignment compiles. A new variant breaks it.
 
 ```ts
 // Value-returning switch
@@ -260,16 +265,20 @@ Return-style in value-returning switches, void-style in statement switches.
 
 ## `satisfies` over `as`
 
-`satisfies` validates without widening literal types.
+`satisfies` checks the value and keeps the type that TypeScript infers from it. `as` checks much less: a missing field gets through.
 
 ```ts
-// Don't. Widens, loses literal types.
-const config = { theme: "dark", cols: 3 } as Config;
+type Config = { theme: "dark" | "light"; cols: number };
 
-// Do. Validates AND preserves literal types.
+// Don't. Compiles, although cols is missing.
+const config = { theme: "dark" } as Config;
+
+// Do. A missing or wrong field is an error.
 const config = { theme: "dark", cols: 3 } satisfies Config;
-// config.theme is "dark" (literal), not string
+// config.theme is "dark", because Config asks for one of two literals. config.cols is number
 ```
+
+It doesn't keep every literal: if `theme` were a `string` in `Config`, `config.theme` would be a `string`, too. To keep all of them, write `{ theme: "dark", cols: 3 } as const satisfies Config`.
 
 ## Boundary validation
 
@@ -305,24 +314,11 @@ Reach for `Pick`, `Omit`, `Parameters`, `ReturnType`, `Awaited`, `typeof` before
 ## Object args
 
 ```ts
-// Don't. Swap two args, still compiles.
-openFile(uri, {
-  startLineNumber: 10,
-  startColumn: 1,
-  endLineNumber: 10,
-  endColumn: 1,
-});
+// Don't. Swap the two paths, and it still compiles.
+copyFile(livePath, backupPath);
 
 // Do. Order-independent, self-documenting.
-openFile({
-  uri,
-  selection: {
-    startLineNumber: 10,
-    startColumn: 1,
-    endLineNumber: 10,
-    endColumn: 1,
-  },
-});
+copyFile({ from: livePath, to: backupPath });
 ```
 
 Skip on hot paths: per-frame render, tokenizers, parsers, anything in a tight loop where the allocation cost matters.
