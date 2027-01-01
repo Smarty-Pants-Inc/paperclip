@@ -1,5 +1,6 @@
 import { assertModelAfterRefusalConnections } from "../services/native-runtime/model-after-refusal.fork.js";
 import type { IdleDeadlineOwners } from "../services/idle-deadline-types.js";
+import { lastTyped } from "../smarts/documents.js";
 import { verifiedCloudControlClaims, verifiedIdleCapabilities } from "../middleware/cloud-control.js";
 import { trackIdleWork } from "../services/task-admission.js";
 import { Router, type Request, type RequestHandler } from "express";
@@ -109,17 +110,17 @@ function assertCanManageInstanceSettings(req: Request) {
   if (!canManageInstanceSettings(req)) throw forbidden("Instance admin access required");
 }
 
-// The operator's list spans companies. Never send it to members or copy it to company activity.
+// The operator's list and link controls span companies. Keep their values out of member responses and company activity.
 function visibleExperimental(settings: InstanceExperimentalSettingsWithManaged, req?: Request) {
   if (req && canManageInstanceSettings(req)) return settings;
-  const { principalAgentIds: _privateIds, ...visible } = settings;
+  const { principalAgentIds: _privateIds, enablePrimaryAgentLinks: _linkGuard, ...visible } = settings;
   return visible;
 }
 
 // Fork: so does the list of models after a refusal, which names each company's own models and connections.
 function visibleGeneral(settings: InstanceGeneralSettings, req?: Request): InstanceGeneralSettings {
   if (req && canManageInstanceSettings(req)) return settings;
-  const { modelAfterRefusal: _perCompany, ...visible } = settings;
+  const { modelAfterRefusal: _perCompany, primaryAgentLinksStopped: _linkStop, ...visible } = settings;
   return visible;
 }
 
@@ -405,7 +406,9 @@ export function instanceSettingsRoutes(
     if (req.query.upgradeReadiness === "1") {
       // This covers all companies and must not expose instance-wide work to a member.
       assertCanManageInstanceSettings(req);
-      res.json({ ...heartbeat.getTaskDrainStatus(), upgradeReadiness: await heartbeat.readUpgradeReadiness() });
+      res.json({ ...heartbeat.getTaskDrainStatus(), upgradeReadiness: await heartbeat.readUpgradeReadiness(),
+        // Beside the readiness, never part of it: whoever updates decides what somebody typing means.
+        ...(await lastTyped(db)) });
       return;
     }
     if (req.query.idleSleepSafety === "1") {

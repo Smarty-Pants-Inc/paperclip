@@ -8,7 +8,8 @@ import {
 import type { createInstanceScanLease } from "./instance-scan-lease.js";
 import { isIdleTaskDrainActive } from "./task-admission.js";
 
-type InstanceScanLease = ReturnType<typeof createInstanceScanLease>;
+type InstanceScanLease = Pick<ReturnType<typeof createInstanceScanLease>, "tryAcquire" | "nextCheckAt" | "deniedHolder">
+  & Partial<Pick<ReturnType<typeof createInstanceScanLease>, "subscribe">>;
 
 // Shared by all passes, not a fresh allowance on each wake.
 export const PENDING_CLEANUP_SWEEP_CONCURRENCY = 8;
@@ -33,6 +34,9 @@ export function registerEnvironmentCleanupWork(
     minimumSpacing = spacing, lease?: InstanceScanLease) {
     let requested = 1, reconciled = 0, next: number | null = null, earliest = 0;
     let sweepComplete = false;
+    // A burst of hints reads the deadline once. The read comes no later than the first check of a stop that was just asked for.
+    let deadlineReadAt = 0, lastPassAt = 0;
+    const deadlineReadGap = Math.min(STOP_CHECK_DELAYS_MS[0], minimumSpacing);
     let sharedDenied = false;
     let localPending = false;
     let idleDrainNonemptyGeneration: number | null = null;
@@ -42,11 +46,14 @@ export function registerEnvironmentCleanupWork(
     // Only a waiting stop can shorten ordinary spacing. If it stays overdue
     // (e.g. all places taken), allow one pass per short gap, not one per wake.
     async function readDeadline(passStarted?: number) {
+      deadlineReadAt = Date.now();
       const due = await deadline(earliest);
       if (due === null) return null;
       if (due < earliest && queue === DELIVERY_QUEUES.environmentCleanup) {
         const now = Date.now();
-        return due > now ? due : Math.min(earliest, (passStarted ?? now) + STOP_CHECK_DELAYS_MS[0]);
+        // A read that was put off can find a first check already due. The short gap counts from the last pass, so that check comes at once.
+        return due > now ? due : Math.min(earliest, passStarted === undefined
+          ? Math.max(now, lastPassAt + STOP_CHECK_DELAYS_MS[0]) : passStarted + STOP_CHECK_DELAYS_MS[0]);
       }
       return Math.max(earliest, due);
     }
@@ -54,7 +61,7 @@ export function registerEnvironmentCleanupWork(
     async function admit(signal: AbortSignal) {
       if (signal.aborted || !input.canRun()) { requested++; next = null; return false; }
       if (!lease) return true;
-      sharedDenied = !await lease.tryAcquire();
+      sharedDenied = !await lease.tryAcquire(() => { earliest = 0; sweepComplete = false; });
       if (sharedDenied) next = lease.nextCheckAt()?.getTime() ?? null;
       // Admission may wait on the database while drain or shutdown begins.
       if (signal.aborted || !input.canRun()) return false;
@@ -113,17 +120,22 @@ export function registerEnvironmentCleanupWork(
             });
             active.add(pass);
           }
+          let due: number | null = earliest, read: number | undefined;
           while (active.size && !signal.aborted && input.canRun()) {
             // Read before sleeping, and again if a commit changes the deadline
             // inside the spacing window. A hint alone cannot bypass spacing.
+            // Fork: here, too, a burst of hints reads once, at the end of the gap.
             const observed = requested;
-            const due = await readDeadline(started).catch(error => {
-              // Keep a retry even if we couldn't read the next deadline.
-              failure ??= { error };
-              return earliest;
-            });
+            if (read === undefined || (read !== observed && Date.now() >= deadlineReadAt + deadlineReadGap)) {
+              due = await readDeadline(started).catch(error => {
+                // Keep a retry even if we couldn't read the next deadline.
+                failure ??= { error };
+                return earliest;
+              });
+              read = observed;
+            }
             const at = Math.min(earliest, due ?? earliest);
-            if (observed === requested) await waitUntil(at);
+            if (observed === requested) await waitUntil(read === observed ? at : Math.min(at, deadlineReadAt + deadlineReadGap));
             if (!active.size || signal.aborted || !input.canRun()) break;
             if (Date.now() < at) continue;
             continueStartup();
@@ -143,6 +155,8 @@ export function registerEnvironmentCleanupWork(
       run: async signal => {
         if (!await admit(signal)) return;
         if (Date.now() < earliest) {
+          const readAgainAt = deadlineReadAt + deadlineReadGap;
+          if (sweepComplete && Date.now() < readAgainAt) { next = Math.min(next ?? earliest, earliest, readAgainAt); return; }
           const generation = requested;
           const due = sweepComplete ? await readDeadline() : earliest;
           if (due === null) { next = null; reconciled = generation; }
@@ -154,6 +168,7 @@ export function registerEnvironmentCleanupWork(
         if (queue === DELIVERY_QUEUES.environmentCleanup) await runPending(signal);
         else { earliest = Date.now() + minimumSpacing; await run(); }
         if (signal.aborted || sharedDenied) return;
+        lastPassAt = Date.now();
         next = await readDeadline();
         if (next !== null) earliest = Math.min(earliest, next);
         reconciled = generation;
@@ -190,11 +205,12 @@ export function registerEnvironmentCleanupWork(
     await input.sweepPending(backoffMs);
   }, earliest => nextEnvironmentCleanupAt(db, ENVIRONMENT_CLEANUP_RETRY_MS, earliest), spacing, input.instanceScanLease);
   const unsubscribe = subscribeDeferredEnvironmentCleanup(db, pending.wake);
+  const stopScan = input.instanceScanLease?.subscribe?.(pending.wake);
   const historical = input.historical;
   if (historical) register(DELIVERY_QUEUES.historicalCleanup, historical.sweep,
     async () => await historical.hasPending() ? Date.now() + ENVIRONMENT_CLEANUP_RETRY_MS : null,
     Math.max(spacing, ENVIRONMENT_CLEANUP_RETRY_MS));
   // The coordinator tracks and joins historical work; provider checks must not
   // delay server readiness or starting the heartbeat scheduler.
-  return { ready: Promise.race([pending.ready, stillWorking]), stop: unsubscribe };
+  return { ready: Promise.race([pending.ready, stillWorking]), stop: () => { stopScan?.(); unsubscribe(); } };
 }

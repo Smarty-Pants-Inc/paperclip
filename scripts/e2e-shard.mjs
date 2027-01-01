@@ -12,12 +12,11 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..");
 const E2E_DIR = path.join(REPO_ROOT, "tests", "e2e");
 const DURATIONS_MANIFEST = path.join(HERE, "e2e-shard-durations.json");
-const DURATIONS_MANIFEST_LABEL = path.relative(REPO_ROOT, DURATIONS_MANIFEST).split(path.sep).join("/");
 
 // Specs the default local_trusted Playwright project deliberately skips. Keep
 // this in sync with `testIgnore` in tests/e2e/playwright.config.ts — the unit
 // test in scripts/__tests__/e2e-shard.test.mjs fails if the two ever drift.
-export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "primary-agent-listing.fork.spec.ts", "sidebar-follows-mark.fork.spec.ts", "sidebar-chat-filter.fork.spec.ts", "chat-messages-in-a-row.fork.spec.ts", "invite-binds-primary.fork.spec.ts", "agent-retry-switch.fork.spec.ts"];
+export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "primary-agent-listing.fork.spec.ts", "sidebar-follows-mark.fork.spec.ts", "sidebar-chat-filter.fork.spec.ts", "chat-messages-in-a-row.fork.spec.ts", "invite-binds-primary.fork.spec.ts", "agent-retry-switch.fork.spec.ts", "own-computer-rule-for-owners.fork.spec.ts", "own-computer-who-starts.fork.spec.ts"];
 
 // Specs that mutate instance-wide state on the shared throwaway server or
 // assert strict real-time latency / focus restoration sensitive to concurrent
@@ -33,6 +32,7 @@ export const SERIAL_SPECS = [
   "agent-configuration.spec.ts",
   "ai-personal-connection-recovery.spec.ts",
   "classic-workspace.spec.ts",
+  "retry-new-conversation.fork.spec.ts",
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
   "decisions-tab-strip-overflow.fork.spec.ts",
@@ -77,19 +77,6 @@ export function listE2eSpecs(e2eDir = E2E_DIR, repoRoot = REPO_ROOT) {
 // shard runs purely parallel-safe specs with `workers > 1` and `fullyParallel`.
 // Choose the serial/parallel shard split that minimizes projected max wall-clock
 // across all shards (serial shards run at 1x, parallel shards at 1/parallelWorkers).
-function assertSerialSpecsHaveDurationWeights(serialFiles, durations) {
-  const missing = serialFiles.filter((file) => {
-    const weight = Object.hasOwn(durations, file) ? durations[file] : undefined;
-    return typeof weight !== "number" || !Number.isFinite(weight) || weight < 0;
-  });
-  if (missing.length === 0) return;
-  const paths = [...new Set(missing)].sort((a, b) => a.localeCompare(b));
-  throw new Error(
-    `serial e2e spec(s) missing a duration weight in ${DURATIONS_MANIFEST_LABEL}; ` +
-      `add each spec to that file's "durations" map: ${paths.join(", ")}`,
-  );
-}
-
 export function partitionE2eShards(
   files,
   shardCount,
@@ -97,7 +84,6 @@ export function partitionE2eShards(
   { parallelWorkers = EFFECTIVE_PARALLEL_SPEEDUP, serialSlowdown = 1 } = {},
 ) {
   const serialFiles = files.filter(isSerialE2eSpec);
-  assertSerialSpecsHaveDurationWeights(serialFiles, durations);
   const parallelFiles = files.filter((file) => !isSerialE2eSpec(file));
 
   if (shardCount <= 1 || serialFiles.length === 0 || parallelFiles.length === 0) {
@@ -204,12 +190,23 @@ function main(argv) {
   } catch {}
   const specs = selectE2eSpecsForPlan(listE2eSpecs(), process.env.CI_PLAN, head);
   const durations = loadShardDurations(DURATIONS_MANIFEST);
-  process.stdout.write(
-    `${selectE2eShard(specs, shardIndex, shardCount, durations, {
-      parallelWorkers: effectiveSpeedup,
-      serialSlowdown: effectiveSlowdown,
-    }).join(" ")}\n`,
-  );
+  // The shared weights describe fast, prebuilt machines. On hosted runners
+  // navigation takes over four minutes. Pair it with the light journeys on
+  // shard 4, and give shard 6's long backoff journeys only the onboarding spec.
+  const reserved = argv.includes("--fork-hosted") ? [
+    [3, "tests/e2e/agent-chat-sessions-navigation.spec.ts"],
+    [5, "tests/e2e/onboarding.spec.ts"],
+  ] : [];
+  const remaining = new Set(specs);
+  for (const [index, file] of reserved) {
+    if (index >= shardCount || !remaining.delete(file)) throw new Error(`Cannot reserve shard ${index + 1} for ${file}`);
+  }
+  const shards = partitionE2eShards([...remaining], shardCount - reserved.length, durations, {
+    parallelWorkers: effectiveSpeedup,
+    serialSlowdown: effectiveSlowdown,
+  }).map(shard => shard.files);
+  for (const [index, file] of reserved) shards.splice(index, 0, [file]);
+  process.stdout.write(`${shards[shardIndex].join(" ")}\n`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

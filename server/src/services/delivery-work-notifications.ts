@@ -180,6 +180,7 @@ export const DELIVERY_QUEUES = {
   routineSchedules: "routine-schedules",
   coordinationDeadlines: "coordination-deadlines",
   issueMonitors: "issue-monitors",
+  githubMonitors: "github-monitors",
   agentTimers: "agent-timers",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",
@@ -189,6 +190,8 @@ export const DELIVERY_QUEUES = {
   managedChannelPools: "managed-channel-pools",
   primaryAgentLinkMessages: "primary-agent-link-messages",
 } as const;
+// A signed close prompts a read; only an authorized GitHub answer prompts a task wake.
+export const PULL_CLOSED = "pull-closed";
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 
 export async function notifyDeliveryWork(transaction: object, queue: DeliveryQueue, hint?: string): Promise<void> {

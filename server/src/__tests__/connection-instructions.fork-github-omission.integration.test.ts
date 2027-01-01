@@ -1,8 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { activityLog, companyMemberships, connectionGrants, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
+import { activityLog, authUsers, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, toolApplications, toolConnections } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { agentIdentityService } from "../services/agent-identity.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { PREWARM_SYNTHETIC_ISSUE_ID, runAgentPrewarmWork } from "../services/heartbeat/agent-prewarm.js";
+import { defaultWarmTurnPrepareCache as cache } from "../services/heartbeat/warm-turn-prepare-cache.js";
+import { CALL_TOOL, registerAssignedMcpGateway, SEARCH_TOOL } from "../services/native-runtime/assigned-mcp-tools.js";
+import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { logger } from "../middleware/logger.js";
 import { composeConnectionInstructions, prepareConnectionInstructionDelivery, verifiedLegacyNoticeOmissions } from "../services/connection-instructions.js";
 import { priorConnectionInstructionComposition } from "../services/heartbeat/session-preparation.js";
@@ -29,9 +37,8 @@ type Omission = { id: string; name: string; reason: string };
 describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (fork)", () => {
   const harness = createToolGatewayDbHarness();
 
-  /** Two GitHub connections with guidance, both the agent's; the run's managed identity can use only one of them. */
-  async function twoGitHubConnections() {
-    const db = harness.db;
+  /** An agent's own GitHub account takes precedence over the shared App. Only its guidance belongs in the run. */
+  async function twoGitHubConnections(db = harness.db) {
     const run = await createRunFixture(db);
     const service = toolAccessService(db);
     const texts = ["Use the alpha release checklist.", "Use the beta release checklist."];
@@ -42,12 +49,19 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
       await db.update(toolApplications).set({ name: names[index]! }).where(eq(toolApplications.id, application.id));
       await db.update(toolConnections).set({
         name: names[index]!, authKind: "api_key", credentialSource: "paperclip_vault",
-        config: { url: "https://8.8.8.8/mcp", sourceTemplateKey: "github", connectionMethodKey: "app-installation", methodConfig: { appId: "1234", installationId: "5678", repositories: `test/${index}` } },
+        config: { url: "https://8.8.8.8/mcp", sourceTemplateKey: "github", connectionMethodKey: index === 0 ? "mcp-key" : "app-installation",
+          ...(index === 0 ? {} : { methodConfig: { appId: "1234", installationId: "5678", repositories: "test/core" } }) },
       }).where(eq(toolConnections.id, connection.id));
       await service.updateConnection(connection.id, { agentInstructions: { enabled: true, text } });
       await service.finishGalleryAppConnection(run.company.id, connection.id, {
         enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [run.agent.id] },
       });
+      if (index === 0) {
+        await db.update(toolConnections).set({ credentialPolicy: "per_agent" })
+          .where(and(eq(toolConnections.companyId, run.company.id), eq(toolConnections.id, connection.id)));
+        await db.update(connectionGrants).set({ kind: "agent", subjectAgentId: run.agent.id, isDefault: false })
+          .where(and(eq(connectionGrants.companyId, run.company.id), eq(connectionGrants.connectionId, connection.id)));
+      }
       connections.push(connection);
       catalogEntries.push(catalogEntry);
     }
@@ -65,6 +79,66 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     return { db, run, service, texts, names, connections, catalogEntries, gateway: createTestToolGatewayService(db),
       binding: { companyId: run.company.id, agentId: run.agent.id, runId: run.run.id } };
   }
+
+  async function prewarm({ db, binding, gateway }: Awaited<ReturnType<typeof twoGitHubConnections>>) {
+    const { companyId, agentId } = binding;
+    registerAssignedMcpGateway(db, gateway);
+    await db.insert(authUsers).values({
+      id: "instruction-owner", name: "Test member", email: "member@example.test",
+      emailVerified: true, createdAt: new Date(), updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await agentIdentityService(db).ensureAgentIdentity(companyId, agentId);
+    await runAgentPrewarmWork(db, {}, {
+      companyId, agentId, userId: "instruction-owner", projectId: null, mode: "memory_only",
+      source: "composer", mentionedSkillKeys: [], signal: new AbortController().signal,
+    });
+  }
+
+  it("drops the agent preparation on a call missing its guide", async ({ onTestFinished }) => {
+    // A database of its own: the call reads tables beyond the listing harness's fixture.
+    const temporary = await startEmbeddedPostgresTestDatabase("missing-guide-");
+    const db = createDb(temporary.connectionString);
+    const heartbeat = heartbeatService(db);
+    onTestFinished(async () => {
+      await heartbeat.drainActiveRunExecutions();
+      await db.$client.end({ timeout: 1 });
+      await temporary.cleanup();
+    });
+    const f = await twoGitHubConnections(db);
+    const { gateway, run } = f;
+    const binding = { ...f.binding, issueId: run.issue.id };
+    await db.update(issues).set({ executionRunId: binding.runId, responsibleUserId: "instruction-owner" }).where(eq(issues.id, binding.issueId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", issueId: binding.issueId, nativeIssueId: binding.issueId, responsibleUserId: "instruction-owner" }).where(eq(heartbeatRuns.id, binding.runId));
+    const own = f.connections[0]!.id;
+    for (const connection of f.connections) {
+      await f.service.updateConnection(connection.id, { agentInstructions: { enabled: false, text: "" } });
+    }
+    await prewarm(f);
+    expect(cache.hasAgent(binding.companyId, binding.agentId)).toBe(true);
+    await f.service.updateConnection(own, { agentInstructions: { enabled: true, text: f.texts[0]! } });
+    // The run did not receive the guide now required by its live tool.
+    const assignedMcpTools = createLiveAssignedMcpTools({ db, binding, gateway, budget: { toolCatalog: undefined } });
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      ...binding, assignedMcpTools, enqueueWakeup: heartbeat.wakeup,
+    });
+    const page = await assignedMcpTools.execute({ tool: SEARCH_TOOL, arguments: { query: "" } }) as { tools: { name: string; ref: string }[] };
+    expect(page.tools).toHaveLength(1);
+    const { name, ref } = page.tools[0]!;
+    try {
+      await expect(authority.execute({ tool: CALL_TOOL, callId: randomUUID(), arguments: { name, ref, arguments: {} } }))
+        .resolves.toMatchObject({ outcome: "refused", code: "connection_instructions_changed", instructions: expect.stringContaining(f.texts[0]!) });
+      expect(cache.hasAgent(binding.companyId, binding.agentId)).toBe(false);
+    } finally {
+      authority.close();
+    }
+  }, 60_000);
+
+  it("does not prewarm either store when the synthetic run cannot check an installation guide", async () => {
+    const f = await twoGitHubConnections();
+    await prewarm(f);
+    expect(cache.has({ ...f.binding, issueId: PREWARM_SYNTHETIC_ISSUE_ID })).toBe(false);
+    expect(cache.hasAgent(f.binding.companyId, f.binding.agentId)).toBe(false);
+  }, 60_000);
 
   it("tells the agent and logs when a second GitHub connection's guidance is dropped for the run's identity", async () => {
     const warn = vi.spyOn(logger, "warn");

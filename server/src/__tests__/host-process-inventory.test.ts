@@ -60,6 +60,7 @@ const FIXED = [
   "server/src/services/native-runtime/native-runner-file-handoff.ts",
   "server/src/services/native-runtime/native-workspace-owner-stop-proof.ts",
   "server/src/services/native-runtime/off-loop-file-work.ts",
+  "server/src/services/native-runtime/pi-tool-score.ts",
   "server/src/services/native-runtime/remote-runner-recovery-diagnostics.ts",
   "server/src/services/native-runtime/run-paperclip-script.ts",
   "server/src/services/persisted-workspace-source.ts",
@@ -79,6 +80,7 @@ const FIXED = [
   "server/src/services/workspace-compaction.ts",
   "server/src/services/workspace-instance-cleanup.ts",
   "server/src/version.ts",
+  "server/src/smarts/supervisor.ts",
 ];
 const ELSEWHERE = [
   "packages/adapter-utils/src/github-launcher.ts",

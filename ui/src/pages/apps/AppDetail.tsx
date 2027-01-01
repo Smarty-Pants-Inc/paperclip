@@ -40,7 +40,7 @@ import { installStateFrom, type InstallState } from "@/lib/tool-installs";
 import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
 import { useDedicatedAccountSharing } from "@/hooks/useDedicatedIdentityAgents";
 import { useGoogleWorkspaceServiceGate } from "@/features/connections/GoogleWorkspaceServices";
-import { connectionRemovalToast } from "@/features/connections/googleAccessRemoval";
+import { connectionNeedsNoKey, connectionRemovalToast, removalLeavesKey } from "@/features/connections/googleAccessRemoval";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -96,6 +96,7 @@ import {
 } from "./connection-owner";
 import { describeError, errorStatus } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { useShortMenus } from "@/hooks/useShortMenus";
 
 const APP_OAUTH_OUTCOME_CHANNEL = "paperclip.app-oauth-outcome";
 const OAUTH_POLL_TIMEOUT_MS = 5 * 60 * 1000;
@@ -336,9 +337,12 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const appName = connection
     ? connectionDisplayNameForOwner(connection, baseAppName, owner)
     : "App";
+  // The name the remove dialogs use for the app.
+  const ownAppName = logoEntry ? appDefinitionName(logoEntry) : application?.name ?? baseAppName;
   // A connection made from the catalog belongs to a plugin page; anything else goes back to the marketplace.
   const pluginHref = logoEntry ? appPluginHref(appGalleryPluginKey(appDefinitionSlug(logoEntry))) : null;
   const successNoticeShownFor = useRef<string | null>(null);
+  const { short } = useShortMenus();
 
   useEffect(() => {
     if (
@@ -433,6 +437,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       pushToast(connectionRemovalToast({
         title: "Disconnected",
         body: "The connection was removed and agents can no longer use it.",
+        appName: removalLeavesKey(connection ?? undefined, application?.metadata) ? ownAppName : undefined,
         providerAccess: removed?.removal?.providerAccess,
       }));
       navigate("/apps");
@@ -912,6 +917,10 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       </section>
       {grantsQuery.data?.capabilities.canConfigure === true && <DangerZone
         appName={appName}
+        ownAppName={ownAppName}
+        connection={connection}
+        applicationMetadata={application?.metadata}
+        removalOnly
         removing={disconnectRemote.isPending}
         onRemove={() => disconnectRemote.mutate()}
       />}
@@ -1015,7 +1024,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 pb-12">
       {workspaceGate.dialog}
       <div className="flex flex-col gap-4">
-      <ConnectionBackLink label={pluginHref ? baseAppName : "Plugins"} href={pluginHref ?? "/apps"} />
+      <ConnectionBackLink label={pluginHref ? baseAppName : short ? "Connections" : "Plugins"} href={pluginHref ?? "/apps"} />
       <AppDetailHeader
         appName={appName}
         connection={connection}
@@ -1267,7 +1276,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 }}
               />
               {managesRemoteMcpAccess && isRemoteMcpConnectorId(connection.config?.sourceTemplateKey) && <RemoteMcpManagement
-                providerName={baseAppName} canReconnect={canReconnect} canDisconnect={grantsQuery.data?.capabilities.canConfigure === true}
+                providerName={baseAppName} ownAppName={ownAppName} needsNoKey={connectionNeedsNoKey(connection)} leavesKey={removalLeavesKey(connection, application?.metadata)} canReconnect={canReconnect} canDisconnect={grantsQuery.data?.capabilities.canConfigure === true}
                 busy={disconnectRemote.isPending}
                 onReconnect={() => navigate(`/apps/connect?source=${connection.config?.sourceTemplateKey}&reconnect=${connection.id}`)}
                 onManage={() => window.open(remoteMcpProviders[connection.config?.sourceTemplateKey as keyof typeof remoteMcpProviders].dashboardUrl, "_blank", "noopener,noreferrer")}
@@ -1282,6 +1291,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 <AdvancedPanel
                   connection={connection}
                   appName={appName}
+                  ownAppName={ownAppName}
+                  applicationMetadata={application?.metadata}
                   galleryEntry={logoEntry}
                   removing={disconnectRemote.isPending}
                   onRemove={() => disconnectRemote.mutate()}

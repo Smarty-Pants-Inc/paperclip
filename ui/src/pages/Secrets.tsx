@@ -44,6 +44,7 @@ import {
 import { Link, useSearchParams } from "react-router-dom";
 import type {
   Agent,
+  AgentSecretSortChoice,
   CompanySecret,
   CompanySecretUsageBinding,
   CompanySecretProviderConfig,
@@ -165,6 +166,7 @@ import {
 import type { MyUserSecretEntry } from "../api/secrets";
 import { describeError } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { useShortMenus } from "@/hooks/useShortMenus";
 
 type CreateMode = "managed" | "external";
 // "value" writes a new secret value (for external references: through to the
@@ -779,16 +781,19 @@ export function Secrets() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
-  const [activeTab, setActiveTab] = useState<SecretsTab>("secrets");
+  const [localTab, setLocalTab] = useState<SecretsTab>("secrets");
   // Operator-hidden sub-tabs (UI-only; the secrets APIs stay live for agents).
   const { hidden: hiddenSettings } = useHiddenSettings();
   const hideVaultsTab = hidesCompanySection(hiddenSettings, "company.secrets.vaults");
   const hideProposalsTab = hidesCompanySection(hiddenSettings, "company.secrets.proposals");
   useEffect(() => {
-    if ((activeTab === "vaults" && hideVaultsTab) || (activeTab === "proposals" && hideProposalsTab)) {
-      setActiveTab("secrets");
+    if ((localTab === "vaults" && hideVaultsTab) || (localTab === "proposals" && hideProposalsTab)) {
+      setLocalTab("secrets");
     }
-  }, [activeTab, hideVaultsTab, hideProposalsTab]);
+  }, [localTab, hideVaultsTab, hideProposalsTab]);
+  // In the short Settings this page is "Keys". Outside vaults are behind the "Server" door,
+  // which opens this page with `?tab=vaults`.
+  const { short } = useShortMenus();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<SecretStatusFilter>("current");
   const [managedOpen, setManagedOpen] = useState(false);
@@ -796,6 +801,32 @@ export function Secrets() {
   const [providerFilter, setProviderFilter] = useState<SecretProvider | "all">("all");
   const [providedByFilter, setProvidedByFilter] = useState<ProvidedByFilter>("all");
   const [searchParams, setSearchParams] = useSearchParams();
+  // The vaults address and the Keys row use the same mounted page. Don't copy
+  // that address into tab state: Back, reload and the sidebar must agree.
+  const outsideVaults = short && searchParams.get("tab") === "vaults";
+  const activeTab = outsideVaults && !hideVaultsTab ? "vaults" : localTab;
+  // Back can return here from My secrets or Proposals. A later click on the
+  // Keys row must open Secrets, not the tab from that previous visit.
+  useEffect(() => {
+    if (outsideVaults) setLocalTab("secrets");
+  }, [outsideVaults]);
+
+  function setActiveTab(tab: SecretsTab) {
+    const openVaults = short && tab === "vaults";
+    setLocalTab(openVaults ? "secrets" : tab);
+    if (!openVaults && !outsideVaults) return;
+    const next = new URLSearchParams(searchParams);
+    if (openVaults) {
+      next.set("tab", "vaults");
+      // Manage vaults can also be opened from the secret detail sheet.
+      next.delete("secret");
+      next.delete("definition");
+    } else {
+      next.delete("tab");
+    }
+    setSearchParams(next);
+  }
+
   // The detail sheet is deep-linkable: `?secret=<id>` /
   // `?definition=<id>` are the source of truth for the current selection, so
   // every open secret has a shareable URL and Back closes the sheet.
@@ -826,6 +857,17 @@ export function Secrets() {
   const [createValueVisible, setCreateValueVisible] = useState(false);
   const [createMoreOpen, setCreateMoreOpen] = useState(false);
   const [createAttempted, setCreateAttempted] = useState(false);
+  // How a company admin sorts the new secret for agents; "" leaves it unsorted.
+  const [createAgentSort, setCreateAgentSort] = useState<AgentSecretSortChoice | "">("");
+  // The agent secret binding policy answers only company admins, so an admin
+  // can sort a new secret for agents as it is made; anyone else sees no choice.
+  const agentBindingPolicyQuery = useQuery({
+    queryKey: queryKeys.secrets.agentBindingPolicy(selectedCompanyId ?? ""),
+    queryFn: () => secretsApi.getAgentSecretBindingPolicy(selectedCompanyId!),
+    enabled: Boolean(selectedCompanyId) && createOpen,
+    retry: (count, error) => !(error instanceof ApiError && (error.status === 401 || error.status === 403)) && count < 2,
+  });
+  const canSortForAgents = agentBindingPolicyQuery.isSuccess;
   // Whether the person chose the vault themselves. The form's fallback never replaces that choice, even when the vault
   // cannot be used: the form keeps it, says why and blocks submit until another vault is chosen.
   const [createVaultChosen, setCreateVaultChosen] = useState(false);
@@ -1275,6 +1317,8 @@ export function Secrets() {
   function invalidateAll(extraIds: string[] = []) {
     if (!selectedCompanyId) return;
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(selectedCompanyId) });
+    // A new company secret joins the list an admin sorts for agents.
+    queryClient.invalidateQueries({ queryKey: queryKeys.secrets.agentBindingPolicy(selectedCompanyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.userDefinitions(selectedCompanyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.myUserSecrets(selectedCompanyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.providerConfigs(selectedCompanyId) });
@@ -1287,6 +1331,7 @@ export function Secrets() {
 
   function resetCreateExtras() {
     setCreateAgentIds(new Set());
+    setCreateAgentSort("");
     setCreateValueVisible(false);
     setCreateMoreOpen(false);
     setCreateAttempted(false);
@@ -1382,6 +1427,7 @@ export function Secrets() {
         description: createForm.description.trim() || null,
       };
       if (createForm.key.trim() && !createIdentityFromIds) input.key = createForm.key.trim();
+      if (canSortForAgents && createAgentSort) input.agentSort = createAgentSort;
       if (createMode === "managed") {
         input.value = createForm.value;
       } else {
@@ -2310,7 +2356,7 @@ export function Secrets() {
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <KeyRound className="h-5 w-5 text-muted-foreground" />
-            <h1 className="text-lg font-semibold">Secrets</h1>
+            <h1 className="text-lg font-semibold">{short ? "Keys" : "Secrets"}</h1>
           </div>
           <div className="flex items-center gap-2">
             <DropdownMenu>
@@ -2330,9 +2376,11 @@ export function Secrets() {
                 >
                   <FolderPlus className="h-4 w-4" /> New folder
                 </DropdownMenuItem>
+                {short && activeTab !== "vaults" ? null : (
                 <DropdownMenuItem onSelect={() => openImportFromVault()} data-testid="import-from-vault-button">
                   <Cloud className="h-4 w-4" /> Import from a vault
                 </DropdownMenuItem>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
             <Button data-toolbar-primary onClick={openCreateSecret} size="sm">
@@ -2355,7 +2403,7 @@ export function Secrets() {
           items={[
             { value: "secrets", label: "Secrets" },
             { value: "my-secrets", label: "My secrets" },
-            ...(hideVaultsTab ? [] : [{ value: "vaults", label: "Vaults" }]),
+            ...(hideVaultsTab || (short && activeTab !== "vaults") ? [] : [{ value: "vaults", label: "Vaults" }]),
             ...(hideProposalsTab
               ? []
               : [
@@ -2767,7 +2815,7 @@ export function Secrets() {
                       hideVaultsTab
                         ? undefined
                         : () => {
-                            setDetailSelection(null);
+                            if (!short) setDetailSelection(null);
                             setActiveTab("vaults");
                           }
                     }
@@ -3248,6 +3296,29 @@ export function Secrets() {
               <p className="text-xs text-destructive" role="alert">
                 {createProviderBlockReason}
               </p>
+            ) : null}
+
+            {!editingDefinition && secretValueProvider === "company" && canSortForAgents ? (
+              <div className="flex flex-col gap-1.5">
+                <label className="text-sm font-medium" htmlFor="new-secret-agent-sort">
+                  Sort for agents <span className="font-normal text-muted-foreground">(optional)</span>
+                </label>
+                <select
+                  id="new-secret-agent-sort"
+                  className={`h-9 w-full rounded-md border ${uiStyle("border-border bg-background px-2 text-sm outline-none", "field-outline bg-background px-2 text-sm")}`}
+                  value={createAgentSort}
+                  aria-describedby="new-secret-agent-sort-hint"
+                  onChange={(event) => setCreateAgentSort(event.target.value as AgentSecretSortChoice | "")}
+                >
+                  <option value="">Sort later</option>
+                  <option value="fine_for_agents">Fine for agents</option>
+                  <option value="client_data">Holds a client’s or another party’s data</option>
+                </select>
+                <p id="new-secret-agent-sort-hint" className="text-xs text-muted-foreground">
+                  Until a secret is sorted, every agent request to use it waits for a person. A secret that holds a
+                  client’s or another party’s data always asks a person first.
+                </p>
+              </div>
             ) : null}
 
             {!editingDefinition ? (

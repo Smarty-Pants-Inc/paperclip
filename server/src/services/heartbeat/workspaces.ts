@@ -2184,6 +2184,12 @@ const SESSION_SETTINGS_NOTICE_OWED_KEY = "__paperclipSettingsNoticeOwed";
 /** Fork: the trust level and model account the conversation ran under (conversation-keep-rule.fork.ts). */
 export const SESSION_CONVERSATION_IDENTITY_KEY = "__paperclipConversationIdentity";
 
+/** Fork: of the saved session, what retry-settings.fork.ts reads before a Retry. */
+export const SESSION_KEYS_READ_BEFORE_RETRY = [
+  "sessionId", SESSION_AI_CREDENTIAL_IDENTITY_KEY, SHARED_AUDIENCE_KEY, SESSION_CONVERSATION_IDENTITY_KEY, SESSION_CONFIGURED_MODEL_KEY,
+  SESSION_CONFIG_FINGERPRINT_KEY, SESSION_CONFIG_FINGERPRINT_VERSION_KEY, SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY,
+];
+
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_SETTINGS_NOTICE_OWED_KEY,
   SESSION_CONVERSATION_IDENTITY_KEY,

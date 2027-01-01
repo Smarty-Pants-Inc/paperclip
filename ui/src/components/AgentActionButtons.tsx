@@ -189,6 +189,8 @@ export function AgentActionButtons({
   hideTerminate = false,
   workActionsInMenu = false,
   menuItems = [],
+  showDuplicate = true,
+  chatLabel = "Chat",
   children,
   className,
 }: {
@@ -221,6 +223,9 @@ export function AgentActionButtons({
   workActionsInMenu?: boolean;
   /** Extra overflow items shown after the work actions when `workActionsInMenu` is on. */
   menuItems?: ReadonlyArray<{ label: string; icon: typeof Plus; onSelect: () => void; disabled?: boolean }>;
+  /** Leave out "Duplicate agent" with `workActionsInMenu`. */
+  showDuplicate?: boolean;
+  chatLabel?: string;
   /**
    * Optional inline error reporter. When provided it is used instead of a toast
    * for action failures (preserves the detail page's inline error banner). When
@@ -459,7 +464,7 @@ export function AgentActionButtons({
         {persistentProviderTrace ? (
           <span
             className="hidden items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-primary lg:inline-flex"
-            title="Exact provider traffic will be captured for future runs and retained for up to 24 hours."
+            title="Exact provider traffic will be captured for future runs. Traces do not expire."
           >
             <Bug className="h-3.5 w-3.5" />
             Raw tracing on
@@ -533,10 +538,10 @@ export function AgentActionButtons({
                 {label}
               </button>
             ))}
-            <button type="button" className={item} disabled={duplicateAgent.isPending} onClick={handleDuplicateAgent}>
+            {showDuplicate && <button type="button" className={item} disabled={duplicateAgent.isPending} onClick={handleDuplicateAgent}>
               {duplicateAgent.isPending ? <Loader2 className={cn(icon, "animate-spin")} /> : <Copy className={icon} />}
               Duplicate agent
-            </button>
+            </button>}
             <button
               type="button"
               className={item}
@@ -568,10 +573,10 @@ export function AgentActionButtons({
             )}
           </PopoverContent>
         </Popover>
-        {showChat && <Button variant="outline" size={size} aria-label={`Chat with ${agent.name}`} title="Chat with this agent"
+        {showChat && <Button variant="outline" size={size} aria-label={`${chatLabel === "Chat" ? "Chat with" : chatLabel} ${agent.name}`} title={chatLabel === "Chat" ? "Chat with this agent" : `${chatLabel} this agent`}
           disabled={disabled} onClick={() => { if (!onBeforeNavigate || onBeforeNavigate()) navigate(`/chats/${canonicalAgentRef}`); }}>
           <MessagesSquare className="size-4" />
-          Chat
+          {chatLabel}
         </Button>}
         {needsSetup ? (
           <Button size={size} disabled={disabled} onClick={finishSetup}>
@@ -601,7 +606,7 @@ export function AgentActionButtons({
       {persistentProviderTrace ? (
         <span
           className="hidden items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-primary lg:inline-flex"
-          title="Exact provider traffic will be captured for future runs and retained for up to 24 hours."
+          title="Exact provider traffic will be captured for future runs. Traces do not expire."
         >
           <Bug className="h-3.5 w-3.5" />
           Raw tracing on

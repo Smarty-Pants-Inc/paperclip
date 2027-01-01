@@ -1,6 +1,7 @@
 import { nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { readTaskDrain } from "../task-admission.js";
 import { proveOwnerGone } from "../owner-proof.js";
 import { nativeControllerOwnerStamp } from "./native-owner-stamps.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
@@ -37,6 +38,12 @@ export async function foreignNativeFinalizationControllerHeld(row: Partial<Pick<
   const stamp = nativeControllerOwnerStamp({ ...row, controllerBootId, controllerPid, controllerProcessStartedAt }, "native_finalization");
   const proof = await proveOwnerGone({ ...stamp, touchedAt: updatedAt.toISOString() });
   return proof.verdict === "alive";
+}
+
+/** Fork: a drained server starts nothing, but it still finishes its own turns: while it lives, every other
+ * server leaves them to it. It takes nobody else's, also not those of a server that has gone. */
+export function nativeFinalizationLeftToOthers(row: Partial<Pick<typeof nativeRunFinalizations.$inferSelect, "controllerBootId">>): boolean {
+  return readTaskDrain(new Date()) !== null && row.controllerBootId !== currentControllerBootId();
 }
 
 /**

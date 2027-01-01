@@ -62,13 +62,16 @@ export function preservePersonStopResultSql(status: string, incoming: SQL) {
 const TAKEN_BACK = "[Its sender stopped this ";
 const TAKEN_BACK_UNREAD = `${TAKEN_BACK}before it was read. Don't do it unless they ask for it again, and tell them once that it wasn't done.] `;
 const TAKEN_BACK_READ = `${TAKEN_BACK}after an earlier turn had read it. It's no longer a request unless they ask for it again.] `;
+/** Fork: whether a message as the agent is told it begins with one of these notes. */
+export const saysTakenBack = (body: string) => body.startsWith(TAKEN_BACK);
 /** Fork: the current request when a person took back the only one there was. */
 export const NO_REQUEST_LEFT = "No other message asks for anything. Unless the task itself does, ask the sender of the message that was stopped what they want.";
 
 /** Fork: the messages that a Stop gave back to their sender (`personStop.returned`) and that nobody has asked for since, each
  * with the note that stands before its text wherever the next turn is told about it. Never a reason to leave one out: the
  * sender may not have it in their input box. A text changed after the Stop is a new request. So is one that a later start
- * carries, unless that start is the server's own repeat of the stopped one, and one whose start a person retries. Runs are
+ * carries, unless that start is the server's own repeat of the stopped one, and one whose start its sender retries. Somebody
+ * else's Retry asks for their own work again, not for what the sender took back: it counts as a repeat. Runs are
  * compared by their order in the database only, never by the time of the press, which another clock wrote. A Pause of the
  * task leaves the same receipt but takes nothing back (`treeHoldTurnStop`). */
 export async function takenBackByStop(db: Pick<Db, "select">, { companyId, issueId }: { companyId: string; issueId: string }) {
@@ -84,9 +87,10 @@ export async function takenBackByStop(db: Pick<Db, "select">, { companyId, issue
   for (const { id: runId, stop } of stops) for (const id of stop.returned) if (typeof id === "string" && isUuidLike(id))
     stopOf.set(id, { runId, at: Math.max(Date.parse(stop.requestedAt ?? "") || 0, Date.parse(stop.returnedSentAt?.[id] ?? "") || 0) });
   if (!stopOf.size) return notes;
-  const ids = (await db.select({ id: issueComments.id, updatedAt: issueComments.updatedAt }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+  const kept = (await db.select({ id: issueComments.id, updatedAt: issueComments.updatedAt, author: issueComments.authorUserId }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
     eq(issueComments.issueId, issueId), inArray(issueComments.id, [...stopOf.keys()]), isNull(issueComments.deletedAt))))
-    .filter(({ id, updatedAt }) => updatedAt.getTime() <= stopOf.get(id)!.at).map(({ id }) => id);
+    .filter(({ id, updatedAt }) => updatedAt.getTime() <= stopOf.get(id)!.at);
+  const ids = kept.map(({ id }) => id);
   if (!ids.length) return notes;
 
   const runs = await db.select({ id: heartbeatRuns.id, retryOf: heartbeatRuns.retryOfRunId,
@@ -102,30 +106,36 @@ export async function takenBackByStop(db: Pick<Db, "select">, { companyId, issue
       sql`(jsonb_typeof(${context}->'wakeCommentIds') = 'array' and (${context}->'wakeCommentIds') ?| ${list})`)));
   const carried = new Map(carriers.map(run => [run.id, [run.first, ...Array.isArray(run.all) ? run.all : []]]));
   // A Retry that joined one the server had already begun has no run of its own.
-  const retryWakes = await db.select({ id: agentWakeupRequests.id, runId: agentWakeupRequests.runId,
+  const retryWakes = await db.select({ id: agentWakeupRequests.id, runId: agentWakeupRequests.runId, by: agentWakeupRequests.requestedByActorId,
     source: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`, joined: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}'`,
     byServer: sql<boolean>`${agentWakeupRequests.payload}#>'{taskRetry,initiatedBy}' is not null` }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
       inArray(agentWakeupRequests.reason, ["task_retry", "retry_failed_run"]), eq(agentWakeupRequests.requestedByActorType, "user")));
-  const retried = new Map(retryWakes.filter(wake => !wake.byServer).flatMap(wake => {
+  const retried = new Map<string, { source: string; by: Set<string | null> }>();
+  for (const wake of retryWakes) if (!wake.byServer) {
     const runId = wake.runId ?? retryWakes.find(other => other.id === wake.joined)?.runId;
     const source = wake.source ?? runs[place.get(runId ?? "") ?? -1]?.retryOf;
-    return runId && source ? [[runId, source] as const] : [];
-  }));
-  /** A run and those before it that the server repeated by itself. */
-  const repeats = (runId: string) => {
+    if (runId && source) retried.set(runId, { source, by: new Set([...retried.get(runId)?.by ?? [], wake.by]) });
+  }
+  /** A run and those before it that were repeated without `author` asking for it: by the server, or by somebody else's Retry. */
+  const repeats = (runId: string, author: string | null) => {
     const chain = new Set<string>();
-    for (let id: string | null | undefined = runId; id && !chain.has(id); id = retried.has(id) ? null : runs[place.get(id) ?? -1]?.retryOf) chain.add(id);
+    for (let id: string | null | undefined = runId; id && !chain.has(id);) {
+      chain.add(id);
+      const retry = retried.get(id);
+      id = retry?.by.has(author) ? null : retry?.source ?? runs[place.get(id) ?? -1]?.retryOf;
+    }
     return chain;
   };
 
   const told = new Map<string, Set<string>>(); // For a stopped run: what the turns around it had been told.
-  for (const id of ids) {
+  for (const { id, author } of kept) {
     const { runId } = stopOf.get(id)!, at = place.get(runId)!;
     const later = (other: string) => (place.get(other) ?? -1) > at;
-    if ([...carried].some(([other, had]) => later(other) && had.includes(id) && !repeats(other).has(runId))) continue;
-    if ([...retried].some(([other, source]) => {
-      const chain = repeats(source);
+    if ([...carried].some(([other, had]) => later(other) && had.includes(id) && !repeats(other, author).has(runId))) continue;
+    if ([...retried].some(([other, { source, by }]) => {
+      if (!by.has(author)) return false;
+      const chain = repeats(source, author);
       return other !== runId && (chain.has(runId) || later(other) && [...chain].some(run => carried.get(run)?.includes(id)));
     })) continue;
     if (!told.has(runId)) {

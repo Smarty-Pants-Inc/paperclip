@@ -133,6 +133,7 @@ import {
   type AttentionPresentationBundle,
 } from "./attention-post-hydration.js";
 import { createAttentionReadTiming, type AttentionReadTiming } from "./attention-read-timing.js";
+import { ownComputerPerson } from "../modules/external-agents/index.js";
 import {
   PENDING_INTERACTION_STATUSES,
   isPlanDocumentTarget,
@@ -1623,12 +1624,15 @@ async function loadStopBlockAddressees(db: Db, companyId: string, roots: readonl
         sql`${hold.evidence}->'automaticRecovery' @> jsonb_build_object('runId', ${heartbeatRuns.id}, 'replay', 'blocked')`,
         // Pause and comment interrupts also record an operator. At the deadline the
         // interrupt marker may not have been written yet. Require the reason saved
-        // by Stop (direct, deferred board delivery, or a bound session) instead.
+        // by Stop (direct, deferred board delivery, or a bound session). A routed
+        // Pause whose interrupt went unconfirmed shares the board Stop reason,
+        // but records its tree hold before requesting the interrupt.
         sql`${result}->>'cancelledByActorType' = 'user'
           and ${result}->'cancellation' @> jsonb_build_object('source', 'operator', 'expected', true,
             'initiator', jsonb_build_object('type', 'user', 'id', ${requester}))
           and ${result}#>>'{cancellation,reason}' in (
             'Cancelled by a user', 'Cancelled by a board operator', 'Stopped from the bound Slack agent session')
+          and ${result}->'treeHoldTurnStop' is null
           and ${result}->>'interruptionSource' is null
           and ${result}->>'queuedCommentInterruptQueueId' is null
           and ${result}->>'queuedCommentInterruptTarget' is null
@@ -3221,6 +3225,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           // Chat ownership is server-owned: a chat question stays with its owner.
           throw unprocessable("A chat question stays with the person in the chat.", {
             code: "interaction_chat_addressee_mismatch",
+          });
+        }
+        if (await ownComputerPerson(db, companyId, row.createdByAgentId)) {
+          throw unprocessable("A question from a person's own computer stays with that person.", {
+            code: "interaction_own_computer_addressee_mismatch",
           });
         }
         if (row.addresseeAgentId) {

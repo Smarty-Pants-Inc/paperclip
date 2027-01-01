@@ -862,6 +862,7 @@ type PaperclipWakePayload = {
   dispositionRepair: PaperclipWakeLivenessContinuation | null;
   livenessContinuation: PaperclipWakeLivenessContinuation | null;
   /** Fork: the server's own sentence about a Runner lost in the middle of the turn this wake continues. */
+  monitorEvent?: string;
   runnerLost: string | null;
   taskWatchdog: PaperclipWakeTaskWatchdogContext | null;
   interactionId: string | null;
@@ -876,6 +877,7 @@ type PaperclipWakePayload = {
   annotationDeltas: PaperclipWakeAnnotationDelta[];
   childIssueSummaries: PaperclipWakeChildIssueSummary[];
   childIssueSummaryTruncated: boolean;
+  childIssueSummaryOmittedCount?: number;
   blockerStall: PaperclipWakeBlockerStall | null;
   commentIds: string[];
   latestCommentId: string | null;
@@ -1976,6 +1978,7 @@ export function normalizePaperclipWakePayload(
     annotationDeltas,
     dispositionRepair,
     livenessContinuation,
+    ...(payload.monitorEvent ? { monitorEvent: asString(payload.monitorEvent, "").replace(/\s+/g, " ").slice(0, 500) } : {}),
     runnerLost,
     taskWatchdog,
     interactionId: asString(payload.interactionId, "").trim() || null,
@@ -1995,6 +1998,10 @@ export function normalizePaperclipWakePayload(
       payload.childIssueSummaryTruncated,
       false,
     ),
+    ...(typeof payload.childIssueSummaryOmittedCount === "number" &&
+      Number.isSafeInteger(payload.childIssueSummaryOmittedCount) && payload.childIssueSummaryOmittedCount > 0
+      ? { childIssueSummaryOmittedCount: payload.childIssueSummaryOmittedCount }
+      : {}),
     blockerStall: normalizePaperclipWakeBlockerStall(payload.blockerStall),
     commentIds,
     latestCommentId: asString(payload.latestCommentId, "").trim() || null,
@@ -2371,6 +2378,13 @@ export function selectPaperclipPromptSections(
   };
 }
 
+export function childIssueSummaryNotice(omitted: number | undefined): string {
+  if (!omitted) return "[child issue summaries truncated]";
+  return omitted === 1
+    ? "1 more child issue ended; its summary is not shown."
+    : `${omitted} more child issues ended; their summaries are not shown.`;
+}
+
 // Runtime-only connector skills are supplied by the server after assignment resolution.
 // Shared-home adapters consume them here on fresh and resumed runs without installing
 // files into a user-wide skills directory. They are not part of serialized wake data.
@@ -2667,6 +2681,7 @@ function renderPaperclipWakePromptBody(
     ...(normalized.executionContinuation?.trigger?.retriedReason
       ? [`- retried wake: ${normalized.executionContinuation.trigger.retriedReason} (this Retry re-delivers the wake the failed run did not finish; handle it as that wake)`]
       : []),
+    ...(normalized.monitorEvent ? [`- monitor: ${normalized.monitorEvent}`] : []),
     ...(normalized.runnerLost ? [`- previous turn failed: ${normalized.runnerLost}`] : []),
     `- issue: ${normalized.issue?.identifier ?? normalized.issue?.id ?? "unknown"}${normalized.issue?.title ? ` ${normalized.issue.title}` : ""}`,
     ...(hasWakeCommentBatch
@@ -3455,7 +3470,7 @@ function renderPaperclipWakePromptBody(
       }
     }
     if (normalized.childIssueSummaryTruncated) {
-      lines.push("[child issue summaries truncated]");
+      lines.push(childIssueSummaryNotice(normalized.childIssueSummaryOmittedCount));
     }
   }
 
@@ -4713,7 +4728,7 @@ export function normalizePaperclipRunnerAdapterConfig(
 ): Record<string, unknown> {
   if (adapterType !== "paperclip_runner") return config;
   config = normalizeLegacyRunnerProvider(config);
-  if (config.provider === "openai_dot" || config.provider === "muse" || config.provider === "cursor_cloud") {
+  if (config.provider === "openai_dot" || config.provider === "muse" || config.provider === "own_computer" || config.provider === "cursor_cloud") {
     return normalizePaperclipOperationalSkillPreference(adapterType, { lifecycleMode: "per_turn", ...config });
   }
   const next: Record<string, unknown> = {

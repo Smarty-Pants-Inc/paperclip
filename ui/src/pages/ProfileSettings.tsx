@@ -20,6 +20,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { describeError } from "@/api/errors";
+import { useShortMenus } from "@/hooks/useShortMenus";
+import { ThemeChoice } from "./settings-short/ThemeChoice";
 
 function deriveInitials(name: string) {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -31,6 +33,7 @@ export function ProfileSettings() {
   const { setBreadcrumbs } = useBreadcrumbs();
   const { selectedCompanyId, selectedCompany } = useCompany();
   const queryClient = useQueryClient();
+  const { short } = useShortMenus();
   const avatarInputId = useId();
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   // Unedited fields show the session's saved values from the first frame; a
@@ -61,10 +64,12 @@ export function ProfileSettings() {
     ]);
   }, [setBreadcrumbs]);
 
+  // Reconnecting refreshes the session, even when the saved profile is
+  // unchanged. Only reset drafts when the person or saved values change.
   useEffect(() => {
     setName(null);
     setImage(null);
-  }, [sessionQuery.data]);
+  }, [sessionQuery.data?.user.id, sessionQuery.data?.user.name, sessionQuery.data?.user.image]);
 
   function syncSessionProfile(profile: CurrentUserProfile) {
     queryClient.setQueryData<AuthSession | null>(queryKeys.auth.session, (current) => {
@@ -174,7 +179,7 @@ export function ProfileSettings() {
       <div className="space-y-2">
         <div className="flex items-center gap-2">
           <UserRoundPen className="h-5 w-5 text-muted-foreground" />
-          <h1 className="text-lg font-semibold">Profile</h1>
+          <h1 className="text-lg font-semibold">{short ? "You" : "Profile"}</h1>
         </div>
         <p className="text-sm text-muted-foreground">
           Control how your account appears across the app.
@@ -301,6 +306,8 @@ export function ProfileSettings() {
         </form>
 
         {canChangePassword ? <ChangePasswordSection /> : null}
+
+        {short ? <ThemeChoice /> : null}
 
         <InboxAgentPolicyControl companyId={selectedCompanyId} />
       </section>

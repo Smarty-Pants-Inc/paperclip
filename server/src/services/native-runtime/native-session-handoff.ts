@@ -11,8 +11,9 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { SAVED_CONVERSATION_LOST_HANDOFF, savedConversationWasLost } from "./unread-saved-conversation.fork.js";
-import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF, NOT_CONTINUED_HANDOFF } from "./unsaved-last-turn.fork.js";
+import { lastTurnWasNotSaved, NOT_CONTINUED_HANDOFF, unsavedLastTurnHandoff } from "./unsaved-last-turn.fork.js";
 import { takenBackByStop } from "../person-stop-result.js";
+import { messagesKeptForTheirOwnRun } from "../heartbeat/waiting-try-person.fork.js";
 import { earlierConversationNotice, noEarlierConversation, type ConversationRecipient } from "./earlier-conversation.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 import { heldAndNotSettled, pendingAnswerDelivery } from "../question-response-delivery.js";
@@ -105,6 +106,10 @@ export async function buildNativeSessionHandoff(input: {
   notContinued?: boolean;
   /** Fork: whom the new turn works for. Without it nothing is said about earlier turns. */
   responsibleUserId?: string | null;
+  /** Fork: the run that opens, and the messages it was started with, as they stand when the history is built. */
+  openingRun?: { id: string; takenIn: () => string[] };
+  /** Only the server's fixed reason, never text from the request. */
+  retryReason?: string | null;
 }, recipient?: ConversationRecipient): Promise<string | null> {
   const { db, companyId, issueId, agentId, missing } = input;
   const [issue] = await db.select({
@@ -122,6 +127,11 @@ export async function buildNativeSessionHandoff(input: {
   if (input.throughCommentId && !cutoff && !missing) return noEarlierConversation(recipient, "unreadable");
   const afterBoundary = (date: typeof issueComments.createdAt | typeof issueThreadInteractions.createdAt | typeof heartbeatRuns.createdAt | typeof issueDocuments.createdAt) =>
     boundary ? sql`${date} > ${boundary.createdAt.toISOString()}::timestamptz` : undefined;
+  // Fork: another person's message that waits for a run of its own isn't history yet. In here this run could already act on it,
+  // for the wrong person, and its author's run would then do it again.
+  const takenIn = input.openingRun?.takenIn() ?? [];
+  const waiting = input.openingRun ? [...await messagesKeptForTheirOwnRun(db, { companyId, issueId, agentId, runId: input.openingRun.id })] : [];
+  const leftOut = [...(input.excludeCommentIds ?? []), ...waiting.filter(id => !takenIn.includes(id))];
   const commentFields = {
     // The whole comment, masked before it is cut (maskedExcerpt): a comment can repeat a run's command or reply.
     id: issueComments.id, body: issueComments.body,
@@ -146,7 +156,7 @@ export async function buildNativeSessionHandoff(input: {
       and ${agentWakeupRequests.payload}->>'issueId' = ${issueId} and ${agentWakeupRequests.payload} ? ${HANDED_ON_FOR}::text
       and (${agentWakeupRequests.status} = 'deferred_issue_execution' or (${agentWakeupRequests.status} = 'cancelled' and ${agentWakeupRequests.error} = ${NOT_ON_THEIR_ACCESS}))
       and ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text)`,
-    input.excludeCommentIds?.length ? notInArray(issueComments.id, input.excludeCommentIds) : undefined,
+    leftOut.length ? notInArray(issueComments.id, leftOut) : undefined,
     // A message moved to a later slot may be older than the active prompt.
     // Don't put still-waiting input in the handoff as if it were history.
     issue.conversationAgentId ? sql`not exists (select 1 from ${agentWakeupRequests}
@@ -302,8 +312,11 @@ export async function buildNativeSessionHandoff(input: {
   // Ours: the runner prepends the handoff to a fresh session's first turn. Mask it like every other provider-facing copy
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
-  const why = !missing && await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF
-    : !missing && await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF : !missing && input.notContinued ? NOT_CONTINUED_HANDOFF : undefined; // Fork
+  const lost = missing ? null : await lastTurnWasNotSaved(db, input);
+  const why = lost ? unsavedLastTurnHandoff(lost)
+    : !missing && await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF
+    : !missing && input.retryReason ? `Why this conversation is new: ${input.retryReason}. The history below is partial.`
+    : !missing && input.notContinued ? NOT_CONTINUED_HANDOFF : undefined; // Fork
   const done = missing ? undefined : conversation ?? undefined; // Fork
   return renderNativeSessionHandoff({ why, done, missingTurns: missing !== undefined, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),

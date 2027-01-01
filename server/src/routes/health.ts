@@ -164,6 +164,8 @@ export function healthRoutes(
     databaseBackupHealth?: InspectDatabaseBackupHealthOptions;
     runtimeEnv?: CloudInstanceEnv;
     isWarmStandby?: () => boolean;
+    /** The state of the documents' process, in a server that is meant to run it. */
+    smarts?: () => string;
   } = {
     deploymentMode: "local_trusted",
     deploymentExposure: "private",
@@ -267,6 +269,12 @@ export function healthRoutes(
   });
 
   router.get("/", observeCloudBootstrapHealth(async (req, res) => {
+    const smarts = opts.smarts?.();
+    if (smarts) {
+      // One word, on every answer: whoever updates this server waits for it. It never changes the server's own status.
+      const send = res.json.bind(res);
+      res.json = (body) => send({ ...body, smarts });
+    }
     const actorType = "actor" in req ? req.actor?.type : null;
     const exposeFullDetails = shouldExposeFullHealthDetails(
       actorType,

@@ -18,6 +18,7 @@ import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { foreignNativeFinalizationControllerHeld, nativeFinalizationControllerColumns } from "./native-runtime/live-native-finalization.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { isCanonicalUuid } from "../database-id-filter.js";
+import { turnStopped, turnStoppedAtSql } from "./person-stop-clock.js";
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
 
@@ -532,7 +533,12 @@ export async function answerStillBeingSaved(db: Db, input: { companyId: string; 
       sql`(${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} in ('failed', 'cancelled')
         and ${heartbeatRuns.finishedAt} > now() - interval '10 seconds' and ${heartbeatRuns.resultJson}->'personStop' is null))`,
       sql`${heartbeatRuns.finishedAt} > now() - interval '10 minutes'`, sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
-      sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`, sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`));
+      sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`, sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`,
+      // Once every message the turn took has been handed back, there is nothing left to wait for. A turn whose text is
+      // refused (a report whose task was opened again) never gets a saved answer, and must not hold the chat.
+      sql`exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements') = 'object'
+          then ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements' else '{}'::jsonb end) taken(id)
+        where not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases' ? taken.id, false))`));
   return Boolean(turn) && (turn!.controllerBootId === currentControllerBootId() || await foreignNativeFinalizationControllerHeld(turn!));
 }
 
@@ -649,7 +655,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       noted: sql<boolean>`${heartbeatRuns.resultJson} ? 'steeredWakeReleasePending'`,
       status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
       contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, CONTEXT_KEYS_READ),
-      personStop: sql<unknown>`${heartbeatRuns.resultJson}#>'{personStop,requestedAt}'` })
+      personStop: turnStoppedAtSql })
       // NO KEY UPDATE, the lock an update of this row takes: it orders this run's ends and closes, and lets a card's answer, which holds the card,
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
@@ -674,7 +680,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const [current] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     const result = record(current?.resultJson);
-    const stopped = typeof record(result.personStop).requestedAt === "string";
+    const stopped = turnStopped(result);
     const cut = isRunCutByPause({ status: run.status, errorCode: run.errorCode, resultJson: result });
     const executionWait = cut ? deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
       { status: "paused", reason: "paused", savedAtPauseStop: true }) : undefined;
@@ -791,7 +797,8 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     }
     const extra = executionWait ? { extra: { executionWait } } : {};
     if (returned.length) {
-      const { issueId, userId } = opening!, together = wakes.get(userId);
+      // An outside channel admits its own receipt again, with only its own message.
+      const { issueId, userId, inbound } = opening!, together = inbound ? undefined : wakes.get(userId);
       const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, issueId, wakeId: together, commentIds: returned, now })
         : await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id, issueId, commentIds: returned, userId, now, ...extra });
       for (const commentId of returned) released[commentId] = { wakeId, at: now.toISOString() };

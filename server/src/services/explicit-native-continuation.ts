@@ -1,3 +1,4 @@
+import { stopPress } from "./person-stop-clock.js";
 import { CRASH_START_OWED, CRASH_START_OWED_TEXT, crashStartOwed, crashStoppedAfter } from "./native-runtime/crash-start-owed.fork.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { personStoppedAfterDirection, readAgentDirection } from "./agent-direction.fork.js";
@@ -48,7 +49,7 @@ import { executionBlockerPredicate, getExecutionBlocker, hasPendingRunCleanup, n
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { persistActivity } from "./activity-log.js";
-import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { activeIssueInteractionCondition, askedBeforeAnswer } from "./issue-question-context.js";
 
 import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
 import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
@@ -226,11 +227,12 @@ async function runGitHubSourceInConversation(db: Db, run: Run, conversationId: s
   return Boolean(link);
 }
 
-function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; actorId: SQL; taskRetrySourceRunId: SQL }) {
+function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; actorId: SQL; taskRetrySourceRunId: SQL; answeredCardId: SQL }) {
   return sql<boolean>`(exists (select 1 from ${issueThreadInteractions}
       where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${wait.issueId}
         and ${issueThreadInteractions.status} = 'pending'
         and ${activeIssueInteractionCondition({ responsibleUser: wait.actorId })}
+        and ${askedBeforeAnswer(sql`answer.id = ${wait.answeredCardId}`)} is not true
         and (${wait.taskRetrySourceRunId} is null or (not (${issueThreadInteractions.kind} in ('ask_user_questions', 'connection_intent')
           and not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])
           and coalesce(${issueThreadInteractions.payload} #>> '{target,type}', '') <> 'issue_document')
@@ -244,24 +246,25 @@ function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; acto
 }
 
 export async function hasPendingContinuationDecision(db: Db, input: {
-  companyId: string; issueId: string; actorId: string; taskRetrySourceRunId?: string | null;
+  companyId: string; issueId: string; actorId: string; taskRetrySourceRunId?: string | null; answeredCardId?: string | null;
 }): Promise<boolean> {
   const [row] = await db.execute<{ holds: boolean }>(sql`select ${continuationDecisionHolds(input.companyId, {
     issueId: sql`${input.issueId}::uuid`, actorId: sql`${input.actorId}::text`,
-    taskRetrySourceRunId: sql`${input.taskRetrySourceRunId ?? null}::text`,
+    taskRetrySourceRunId: sql`${input.taskRetrySourceRunId ?? null}::text`, answeredCardId: sql`${input.answeredCardId ?? null}::uuid`,
   })} as holds`);
   return row?.holds === true;
 }
 
 export async function pendingContinuationDecisionWaits(db: Db, companyId: string,
-  waits: Array<{ id: string; issueId: string; actorId: string; taskRetrySourceRunId: string | null }>): Promise<Set<string>> {
+  waits: Array<{ id: string; issueId: string; actorId: string; taskRetrySourceRunId: string | null; answeredCardId: string | null }>): Promise<Set<string>> {
   if (!waits.length) return new Set();
   const rows = await db.execute<{ id: string }>(sql`select held.id from unnest(
       ${sql.param(waits.map(wait => wait.id))}::text[], ${sql.param(waits.map(wait => wait.issueId))}::uuid[],
-      ${sql.param(waits.map(wait => wait.actorId))}::text[], ${sql.param(waits.map(wait => wait.taskRetrySourceRunId))}::text[])
-      as held(id, issue_id, actor_id, source_run_id)
+      ${sql.param(waits.map(wait => wait.actorId))}::text[], ${sql.param(waits.map(wait => wait.taskRetrySourceRunId))}::text[],
+      ${sql.param(waits.map(wait => wait.answeredCardId))}::uuid[])
+      as held(id, issue_id, actor_id, source_run_id, answered_card_id)
     where ${continuationDecisionHolds(companyId, { issueId: sql`held.issue_id`, actorId: sql`held.actor_id`,
-      taskRetrySourceRunId: sql`held.source_run_id` })}`);
+      taskRetrySourceRunId: sql`held.source_run_id`, answeredCardId: sql`held.answered_card_id` })}`);
   return new Set(rows.map(row => row.id));
 }
 
@@ -516,7 +519,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (!sourceChecks.length && !nativeQueuedSend) return null;
   if (blocker && blocker.recoveryActionId === null) return null;
   if (await hasPendingContinuationDecision(db, { companyId, issueId, actorId,
-    taskRetrySourceRunId: taskRetry?.sourceRunId ?? null }))
+    taskRetrySourceRunId: taskRetry?.sourceRunId ?? null, answeredCardId: response?.source.interactionId ?? null }))
     return blocked("decision_pending", "A pending approval or question must be resolved before this message can start.");
   if (!sourceChecks.length) return null;
 
@@ -592,7 +595,14 @@ export async function admitExplicitNativeContinuation(input: {
       return blocked("message_predates_stop", "Another run of this task has to settle first.");
     const stoppedAt = direction && run.id === direction.runId ? direction.stoppedAt : userStopBoundaryAt(run)!;
     const authorizedAt = pauseSaved && isRunCutByPause(run) ? new Date() : requestedAt;
-    if (!queuedInterrupt && !queuedRequest && !(input.answerCameBack && decided && !recordedUserStop(run)) && authorizedAt <= stoppedAt &&
+    // Drizzle's Date loses microseconds. Let the database break ties on the actual comment.
+    const press = stopPress(run.resultJson, false);
+    const afterBoundary = press && comment && authorizedAt.getTime() === stoppedAt.getTime()
+      && Date.parse(press) === stoppedAt.getTime() && comment.createdAt.getTime() === authorizedAt.getTime()
+      ? (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+        eq(issueComments.issueId, issueId), eq(issueComments.id, comment.id), sql`${issueComments.createdAt} > ${press}::timestamptz`))).length > 0
+      : authorizedAt > stoppedAt;
+    if (!queuedInterrupt && !queuedRequest && !(input.answerCameBack && decided && !recordedUserStop(run)) && !afterBoundary &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
       // final recovery write. It can never predate a person's Stop.
@@ -743,14 +753,15 @@ export async function admitExplicitNativeContinuation(input: {
     const cancelledStartup = await isCancelledNativeStartup(db, run, coordinator);
     if (partiallyDeliveredQueue && run.runtimeMode !== "native" && !unusedAdmission && !cancelledStartup && !failedPreparation) return null;
     // Fork: somebody else stopped this start before it gave the message to anybody, and the message came back. That Stop is not its author's.
-    // So it is for what somebody else wrote behind a stopped turn that never ended (native-runtime/native-session-executor.ts, confirmedStop).
+    // So it is for what somebody else wrote behind a stopped turn that never ended (native-runtime/native-session-executor.ts, confirmedStop),
+    // and for a message that this run's end had let start behind somebody else's Stop, before a hold for the run's files refused it.
     const cameBack = queuedRequest && (savedQueue!.payload?.crashStartReturned === run.id
       ? await (await import("./native-runtime/crash-start-returned.fork.js")).returnedMessageMayStart(db, run, issueId, savedQueue!)
-      : typeof run.resultJson?.turnStoppedAt === "string" && commentId !== null
+      : (typeof run.resultJson?.turnStoppedAt === "string" || savedQueue!.payload?.promotedAfterPersonStopRunId === run.id) && commentId !== null
         && await ownStopOnMessage(db, run, issueId, actorId, commentId, queuedCommentIdsFromWakePayload(savedQueue!.payload)) === "free");
     if ((queuedInterrupt || queuedRequest) && !legacyUserTurn && !unusedAdmission &&
         !(queuedRequest && run.runtimeMode === "native" &&
-          (run.status !== "cancelled" || authorizedAt > stoppedAt || cameBack)) &&
+          (run.status !== "cancelled" || afterBoundary || cameBack)) &&
         !(queuedRequest && cancelledStartup && authorizedAt > run.finishedAt!) &&
         !(nativeQueuedSend && (run.runtimeMode === "native" || cancelledStartup) &&
           (authorizedAt > run.finishedAt! || interruptedByThisClick)) &&
@@ -758,7 +769,7 @@ export async function admitExplicitNativeContinuation(input: {
     // A saved native message sent after Stop is a new user direction. Older
     // input cannot restart a cancelled run merely because it is still queued.
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
-        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && (authorizedAt > stoppedAt || cameBack)) &&
+        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && (afterBoundary || cameBack)) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
     const committedCancelledNativeRun = run.runtimeMode === "native" && run.status === "cancelled"
       && coordinator?.phase === "committed" && Boolean(coordinator.resultId)

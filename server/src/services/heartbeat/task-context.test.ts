@@ -152,7 +152,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
           experimentalInstanceSettings: {},
         },
         services: {
-          issuesSvc: { getAncestors },
+          issuesSvc: { getAncestors, listDependencyReadiness: async () => new Map() },
           getPinnedSkillTestContext: vi.fn().mockResolvedValue(null),
         },
       });
@@ -214,7 +214,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
           experimentalInstanceSettings: {},
         },
         services: {
-          issuesSvc: { getAncestors },
+          issuesSvc: { getAncestors, listDependencyReadiness: async () => new Map() },
           getPinnedSkillTestContext: vi.fn().mockResolvedValue(null),
         },
       });
@@ -277,7 +277,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
             experimentalInstanceSettings: {},
           },
           services: {
-            issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) },
+            issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]), listDependencyReadiness: async () => new Map() },
             getPinnedSkillTestContext: vi.fn().mockResolvedValue(null),
           },
         }),
@@ -336,7 +336,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
         agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
         task: { issueRef: issueContext as never, issueContext: issueContext as never, context: offContext, taskSession: null },
         policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: {} },
-        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]), listDependencyReadiness: async () => new Map() }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
       });
       expect(offContext.paperclipCodeModeEnabled).toBe(false);
       expect(String(offContext.paperclipTaskMarkdown ?? "")).not.toContain("Code Mode directive:");
@@ -347,7 +347,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
         agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
         task: { issueRef: issueContext as never, issueContext: issueContext as never, context: onContext, taskSession: null },
         policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
-        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]), listDependencyReadiness: async () => new Map() }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
       });
       expect(onContext.paperclipCodeModeEnabled).toBe(true);
       expect(String(onContext.paperclipTaskMarkdown ?? "")).toContain("Code Mode directive:");
@@ -365,7 +365,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
           agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
           task: { issueRef: readOnlyIssue as never, issueContext: readOnlyIssue as never, context: readOnlyContext, taskSession: null },
           policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
-          services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+          services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]), listDependencyReadiness: async () => new Map() }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
         });
         expect(String(readOnlyContext.paperclipTaskMarkdown ?? "")).toContain("enabled in read-only mode");
         expect(String(readOnlyContext.paperclipTaskMarkdown ?? "")).not.toContain("batch-updating");
@@ -377,7 +377,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
         agent: { id: agentId, companyId, adapterType: "paperclip_runner", adapterConfig: { provider: "muse" } },
         task: { issueRef: issueContext as never, issueContext: issueContext as never, context: museContext, taskSession: null },
         policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
-        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]), listDependencyReadiness: async () => new Map() }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
       });
       expect(String(museContext.paperclipTaskMarkdown ?? "")).not.toContain("Code Mode directive:");
 
@@ -391,7 +391,7 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
         agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
         task: { issueRef: issueContext as never, issueContext: issueContext as never, context: reviewContext, taskSession: null },
         policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCodeMode: true } },
-        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
+        services: { issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]), listDependencyReadiness: async () => new Map() }, getPinnedSkillTestContext: vi.fn().mockResolvedValue(null) },
       });
       expect(String(reviewContext.paperclipTaskMarkdown ?? "")).not.toContain("Code Mode directive:");
     } finally {

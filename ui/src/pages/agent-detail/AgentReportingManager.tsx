@@ -27,7 +27,7 @@ export function invalidManagerIds(agentId: string, agents: Agent[]): string[] {
   return [...invalid];
 }
 
-export function AgentReportingManager({ agent }: { agent: Agent }) {
+export function AgentReportingManager({ agent, readOnly = false }: { agent: Agent; readOnly?: boolean }) {
   const client = useQueryClient();
   const directory = useQuery(
     agentDetailCompanyAgentsQueryOptions({
@@ -49,7 +49,7 @@ export function AgentReportingManager({ agent }: { agent: Agent }) {
       {manager ? <Link to={agentDetailHref(agentRouteRef(manager))} className={`${agentIdentityChipClass} no-underline`}>
         <AgentIdentityChipContent agent={manager} />
       </Link> : null}
-      <ReportsToPicker
+      {readOnly ? (manager ? null : <span className="text-foreground">{agent.reportsTo ? "Manager unavailable" : "Nobody"}</span>) : <ReportsToPicker
         agents={agents}
         value={agent.reportsTo}
         onChange={(id) => update.mutate(id)}
@@ -59,7 +59,7 @@ export function AgentReportingManager({ agent }: { agent: Agent }) {
           className={`${manager ? "agent-identity-chip inline-flex size-7 shrink-0 items-center justify-center rounded-md hover:bg-accent hover:text-foreground transition-colors" : agentIdentityChipClass} disabled:cursor-not-allowed disabled:opacity-50`}>
           {manager ? <Pencil className="size-3.5" aria-hidden /> : <><UserRound className="size-5 text-muted-foreground" aria-hidden /><span>{agent.reportsTo ? "Manager unavailable" : "No manager"}</span></>}
         </button>}
-      />
+      />}
     </div>
     {directoryView.kind === "error" ? <QueryErrorState error={directoryView.error} size="inline" action="load agents" onRetry={directoryView.retry} retrying={directoryView.isFetching} /> : null}
     {update.error ? <QueryErrorState error={update.error} size="inline" action="change manager" /> : null}

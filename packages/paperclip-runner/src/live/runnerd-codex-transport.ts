@@ -181,6 +181,9 @@ const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
 /** Fork: the wait for the run.attach that reopens a saved conversation on a cold Runner: Pi's cold admission, and Codex's too. */
 const COLD_REOPEN_TIMEOUT_MS = 60_000;
+/** The budget sent to the Runner. Tests of a silent provider can shorten its
+ * clock without racing the controller's own admission deadline. */
+export const coldProviderStart = { waitMs: COLD_REOPEN_TIMEOUT_MS };
 /** Fork: the same wait while the sandbox's own disk is still being brought back and the provider and its conversation are read
  * through a stand-in: up to three minutes were seen. Only for a Runner that hears a Stop meanwhile. */
 const RESTORING_REOPEN_TIMEOUT_MS = 162_000;
@@ -801,6 +804,13 @@ export function controllerAcceptedTurnStartId(commands: readonly unknown[], opti
   const providerTurnId = accepted.providerTurnId;
   if (accepted.status !== "accepted" || typeof providerTurnId !== "string" || providerTurnId.length === 0) return null;
   return bound(providerTurnId) ? providerTurnId : null;
+}
+
+const RESUME_PROBE_COMMAND_PREFIX = "command_resume_probe_";
+/** Fork: the runner.drain that a server sends as a question when it reopens the authority of a turn (see recoveryProbeCommandId).
+ * The Runner only answers it. It asks for no close. */
+export function isResumeProbeCommand(command: { type?: unknown; commandId?: unknown }): boolean {
+  return command.type === "runner.drain" && String(command.commandId).startsWith(RESUME_PROBE_COMMAND_PREFIX);
 }
 
 function recoveredRunAttachment(state: {
@@ -5913,6 +5923,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     );
   }
 
+  /**
+   * Fork. The signal lives as long as its registration. A listener written inside the handover would keep all of that
+   * handover, the release of the run before it included, and so chain every finished run of a warm session together.
+   */
+  #failWithRegistration(registration: ControlPlaneRegistration | null): void {
+    void registration?.failure?.catch((error: unknown) => {
+      this.#failTransport(error instanceof Error ? error : new Error(String(error)));
+    });
+  }
+
   async #registerControlPlane(
     core: DurablePrpControlPlane,
     identity?: DurableRecoveryIdentity,
@@ -6461,13 +6481,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       });
       const runRegistrationActivate = () => measureAttachStep("runner.attach.registration_activate", async () => {
         await registration?.activate?.();
-        if (registration?.failure) {
-          void registration.failure.catch((error: unknown) => {
-            this.#failTransport(
-              error instanceof Error ? error : new Error(String(error)),
-            );
-          });
-        }
+        this.#failWithRegistration(registration);
         await this.#awaitRegistrationReady(registration?.ready, assertHandoverOpen);
       });
       if (needsPhysicalProof && registration?.connection?.mode === "listen") {
@@ -9034,14 +9048,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const last = core.store.state.commands.at(-1);
     const adoptedOpening = this.options.adoptExistingRunner && exactAuthority && !warmRecovery && !sourceAttachmentTarget
       && provider === "pi_rpc" && last?.status === "pending" && last.payload.providerStartWaitMs === COLD_REOPEN_TIMEOUT_MS
-      && (last.type === "session.open" || (last.type === "runner.drain" && last.commandId.startsWith("command_resume_probe_")))
+      && (last.type === "session.open" || (last.type === "runner.drain" && last.commandId.startsWith(RESUME_PROBE_COMMAND_PREFIX)))
       ? last : null;
     // A completed attachment opened Pi in the previous process. Without a fresh barrier the first
     // snapshot would have to reopen it with the ordinary command timeout.
     const recoveryProbeCommandId = adoptedOpening?.commandId ?? (
       warmRecovery === null && exactAuthority && (runAttachment === null ||
         (runAttachment.status === "completed" && provider === "pi_rpc" && !this.options.adoptExistingRunner))
-        ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
+        ? `${RESUME_PROBE_COMMAND_PREFIX}${randomUUID().replaceAll("-", "")}`
         : null);
     const probeType = sourceAttachmentTarget || adoptedOpening?.type === "session.open" ? "session.open" : "runner.drain";
     if (recoveryProbeCommandId !== null) {
@@ -10240,7 +10254,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #coldStartWaits(): { providerStartWaitMs?: number; providerStartRestoringWaitMs?: number } {
     const provider = this.options.provider ?? "codex";
     if (this.options.adoptExistingRunner || (provider !== "codex" && provider !== "pi_rpc")) return {};
-    return { providerStartWaitMs: COLD_REOPEN_TIMEOUT_MS,
+    return { providerStartWaitMs: coldProviderStart.waitMs,
       ...(this.#sandboxDiskRestoring() ? { providerStartRestoringWaitMs: RESTORING_REOPEN_TIMEOUT_MS } : {}) };
   }
 

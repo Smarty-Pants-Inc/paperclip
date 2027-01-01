@@ -253,7 +253,6 @@ export function createDeliveryWorkCoordinator(input: {
         if (event === "settled") { applySettled(hints); wake(); }
       });
       const unwatch = task.watchCarrier?.(active => {
-        if (resting === !active) return;
         resting = !active;
         if (active) { wake(); return; }
         dirty = reschedulePending = false;

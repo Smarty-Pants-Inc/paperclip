@@ -6,6 +6,7 @@ import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
+import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received";
@@ -62,7 +63,7 @@ async function undeliveredCommentIds(
   if (others.length) for (const id of await alsoOwed!(others)) valid.add(id);
   if (valid.size === 0) return [];
   const validIdsCsv = [...valid].join(",");
-  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
+  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown; givenBack: Record<string, unknown> | null }>(sql`
     with candidate_runs as materialized (
       select
         id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
@@ -79,7 +80,8 @@ async function undeliveredCommentIds(
     )
     select
       ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' as "wakeCommentId",
-      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds"
+      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds",
+      ${heartbeatRuns.resultJson}->'steeredWakeReleases' as "givenBack"
     from candidate_runs as heartbeat_runs
     where ${heartbeatRuns.companyId} = ${companyId}::uuid
       and ${heartbeatRuns.agentId} = ${agentId}::uuid
@@ -102,9 +104,9 @@ async function undeliveredCommentIds(
           and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)
   `);
   for (const row of previous) {
-    if (typeof row.wakeCommentId === "string") valid.delete(row.wakeCommentId);
-    if (Array.isArray(row.wakeCommentIds)) {
-      for (const id of row.wakeCommentIds) if (typeof id === "string") valid.delete(id);
+    // Fork: a message that this run gave back is still owed (steered-wake-release.ts), as in deliveredQueuedCommentIds.
+    for (const id of [row.wakeCommentId, ...(Array.isArray(row.wakeCommentIds) ? row.wakeCommentIds : [])]) {
+      if (typeof id === "string" && !row.givenBack?.[id]) valid.delete(id);
     }
   }
   if (valid.size === 0) return [];
@@ -240,7 +242,10 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       input.runIds ? sql`${heartbeatRuns.id} = any(${sql.param(input.runIds)}::uuid[])` : undefined, // Fork
       sql`((${heartbeatRuns.nativeIssueId} = ${input.issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
-      eq(heartbeatRuns.status, "succeeded"), canDeliverOutsideOpeningSql(sql`${heartbeatRuns.contextSnapshot}`),
+      eq(heartbeatRuns.status, "succeeded"),
+      canDeliverSteerSql({ id: sql`${heartbeatRuns.id}`, companyId: sql`${heartbeatRuns.companyId}`, agentId: sql`${heartbeatRuns.agentId}`,
+        contextSnapshot: sql`${heartbeatRuns.contextSnapshot}`, resultJson: sql`${heartbeatRuns.resultJson}` },
+        sql`${input.issueId}::uuid`, sql`${issueComments.id}::text`),
       // A message the run's end released back to its wake was not delivered by this run.
       sql`not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases' ? ${issueComments.id}::text, false)`,
       sql`${heartbeatRuns.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`,
@@ -253,10 +258,21 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
     )).orderBy(issueComments.id, heartbeatRunEvents.createdAt, heartbeatRuns.id);
 }
 
-/** A completion report has one reply, for its opening. Neither a steer nor a history citation
- * can take the place of that reply if the task reopens and publication is refused. */
+/** A completion report's reply belongs to its opening: a history citation can't take its place if the task
+ * reopens and publication is refused. A steer counts only as canDeliverSteerSql says. */
 function canDeliverOutsideOpeningSql(contextSnapshot: SQL) {
   return sql`(${contextSnapshot}->>'wakeReason' is distinct from 'chat_task_completed')`;
+}
+
+/** A message steered into a report run is delivered only once a saved reply names it: its own continuous reply,
+ * or the one final that answers it together with the report. Entering the turn alone proves nothing there. */
+function canDeliverSteerSql(run: { id: SQL; companyId: SQL; agentId: SQL; contextSnapshot: SQL; resultJson: SQL }, issueId: SQL, commentId: SQL) {
+  return sql`(${canDeliverOutsideOpeningSql(run.contextSnapshot)}
+    or exists (select 1 from jsonb_each(case when jsonb_typeof(${run.resultJson}->'continuousReplies') = 'object'
+        then ${run.resultJson}->'continuousReplies' else '{}'::jsonb end) own_reply
+      where own_reply.value->'questionCommentIds' ? ${commentId})
+    or ${steeredReplyCoversSql({ companyId: run.companyId, issueId, runId: run.id, agentId: run.agentId, commentId,
+      ackAt: sql`(${run.resultJson}->'queuedSteeringAcknowledgements'->(${commentId})->>'acknowledgedAt')::timestamptz` })})`;
 }
 
 /** Runner can synthesize a successful result even for a silent provider. Its proposal cites
@@ -287,7 +303,9 @@ function steeredInputDeliveredSql(companyId: string, issueId: string, agentId: s
     join ${heartbeatRunEvents} entered on entered.company_id = steered_run.company_id and entered.run_id = steered_run.id
     where steered_run.company_id = ${companyId} and steered_run.agent_id = ${agentId}
       and (steered_run.native_issue_id = ${issueId} or steered_run.context_snapshot->>'issueId' = ${issueId})
-      and steered_run.status = 'succeeded' and ${canDeliverOutsideOpeningSql(sql`steered_run.context_snapshot`)}
+      and steered_run.status = 'succeeded' and ${canDeliverSteerSql({ id: sql`steered_run.id`, companyId: sql`steered_run.company_id`,
+        agentId: sql`steered_run.agent_id`, contextSnapshot: sql`steered_run.context_snapshot`, resultJson: sql`steered_run.result_json` },
+        sql`${issueId}::uuid`, sql`${issueComments.id}::text`)}
       /* A message the run entered but never answered keeps a REPLY obligation distinct from delivery: its wake was released at the run's end (steered-wake-release.ts), so the run's
          receipt of it is not a delivery, and the released wake must survive every delivered filter. */
       and not coalesce(steered_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
@@ -488,6 +506,20 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
   };
 }
 
+/** A report turn's own records that name a message its first turn took, whether or not it also reported the task: a
+ * reply saved for that message, or the one reply that a later joined message asked to cover it too. The report can
+ * still be owed then, and only the report is to be tried again. */
+export function reportRunNamesSql(run: { id: SQL; companyId: SQL; agentId: SQL; status: SQL; resultJson: SQL; issueId: SQL }, commentId: SQL) {
+  return sql`(${run.status} = 'succeeded' and (exists (select 1 from jsonb_each(case when jsonb_typeof(${run.resultJson}->'continuousReplies') = 'object'
+        then ${run.resultJson}->'continuousReplies' else '{}'::jsonb end) own_reply
+      where own_reply.value->'questionCommentIds' ? ${commentId}::text)
+    or exists (select 1 from jsonb_each(case when jsonb_typeof(${run.resultJson}->'queuedSteeringAcknowledgements') = 'object'
+        then ${run.resultJson}->'queuedSteeringAcknowledgements' else '{}'::jsonb end) joined
+      where joined.value->>'status' = 'acknowledged' and joined.value->>'combinedOpeningId' = ${commentId}::text
+        and ${steeredReplyCoversSql({ companyId: run.companyId, issueId: run.issueId, runId: run.id, agentId: run.agentId,
+          commentId: sql`joined.key`, ackAt: sql`(joined.value->>'acknowledgedAt')::timestamptz` })})))`;
+}
+
 /**
  * A chat's report run (chat_task_completed) can take the person's waiting
  * message into its first turn (first-turn-queued-input.ts). Unlike a task
@@ -495,8 +527,8 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * run's answer was saved: a handoff card bound to that exact input, or the reply its completion delivery recorded
  * (chat-completion-delivery.ts acknowledgeChatCompletionReply), posted by the
  * run in the same chat and session after it took the message. That reply
- * answers the run's opening, and nothing is steered into a report run that
- * took a message (queued-comment-board-postgres.ts heldFromRun).
+ * answers the run's opening; a message steered in later is named by a reply of
+ * its own, or by that same one (canDeliverSteerSql).
  * A progress note (report_progress) and a failed run's result summary are
  * never an answer (conversation-owed-input.ts). A report run that fails, or
  * ends with its final reply refused (a superseded report saves none), leaves
@@ -508,6 +540,7 @@ export function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId
   resultJson: SQL; status: SQL; nativeIssueId: SQL }, commentId: SQL) {
   return sql`(${run.contextSnapshot}->>'wakeReason' is distinct from 'chat_task_completed'
     or ${run.finishedAt} is null
+    or ${reportRunNamesSql({ ...run, issueId: sql`coalesce(${run.nativeIssueId}::text, ${run.contextSnapshot}->>'issueId')::uuid` }, commentId)}
     or (${run.status} = 'succeeded' and exists (select 1 from ${issueThreadInteractions} card
       join ${issues} chat on chat.company_id = card.company_id and chat.id = card.issue_id
       where card.company_id = ${run.companyId} and card.source_run_id = ${run.id}

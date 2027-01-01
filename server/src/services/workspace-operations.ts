@@ -576,6 +576,7 @@ export function workspaceOperationService(db: Db) {
 
     createRecorder(input: {
       companyId: string;
+      beforeRun?: () => Promise<void>;
       heartbeatRunId?: string | null;
       executionWorkspaceId?: string | null;
       issueId?: string | null;
@@ -777,6 +778,8 @@ export function workspaceOperationService(db: Db) {
               runId: input.heartbeatRunId!, issueId: input.issueId!,
             });
             try {
+              // Publishing the operation can block. Recheck cleanup ownership at dispatch.
+              await input.beforeRun?.();
               return await recordInput.run(reportProgress);
             } finally {
               // Join the underlying callback, even if the recorder's timeout

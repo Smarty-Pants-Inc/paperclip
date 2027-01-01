@@ -44,11 +44,13 @@ export interface InstanceGeneralSettings {
   runSlotsByModel?: { claude?: number; claudeHelpers?: number; gpt?: number };
   /**
    * Kill switch for links between a person's primary agents in two companies. `true` stops every link on
-   * this server in both directions while it is set; absent or `false` means off.
+   * this server in both directions while it is set. Only shown to instance admins while on.
    */
   primaryAgentLinksStopped?: boolean;
   /** A theme the served page offers; null is the build's own look. */
   uiTheme: string | null;
+  /** The name this instance shows for itself; null is the build's own name. */
+  productName?: string | null;
   /** Fork: per company (its id), which model a task goes on with after a refused turn. Absent = none. For an instance admin only.
    * The task's whole conversation then goes to the listed model's provider, because the company listed it. The task's owner is not asked. */
   modelAfterRefusal?: Record<string, ModelAfterRefusalList>;
@@ -121,6 +123,7 @@ export interface InstanceExperimentalSettings {
   /** Enable experimental Grok Bot agents; requires MCP and the managed/native Runner. */
   enableGrokBot: boolean;
   enableMuse: boolean;
+  enableOwnComputer?: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */
   enableMcpAggregators: boolean;
   /** Show experimental memory connection setup. Existing connections remain usable. */
@@ -157,6 +160,8 @@ export interface InstanceExperimentalSettings {
   enableResponsibilities: boolean;
   /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
   enableRecords: boolean;
+  /** Smarts: living documents that people write in together. Also starts and stops their process. */
+  enableSmarts: boolean;
   enableDecisions: boolean;
   /** Show company connection settings and allow contextual fast-response acknowledgements. */
   enableFastResponses: boolean;
@@ -200,8 +205,8 @@ export interface InstanceExperimentalSettings {
    */
   enableOwnerInstanceAdmin: boolean;
   /**
-   * Guard for links between a person's primary agents in two companies. Off (absent): no link can be made,
-   * and every link is paused as if the kill switch were on. Present only when on.
+   * Guard for links between a person's primary agents in two companies. When off, no link can be made
+   * and every link is paused. Settings responses include the value only for instance admins.
    */
   enablePrimaryAgentLinks?: boolean;
   /**
@@ -222,6 +227,11 @@ export interface InstanceExperimentalSettings {
    * at the start of a task comment. Local hosts with a Google sign-in only. Default off.
    */
   enableAntigravitySwarm: boolean;
+  /**
+   * Let a personal assistant connection read the question cards of the person
+   * it acts for, and no others (`paperclip_list_task_questions`). Default off.
+   */
+  enableAssistantQuestionCards: boolean;
   /**
    * @deprecated Compatibility-only. Provider WebSocket ingress now follows
    * enableNativeRunner and this value has no runtime effect.
@@ -270,7 +280,7 @@ export interface InstanceExperimentalSettings {
  * (activation cutoffs, lookback hours) are excluded by construction.
  */
 export type ManagedExperimentalFeatureKey = {
-  [K in keyof InstanceExperimentalSettings]-?: InstanceExperimentalSettings[K] extends boolean
+  [K in keyof InstanceExperimentalSettings]-?: Exclude<InstanceExperimentalSettings[K], undefined> extends boolean
     ? K
     : never;
 }[keyof InstanceExperimentalSettings];

@@ -11,8 +11,10 @@ import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { onlyAfterUnfinishedRun } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { historyExclusions } from "../native-runtime/crash-start-waiting.fork.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { continuationOriginCommentIds } from "../execution-continuation.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
   describeSessionResetReason, shouldResetTaskSessionForWake, isCanonicalSessionIdForAdapter,
@@ -31,6 +33,7 @@ import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { HttpError } from "../../errors.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, SERVER_RESET_REASON, TRUST_RESET_REASON, PERSON_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { noteRetryFreshReason, retryFreshReason } from "../native-runtime/retry-conversation.fork.js";
 import { boundedLines, settingsChangeLines, settingsChangeNotice } from "./settings-change-notice.fork.js";
 import { savedSandboxChange } from "./sandbox-settings.fork.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
@@ -181,12 +184,18 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const preTurn = parseObjectValue(context.preTurnRetrySession);
   if (issueRef && preTurn.failedStartId && preTurn.receivingRunId === run.id) {
     const { checkPreTurnOpening } = await import("../native-runtime/pre-turn-session.js");
-    await checkPreTurnOpening(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id },
-      input.config.responsibleUserId ?? null, context);
+    if (await checkPreTurnOpening(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id },
+      input.config.responsibleUserId ?? null, context)) noteRetryFreshReason(context, "another_person");
   }
   const retry = parseObjectValue(run.runnerProfileJson?.personRetryCheckpoint);
-  if (taskSession && issueRef && !preTurn.failedStartId && (context.forceFreshSession !== true || retry.digest) &&
-      (retry.digest || run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string")) {
+  // Only preparation may reconsider this server reset. Leave it on the run:
+  // any subsequent retry has to prove its own opening after coalescing ends.
+  const serverReset = agent.adapterType === "paperclip_runner" && onlyAfterUnfinishedRun(context) &&
+    (context.savedInputFreshContinuation || context.recoveryActionId) && !context.requireSameSession &&
+    !context.refusedBackupSourceRunId && !context.taskRetryRequestId && !input.task.freshByServer && !retry.digest;
+  const retryCheck = (context.forceFreshSession !== true || retry.digest) &&
+    (retry.digest || run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string");
+  if (taskSession && issueRef && !preTurn.failedStartId && (serverReset || retryCheck)) {
     const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
     let verifiedRetrySourceId: string | undefined;
     if (retry.digest && retry.writerId === taskSession.lastRunId && context.forceFreshSession === true &&
@@ -196,9 +205,18 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         sourceId: context.previousRunId, actor: input.config.responsibleUserId, runId: run.id });
       if (current?.digest === retry.digest) verifiedRetrySourceId = current.firstLossId;
     }
+    if (serverReset && taskSession.lastRunId && typeof taskSessionDecodedParams?.sessionId === "string" &&
+        !explicitResume && !acceptedPlanWakeRoutingDecision && input.config.responsibleUserId) {
+      const { unbegunStartWriter } = await import("../native-runtime/pre-turn-session.js");
+      if (await unbegunStartWriter(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id },
+          context, input.config.responsibleUserId, taskSession.lastRunId, taskSessionDecodedParams.sessionId)) {
+        verifiedRetrySourceId = taskSession.lastRunId;
+      }
+    }
     if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
       issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context, verifiedRetrySourceId })) {
       context.forceFreshSession = true;
+      noteRetryFreshReason(context, "another_person");
     } else if (verifiedRetrySourceId) resetContext = { ...context, forceFreshSession: false };
   }
   const earlyResetTaskSession =
@@ -584,12 +602,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   }
   const sessionResetReason = sessionResetReasons.join("; ") || null;
   // Fork: what the person is told in the "New session" line. Without one the line names no reason, as before.
+  const retryReason = retryFreshReason(context, run.retryOfRunId ?? null);
   const personResetReason = keepRule !== null && conversationKeepRuleIsOn() ? resetReasonForPerson({
     wake: { forceFresh: context.forceFreshSession === true,
-      byServer: Boolean(input.task.freshByServer || run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged }, reset: resetTaskSession,
+      byServer: Boolean(input.task.freshByServer || run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged,
+      retry: retryReason }, reset: resetTaskSession,
     credentialCompatible: taskSessionCredentialCompatible, contentDeleted: sessionResetReasons.includes(DELETED_RUN_CONTENT_RESET_REASON), decision: keepRule, changedCategories: sessionConfigFreshness.changedCategories,
     modelChanged: !piModelMaySwitch && (storedModel ?? null) !== (configuredModel ?? null), assignedToAnother,
-  }) : assignedToAnother ? PERSON_RESET_REASON : null;
+  }) : assignedToAnother ? PERSON_RESET_REASON : resetTaskSession ? retryReason : null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
   // Only a candidate here: runtime selection records it once the native checkpoint
   // proves the saved session itself resumed, so a new thread is never reported as kept.
@@ -703,6 +723,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
     notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
+    openingRun: { id: run.id, takenIn: () => continuationOriginCommentIds(context) },
+    retryReason: retryReason || typeof context.taskRetryRequestId === "string" ? personResetReason ?? credentialIdentityResetReason : null,
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??

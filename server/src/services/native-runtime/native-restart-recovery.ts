@@ -71,6 +71,7 @@ import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery
 import { NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS } from "../fresh-continuation-fallback.js";
 import { requestNativeStartupCleanup, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-startup-cleanup.js";
 import { readNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
+import { portTakenIn } from "./pre-turn-session.js";
 import { NATIVE_PROVIDER_PROCESS_EVENT_TYPES } from "./native-provider-process-event-types.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt,
   SystemRecoveryFailure, type SystemRecoveryState } from "../system-recovery-state.js";
@@ -2616,6 +2617,8 @@ export async function claimNativeRestartRecoveries(input: {
       const progressCredit = await restartResumeKeepsAttempt(tx, { runId: row.run.id, coordinator: row.coordinator });
       const progressRestartCredit = cleanDrainSuspension
         ? { keepsAttempt: true, noProgressRestarts: previousNoProgressRestarts(row.coordinator.recoveryHistory) }
+        // Fork: a taken port is a try that failed. The retry of a saved conversation is charged below.
+        : !failedRemoteRetry && portTakenIn(row.coordinator.recoveryHistory.at(-1)) ? { ...progressCredit, keepsAttempt: false }
         : progressCredit;
       const interruptionProgressed = progressCredit.noProgressRestarts === 0
         || await cleanReattachSincePreviousClaim(tx, { runId: row.run.id, coordinator: row.coordinator });

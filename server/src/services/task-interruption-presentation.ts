@@ -1,4 +1,5 @@
 import { lookedForSaveAgain, savedFilesMissing } from "./remote-workspace-missing-save-reason.fork.js";
+import { refusedRetryWarning, retryConversationBeforePress, retryWarning } from "./native-runtime/retry-conversation.fork.js";
 import { setupWaitCards } from "./setup-wait.fork.js";
 import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
@@ -28,6 +29,7 @@ import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
@@ -79,6 +81,7 @@ import {
   loadBatchedRecoveryActions,
   loadDeniedProjectAccess,
   loadLatestInterruptionRuns,
+  sandboxResumeDiagnostic,
   loadRepairedAiAuthRunKeys,
   loadRetryDependencyMap,
   loadWaitingOnBlockers,
@@ -225,7 +228,7 @@ type ProjectionState = {
   modelRetryOwed?: boolean;
   /** Latest failed attempt in this input's current session, even if a later
    * successful resource-only attempt still left the person unanswered. */
-  failureRun?: Pick<ProjectionRun, "id" | "errorCode" | "failedStage" | "previousSessionUnconfirmed"> | null;
+  failureRun?: Pick<ProjectionRun, "id" | "errorCode" | "error" | "failedStage" | "previousSessionUnconfirmed"> | null;
   aiAuthenticationRepaired?: boolean;
   restoreHoldCandidate?: boolean;
   hasUnreconciledExecutionHold?: boolean;
@@ -818,6 +821,7 @@ async function loadInterruptionWave2(params: {
     issueId: string;
     requestedByActorId: string | null;
     sourceRunId: string | null;
+    answeredCardId: string | null;
     executionWaitReason: string | null;
   }>;
   retryIssueIds: readonly string[];
@@ -1098,6 +1102,8 @@ export async function taskInterruptionPresentations(
     observe("wave1_waits", () => db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
       requestedByActorId: agentWakeupRequests.requestedByActorId,
       sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
+      answeredCardId: canonicalExecutionUuid(sql`case when ${agentWakeupRequests.payload}->>'mutation' = 'interaction'
+        and coalesce(${agentWakeupRequests.payload}->>'externalChatContinuation', '') <> 'true' then ${agentWakeupRequests.payload}->>'interactionId' end`),
       executionWaitReason: boundedJsonString(sql`to_jsonb(${unpricedUsageWait(sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
         sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),
       preparationStatus: chatActions.status, preparationRetryAt: chatActionDeadline("failed_run_retry"),
@@ -1114,8 +1120,8 @@ export async function taskInterruptionPresentations(
         sql`${chatActions.status} in ('issued', 'processing', 'failed', 'cancelled')`))
       .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, ids),
         sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
-        // Pre-dispatch handback saves input for the next run; it does not request one.
-        sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+        // Pre-dispatch handback saves input for the next run; it does not request one. Fork: nor does an answer that is held.
+        sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`, notStopHeldAnswer,
         sql`${agentWakeupRequests.requestedByActorType} = 'user'`))
       .orderBy(wakeIssue, isRetryWait, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id))),
     observe("wave1_gates", () => loadActiveInterruptionContextAndGates(db, companyId, { activeIds, agentIds, projectIds })),
@@ -1371,7 +1377,7 @@ export async function taskInterruptionPresentations(
   // Do not borrow a failure from another message/session/assignee. The latest
   // run can be a succeeded resource-only recovery rather than an answer.
   const owedFailures = owedInputs.size ? await db.selectDistinctOn([issues.id], { issueId: issues.id,
-    id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode,
+    id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode, error: sandboxResumeDiagnostic,
     failedStage: failedRunStage(), previousSessionUnconfirmed: previousSessionUnconfirmed() })
     .from(issues).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issues.companyId),
       eq(heartbeatRuns.agentId, issues.assigneeAgentId), eq(heartbeatRuns.status, "failed"), taskAttemptCondition(),
@@ -1590,8 +1596,26 @@ export async function taskInterruptionPresentations(
   return result;
 }
 
-export async function taskInterruptionPresentation(db: Db, issue: ProjectionIssue) {
-  return (await taskInterruptionPresentations(db, issue.companyId, [issue])).get(issue.id) ?? null;
+export async function taskInterruptionPresentation(db: Db, issue: ProjectionIssue, person?: string | null) {
+  const presentation = (await taskInterruptionPresentations(db, issue.companyId, [issue])).get(issue.id) ?? null;
+  const { observedRunId: runId } = presentation ?? {}, agentId = issue.assigneeAgentId;
+  // A policy refusal hides the task control, not the run's independent Retry.
+  // Give its reader the same words without making a task offer.
+  if (presentation?.state === "failed" && !presentation.canRetry && isPiPolicyRefusal(presentation.providerFailure)) {
+    return { ...presentation, retryConversation: refusedRetryWarning() };
+  }
+  if (!presentation || (!presentation.canRetry && !presentation.canRetryWithModel) || presentation.retryAction) return presentation;
+  // The replacement model isn't chosen until the press.
+  if (presentation.canRetryWithModel) return { ...presentation, retryConversation: retryWarning() };
+  // Never turn a failed prediction into a broken task page or a silent Retry.
+  if (!runId || !agentId) return { ...presentation, retryConversation: retryWarning() };
+  try {
+    const retryConversation = await retryConversationBeforePress(db, { companyId: issue.companyId, issueId: issue.id, agentId, runId, person });
+    return retryConversation ? { ...presentation, retryConversation } : presentation;
+  } catch (err) {
+    logger.warn({ err, companyId: issue.companyId, issueId: issue.id, runId }, "Could not preview Retry conversation");
+    return { ...presentation, retryConversation: retryWarning() };
+  }
 }
 
 /**

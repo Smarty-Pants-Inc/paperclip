@@ -144,6 +144,8 @@ export function heldRecoveryOwner(storage: Storage, key: string): string | null 
 function recoveryOwner(key: string, raw: string | null): string | null | undefined {
   const parked = parkedEntry(key);
   if (parked) return parked[0];
+  const task = /^paperclip:inline-draft:[^:]+:([^:]+):(?:tab:[^:]+:)?issue:[^:]+:(?:title|description)$/.exec(key);
+  if (task) return task[1];
   const stopped = STOPPED_RETURN.exec(key) ?? RESTORED_RETURN.exec(key);
   if (stopped) return chatDraftOwner(stopped[1]);
   if (key.startsWith(CREATE_UPLOAD_RECEIPTS_PREFIX)) return null;

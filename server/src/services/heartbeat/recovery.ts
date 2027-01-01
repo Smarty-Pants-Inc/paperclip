@@ -39,6 +39,7 @@ import {
   pendingStopCheckSql,
 } from "../environment-cleanup-state.js";
 import { PENDING_CLEANUP_SWEEP_CONCURRENCY } from "../environment-cleanup-work.js";
+import { firstCleanupReasonSql } from "../cleanup-first-reason.fork.js";
 import { currentControllerProcess, readControllerProcess } from "../controller-process-identity.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "../native-runtime/native-execution-lease.js";
@@ -224,7 +225,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   }) => Promise<void>;
   setRunStatus: (runId: string, status: string, patch?: Partial<typeof heartbeatRuns.$inferInsert>) => Promise<HeartbeatRun | null>;
   setRunStatusFromLive: (runId: string, status: string, fromStatuses: string[], patch?: Partial<typeof heartbeatRuns.$inferInsert>,
-    failureReport?: undefined, cancellationCondition?: SQL, options?: { onlyWhileNativeLeaseLapsed?: true }) => Promise<{
+    failureReport?: undefined, cancellationCondition?: SQL, options?: { onlyWhileNativeLeaseLapsed?: true; stillDue?: (tx: Db) => Promise<boolean> }) => Promise<{
     updated: boolean;
     run: HeartbeatRun | null;
   }>;
@@ -1769,7 +1770,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
               pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true,
               pendingCleanupLeaseExpiresAtMs: now.getTime() + 15 * 60_000,
               pendingCleanupController: { ...controller, attemptId, countedAttempt, nextStopCheck, ordinaryAt },
-            })}::jsonb`,
+            })}::jsonb || ${firstCleanupReasonSql()}`,
           lastUsedAt: cleanupLastUsedAt(now),
           updatedAt: now,
         })

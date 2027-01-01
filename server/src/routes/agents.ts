@@ -1,3 +1,4 @@
+import { advancePress, readPressTime } from "../services/person-stop-clock.js";
 import { z } from "zod";
 import { stopCrashStart } from "../services/native-runtime/crash-start-stopped.fork.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
@@ -19,6 +20,7 @@ import { personStopsHeldHere } from "../services/native-runtime/native-person-st
 import { durableNativeResponsesEnabled } from "../services/native-runtime/native-command-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
+import { shownAgentSettings } from "../lib/hidden-agent-settings.fork.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
@@ -68,8 +70,8 @@ import {
   type AiConnectionBinding,
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
-import { companySecretBindings, connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
-import { collectSecretRefs } from "../services/agent-secret-bindings.js";
+import { connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { unheldAddedSecretRefPaths } from "../services/agent-held-secrets.js";
 import { withCompanyInstructionsPrefix } from "../services/company-instructions-prefix.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
@@ -220,6 +222,7 @@ import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
 import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
 import { authorizeAgentInboxRead, isAgentsResponsibleUser, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
+import { providerTraceExpired } from "../services/provider-trace-policy.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -385,7 +388,7 @@ import { assertManagerMayRetire, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER }
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { publishLiveEvent } from "../services/live-events.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../services/heartbeat-run-status-payload.js";
-import { assertPiHireModelPolicy, nativeCodexHireChoiceError, normalizePiHireConfig, piChatCatalogEnvironmentId, piChatCatalogModels, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
+import { assertPiGatewayServesNewAgentModel, assertPiHireModelPolicy, nativeCodexHireChoiceError, normalizePiHireConfig, piChatCatalogEnvironmentId, piChatCatalogModels, piHireChoiceError, validatePiGatewayModelSelection, validatePiReasoningSelection } from "../adapters/pi-model-selection.js";
 import { authorizeCompanyMicrosoftFoundryConnection } from "../services/microsoft-foundry/index.js";
 
 const AGENT_SKILL_ASSIGNMENT_MODES = ["add", "remove", "replace"] as const;
@@ -2227,6 +2230,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         );
       } else if (asRecord(config)?.provider === "muse") {
         if (experimental.enableMuse !== true || experimental.enableNativeRunner !== true) throw unprocessable("Muse is experimental and disabled on this instance.", { code: "paperclip_runner_muse_disabled" });
+      } else if (asRecord(config)?.provider === "own_computer") {
+        if (experimental.enableOwnComputer !== true || experimental.enableNativeRunner !== true) throw unprocessable("Connecting a person's own computer is switched off on this server.", { code: "paperclip_runner_own_computer_disabled" });
       } else if (asRecord(config)?.provider === "grok_bot" && (experimental.enableGrokBot !== true || experimental.enableNativeRunner !== true)) {
         throw unprocessable("Enable Grok Bot and Paperclip Runner before connecting this agent.", { code: "paperclip_runner_grok_disabled" });
       } else if (!([undefined, "codex", "opencode"].includes(asRecord(config)?.provider as string | undefined)) &&
@@ -2407,7 +2412,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     ) {
       return input.nextAdapterConfig;
     }
-    if (["openai_dot", "muse", "azure_foundry"].includes(String(input.nextAdapterConfig.provider))) return input.nextAdapterConfig;
+    if (["openai_dot", "muse", "azure_foundry", "own_computer"].includes(String(input.nextAdapterConfig.provider))) return input.nextAdapterConfig;
     // A provisional setup harness supplies no Cursor model or permissions.
     // Legacy Cursor conversion still retains its provider-specific defaults.
     if (input.nextAdapterConfig.provider === "cursor_cloud" && input.previousAdapterType !== "cursor_cloud") return input.nextAdapterConfig;
@@ -3377,7 +3382,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   // Fork: an agent key may bind into an agent's config only a company secret the calling agent already holds, or one
   // the target already had. Knowing a secret's id (shown in any agent config read) is not access to its value; a new
-  // binding goes through the human-confirmed binding proposal instead.
+  // binding goes through a binding proposal instead, which the company's policy or a person decides.
   async function assertAgentActorHoldsAddedSecretRefs(
     req: Request,
     companyId: string,
@@ -3385,35 +3390,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
     previousAdapterConfig: unknown,
   ) {
     if (req.actor.type !== "agent") return;
-    const key = (id: string) => id.trim().toLowerCase();
-    const before = new Set(collectSecretRefs(previousAdapterConfig).map((ref) => key(ref.secretId)));
-    const added = collectSecretRefs(nextAdapterConfig).filter((ref) => !before.has(key(ref.secretId)));
-    if (added.length === 0) return;
-    // The caller is read within the target's company only.
-    const [caller] = req.actor.agentId
-      ? await db.select({ id: agentsTable.id, adapterConfig: agentsTable.adapterConfig }).from(agentsTable)
-        .where(and(eq(agentsTable.id, req.actor.agentId), eq(agentsTable.companyId, companyId)))
-      : [];
-    const held = new Set<string>();
-    if (caller) {
-      for (const ref of collectSecretRefs(caller.adapterConfig)) held.add(key(ref.secretId));
-      if (added.some((ref) => !held.has(key(ref.secretId)))) {
-        const rows = await db.select({ secretId: companySecretBindings.secretId }).from(companySecretBindings).where(and(
-          eq(companySecretBindings.companyId, companyId),
-          eq(companySecretBindings.targetType, "agent"),
-          eq(companySecretBindings.targetId, caller.id),
-        ));
-        for (const row of rows) if (typeof row.secretId === "string") held.add(key(row.secretId));
-      }
-    }
-    const refused = [...new Set(added.filter((ref) => !held.has(key(ref.secretId))).map((ref) => ref.configPath))];
+    const refused = await unheldAddedSecretRefPaths(db, {
+      agentId: req.actor.agentId, runId: req.actor.runId, companyId, next: nextAdapterConfig, previous: previousAdapterConfig,
+    });
     if (refused.length === 0) return;
     throw forbidden(
-      `An agent key can bind only a secret its own agent already holds (${refused.sort().join(", ")}). `
-        + "Inside a heartbeat run, the run's own agent token can ask for the binding with "
+      `An agent can attach only a secret that it already holds itself (${refused.join(", ")}). Nothing was changed. `
+        + "What helps: ask a person to attach it in the agent's settings, or fetch the value where it is kept "
+        + "(for example 1Password), inside the script that uses it. "
+        + "Inside a heartbeat run, the run's own agent token can also ask for it with "
         + "POST /api/agents/me/secret-proposals (kind \"binding\"), for its own agent or one of its reports; "
-        + "a person confirms it. A long-lived agent key cannot make proposals: "
-        + "a board user sets this binding on the agent's configuration.",
+        + "the answer says whether it is attached, waits, or needs a person. A long-lived agent key cannot make proposals.",
     );
   }
 
@@ -3675,19 +3662,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!agent || typeof agent !== "object") return agent;
     // A raw row must not carry the server-only harness verification digest.
     const { harnessVerifiedDigest: _digest, harnessVerifiedAt: _verifiedAt, ...publicAgent } = agent as Record<string, unknown>;
-    if (!agent.adapterConfig || typeof agent.adapterConfig !== "object") return publicAgent as T;
-    return {
-      ...publicAgent,
-      adapterConfig: redactAgentAdapterConfig(agent.adapterConfig as Record<string, unknown>),
-    } as T;
+    return shownAgentSettings(publicAgent) as T;
   }
 
   function redactAgentConfiguration(agent: Awaited<ReturnType<typeof svc.getById>>) {
     if (!agent) return null;
+    const shown = shownAgentSettings(agent);
     return {
       ...agentConfigurationSpec(agent),
       configurationRevision: agentConfigurationRevision(agent),
-      metadata: redactEventPayload(agent.metadata),
+      metadata: shown.metadata,
       id: agent.id,
       companyId: agent.companyId,
       name: agent.name,
@@ -3696,33 +3680,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
       status: agent.status,
       reportsTo: agent.reportsTo,
       adapterType: agent.adapterType,
-      adapterConfig: redactAgentAdapterConfig(agent.adapterConfig),
-      runtimeConfig: redactEventPayload(agent.runtimeConfig),
+      adapterConfig: shown.adapterConfig,
+      runtimeConfig: shown.runtimeConfig,
       permissions: agent.permissions,
       updatedAt: agent.updatedAt,
     };
   }
 
-  function restoreRedactedAgentEnv(
-    requestedConfig: Record<string, unknown>,
-    existingConfig: Record<string, unknown>,
-  ): Record<string, unknown> {
-    const requestedEnv = asRecord(requestedConfig.env);
-    const existingEnv = asRecord(existingConfig.env);
-    if (!requestedEnv || !existingEnv) return requestedConfig;
-
-    const restoredEnv = { ...requestedEnv };
-    for (const [key, value] of Object.entries(requestedEnv)) {
-      const binding = asRecord(value);
-      if (
-        binding?.type === "plain"
-        && binding.value === REDACTED_EVENT_VALUE
-        && Object.prototype.hasOwnProperty.call(existingEnv, key)
-      ) {
-        restoredEnv[key] = existingEnv[key];
-      }
+  // Fork: settings that a page showed come back with each hidden value as it is saved; a mark that stands for none is refused.
+  function restoreShownSettings(input: Record<string, unknown>, saved: Parameters<typeof shownAgentSettings>[0] | null, sameHarness = true) {
+    const shown = saved && shownAgentSettings(saved);
+    for (const key of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
+      if (!hasOwn(input, key)) continue;
+      const known = key !== "adapterConfig" || sameHarness;
+      input[key] = restoreAgentConfigurationRedactions(input[key], known ? saved?.[key] : undefined, known ? shown?.[key] : undefined);
     }
-    return { ...requestedConfig, env: restoredEnv };
   }
 
   function redactRevisionSnapshot(snapshot: unknown): Record<string, unknown> {
@@ -3921,7 +3893,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     res.json(detected);
   });
 
-  async function validateManagedAgentBinding(req: Request, companyId: string, agentId: string, adapterType: string, config: Record<string, unknown>, binding: AiRuntimeConnectionBinding, environmentId: string | null | undefined, probe: "none" | "legacy" | "always", newAgent = false, validateModelCatalog = false) {
+  async function validateManagedAgentBinding(req: Request, companyId: string, agentId: string, adapterType: string, config: Record<string, unknown>, binding: AiRuntimeConnectionBinding, environmentId: string | null | undefined, probe: "none" | "legacy" | "always", newAgent = false, validateModelCatalog = false,
+    checkSelection?: (selection: Awaited<ReturnType<ReturnType<typeof aiConnectionService>["select"]>>) => Promise<void>) {
     if (binding.mode === "router") {
       const settings = await import("../services/instance-settings.js");
       if (!(await settings.instanceSettingsService(db).getExperimental()).enableAiConnectionRouters) throw unprocessable("Ask your instance operator to enable AI connection routing.");
@@ -3961,6 +3934,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       throw error;
     });
     if (!selection) return undefined;
+    await checkSelection?.(selection);
     if (adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "antigravity") {
       // Refuse a connection its environment cannot run here, not as a failed run.
       const effectiveEnvironmentId = await resolveAdapterTestEnvironmentId(companyId, environmentId, adapterType);
@@ -4097,21 +4071,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // agent test, restore those display-only placeholders from the
       // server-side config before validating or resolving secrets; otherwise
       // the probe treats "***REDACTED***" as a value to persist.
-      let adapterConfigForTest = inputAdapterConfig;
-      if (savedAgent) {
-        const canRestoreEnv = agentHarnessType(savedAgent.adapterType, savedAgent.adapterConfig) === agentHarnessType(type, inputAdapterConfig);
-        // Permit testing a prospective adapter switch, but do not transfer
-        // hidden values from the saved adapter into an unrelated harness.
-        if (!canRestoreEnv && Object.values(parseObject(inputAdapterConfig.env)).some(value => {
-          const binding = asRecord(value);
-          return binding?.type === "plain" && binding.value === REDACTED_EVENT_VALUE;
-        })) {
-          throw unprocessable("Re-enter environment values when testing a different adapter");
-        }
-        adapterConfigForTest = canRestoreEnv
-          ? restoreRedactedAgentEnv(inputAdapterConfig, savedAgent.adapterConfig)
-          : inputAdapterConfig;
+      const canRestoreEnv = !!savedAgent && agentHarnessType(savedAgent.adapterType, savedAgent.adapterConfig) === agentHarnessType(type, inputAdapterConfig);
+      // Permit testing a prospective adapter switch, but do not transfer
+      // hidden values from the saved adapter into an unrelated harness.
+      if (savedAgent && !canRestoreEnv && Object.values(parseObject(inputAdapterConfig.env)).some(value => {
+        const binding = asRecord(value);
+        return binding?.type === "plain" && binding.value === REDACTED_EVENT_VALUE;
+      })) {
+        throw unprocessable("Re-enter environment values when testing a different adapter");
       }
+      const tested: Record<string, unknown> = { adapterConfig: inputAdapterConfig };
+      restoreShownSettings(tested, savedAgent, canRestoreEnv);
+      let adapterConfigForTest = tested.adapterConfig as Record<string, unknown>;
       // A saved adapter that cannot run on the requested environment re-resolves
       // its runner, so testing a Claude agent on a Runner-only environment
       // tests the Runner configuration a save would produce.
@@ -4943,7 +4914,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       res.json(result.map((agent) => redactAgentRowForResponse(agent)));
       return;
     }
-    res.json(result.map((agent) => redactForRestrictedAgentView(agent)));
+    res.json(result.map((agent) => redactAgentRowForResponse(redactForRestrictedAgentView(agent))));
   });
 
   router.get("/instance/scheduler-heartbeats", async (req, res) => {
@@ -5330,7 +5301,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const existingRollbackProvider = asRecord(existing.adapterConfig)?.provider;
     if (rollbackAdapterType !== existing.adapterType || (rollbackAdapterType === "paperclip_runner"
       && rollbackAdapterConfig.provider !== existingRollbackProvider
-      && (["openai_dot", "muse"].includes(String(rollbackAdapterConfig.provider)) || ["openai_dot", "muse"].includes(String(existingRollbackProvider))))) {
+      && (["openai_dot", "muse", "own_computer"].includes(String(rollbackAdapterConfig.provider)) || ["openai_dot", "muse", "own_computer"].includes(String(existingRollbackProvider))))) {
       await assertSelectableAdapterType(rollbackAdapterType, rollbackAdapterConfig, existing.companyId);
     }
     assertNoAgentAdapterConfigMutation(req, rollbackAdapterConfig);
@@ -5550,11 +5521,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         return;
       }
       draftRuntimeConfig = setupAgent.runtimeConfig;
-      if (hireInput.adapterConfig && agentHarnessType(hireInput.adapterType ?? "process", hireInput.adapterConfig)
-        === agentHarnessType(setupAgent.adapterType, setupAgent.adapterConfig)) {
-        hireInput.adapterConfig = restoreRedactedAgentEnv(hireInput.adapterConfig, setupAgent.adapterConfig);
-      }
-    }
+      restoreShownSettings(hireInput, setupAgent, agentHarnessType(hireInput.adapterType ?? "process", hireInput.adapterConfig ?? {})
+        === agentHarnessType(setupAgent.adapterType, setupAgent.adapterConfig));
+    } else restoreShownSettings(hireInput, null);
     const hiredAgentId = setupAgentId ?? randomUUID();
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
@@ -5729,7 +5698,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if ((normalizedHireInput.runtimeConfig as Record<string, unknown> | undefined)?.cloudTrialInference === true) {
         await assertCloudTrialInferenceEligible(db, companyId);
       }
-      const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true) : undefined;
+      const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true, false,
+        // A model the chosen gateway does not serve is refused now: verification would hold the hire's first task silently.
+        selection => assertPiGatewayServesNewAgentModel(db, normalizedHireInput, selection)) : undefined;
       // Both native caller-runtime and explicit hires converge here, after the
       // untrusted env guards. An agent actor's hire first inherits its privacy
       // settings in the same transaction.
@@ -5977,6 +5948,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       runner: createRunner,
       ...createInput
     } = req.body;
+    restoreShownSettings(createInput, null);
     const agentId = setupId ?? randomUUID();
     const requestedCreateConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     if ((createInput.runtimeConfig as Record<string, unknown> | undefined)?.cloudTrialInference === true) {
@@ -6073,7 +6045,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(db, normalizedAdapterConfig, createInput.defaultEnvironmentId));
 
     const managedBinding = normalizedRuntimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedRuntimeConfig.aiConnection) : undefined;
-    const managedConnection = managedBinding && !setupId ? await validateManagedAgentBinding(req, companyId, agentId, createInput.adapterType, normalizedAdapterConfig, managedBinding, createInput.defaultEnvironmentId, "none", true) : undefined;
+    const managedConnection = managedBinding && !setupId ? await validateManagedAgentBinding(req, companyId, agentId, createInput.adapterType, normalizedAdapterConfig, managedBinding, createInput.defaultEnvironmentId, "none", true, false,
+      selection => assertPiGatewayServesNewAgentModel(db, { adapterType: createInput.adapterType, adapterConfig: normalizedAdapterConfig }, selection)) : undefined;
     // The instructions this agent is written with, composed (and size-checked) before its row exists. A setup-only
     // create writes no instructions.
     const newAgentBundle = setupId ? undefined : await composeNewAgentInstructionsBundle(company, {
@@ -6738,13 +6711,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (expectedConfigurationRevision) {
       if (primaryPeer) await assertCanUpdateAgent(req, existing, "profile");
       else await assertCanConfigureAgentSetup(req, existing);
-      const displayed = redactAgentConfiguration(existing)!;
-      for (const key of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
-        if (hasOwn(patchData, key)) {
-          patchData[key] = restoreAgentConfigurationRedactions(patchData[key], existing[key], displayed[key]);
-        }
-      }
     }
+    restoreShownSettings(patchData, existing);
     const requestedStatus = patchData.status;
     delete patchData.status;
     if (requestedStatus !== undefined && !["paused", "idle", "terminated"].includes(String(requestedStatus))) throw badRequest("Use an agent lifecycle command to change status");
@@ -6893,7 +6861,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         await assertCanManageInstructionsPath(req, existing);
       }
       let rawEffectiveAdapterConfig = requestedAdapterConfig
-        ? restoreRedactedAgentEnv(requestedAdapterConfig, existingAdapterConfig)
+        ? requestedAdapterConfig
         : changingAdapterOrHarness ? {} : existingAdapterConfig;
       if (requestedAdapterConfig && !changingAdapterOrHarness && !replaceAdapterConfig) {
         rawEffectiveAdapterConfig = { ...existingAdapterConfig, ...rawEffectiveAdapterConfig };
@@ -6956,7 +6924,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // selection. Preserve historical edits within the general Runner rollout.
       if (!changingAdapterType && requestedAdapterType === "paperclip_runner"
         && rawEffectiveAdapterConfig.provider !== existingRunnerProvider
-        && (["openai_dot", "muse", "azure_foundry"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse", "azure_foundry"].includes(String(existingRunnerProvider)))) {
+        && (["openai_dot", "muse", "azure_foundry", "own_computer"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse", "azure_foundry", "own_computer"].includes(String(existingRunnerProvider)))) {
         await assertSelectableAdapterType(requestedAdapterType, rawEffectiveAdapterConfig, existing.companyId);
       }
       if (!isAgentSetupDraft(existing) && (
@@ -7591,6 +7559,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   //    { status: "skipped" } shape for backward compat.
   type HeartbeatSource = "timer" | "assignment" | "on_demand" | "automation";
   type WakeupRouteOpts = {
+    checkRetryOnly?: true;
     source: HeartbeatSource | undefined;
     skippedResponse: (
       agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
@@ -7618,6 +7587,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return;
     }
 
+    if (opts.checkRetryOnly && !req.body.failedRunId) throw badRequest("A failed run is required.");
     let wakePayload = req.body.payload ?? null;
     let retryConversationContext: Record<string, unknown> = {};
     let retryNativeReviewContext: NativeReviewAssignmentContext | null = null;
@@ -7739,6 +7709,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
             code: "chat_failed_run_retry_requires_authorized_context",
           });
         }
+        if (opts.checkRetryOnly) {
+          // A task press still has to pass the task route's own chat authorization.
+          res.json({ throughTask: !retryNativeReviewContext && issueId === req.body.payload?.issueId });
+          return;
+        }
         const retry = await db.transaction((tx) =>
           options.chatRunRetries!.prepareFailedChatRunRetry(tx, {
             companyId: agent.companyId,
@@ -7773,6 +7748,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
           "The failed chat request no longer has an authorized conversation.",
           { code: "chat_failed_run_retry_requires_authorized_context" },
         );
+      }
+      if (opts.checkRetryOnly) {
+        res.json({ throughTask: Boolean(issueId && !retryNativeReviewContext && issueId === req.body.payload?.issueId) });
+        return;
       }
       // Non-chat runs retain the existing retry path, but the selected server
       // record—not caller-supplied task/comment markers—selects its task.
@@ -7966,6 +7945,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ? options.agentPrewarmCoordinator.getStandbyLeaseStats(companyId, { includeProcessActiveCount })
       : defaultPrewarmStandbyLeaseRegistry.getStatsForCompany(companyId, { includeProcessActiveCount });
     res.json(stats);
+  });
+
+  // A run page must pass every exact-run gate before offering the task path.
+  // This endpoint never wakes an agent and its answer is not a grant.
+  router.post("/agents/:id/check-run-retry", validate(wakeAgentSchema), async (req, res) => {
+    await handleWakeupRoute(req, res, { source: req.body.source, checkRetryOnly: true, skippedResponse: () => null });
   });
 
   router.post("/agents/:id/wakeup", validate(wakeAgentSchema), async (req, res) => {
@@ -8750,13 +8735,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
   router.post("/heartbeat-runs/:runId/cancel", async (req, res) => {
     assertBoard(req);
     const runId = readHeartbeatRunId(req);
+    const pressedAt = await readPressTime(db);
     const existing = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
     if (!existing) return;
     if (!(await assertRunReadAllowed(req, res, existing))) return;
     // Stopping another person's primary agent is theirs (and instance admins') to do.
     await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
-    const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
+    const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS;
     // The mark keeps the first press. Keep each effective local press beside it, in the same form as a routed Stop.
     const recordPress = (target: "turn" | "hold" | "startup" | "finalization") => sql`jsonb_build_object('personStopPresses',
       coalesce(${heartbeatRuns.resultJson}->'personStopPresses', '[]'::jsonb) || ${JSON.stringify([{ pressId: randomUUID(),
@@ -8804,10 +8790,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const claimId = randomUUID(), stopIssueId = existing.nativeIssueId ?? existing.issueId ?? asRecord(existing.contextSnapshot)?.issueId;
       const pendingOf = sql`coalesce(${heartbeatRuns.resultJson}#>'{personStop,pending}', '[]'::jsonb)`;
       const claim = () => db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
-            ${JSON.stringify({ requestedAt: pressedAt, userId: req.actor.userId ?? null })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb)
+            ${JSON.stringify({ requestedAt: pressedAt, userId: req.actor.userId ?? null, requestId })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb)
             || jsonb_build_object('pending', ${pendingOf} || ${JSON.stringify([claimId])}::jsonb))` })
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
-          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
+          requestId ? sql`${heartbeatRuns.resultJson}#>>'{personStop,requestId}' is distinct from ${requestId}` : undefined,
+          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`)).returning({ id: heartbeatRuns.id });
       const settle = async (settlement: "turn" | "hold" | "startup" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement !== "missed" && settlement !== "release";
         // Fork: the first press found the answer already accepted. The mark says so: the rescue of a failed save still applies that answer.
@@ -8823,9 +8810,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
           // An earlier confirmation cleared every pending claim. A later effective press still counts; a miss changes nothing.
           const ownClaim = sql`${pendingOf} ? ${claimId}`;
           const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}',
-              ((${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')${afterResult}) || ${recordPress(settlement === "accepted_result" ? "finalization" : settlement)}`
+              ((${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred') || ${settlement === "accepted_result" ? sql`'{}'::jsonb` : advancePress(pressedAt, req.actor.userId ?? null)}${afterResult}) || ${recordPress(settlement === "accepted_result" ? "finalization" : settlement)}`
             : sql`case when jsonb_array_length(${left}) = 0 and ${heartbeatRuns.resultJson}#>'{personStop,returned}' is null and ${heartbeatRuns.resultJson}->'startupCancellation' is null
-              then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
+              then ${heartbeatRuns.resultJson} - 'personStop'
+              when ${settlement === "release"} and ${heartbeatRuns.status} = 'cancelled'
+                and ${heartbeatRuns.resultJson}#>>'{cancellation,recordedAt}' = ${pressedAt}
+              then jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', (${heartbeatRuns.resultJson}->'personStop') ||
+                jsonb_build_object('pending', ${left}) || ${advancePress(pressedAt, req.actor.userId ?? null)})
+              else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.companyId, existing.companyId), eq(heartbeatRuns.id, runId), confirmed
               ? sql`(${ownClaim} or (${heartbeatRuns.resultJson}->'personStop' is not null and ${heartbeatRuns.resultJson}#>'{personStop,pending}' is null))`
               : ownClaim)).returning();
@@ -8845,7 +8837,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         await db.transaction(tx => returnQueuedStopInput(tx, { id: runId, companyId: existing.companyId, agentId: existing.agentId, issueId }, { userId, pressedAt })); };
       if (crossProcessWorkEnabled()) {
         // One transaction admits against the current run and claim, not the route's initial status.
-        const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null });
+        const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null }, rejectStopOnHeldSave);
         if (admitted.kind === "turn" || admitted.kind === "hold") await announceStop();
         if (admitted.kind === "startup" && admitted.run.status === "running") { await cancelStoppedRun(); return; }
         if (admitted.kind === "retirement_retry_stopped") await logStopActivity(admitted.run);
@@ -8853,11 +8845,20 @@ function inlineAgentFileMimeType(filename: string): string | null {
         // once that cancellation is recorded, and pending (202) until then.
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
         const current = (await heartbeat.getRun(runId)) ?? existing;
-        if (admitted.kind === "finalization") await rejectStopOnHeldSave(current);
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
-      await claim(); await announceStop(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
+      const claimed = await claim();
+      if (requestId && !claimed.length) {
+        const latest = await heartbeat.getRun(runId);
+        const first = asRecord(latest?.resultJson?.personStop);
+        if (first?.requestId === requestId) {
+          if (first.userId !== (req.actor.userId ?? null)) throw conflict("Cancellation request belongs to another actor");
+          res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId));
+          return;
+        }
+      }
+      await announceStop(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
       const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
@@ -8914,9 +8915,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Seam 0254: a Stop on a run still waiting in line returns the messages that woke it (never received), like 0247.
     if (existing.status === "queued") await stopQueuedRun(db, existing, { pressedAt, userId: req.actor.userId ?? null });
     await cancelStoppedRun();
-    async function rejectStopOnHeldSave(run: typeof heartbeatRuns.$inferSelect) {
+    async function rejectStopOnHeldSave(run: typeof heartbeatRuns.$inferSelect, target: Pick<Db, "select"> = db) {
       if (run.status !== "running" || !run.nativeIssueId) return;
-      const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+      const [hold] = await target.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
         .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "running"),
           eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
           eq(heartbeatRuns.nativeIssueId, issueRecoveryActions.sourceIssueId)))
@@ -8932,7 +8933,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (hold) throw conflict("Stop did not interrupt a reply. The workspace save is on hold. An owner or administrator can choose “Confirm the previous server stopped” on this task after verifying that the previous server and its file copy stopped.");
     }
     async function settleStartupStop() {
-      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null }, undefined, !requestId);
+      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null, requestId }, undefined, !requestId);
     }
     // The press is first written on the run's row. Tell other screens to read the live run now: they
     // draw the turn as stopped from that read, not only from the run history read at the run's end.
@@ -8973,6 +8974,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Recovery reads this to stand down instead of classifying the cancelled
     // run as agent stranding and re-waking the agent the operator just stopped.
     let run = await heartbeat.cancelRun(runId, "Cancelled by a user", {
+      ...(existing.status === "running" ? { personStopPressedAt: pressedAt } : {}),
       ...(requestId ? { cancellationRequestId: requestId, cancellationRequestedByUserId: req.actor.userId ?? null } : {}),
       resultJson: {
         cancelledByActorType: "user",
@@ -9302,7 +9304,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const trace = await providerTraces.getByRun(run.id, run.companyId);
       let unavailable: WorkspaceDiffReprojectionSkipReason | null = null;
       if (!trace || trace.deletedAt) unavailable = { reason: "trace_unavailable" };
-      else if (trace.expiresAt <= new Date()) unavailable = { reason: "trace_expired" };
+      else if (providerTraceExpired(trace.expiresAt, new Date())) unavailable = { reason: "trace_expired" };
       else if (trace.status !== "complete") unavailable = { reason: "trace_incomplete" };
       if (unavailable !== null) {
         res.json({ created: 0, skipped: 1, skipReasons: [unavailable] });

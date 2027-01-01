@@ -9,7 +9,7 @@ import { Layout } from "./components/Layout";
 import { ConferenceRoomChatGate } from "./components/ConferenceRoomChatGate";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
-import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
+import { useCompanyHomeRedirectPath } from "./hooks/useCompanyHomePath";
 import { StatusCardsExperimentalGate } from "./components/StatusCardsExperimentalGate";
 import { instanceSettingsApi } from "./api/instanceSettings";
 import { queryKeys } from "./lib/queryKeys";
@@ -44,6 +44,8 @@ import {
   onboardingStepForCompany,
   shouldRedirectCompanylessRouteToOnboarding,
 } from "./lib/onboarding-route";
+import { SETTINGS_HOME_PATH } from "./lib/settings-short";
+import { savedShortMenus } from "./lib/short-menus-memory";
 import { filterHiddenInstanceSettingsPath, normalizeRememberedInstanceSettingsPath } from "./lib/instance-settings";
 import { useCloudInstance } from "./hooks/useCloudInstance";
 import { useStreamlinedUiEnabled } from "./hooks/useStreamlinedUiEnabled";
@@ -110,7 +112,7 @@ const BoardChat = lazy(() => import("./pages/BoardChat").then((module) => ({ def
 const CompanySettings = lazy(() => import("./pages/CompanySettings").then((module) => ({ default: module.CompanySettings })));
 const CompanyConnections = lazy(() => import("./pages/CompanyConnections").then((module) => ({ default: module.CompanyConnections })));
 const CompanyEnvironments = lazy(() => import("./pages/CompanyEnvironments").then((module) => ({ default: module.CompanyEnvironments })));
-const CompanySettingsPluginPage = lazy(() => import("./pages/CompanySettingsPluginPage").then((module) => ({ default: module.CompanySettingsPluginPage })));
+const SettingsRoutes = lazy(() => import("./pages/settings-short/SettingsRoutes").then((module) => ({ default: module.SettingsRoutes })));
 const CompanyAccess = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccess })));
 const CompanyAccessLegacyRoute = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccessLegacyRoute })));
 const AdvancedToolsRoute = lazy(() => import("./pages/tools/AdvancedToolsRoute").then((module) => ({ default: module.AdvancedToolsRoute })));
@@ -282,7 +284,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route element={<HiddenSettingsPageGate pageKey="instance.adapters" />}>
         <Route path="company/settings/instance/adapters" element={<AdapterManager />} />
       </Route>
-      <Route path="company/settings/:settingsRoutePath/*" element={<CompanySettingsPluginPage />} />
+      <Route path="company/settings/:settingsRoutePath/*" element={<SettingsRoutes />} />
       <Route path="skills/sources" element={<SkillSources />} />
       <Route path="skills/sources/:sourceId" element={<SkillSources />} />
       <Route path="skills/studio" element={streamlinedUiEnabled ? <CompanySkills collectionView="authored" /> : <SkillStudio />} />
@@ -547,6 +549,11 @@ function LegacySettingsRedirect() {
     return <NoCompaniesStartPage />;
   }
 
+  // An unprefixed bookmark can resolve before the selected company is set.
+  if (savedShortMenus() && /\/settings\/?$/.test(location.pathname)) {
+    return <Navigate to={`/${targetCompany.issuePrefix}${SETTINGS_HOME_PATH}`} replace />;
+  }
+
   const normalizedPath = filterHiddenInstanceSettingsPath(
     normalizeRememberedInstanceSettingsPath(
       `${location.pathname}${location.search}${location.hash}`,
@@ -661,10 +668,10 @@ export function OnboardingRoutePage() {
 function CompanyRootRedirect() {
   const { companies, selectedCompany, loading } = useCompany();
   const location = useLocation();
-  const home = useCompanyHomePath();
+  const home = useCompanyHomeRedirectPath((selectedCompany ?? companies[0])?.id ?? null);
 
   if (!loading && home.error) {
-    return <QueryErrorState error={home.error} size="page" action="load your settings" onRetry={home.retry} />;
+    return <QueryErrorState error={home.error} size="page" action={home.action} onRetry={home.retry} />;
   }
   if (loading || !home.loaded) {
     return <PaperclipLoading />;

@@ -30,8 +30,14 @@ set, and are never written onto a link:
 - the server's kill switch, `primaryAgentLinksStopped` in `PATCH /api/instance/settings/general`;
 - the instance guard, `enablePrimaryAgentLinks` in `PATCH /api/instance/settings/experimental`.
 
-The guard is off by default, also after an upgrade: an instance admin turns it on
-for the server with `enablePrimaryAgentLinks: true`. While it is off, no link can
+In **Instance settings → Experimental → Primary agent links between companies**,
+an instance admin can turn links on or off for this server. Turning them off asks
+for confirmation. **Pause all links** sets the emergency stop without changing
+the switch. **Lift emergency stop** clears only that stop. Links still need the
+server switch and both companies' permission.
+
+The guard is off by default, also after an upgrade. The API equivalent of turning
+it on is `enablePrimaryAgentLinks: true`. While it is off, no link can
 be made or remade, every half is paused, the exchange refuses every call, and the
 link key sets are not served.
 Both are kept apart from the other settings, so neither a damaged setting nor an
@@ -243,6 +249,12 @@ that person, with a standard credential.
   replaced, or the person's membership ends, the thread is taken from it at once: a run
   that still waits is not started. The next agent gets it with the first message after
   the link is made again.
+- A new send refused with `409 link_stopped` from the link's own thread leaves
+  one system note there per run, without the text. The note wakes nobody and
+  does not count as a reply or a word from the person. A send from a chat or
+  another task leaves no note. If the peer has not confirmed the link, the server
+  checks once: a fresh Stop gives the same refusal, a pause or no answer gives
+  `409 link_paused`. After Restart a still-running reply can go out.
 - A message without an answer is tried again for 24 hours, also after a restart, and is
   delivered once. The same call tries it at once, at most 50 times for one message; each
   try leaves one audit row. After that the call only says where the message stands.

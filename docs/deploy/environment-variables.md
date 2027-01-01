@@ -18,7 +18,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_CONNECTION_CONTENT_DELETION_CASE_AGENTS` | (unset) | Comma-separated agent ids. While `PAPERCLIP_CONNECTION_CONTENT_DELETION` is off, a deletion that was asked for or that access ending would have started is raised as a task assigned to the first listed agent that belongs to the connection's company and can be assigned work and run now (not terminated, pending approval or paused). Ids match whatever their letter case. Name exactly one agent for each company that has connections, and check that before rollout: with none there, the task is left unassigned and the server logs a warning, and naming an agent later does not reassign it, so assign it by hand. |
 | `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` | (unlimited) | Optional positive integer. Ignored unless `PAPERCLIP_CROSS_PROCESS_WORK=true`. Limits new queued-run claims based on how many running runs this process owns. It does not change an agent's run limit or stop a run already in progress. It requires the heartbeat scheduler, the same rule as `PAPERCLIP_SERVER_MAX_RUNNING_RUNS`: a run-owning process with `HEARTBEAT_SCHEDULER_ENABLED=false` refuses to start. |
 | `PAPERCLIP_SERVER_RUNS_WAIT_IN_LINE` | (off) | On with the exact text `true`, off otherwise; read at every pass. It does something only under `PAPERCLIP_SERVER_MAX_RUNNING_RUNS` or `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS`. On: a free place goes to the agent with the fewest runs at work, among equals to the one whose oldest startable run has waited longest, also when another agent's run has just ended or was just made; it is one place a turn while anybody else waits. Runs of critical tasks, runs that carry a broken-off one on, and runs that a person asked for (a comment in the task, a mention, Retry, a new task that the person made) go before that line, a person's first, but together they get every second place at most while others wait in it (each process counts the places that it gives); a message from outside does not. A person here is an active member who has an agent of their own. A person's own agent and own chat never wait for it. Off: an agent may stay in front by an old run that cannot start, and an ended or new run asks for its own agent first. |
-| `PAPERCLIP_RUN_SLOTS_BY_PRIORITY` | (off) | Optional positive integer, for example `10`. While `PAPERCLIP_SERVER_MAX_RUNNING_RUNS` or `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` limits runs, a free place goes to what a person asked for (and to a turn that goes on with it), then by task priority, then to the longest wait. A person is a user of the company who is not on its list of service accounts (`serviceAccountUserIds`); a message from somebody else, or an event that comes by itself, goes by its task's priority. Every so many places, by this number, one goes to the run that has waited longest, whoever took the others. Each process counts the places it gives itself, so several processes together keep the same share however unevenly they start runs, less at most the rounds they have not finished. A task that waits for its agent then shows no place in line. Unset or `off` leaves it off; any other value does, too, and the log says so. Set the same value on every process that starts runs, and on every process that serves pages, also where no limit is set there. |
+| `PAPERCLIP_RUN_SLOTS_BY_PRIORITY` | (off) | Optional positive integer, for example `10`. While `PAPERCLIP_SERVER_MAX_RUNNING_RUNS` or `PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS` limits runs, a free place goes to what a person asked for (and to a turn that goes on with it), then by task priority, then to the longest wait. A person is a user of the company who is not on its list of service accounts (`serviceAccountUserIds`); a message from somebody else, or an event that comes by itself, goes by its task's priority. Every so many places, by this number, one goes to the run that has waited longest, whoever took the others. When a start fell before its agent could begin, the agent's next run of that task goes on with the time it had waited and with the person who asked for it, unless somebody has worked on the task since; after three such falls in a row the time counts anew. Each process counts the places it gives itself, so several processes together keep the same share however unevenly they start runs, less at most the rounds they have not finished. A task that waits for its agent then shows no place in line. Unset or `off` leaves it off; any other value does, too, and the log says so. Set the same value on every process that starts runs, and on every process that serves pages, also where no limit is set there. |
 | ↳ Instance setting `general.runSlotsByModel` (not an environment variable) | (unlimited) | Only with the priority line above. An instance admin can `PATCH /api/instance/settings/general` with `{"runSlotsByModel":{"claude":4,"gpt":2}}` to limit ordinary Anthropic and OpenAI turns across all processes, still within the existing limits. Optional `claudeHelpers` also limits Claude turns of agents with the engineer role. They need room under both numbers, even if they have direct reports. Other roles use no helper places. Both General and the [delegated endpoint](../api/companies.md#model-run-slots) merge keys. Multiple agents in one company may each hold a separate explicit grant. Omitted keys keep their old values; `null` removes a limit. Only an instance admin can set zero to pause ordinary starts. Send `{"runSlotsByModel":{"claude":null,"gpt":null,"claudeHelpers":null}}` to clear all limits in General. Changes wake the queue without a restart and stop no running turn. When a maker is full, every ordinary start on that maker waits, leads too. The next free place goes by rank as always: priority first, every Nth place to the longest wait that may run. Skipped runs keep their age. The assignee's task model takes precedence over its agent model; a running turn's reported or launched model takes precedence over both. Members' own agents, personal chats and what a person asked for neither wait for nor count against these numbers. |
 | `PAPERCLIP_BIND` | `loopback` | Reachability preset: `loopback`, `lan`, `tailnet`, or `custom` |
 | `PAPERCLIP_BIND_HOST` | (unset) | Required when `PAPERCLIP_BIND=custom` |
@@ -38,6 +38,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` | `/opt/paperclip-runner/provider-pack` in Docker; otherwise unset | Host-local path to the immutable provider pack built by `pnpm --filter @paperclipai/paperclip-runner build:provider-pack`. Stamped standard Docker images include the pack; downstream compositions and the `cloud` target inherit it. Unstamped local Docker builds skip pack generation. The pack includes its target-built Node 24.11+ runtime, locked production dependencies, OpenCode proxy/executable, and ACPX sidecar. Remote OpenCode and ACPX fail closed without it. A preinstalled pack is accepted only when its complete digested manifest matches this build-owned pack; otherwise Paperclip stages this pack into the sandbox. |
 | `PAPERCLIP_KEEP_TURN_END_BACKUP_SINCE` | (off) | The UTC time from which a warm session that closes unchanged keeps the backup its last turn stored, for example `2026-12-23T00:00:00Z`. Before that time it is off. Needs S3 storage with object versions; without them, and in any doubt, the close saves in full as before. For each company, the first such close of each server process, and one in twenty after it, saves in full all the same and compares the two backups. If one differs, every server saves that company's sessions in full again, reports `native_harness_backup_turn_end_differed`, and stays so until this is set to a later time. Set the same value on every process that owns runs. |
 | `PAPERCLIP_HIDDEN_SETTINGS` | (unset) | Comma-separated settings surfaces to hide from the UI and floor at the API, for operators hosting Paperclip for others (managed cloud, internal shared server). See [Hiding settings surfaces](#hiding-settings-surfaces). |
+| `PAPERCLIP_UI_FLOAT` | (unset) | `true` serves the web app with the Float look, for everybody on this server. Works only on a build whose page lists UI themes; any other build ignores it. While it is on, the browser setting Legacy UI has no effect and is not shown. Takes effect at a restart. |
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
 | `PAPERCLIP_MALLOC_TRIM_INTERVAL_MS` | (off) | On Linux with glibc, ask the allocator to return freed pages to the OS. Read once at startup. Only positive, finite numbers enable it; the delay is clamped to 1,000–2,147,483,647 ms and starts again after each call. If `koffi` or `malloc_trim` is unavailable, the server warns once and continues without trimming. Calls run in Node’s worker pool but can contend with the main thread for allocator locks. Each `malloc trim` log records `mallocTrim.ms` (elapsed time including queueing), `beforeMiB` and `afterMiB` (process RSS). |
@@ -211,8 +212,8 @@ Daytona snapshot for future leases.
   `instance.experimental` floors every experimental toggle write.
 - Any Instance → General section: `instance.general.censorUsernameInLogs`,
   `instance.general.backupRetention`,
-  `instance.general.feedbackDataSharingPreference`, `instance.general.uiTheme`
-  (each also rejects value-changing writes via
+  `instance.general.feedbackDataSharingPreference`, `instance.general.uiTheme`,
+  `instance.general.productName` (each also rejects value-changing writes via
   `PATCH /api/instance/settings/general`), plus the UI-only `instance.general.deploymentStatus` and `instance.general.signOut`.
 - Any experimental toggle: `instance.experimental.<flagKey>` (e.g.
   `instance.experimental.enableSmokeLab`) — the card disappears and
@@ -247,6 +248,27 @@ Daytona snapshot for future leases.
   hidden draft overrides so the server applies the existing defaults. Tasks
   launched from a workspace or parent task keep that explicit context. Hide the two
   experimental isolation toggles separately when the operator manages them.
+- `navigation.advanced` hides the "Legacy UI" and "Classic workspace" cards in
+  Experimental settings. The standard look and workspace apply without changing
+  saved choices: agents, too, are told that people see the standard workspace. It
+  also hides the thumbs in chats, task threads and documents without deleting
+  votes. The API stays the same.
+  The sidebar shows Inbox, Projects, Tasks, Agents, Routines and Dashboard, which
+  each person can still move, unpin and pin again, and the organization and
+  account menus are shorter. On a person's first visit the pages they lack are
+  added to their saved pins once; their own order and their other pins stay. The
+  app opens with the person's own main agent, or with the Dashboard if they have
+  none. Where Responsibilities is on, it still opens first, and the Dashboard row
+  is fixed and leads to it, as in the full sidebar.
+  Each agent has one page with an **Edit** sheet and an **Advanced** link at
+  the bottom for administrators to reach the other pages. The agent list keeps
+  search, names, status and the org chart. Every address still opens for whoever
+  may open it, and no API request is refused.
+- `routines.addWebhook` hides the "Add webhook" button in a routine's Edit
+  window. Saved webhooks stay, and can still be opened, changed and removed. This
+  key only controls UI visibility: the API still adds new webhooks.
+  Both this setting and `navigation.advanced` take effect on the next page
+  load. Open tabs keep their current menus until reloaded.
 - `tasks.privacy` turns off new private work. The "Private task" choice on a
   new task, "Make private" on a task, and the private switch on an open project
   disappear, and every request that would make a task, project or channel
@@ -307,7 +329,7 @@ without a wildcard has no effect.
 
 `PAPERCLIP_SETTING_DEFAULTS` takes a JSON object whose fields come from the
 registry in `packages/shared/src/setting-defaults.ts` (currently
-`feedbackDataSharingPreference`, `reasoningDisplayDefault` and `uiTheme`). The operator value substitutes for the
+`feedbackDataSharingPreference`, `reasoningDisplayDefault`, `uiTheme` and `productName`). The operator value substitutes for the
 schema default at read time: any field whose effective value is still the
 schema default resolves to the operator value, while an explicit non-default
 user choice always wins. The overlay is never persisted, so unsetting the
@@ -325,6 +347,11 @@ also hides the control and floors value-changing writes.
 tag (the build supplies it). The server reads that tag and writes the list on `<html>` for the web app. A page without the
 tag, or without an `<html>` tag, shows no Theme section and is served unchanged. A theme the page does not list counts as
 none. Choosing Default in the Theme section stores no choice, so an operator `uiTheme` keeps applying.
+
+`productName` is the name the instance shows for itself, 1 to 40 characters, with no control characters. A page that lists
+themes (above) gets it in `<meta name="paperclip-product-name">`, right before the list tag, for the build to read, and
+`/site.webmanifest` carries it (not in development mode). Any other page and its manifest are served unchanged. Saving an
+empty field stores no name, so an operator `productName` keeps applying.
 
 Example: `PAPERCLIP_SETTING_DEFAULTS='{"reasoningDisplayDefault":"folded"}'`
 folds agents' reasoning in chats for everyone who has not set "Show reasoning"

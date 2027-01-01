@@ -43,8 +43,28 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
 import { CompanyAiBillingPolicyCard } from "../components/CompanyAiBillingPolicyCard";
 import { CompanyEmergencyStopCard } from "../components/CompanyEmergencyStopCard";
+import { useServerDoor } from "../components/settings-short/useSettingsRows";
+import { useHiddenSettings } from "../hooks/useHiddenSettings";
+import { useShortMenus } from "../hooks/useShortMenus";
+import { SERVER_GENERAL_PATH, SERVER_PATH, SETTINGS_HOME_PATH } from "../lib/settings-short";
+import { Link } from "@/lib/router";
 
-export function CompanySettings() {
+/**
+ * Today one page. In the short Settings it is two: "Org" keeps what an owner decides,
+ * and `part="server"` is the General page behind the "Server" door.
+ */
+export function CompanySettings({ part: asked }: { part?: "server" } = {}) {
+  const part = useShortMenus().short ? asked ?? "org" : "all";
+  const showOrg = part !== "server";
+  const showServer = part !== "org";
+  const door = useServerDoor();
+  const { hidden } = useHiddenSettings();
+  const serverTopics = [
+    "Budget owner", "cards", "AI billing",
+    ...(door.serverAdmin && !hidden.has("instance.general.deploymentStatus") ? ["deployment"] : []),
+    ...(door.serverAdmin && !hidden.has("instance.general.censorUsernameInLogs") ? ["names in logs"] : []),
+    ...(door.serverAdmin && !hidden.has("instance.general.backupRetention") ? ["backups"] : []),
+  ];
   const {
     companies,
     selectedCompany,
@@ -339,11 +359,15 @@ export function CompanySettings() {
   });
 
   useEffect(() => {
-    setBreadcrumbs([
+    setBreadcrumbs(part === "server" ? [
+      { label: "Settings", href: SETTINGS_HOME_PATH },
+      { label: "Server", href: SERVER_PATH },
+      { label: "General" }
+    ] : [
       { label: selectedCompany?.name ?? "Company", href: "/dashboard" },
-      { label: "Settings" }
+      ...(part === "org" ? [{ label: "Settings", href: SETTINGS_HOME_PATH }, { label: "Org" }] : [{ label: "Settings" }])
     ]);
-  }, [setBreadcrumbs, selectedCompany?.name]);
+  }, [setBreadcrumbs, selectedCompany?.name, part]);
 
   if (!selectedCompany) {
     return (
@@ -364,9 +388,10 @@ export function CompanySettings() {
     <div className="max-w-6xl space-y-8">
       <div className="flex items-center gap-2">
         <SlidersHorizontal className="h-5 w-5 text-muted-foreground" />
-        <h1 className="text-lg font-semibold">General</h1>
+        <h1 className="text-lg font-semibold">{part === "org" ? "Org" : "General"}</h1>
       </div>
 
+      {showOrg ? <>
       {/* General */}
       <div className="max-w-2xl space-y-4">
         <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
@@ -483,13 +508,14 @@ export function CompanySettings() {
           )}
         </div>
       )}
+      </> : null}
 
       {/* Hiring */}
       <div className="max-w-2xl space-y-4" data-testid="company-settings-team-section">
         <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
           Hiring
         </div>
-        <div>
+        {showOrg ? <div>
           <ToggleField
             label="Require approval for new hires"
             hint="An authorized user must approve each hire before the agent can run."
@@ -497,7 +523,11 @@ export function CompanySettings() {
             onChange={(v) => settingsMutation.mutate(v)}
             toggleTestId="company-settings-team-approval-toggle"
           />
-        </div>
+          {settingsMutation.error ? (
+            <p role="alert" className="mt-1 text-xs text-destructive">{describeError(settingsMutation.error).body}</p>
+          ) : null}
+        </div> : null}
+        {showServer ? <>
         <Field
           label="Instructions prefix for new agents"
           hint="Put first in every new agent's instructions file, whoever hires it. Leave empty to turn it off. It applies to agents hired or created after you save."
@@ -522,8 +552,10 @@ export function CompanySettings() {
             <span className="text-xs text-destructive">{describeError(instructionsPrefixMutation.error).body}</span>
           ) : null}
         </div>
+        </> : null}
       </div>
 
+      {showOrg ? <>
       {/* Smarties */}
       <div className="max-w-2xl space-y-4" data-testid="company-settings-smarties-section">
         <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
@@ -554,6 +586,8 @@ export function CompanySettings() {
         </div>
       </div>
 
+      </> : null}
+
       {/* Decisions */}
       <div className="max-w-2xl space-y-4" data-testid="company-settings-decisions-section">
         <div className="space-y-1">
@@ -565,7 +599,7 @@ export function CompanySettings() {
           </p>
         </div>
         {membersView.kind === "error" ? <QueryErrorState error={membersView.error} onRetry={membersView.retry} /> : null}
-        <DecisionOwnerField
+        {showOrg ? <DecisionOwnerField
           label="Default decision owner"
           hint="When a card needs a person but has no explicit owner, it goes to this user's For you list. Leave as Unassigned to keep ownerless cards in the claimable pool."
           testId="company-settings-default-decision-owner"
@@ -575,8 +609,8 @@ export function CompanySettings() {
           membersLoading={membersQuery.isLoading}
           fallbackError="Couldn't save the default decision owner."
           save={saveDefaultDecisionOwner}
-        />
-        <DecisionOwnerField
+        /> : null}
+        {showServer ? <DecisionOwnerField
           label="Budget owner"
           hint="A budget hard stop also goes to this user's For you list, with Raise limit and Keep paused. The Company view still shows it to every operator."
           testId="company-settings-budget-owner"
@@ -586,9 +620,10 @@ export function CompanySettings() {
           membersLoading={membersQuery.isLoading}
           fallbackError="Couldn't save the budget owner."
           save={saveBudgetOwner}
-        />
+        /> : null}
       </div>
 
+      {showServer ? <>
       {/* Interaction governance. Held to the form column like the sections
           above; the wrapper scrolls rather than letting the policy grid push
           past the column when the content area is narrow. The padding keeps
@@ -614,8 +649,9 @@ export function CompanySettings() {
         isSaving={aiBillingPolicyMutation.isPending}
         error={aiBillingPolicyMutation.error ? describeError(aiBillingPolicyMutation.error).body : null}
       />
+      </> : null}
 
-      {stopStatusQuery.data && (
+      {showOrg && stopStatusQuery.data && (
         <CompanyEmergencyStopCard
           companyName={selectedCompany.name}
           status={stopStatusQuery.data}
@@ -642,9 +678,17 @@ export function CompanySettings() {
         />
       )}
 
-      <InstanceGeneralSettings embedded />
+      {part === "all" || (part === "server" && door.serverAdmin) ? <InstanceGeneralSettings embedded /> : null}
 
-      {/* Danger Zone */}
+      {part === "org" && door.show ? (
+        <p className="text-sm text-muted-foreground">
+          {new Intl.ListFormat("en-GB").format(serverTopics)} are under{" "}
+          <Link to={SERVER_GENERAL_PATH} className="underline underline-offset-4">Server</Link>.
+        </p>
+      ) : null}
+
+      {/* Danger Zone: behind the Server door it is for owners. */}
+      {part === "all" || (part === "server" && canSetCrossCompany) ? (
       <div className="space-y-4">
         <div className="text-xs font-medium text-destructive uppercase tracking-wide">
           Danger Zone
@@ -691,6 +735,7 @@ export function CompanySettings() {
           </div>
         </div>
       </div>
+      ) : null}
     </div>
   );
 }

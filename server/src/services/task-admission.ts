@@ -56,6 +56,9 @@ export function setControllerLeaseQuiesce(quiesced: boolean): void {
   notifyDrainChanged();
 }
 
+/** True while this server cannot renew its controller instance lease, whether or not it is drained as well. */
+export function isControllerLeaseQuiesced(): boolean { return controllerLeaseQuiesce !== null; }
+
 export function readTaskDrain(now: Date): TaskDrainState | null {
   if (taskDrainState?.expiresAt && taskDrainState.expiresAt.getTime() <= now.getTime()) {
     taskDrainState = null;

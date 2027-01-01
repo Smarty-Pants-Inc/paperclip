@@ -669,6 +669,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     // new port restores exactly the state of the last stored event, a tool call or a status event included.
     if (!(event.eventType === "item.delta" || terminalItem || terminalTurn)) held = this.#encryptHeldOutput();
     event = redactRunnerApiEvent(event);
+    const logged = event;
     const observerKey = JSON.stringify([event.sourceInstanceId, event.sourceEventId]);
     const input: AppendHeartbeatRunEventInput = {
       companyId: this.#binding.companyId,
@@ -685,6 +686,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         sourceSeq: event.sourceSeq,
         protocolSchemaVersion: event.schemaVersion,
         canonicalPayload: event as unknown as Record<string, unknown>,
+        earlierPayload: () => redactRunnerApiEvent(logged, false) as unknown as Record<string, unknown>,
       },
       assertWritable: () => this.#assertActive(options),
       // Across processes a remote run's events commit only while its coordinator still names this owner.

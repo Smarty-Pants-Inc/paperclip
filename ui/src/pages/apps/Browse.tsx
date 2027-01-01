@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { connectionRemovalToast, googleContentDeletionNotice } from "@/features/connections/googleAccessRemoval";
+import { connectionRemovalToast, connectAgainAfterRemoval, googleContentDeletionNotice, keyStillWorksNotice, removalLeavesKey } from "@/features/connections/googleAccessRemoval";
 import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator, type AggregatorAppSnapshot, type AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps";
 import type { CatalogSource } from "./CatalogSourceFilters";
 import { ConnectorsToolbar } from "./ConnectorsToolbar";
@@ -60,6 +60,7 @@ import { PluginSkills } from "./PluginSkills";
 import { ONE_CLICK_PARAM, isOneClickOAuthApp, reserveOneClickPopup } from "@/features/connections/one-click-oauth";
 import { PluginPermissions } from "./PluginPermissions";
 import { PluginsHeader, type PluginsAddOption } from "./PluginsHeader";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import { PluginConnector, PluginInformation, PluginPageHeader, pluginHost, pluginSignIn } from "./PluginPageSections";
 import { useChatConnectorsEnabled, chatProviderVisible } from "@/hooks/useChatConnectorsEnabled";
 import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
@@ -278,6 +279,8 @@ type ConnectionRemovalTarget = {
   poolRevision?: number;
   googleWorkspace?: boolean;
   contentDeletionDisabled?: boolean;
+  connectAgain?: string | null;
+  leavesKey?: boolean;
 } & ({ kind: "chat"; provider: ChatProvider } | { kind?: undefined });
 
 // Offer the unified connector for new Google accounts. Existing per-service
@@ -429,6 +432,16 @@ function rowRank(row: ConnectorRowModel): number {
 
 function isInstalled(row: ConnectorRowModel) {
   return row.connections.length > 0 || row.chatEndpoints.length > 0 || Boolean(row.upstreamApps?.some(app => app.accounts.length > 0)) || Boolean(row.networkConnections?.some(connection => connection.status === "connected"));
+}
+
+/**
+ * Composio, Arcade, Tailscale and what is only reached through them are not offered in the
+ * short Settings. Whatever somebody has already saved stays in the list.
+ */
+export function isListedInShortConnections(row: ConnectorRowModel): boolean {
+  const saved = row.connections.length > 0 || row.chatEndpoints.length > 0
+    || Boolean(row.upstreamApps?.some((app) => app.accounts.length > 0)) || Boolean(row.networkConnections?.length);
+  return saved || !(row.aggregatorApp || row.networkConnections || row.slug === "composio" || row.slug === "arcade");
 }
 
 export function pluginTileState(row: ConnectorRowModel, connectionById?: ReadonlyMap<string, ToolConnection>): PluginTileState {
@@ -731,12 +744,13 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
             ? `${target.providerName} is disconnected. Existing Paperclip tasks remain available.`
             : target.remainingConnectionCount > 0
             ? `${target.providerName} still has ${target.remainingConnectionCount} active ${target.remainingConnectionCount === 1 ? "connection" : "connections"} available to agents.`
-            : `${target.providerName} is no longer available to agents through this connection. Its saved credentials were deleted.`;
+            : `${target.providerName} is no longer available to agents through this connection.`;
       pushToast(connectionRemovalToast({
         title: (deleteStoredContent || target.googleWorkspace) && !target.pool && target.kind !== "chat"
           ? removed?.contentDeletionDisabled ? "Connection removed. Its saved data is kept." : "Connection removed. Deleting its saved data."
           : "Connection removed",
         body,
+        appName: !target.pool && target.kind !== "chat" && target.leavesKey ? target.providerName : undefined,
         providerAccess: removed?.removal?.providerAccess,
       }));
       setConnectionToRemove(null);
@@ -1059,8 +1073,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   useEffect(() => { setQuery(""); setPage(1); }, [categoryId]);
 
   const trimmed = query.trim().toLocaleLowerCase();
+  // The short Connections page leaves some ways of connecting out of the list. A page's own
+  // address still opens it, so `rows` keeps them all.
+  const { short } = useShortMenus();
   const visibleRows = useMemo(() => {
-    const scoped = rows.filter((row) => {
+    const scoped = (short ? rows.filter(isListedInShortConnections) : rows).filter((row) => {
       if (categoryId) return rowCategory(row) === categoryId;
       if (source === "all") return true;
       if (source === "installed") return isInstalled(row);
@@ -1082,7 +1099,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
           ...row.chatEndpoints.map((endpoint) => endpoint.assignedAgentName)] : [])].join(" "));
       return terms.every((term) => text.includes(term));
     });
-  }, [rows, trimmed, source, categoryId]);
+  }, [rows, trimmed, source, categoryId, short]);
   const installedRows = visibleRows.filter(isInstalled);
   const catalogRows = visibleRows.filter(row => !isInstalled(row));
   const pageCount = Math.max(1, Math.ceil(catalogRows.length / CATALOG_PAGE_SIZE));
@@ -1236,14 +1253,14 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         <div className="flex flex-col gap-2">
           <Button type="button" variant="ghost" size="sm" className="-ml-3 h-8 self-start text-muted-foreground" onClick={() => navigate("/apps")}>
             <ArrowLeft aria-hidden />
-            Plugins
+            {short ? "Connections" : "Plugins"}
           </Button>
           <p className="text-2xl leading-8 font-semibold tracking-tight text-foreground">
             {PLUGIN_CATEGORIES[categoryId].label}
             {loading ? null : <span className="font-normal text-muted-foreground tabular-nums"> ({visibleRows.length.toLocaleString()})</span>}
           </p>
         </div>
-      ) : <PluginsHeader options={PLUGIN_ADD_OPTIONS} onNavigate={navigate} />}
+      ) : <PluginsHeader options={short ? PLUGIN_ADD_OPTIONS.filter((option) => option.id === "assistant") : PLUGIN_ADD_OPTIONS} onNavigate={navigate} short={short} />}
       {pluginKey ? null : <ConnectorsToolbar query={query} onQueryChange={changeQuery} source={source} hideSources={Boolean(categoryId)}
         onSourceChange={value => { setSource(value); setPage(1); }} />}
 
@@ -1288,7 +1305,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
             <div className="flex flex-col gap-4">
               <Button type="button" variant="ghost" size="sm" className="-ml-3 h-8 self-start text-muted-foreground" onClick={() => navigate("/apps")}>
                 <ArrowLeft aria-hidden />
-                Plugins
+                {short ? "Connections" : "Plugins"}
               </Button>
               <PluginPageHeader
                 name={openRow.name}
@@ -1333,7 +1350,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         ) : pluginKey ? (
           <div className="flex flex-col items-start gap-3 rounded-2xl bg-muted/50 px-4 py-6 text-sm text-muted-foreground">
             <p>This plugin isn’t in the catalog anymore.</p>
-            <Button variant="outline" size="sm" onClick={() => navigate("/apps")}>Back to Plugins</Button>
+            <Button variant="outline" size="sm" onClick={() => navigate("/apps")}>Back to {short ? "Connections" : "Plugins"}</Button>
           </div>
         ) : marketplace ? (
           <div className={cn("flex flex-col gap-10", ANALYTICS_MASK_CLASS)} role="list" aria-label="Connector list">
@@ -1393,8 +1410,8 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
                 ? `This connection will stop receiving new work from ${connectionToRemove.providerName}. Existing Paperclip tasks and conversation history remain available. This does not delete the app, bot, or account in ${connectionToRemove.providerName}.`
                 : connectionToRemove &&
                     connectionToRemove.remainingConnectionCount > 0
-                  ? `This connection's saved credentials are deleted and agents lose access through it immediately. They can still use ${connectionToRemove.providerName} through ${connectionToRemove.remainingConnectionCount} other active ${connectionToRemove.remainingConnectionCount === 1 ? "connection" : "connections"}.`
-                  : "The saved credentials are deleted and agents lose access immediately. Connecting it again later requires a new sign-in or key."}
+                  ? `Agents lose access through this connection immediately.${connectionToRemove.leavesKey ? ` ${keyStillWorksNotice(connectionToRemove.providerName)}` : ""} Agents can still use ${connectionToRemove.providerName} through ${connectionToRemove.remainingConnectionCount} other active ${connectionToRemove.remainingConnectionCount === 1 ? "connection" : "connections"}.`
+                  : `Agents lose access immediately.${connectionToRemove?.leavesKey ? ` ${keyStillWorksNotice(connectionToRemove.providerName)}` : ""}${connectionToRemove?.connectAgain ? ` ${connectionToRemove.connectAgain}` : ""}`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {connectionToRemove?.googleWorkspace ? (
@@ -1615,6 +1632,9 @@ export function ConnectorCard({
                       pool: Boolean(aiConnectionRouterPluginKey(connection)),
                       contentDeletionDisabled: connection.contentDeletionDisabled,
                       googleWorkspace: isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig,
+                        row.applications.find((application) => application.id === connection.applicationId)?.metadata),
+                      connectAgain: connectAgainAfterRemoval(connection),
+                      leavesKey: removalLeavesKey(connection,
                         row.applications.find((application) => application.id === connection.applicationId)?.metadata),
                       accountName,
                       providerName: row.name,

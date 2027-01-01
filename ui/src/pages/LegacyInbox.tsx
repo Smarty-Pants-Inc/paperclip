@@ -17,6 +17,7 @@ import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { issuesApi } from "../api/issues";
 import { useIssueListPages } from "../hooks/useIssueListPages";
 import { TaskListPagination } from "../components/TaskListPagination";
+import { retryRunThroughTask } from "../lib/retry-conversation.fork";
 import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -1703,17 +1704,14 @@ export function Inbox() {
 
   const retryRunMutation = useMutation({
     mutationFn: async (run: HeartbeatRun) => {
-      const result = await agentsApi.retryFailedRun(
-        run.agentId,
-        run.id,
-        run.companyId,
-      );
+      const result = await retryRunThroughTask(run.agentId, run.id, run.companyId, readIssueIdFromRun(run));
       return { newRun: result, originalRun: run };
     },
     onMutate: (run) => {
       setRetryingRunIds((prev) => new Set(prev).add(run.id));
     },
     onSuccess: ({ newRun, originalRun }) => {
+      if (!newRun) return;
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(originalRun.companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(originalRun.companyId, originalRun.agentId) });
       if (newRun.runId)

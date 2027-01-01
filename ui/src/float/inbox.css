@@ -1,0 +1,81 @@
+/* The Inbox in Float. Every value comes from tokens.css; without `data-ui-float` on <html> none of it is drawn. */
+/* Today's frame has a gutter of its own around the page, so the page adds none at its sides. */
+.fl-page.fl-inbox { max-width: calc(var(--float-page-w) - 2 * var(--float-page-x)); padding: 16px 0 24px; }
+.fl-inbox > * + * { margin-top: 0; }
+.fl-in-head .fl-title { margin-bottom: 16px; }
+.fl-in-back { display: inline-flex; align-items: center; gap: 3px; height: var(--float-control); margin: -6px 0 6px -8px; padding: 0 10px 0 6px; border-radius: var(--float-r-full); color: var(--float-primary); font-weight: 500; text-decoration: none; }
+.fl-in-back:hover { background: var(--float-muted); }
+.fl-in-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-bottom: 4px; }
+.fl-in-tools { display: flex; flex: none; gap: 8px; }
+.fl-in-search {
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--float-control);
+  margin-top: 8px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--float-r-full);
+  background: var(--float-muted);
+  color: inherit;
+  font: 400 var(--float-field-text) var(--float-font);
+}
+
+/* Letters on a card take the card's own ink, also where a theme sets it apart from the page's. */
+[data-ui-float] .fl-inbox .fl-group { --foreground: var(--card-foreground); color: var(--card-foreground); }
+
+/* The rows of one group */
+.fl-in-item + .fl-in-item { border-top: 1px solid var(--float-hairline); }
+.fl-in-item:focus { outline: none; }
+/* Where the keyboard stands: on a row, or on the card inside it. */
+.fl-inbox [data-attention-card]:focus-visible { outline: 2px solid var(--float-ring); outline-offset: -2px; }
+.fl-inbox .fl-fold-in { padding-left: calc(var(--float-row-x) + 44px); }
+.fl-in-waiting { margin-top: 20px; }
+/* An open row says its title to the end, however long: the card below doesn't say it again. */
+.fl-inbox .fl-item[data-open="true"] > .fl-item-line .fl-row-main b { display: block; overflow-wrap: anywhere; white-space: normal; }
+
+/* Today's card inside an open row: the row is its surface, so it brings none of its own. */
+[data-ui-float] .fl-inbox .fl-in-card .coordinator-decision-card,
+[data-ui-float] .coordinator-workspace .fl-inbox .fl-in-card .coordinator-decision-card {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+[data-ui-float] .fl-inbox .fl-in-card .coordinator-decision-motion { border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+/* An update's row already says its title and who did what; the card below says neither again. */
+.fl-inbox .fl-in-card [data-attention-receipt] [data-needs-you-panel] { display: none; }
+.fl-inbox .fl-in-card [data-attention-receipt] h2,
+.fl-inbox .fl-in-card [data-fl-said] { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.fl-inbox .fl-in-card h2 { font: 600 var(--float-lead) var(--float-font); letter-spacing: normal; }
+.fl-inbox .fl-in-card [data-attention-context] time { display: none; }
+/* The card has no padding of its own here, so its menu may not stick out: a press on it would slide the card aside. */
+.fl-inbox .fl-in-card [data-attention-close-trigger] { margin-inline-end: 0; }
+.fl-inbox .fl-in-card [data-slot="button"],
+[data-ui-float] .coordinator-workspace .fl-inbox .fl-in-card [data-slot="button"] { min-height: var(--float-control); border-radius: calc(var(--float-control) / 2); }
+.fl-inbox .fl-in-card a[data-attention-task-link] { min-height: var(--float-control); }
+
+/* An empty page shows no drawing. */
+.fl-inbox .empty-state-graphic { display: none; }
+
+/* History keeps its search; its six choices go. */
+.fl-inbox [data-canonical-toolbar="history"] { display: none; }
+
+@media (width < 48rem), (pointer: coarse) {
+  /* A finger needs 44 px on the ticks of today's cards too: a whole line, or a ring around the box. */
+  .fl-inbox .fl-in-card label { min-height: var(--float-control); align-items: center; }
+  .fl-inbox .fl-in-card [role="checkbox"] { position: relative; }
+  .fl-inbox .fl-in-card [role="checkbox"]::after { content: ""; position: absolute; inset: -14px; }
+  .fl-inbox .fl-in-card a[data-artifact-row], .fl-inbox .fl-in-card [data-needs-you-panel] :is(a, button:not([role="checkbox"])) { min-height: var(--float-control); }
+}
+
+@media (width < 48rem) {
+  .fl-inbox .fl-fold-in { padding-left: var(--float-row-x); }
+  .fl-in-bar > .fl-seg { flex: 1 0 100%; }
+  /* The card's first line: what it asks of you at the left, whom it is for and its menu at the right. */
+  .fl-inbox .fl-in-card .coordinator-decision-card > div:first-child { flex-direction: row-reverse; flex-wrap: wrap-reverse; align-items: center; justify-content: space-between; gap: 8px; }
+  .fl-inbox .fl-in-card .coordinator-decision-card > div:first-child > [data-attention-context] { width: auto; }
+  /* Large letters: what it asks of you wraps instead of being cut. */
+  .fl-inbox .fl-in-card .coordinator-decision-card > div:first-child > :not([data-attention-context]) { flex-wrap: wrap; min-width: 0; }
+  .fl-inbox .fl-in-card .coordinator-decision-card > div:first-child > :not([data-attention-context]) * { flex-shrink: 1; min-width: 0; white-space: normal; }
+}

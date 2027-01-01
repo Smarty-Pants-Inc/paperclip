@@ -17,6 +17,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
+import { useShortMenus } from "../hooks/useShortMenus";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
 import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
 import { AgentStatusBadge } from "../components/StatusBadge";
@@ -232,6 +233,8 @@ function AgentsContent({ initialView = "list" }: { initialView?: AgentsView } = 
   const location = useLocation();
   const { isMobile } = useSidebar();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
+  // Short menus: search, list, status and chart. People hire through their main agent, once there is one.
+  const { short: shortMenus } = useShortMenus();
   const pathSegment = location.pathname.split("/").pop() ?? "all";
   const requestedTab: FilterTab = isFilterTab(pathSegment) ? pathSegment : "all";
   const previewTasks = import.meta.env.DEV && new URLSearchParams(location.search).get("orgTasks") === "demo";
@@ -351,12 +354,23 @@ function AgentsContent({ initialView = "list" }: { initialView?: AgentsView } = 
   }
 
   const environmentDataLoading = environmentsEnabled && environments === undefined;
-  const showEnvironmentColumn = environmentsEnabled && (environments === undefined || environments.length > 1);
+  const showEnvironmentColumn = !shortMenus && environmentsEnabled && (environments === undefined || environments.length > 1);
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor
       : environmentByAgentId.get(agentId) ?? localEnvironmentDescriptor
   );
+
+  const renderStatusChips = (agent: Agent) => <>
+    {liveRunByAgent.has(agent.id) && (
+      <LiveRunIndicator
+        agentRef={agentRouteRef(agent)}
+        runId={liveRunByAgent.get(agent.id)!.runId}
+        liveCount={liveRunByAgent.get(agent.id)!.liveCount}
+      />
+    )}
+    <AgentStatusBadge status={agentDisplayStatus(agent)} />
+  </>;
 
   const renderAgentRow = (agent: Agent) => {
     const hasInvalidOrgChain = agent.orgChainHealth?.status === "invalid_org_chain";
@@ -390,45 +404,40 @@ function AgentsContent({ initialView = "list" }: { initialView?: AgentsView } = 
       <EntityRow
         title={agent.name}
         titleAccessory={<PrimaryAgentIndicator agentId={agent.id} companyId={agent.companyId} />}
-        titleClassName="agent-pin-text flex-1"
-        titleTextClassName="truncate"
+        // On a phone and an upright tablet the plain list keeps names whole: they take the row's width up to the pin, and wrap.
+        titleClassName={cn("agent-pin-text flex-1", shortMenus && "max-lg:pr-10")}
+        titleTextClassName={cn("truncate", shortMenus && "max-lg:line-clamp-3 max-lg:whitespace-normal max-lg:wrap-anywhere")}
         subtitleClassName="truncate"
         subtitle={`${roleLabels[agent.role] ?? agent.role}${agent.title ? ` - ${agent.title}` : ""}`}
         to={agentUrl(agent)}
-        className="agent-roster-identity group py-3 group-hover/agent-pin:bg-accent/50 group-focus-within/agent-pin:bg-accent/50"
+        className={cn("agent-roster-identity group py-3 group-hover/agent-pin:bg-accent/50 group-focus-within/agent-pin:bg-accent/50", shortMenus && "max-lg:pb-1")}
         leading={hasInvalidOrgChain ? (
           <AlertTriangle className={uiStyle("h-3.5 w-3.5 text-amber-500", "h-3.5 w-3.5 text-warning")} aria-label="Invalid reporting chain" />
         ) : (
           <AgentAvatar agent={agent} size={32} />
         )}
-        secondaryRowClassName={cn("pl-11", !builtInCluster && !showEnvironmentColumn && !agent.lastHeartbeatAt && "sm:hidden")}
+        secondaryRowClassName={cn("pl-11", !builtInCluster && !showEnvironmentColumn && !agent.lastHeartbeatAt && "sm:hidden", shortMenus && !builtInCluster && "max-lg:hidden")}
         secondaryRow={(agent.status === "paused" || builtInCluster || showEnvironmentColumn || agent.lastHeartbeatAt) && (
           <div className="flex flex-wrap items-center gap-2">
             {builtInCluster}
             {showEnvironmentColumn && <span className="text-xs text-muted-foreground" title={resolveRenderedEnvironment(agent.id).title}>
               {resolveRenderedEnvironment(agent.id).label} · {resolveRenderedEnvironment(agent.id).detail}
             </span>}
-            {agent.lastHeartbeatAt && <span className="text-xs text-muted-foreground" title="Last heartbeat">{relativeTime(agent.lastHeartbeatAt)}</span>}
+            {agent.lastHeartbeatAt && <span className={cn("text-xs text-muted-foreground", shortMenus && "max-lg:hidden")} title="Last heartbeat">{relativeTime(agent.lastHeartbeatAt)}</span>}
           </div>
         )}
       />
+      {/* The plain list has no status column below `lg`, so the status stands here, beside the row's link: "Live" is a link, too. */}
+      {shortMenus && <div className="flex flex-wrap items-center gap-2 pb-3 pl-11 pr-10 lg:hidden">
+        {renderStatusChips(agent)}
+        {agent.lastHeartbeatAt && <span className="text-xs text-muted-foreground" title="Last heartbeat">{relativeTime(agent.lastHeartbeatAt)}</span>}
+      </div>}
       <AgentChatPin agent={agent} pins={agentChatPins} />
       </div>
     );
   };
 
-  const renderAgentStatus = (agent: Agent) => (
-    <div className="flex items-center gap-3">
-      {liveRunByAgent.has(agent.id) && (
-        <LiveRunIndicator
-          agentRef={agentRouteRef(agent)}
-          runId={liveRunByAgent.get(agent.id)!.runId}
-          liveCount={liveRunByAgent.get(agent.id)!.liveCount}
-        />
-      )}
-      <AgentStatusBadge status={agentDisplayStatus(agent)} />
-    </div>
-  );
+  const renderAgentStatus = (agent: Agent) => <div className="flex items-center gap-3">{renderStatusChips(agent)}</div>;
 
   return (
     <div ref={effectiveView === "org" ? bindOrgLayout : undefined} className={cn(
@@ -437,8 +446,8 @@ function AgentsContent({ initialView = "list" }: { initialView?: AgentsView } = 
     )}>
       <div className={effectiveView === "org" ? "agents-org-toolbar" : undefined}>
         <AgentsToolbar orgActions={visibleOrg.length ? chartActions : undefined} orgControlsRef={setOrgControlsContainer} query={query} onQueryChange={setQuery} view={effectiveView} onViewChange={setView}
-          hideViewToggle={forceListView} onNewAgent={openNewAgent}
-          filters={<AgentRosterFilters {...rosterFilters} count={filtered.length} compact />} />
+          hideViewToggle={forceListView} onNewAgent={shortMenus ? undefined : openNewAgent}
+          filters={shortMenus ? undefined : <AgentRosterFilters {...rosterFilters} count={filtered.length} compact />} />
       </div>
 
       <div className={cn("min-h-0 space-y-4", effectiveView === "org" && "agents-org-content flex flex-1 flex-col")}>
@@ -454,7 +463,7 @@ function AgentsContent({ initialView = "list" }: { initialView?: AgentsView } = 
 
       {/* List view */}
       {effectiveView === "list" && agents && agents.length > 0 && (
-        <AgentBulkRoster key={selectedCompanyId} companyId={selectedCompanyId}
+        <AgentBulkRoster key={selectedCompanyId} companyId={selectedCompanyId} plain={shortMenus}
           agents={eligibleAgents}
           visibleAgents={filtered} renderAgent={renderAgentRow} renderStatus={renderAgentStatus}
           renderChat={agentChat.enabled ? agent => (
@@ -469,7 +478,8 @@ function AgentsContent({ initialView = "list" }: { initialView?: AgentsView } = 
                     onClick={() => navigate(`/chats/${agentRouteRef(agent)}`)}
                   >
                     <MessagesSquare className="size-3.5" aria-hidden />
-                    Chat
+                    {/* The plain list leaves a phone's width to the names. */}
+                    {shortMenus ? <span className="max-sm:sr-only">Chat</span> : "Chat"}
                   </button>
                 </TooltipTrigger>
                 <TooltipContent>chat with this agent</TooltipContent>

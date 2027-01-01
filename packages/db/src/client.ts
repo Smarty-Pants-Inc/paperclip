@@ -201,6 +201,13 @@ export interface DatabaseClientOptions {
    */
   maxLifetimeSeconds?: number;
   /**
+   * Take the pooled connection that was used last instead of the next in turn
+   * (patched postgres.js). The connections a process does not need then rest
+   * and close after `idleTimeoutSeconds`; in turn, a steady trickle of short
+   * queries keeps every connection the pool ever opened.
+   */
+  reuseLastConnection?: boolean;
+  /**
    * postgres.js `connection.application_name`, shown in
    * `pg_stat_activity.application_name`. Lets an operator tell Paperclip's
    * pool apart from other clients of the same database (driver default:
@@ -245,19 +252,20 @@ export const DEFAULT_DATABASE_APPLICATION_NAME = "paperclip";
  */
 export const DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS = 2_000;
 
+// Fork: these errors name the setting only, as in pool-budget.ts.
 function envBoolean(env: NodeJS.ProcessEnv, name: string): boolean | undefined {
   const value = env[name]?.trim().toLowerCase();
   if (value === undefined || value === "") return undefined;
   if (value === "true" || value === "1") return true;
   if (value === "false" || value === "0") return false;
-  throw new Error(`${name} must be "true" or "false", got: ${env[name]}`);
+  throw new Error(`${name} must be "true" or "false"`);
 }
 
 function envPositiveInteger(env: NodeJS.ProcessEnv, name: string): number | undefined {
   const value = env[name]?.trim();
   if (value === undefined || value === "") return undefined;
   if (!/^[1-9]\d*$/.test(value)) {
-    throw new Error(`${name} must be a positive integer, got: ${env[name]}`);
+    throw new Error(`${name} must be a positive integer`);
   }
   return Number.parseInt(value, 10);
 }
@@ -266,7 +274,7 @@ function envNonNegativeInteger(env: NodeJS.ProcessEnv, name: string): number | u
   const value = env[name]?.trim();
   if (value === undefined || value === "") return undefined;
   if (!/^(?:0|[1-9]\d*)$/.test(value)) {
-    throw new Error(`${name} must be a non-negative integer, got: ${env[name]}`);
+    throw new Error(`${name} must be a non-negative integer`);
   }
   return Number.parseInt(value, 10);
 }
@@ -300,6 +308,8 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   if (connectAttemptTimeoutMs !== undefined) options.connectAttemptTimeoutMs = connectAttemptTimeoutMs;
   const maxLifetimeSeconds = envPositiveInteger(env, "DATABASE_MAX_LIFETIME_SECONDS");
   if (maxLifetimeSeconds !== undefined) options.maxLifetimeSeconds = maxLifetimeSeconds;
+  const reuseLastConnection = envBoolean(env, "DATABASE_POOL_REUSE_LAST");
+  if (reuseLastConnection !== undefined) options.reuseLastConnection = reuseLastConnection;
   const applicationName = envNonEmptyString(env, "DATABASE_APPLICATION_NAME");
   if (applicationName !== undefined) options.applicationName = applicationName;
   const dedicatedConnectionMax = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_MAX");
@@ -348,6 +358,7 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
     driverOptions.auto_select_family_attempt_timeout = options.connectAttemptTimeoutMs;
   }
   if (options.maxLifetimeSeconds !== undefined) driverOptions.max_lifetime = options.maxLifetimeSeconds;
+  if (options.reuseLastConnection !== undefined) driverOptions.reuse_last = options.reuseLastConnection;
   const connection: Record<string, string> = {};
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
   if (options.statementTimeoutMs !== undefined) connection.statement_timeout = String(options.statementTimeoutMs);
@@ -1126,7 +1137,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0633_busy_stephen_strange.sql",
   "0634_tan_loners.sql",
   "0635_messy_celestials.sql",
-  "0652_response_reservation_transactions.sql",
+  "0646_response_reservation_transactions.sql",
 ]);
 
 async function applyPendingMigrationsManually(

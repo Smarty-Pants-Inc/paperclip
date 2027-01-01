@@ -2,6 +2,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseBuildCommit, readBuildCommit } from "./build-commit.js";
+import { getHiddenSettings } from "./services/settings-visibility.js";
 
 const FAVICON_BLOCK_START = "<!-- PAPERCLIP_FAVICON_START -->";
 const FAVICON_BLOCK_END = "<!-- PAPERCLIP_FAVICON_END -->";
@@ -251,6 +252,13 @@ export function renderBuildCommitMeta(commit: string | null): string {
   return commit ? `<meta name="paperclip-build-commit" content="${escapeHtmlAttribute(commit)}" />` : "";
 }
 
+// These two choices must be known before first paint and stay fixed until navigation.
+function renderMenuSettings(env: NodeJS.ProcessEnv): string {
+  const hidden = getHiddenSettings(env);
+  const keys = ["navigation.advanced", "routines.addWebhook"].filter(key => hidden.has(key));
+  return keys.length ? `<meta name="paperclip-hidden-menus" content="${keys.join(" ")}" />` : "";
+}
+
 export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.env): string {
   const branding = getWorktreeUiBranding(env);
   const withFavicon = replaceMarkedBlock(html, FAVICON_BLOCK_START, FAVICON_BLOCK_END, renderFaviconLinks(branding));
@@ -258,31 +266,41 @@ export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.e
     withFavicon,
     RUNTIME_BRANDING_BLOCK_START,
     RUNTIME_BRANDING_BLOCK_END,
-    [renderRuntimeBrandingMeta(branding), renderBuildCommitMeta(pageBuildCommit(env))].filter(Boolean).join("\n"),
+    [renderRuntimeBrandingMeta(branding), renderBuildCommitMeta(pageBuildCommit(env)), renderMenuSettings(env)].filter(Boolean).join("\n"),
   );
 }
 
 const UI_THEME_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
-let lastParsedPage: { html: string; ids: string[]; offer: string; at: number } | undefined;
+let lastParsedPage: { html: string; ids: string[]; offer: string; at: number; tagAt: number } | undefined;
 
-/** The themes a page lists, and where its <html> tag takes them. The web app never reads the theme list tag itself. */
+/** The themes a page lists, where its <html> tag takes them, and where its list tag starts. The web app never reads the theme list tag itself. */
 function readPage(html: string) {
   if (lastParsedPage?.html === html) return lastParsedPage; // a parse costs ~25 ms; a build's page rarely changes
   const source = html.replace(/^\uFEFF/, ""); // a byte order mark would hide where <html> starts
   const dom = new JSDOM(source, { includeNodeLocations: true, virtualConsole: new VirtualConsole() });
   const { document } = dom.window;
-  const list = document.querySelector('meta[name="paperclip-ui-themes"]')?.getAttribute("content") ?? "";
+  const tag = document.querySelector('meta[name="paperclip-ui-themes"]');
+  const list = tag?.getAttribute("content") ?? "";
+  const tagStart = (tag && dom.nodeLocation(tag)?.startOffset) ?? 0;
   const start = dom.nodeLocation(document.documentElement)?.startOffset; // none: the page has no <html> tag to mark
   dom.window.close();
   const ids = start === undefined ? [] : list.split(",").map((entry) => entry.split(":")[0]!.trim()).filter((id) => UI_THEME_ID.test(id));
-  const offer = ` data-ui-themes="${list.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`;
-  return (lastParsedPage = { html, ids, offer, at: html.length - source.length + (start ?? 0) + "<html".length });
+  const offer = ` data-ui-themes="${list.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"` + (isTruthyEnvValue(process.env.PAPERCLIP_UI_FLOAT) ? " data-ui-float" : "");
+  const skipped = html.length - source.length;
+  return (lastParsedPage = { html, ids, offer, at: skipped + (start ?? 0) + "<html".length, tagAt: skipped + tagStart });
 }
 
 /** How to mark a page that lists themes, or null for any other page: that one is served as it is. */
 export function uiThemeMarker(html: string) {
-  const { ids, offer, at } = readPage(html);
+  const { ids, offer, at, tagAt } = readPage(html);
   if (!ids.length) return null;
-  return (uiTheme: string | null | undefined) =>
-    html.slice(0, at) + (uiTheme && ids.includes(uiTheme) ? ` data-ui-theme="${uiTheme}"` : "") + offer + html.slice(at);
+  return (look: { uiTheme: string | null; productName?: string | null } | null) => {
+    const theme = look?.uiTheme && ids.includes(look.uiTheme) ? ` data-ui-theme="${look.uiTheme}"` : "";
+    // The name goes right before the list tag: a place the parser has already read as markup.
+    const name = look?.productName ? `<meta name="paperclip-product-name" content="${escapeHtmlAttribute(look.productName)}" />` : "";
+    return html.slice(0, at) + theme + offer + html.slice(at, tagAt) + name + html.slice(tagAt);
+  };
 }
+
+export const namedManifest = (manifest: string, productName: string) =>
+  JSON.stringify({ ...JSON.parse(manifest), name: productName, short_name: productName });

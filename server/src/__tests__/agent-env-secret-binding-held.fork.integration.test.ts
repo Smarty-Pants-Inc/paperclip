@@ -111,10 +111,10 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
   it("refuses an agent's project PATCH binding another agent's secret, and stores nothing", async () => {
     const { companyId, writerSecret, project, asCaller } = await seed();
     const res = await request(asCaller).patch(`/api/projects/${project.id}`)
-      .send({ env: { LTP_ADMIN_KEY: ref(writerSecret.id) } });
+      .send({ env: { ACME_ADMIN_KEY: ref(writerSecret.id) } });
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("env.LTP_ADMIN_KEY");
-    expect(res.body.error).toContain("A board user sets this binding on the project");
+    expect(res.body.error).toContain("env.ACME_ADMIN_KEY");
+    expect(res.body.error).toContain("ask a person to set it on the project, or fetch the value where it is kept");
     expect(await projectEnv(companyId, project.id)).toBeNull();
     expect(await bound(companyId, "project", project.id)).toEqual([]);
   });
@@ -122,7 +122,7 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
   it("accepts a board user's project PATCH with the same secret", async () => {
     const { companyId, writerSecret, project, asBoard } = await seed();
     const res = await request(asBoard).patch(`/api/projects/${project.id}`)
-      .send({ env: { LTP_ADMIN_KEY: ref(writerSecret.id) } });
+      .send({ env: { ACME_ADMIN_KEY: ref(writerSecret.id) } });
     expect(res.status).toBe(200);
     expect(await bound(companyId, "project", project.id)).toEqual([writerSecret.id]);
   });
@@ -138,9 +138,9 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
   it("lets an agent change a project that keeps a board-set binding the agent does not hold", async () => {
     const { companyId, writerSecret, ownSecret, project, asCaller, asBoard } = await seed();
     expect((await request(asBoard).patch(`/api/projects/${project.id}`)
-      .send({ env: { LTP_ADMIN_KEY: ref(writerSecret.id) } })).status).toBe(200);
+      .send({ env: { ACME_ADMIN_KEY: ref(writerSecret.id) } })).status).toBe(200);
     const res = await request(asCaller).patch(`/api/projects/${project.id}`)
-      .send({ env: { LTP_ADMIN_KEY: ref(writerSecret.id), OWN_KEY: ref(ownSecret.id) } });
+      .send({ env: { ACME_ADMIN_KEY: ref(writerSecret.id), OWN_KEY: ref(ownSecret.id) } });
     expect(res.status).toBe(200);
     expect(await bound(companyId, "project", project.id)).toEqual([writerSecret.id, ownSecret.id].sort());
   });
@@ -148,7 +148,7 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
   it("refuses an agent creating a project whose env binds another agent's secret, and creates none", async () => {
     const { companyId, writerSecret, asCaller } = await seed();
     const res = await request(asCaller).post(`/api/companies/${companyId}/projects`)
-      .send({ name: "Project With Writer Key", env: { LTP_ADMIN_KEY: ref(writerSecret.id) } });
+      .send({ name: "Project With Writer Key", env: { ACME_ADMIN_KEY: ref(writerSecret.id) } });
     expect(res.status).toBe(403);
     expect(await db.select({ id: projects.id }).from(projects)
       .where(and(eq(projects.companyId, companyId), eq(projects.name, "Project With Writer Key")))).toEqual([]);
@@ -158,10 +158,10 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
     const { companyId, writerSecret, caller, project, asCaller } = await seed();
     const res = await request(asCaller).post(`/api/companies/${companyId}/routines`).send({
       projectId: project.id, title: "Routine With Writer Key", assigneeAgentId: caller.id, status: "paused",
-      env: { LTP_ADMIN_KEY: ref(writerSecret.id) },
+      env: { ACME_ADMIN_KEY: ref(writerSecret.id) },
     });
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain("env.LTP_ADMIN_KEY");
+    expect(res.body.error).toContain("env.ACME_ADMIN_KEY");
     expect(await db.select({ id: routines.id }).from(routines)
       .where(and(eq(routines.companyId, companyId), eq(routines.title, "Routine With Writer Key")))).toEqual([]);
   });
@@ -174,7 +174,7 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
     });
     expect(created.status).toBe(201);
     const res = await request(asCaller).patch(`/api/routines/${created.body.id}`)
-      .send({ env: { OWN_KEY: ref(ownSecret.id), LTP_ADMIN_KEY: ref(writerSecret.id) } });
+      .send({ env: { OWN_KEY: ref(ownSecret.id), ACME_ADMIN_KEY: ref(writerSecret.id) } });
     expect(res.status).toBe(403);
     expect(Object.keys(await routineEnv(companyId, created.body.id) ?? {})).toEqual(["OWN_KEY"]);
     expect(await bound(companyId, "routine", created.body.id)).toEqual([ownSecret.id]);
@@ -186,7 +186,7 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
       .send({ projectId: project.id, title: "Board routine", assigneeAgentId: caller.id, status: "paused" });
     expect(created.status).toBe(201);
     expect((await request(asBoard).patch(`/api/routines/${created.body.id}`)
-      .send({ env: { LTP_ADMIN_KEY: ref(writerSecret.id) } })).status).toBe(200);
+      .send({ env: { ACME_ADMIN_KEY: ref(writerSecret.id) } })).status).toBe(200);
     expect((await request(asBoard).patch(`/api/routines/${created.body.id}`).send({ env: {} })).status).toBe(200);
     const revisions = await request(asBoard).get(`/api/routines/${created.body.id}/revisions`);
     expect(revisions.status).toBe(200);

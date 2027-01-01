@@ -191,7 +191,10 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
     ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []), context.wakeCommentId,
     ...(readFirstTurnQueuedInputReceipt({ id: input.runId, contextSnapshot: context })?.commentIds ?? []),
   ].filter((id): id is string => typeof id === "string" && id.length > 0 && id !== input.messageId))];
-  if (!opening.length) return null;
+  // A report's turn: until it has replied, the finished task is as unanswered as an opening message.
+  const report = context.wakeReason === "chat_task_completed" &&
+    Array.isArray(context.chatCompletionDeliveryIds) && context.chatCompletionDeliveryIds.length > 0;
+  if (!opening.length && !report) return null;
   // A failed read means no note for an opening of one message. Behind several, the message stays queued.
   const unread = (error: unknown): never => {
     if (opening.length > 1) keepQueued();
@@ -212,16 +215,17 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
       where progress_run.id = ${input.runId} and progress_run.company_id = ${input.companyId}
         and receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = ${issueComments.id}::text)`)).limit(1).catch(unread);
   if (replied) return null;
-  const earlier = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
+  const earlier = opening.length ? await executor.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, opening),
-    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId))).catch(unread);
-  if (!earlier.length) return null;
+    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId))).catch(unread) : [];
+  if (!earlier.length && !report) return null;
   const many = earlier.length > 1;
   return {
     // The agent can have written its answer in this very turn, before anything of it is saved. Whether it has, only the agent knows.
-    text: `\n\n[Paperclip note, not from the person: ${many ? `${earlier.length} earlier messages that opened this turn` : "an earlier message that opened this turn"} had no saved reply when this one was handed over. If you have already answered ${many ? "them" : "it"} in this turn, don't repeat that; if you haven't, answer ${many ? "them" : "it"} too.]`,
+    text: (earlier.length ? `\n\n[Paperclip note, not from the person: ${many ? `${earlier.length} earlier messages that opened this turn` : "an earlier message that opened this turn"} had no saved reply when this one was handed over. If you have already answered ${many ? "them" : "it"} in this turn, don't repeat that; if you haven't, answer ${many ? "them" : "it"} too.]` : "") +
+      (report ? "\n\n[Paperclip note, not from the person: this turn reports finished delegated work, and the person hasn't got that report yet. Give them both: the report with its task link, and your answer to the message above. If you already wrote the report in this turn, don't write it again.]" : ""),
     // Names the opening this message is answered with: a sole opening by its own id, several by severalMessageOpening.
-    combinedOpeningId: opening.length === 1 ? earlier[0]!.id : (await severalMessageOpening(executor, {
+    combinedOpeningId: opening.length === 1 ? earlier[0]?.id : !opening.length ? undefined : (await severalMessageOpening(executor, {
       id: input.runId, companyId: input.companyId, driverKind: run!.driverKind, contextSnapshot: context }).catch(unread))?.name ?? undefined,
   };
 }

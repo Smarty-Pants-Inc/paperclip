@@ -55,7 +55,7 @@ import { grokBotRoutes } from "./routes/grok-bot.js";
 import { createGrokRoutineDispatcher } from "./services/grok-bot/dispatcher.js";
 import { dotRunnerRoutes } from "./routes/dot-runner.js";
 import { createPublicMcpTransfers } from "./services/public-mcp/file-transfers.js";
-import { createMcpApiDispatch, createPublicMcpExecutor } from "./services/public-mcp/capabilities.js";
+import { createMcpApiDispatch, createPublicMcpExecutor, offeredMcpCapabilities } from "./services/public-mcp/capabilities.js";
 import { createPublicMcpEvents, type PublicMcpEvents } from "./services/public-mcp/events.js";
 import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "./routes/public-mcp.js";
 import { agentAvatarRoutes } from "./routes/agent-avatars.js";
@@ -92,6 +92,9 @@ import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
+import { smartDocumentRoutes } from "./routes/smart-documents.js";
+import { withUncachedMembershipReads } from "./services/membership-read-cache.js";
+import { hasSmartsPeople, NO_SMARTS, type SmartsSupervisor } from "./smarts/supervisor.js";
 import { supportSessionAnswers } from "./middleware/support-session-answers.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { liveRunCallLastBoundary } from "./http/live-run-call-admission.js";
@@ -257,7 +260,7 @@ import { sandboxedFrameRoutes } from "./routes/sandboxed-frame.js";
 import { photonLinkPreviewRoutes } from "./routes/photon-link-previews.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
-import { applyUiBranding, uiThemeMarker } from "./ui-branding.js";
+import { applyUiBranding, namedManifest, uiThemeMarker } from "./ui-branding.js";
 import { logger } from "./middleware/logger.js";
 import {
   DEFAULT_LOCAL_PLUGIN_DIR,
@@ -524,6 +527,8 @@ export async function createApp(
   db: Db,
   opts: {
     cloudWarmStandby?: CloudWarmStandby;
+    /** The documents' process, in a server that is meant to run it. */
+    smarts?: SmartsSupervisor;
     uiMode: UiMode;
     serverPort: number;
     storageService: StorageService;
@@ -603,11 +608,12 @@ export async function createApp(
   // HTTP admission and /api/health flip as soon as identity commits, while
   // background work stays held until the signed bootstrap response finishes.
   const isWarmStandby = () => isHttpWarmStandby() || isCloudBootstrapBackgroundHeld();
-  // A page that lists themes gets the list and the instance's choice. A plain page is returned as it is. An unclaimed
-  // standby page gets the list alone, with no settings read; a settings read failure serves the build's own look.
+  // A page that lists themes gets the list, the instance's theme and its product name. A plain page is returned as it is.
+  // An unclaimed standby page gets the list alone, with no settings read; a read failure serves the build's own look.
+  const readLook = async () => (isWarmStandby() ? null : instanceSettingsService(db).getGeneral().catch(() => null));
   const withUiTheme = async (html: string) => {
     const mark = uiThemeMarker(html);
-    return mark ? mark(isWarmStandby() ? null : await instanceSettingsService(db).getGeneral().then((general) => general.uiTheme, () => null)) : html;
+    return mark ? mark(await readLook()) : html;
   };
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) useCommitBoundDatabaseWorkSignals(db);
@@ -620,6 +626,7 @@ export async function createApp(
     companyDeletionEnabled: opts.companyDeletionEnabled,
     databaseBackupHealth: opts.databaseBackupHealth,
     isWarmStandby: isHttpWarmStandby,
+    smarts: opts.smarts?.state,
   });
   const captureRawBody = (
     req: express.Request,
@@ -787,6 +794,9 @@ export async function createApp(
     .getExperimental()
     .catch(() => {});
   app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController, db));
+  // Whether somebody may still be in a Smart is asked when a right has changed, and not again after that: each answer comes
+  // from the database, not from a cache that may be some seconds old.
+  app.use("/api/smarts", (_req, _res, next) => void withUncachedMembershipReads(async () => next()));
   app.use(
     actorMiddleware(db, {
       deploymentMode: opts.deploymentMode,
@@ -1160,11 +1170,13 @@ export async function createApp(
   // route prefixes, so this dependency does not change issue-route precedence.
   apiDispatch.use("/issues", issueDetailEtagMiddleware);
   apiDispatch.use(issueRoutes(db, opts.storageService, {
+    smarts: opts.smarts,
     chatRunRetries: chatChannels,
     pluginWorkerManager: workerManager,
     approveToolActionRequest: (input) => toolGateway.approveActionRequest(input),
     declineToolActionRequest: (input) => toolGateway.declineActionRequest(input),
   }), { scopeMiddlewareToRoutes: true });
+  apiDispatch.use(smartDocumentRoutes(db, opts.smarts ?? NO_SMARTS, { people: hasSmartsPeople(opts.deploymentMode) }));
   apiDispatch.use(slackToolRoutes(db, opts.authPublicBaseUrl));
   app.locals.toolGateway = toolGateway;
   registerAssignedMcpGateway(db, toolGateway);
@@ -1309,7 +1321,7 @@ export async function createApp(
     });
     const transfers = createPublicMcpTransfers(db, publicMcpOAuth, dispatch, opts.storageService);
     publicMcpIngress.use(transfers.router);
-    publicMcpIngress.use(publicMcpIngressRoutes(publicMcpOAuth, createPublicMcpExecutor(db, publicMcpOAuth, dispatch, transfers), publicMcpEvents));
+    publicMcpIngress.use(publicMcpIngressRoutes(publicMcpOAuth, createPublicMcpExecutor(db, publicMcpOAuth, dispatch, transfers), publicMcpEvents, undefined, () => offeredMcpCapabilities(db)));
     const dotOAuth = createPublicMcpOAuth(db, livePublicMcpConfig(() => publicMcpOAuth.config.origin, DOT_RUNNER_MCP_PATH, publicMcpOAuth.config.authorizationOrigin));
     dotPrincipalOAuth = dotOAuth;
     dotMcpEvents = createPublicMcpEvents(db, dotOAuth, dispatch, { enableDotRunner: true, isBackgroundWorkEnabled: canRunControllerWork });
@@ -1377,6 +1389,14 @@ export async function createApp(
           .type("html")
           .set("Cache-Control", "no-cache")
           .send(html);
+      });
+      // The installed app takes the instance's name where the page does. Otherwise the file is served as it is.
+      staticUi.get("/site.webmanifest", async (_req, res, next) => {
+        if (!uiThemeMarker(readBrandedStaticIndexHtml(uiDist))) return next();
+        res.set("Cache-Control", "no-cache"); // the name can change at any load
+        const name = (await readLook())?.productName;
+        if (!name) return next();
+        res.type("application/manifest+json").send(namedManifest(fs.readFileSync(path.join(uiDist, "site.webmanifest"), "utf-8"), name));
       });
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version

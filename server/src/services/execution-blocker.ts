@@ -709,8 +709,10 @@ function projectExecutionBlocker(input: {
   }
   const shownAction = freshRetry ?? workspaceRecovery?.message ?? (reconstructionPending ? "Continuation from saved sources is queued and waiting for execution checks." : nextAction);
   const baseNextAction = retryOffered ? shownAction : withoutRetryAdvice(shownAction);
+  // A parked wake isn't recovery in progress. Legacy cards read "waiting"
+  // as a reason to mute the warning that the task still needs attention.
   const parkedWakeNote = parkedWakeCount > 0
-    ? ` ${parkedWakeCount} saved ${parkedWakeCount === 1 ? "wake is" : "wakes are"} waiting for this task.` : "";
+    ? ` ${parkedWakeCount} saved ${parkedWakeCount === 1 ? "wake is" : "wakes are"} on hold for this task.` : "";
   return {
     recoveryActionId: action.id, runId, agentId: run?.agentId ?? null, cause: action.cause,
     nextAction: `${baseNextAction}${parkedWakeNote}`,

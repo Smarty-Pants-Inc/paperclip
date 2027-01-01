@@ -1,10 +1,11 @@
+import { runOfTaskSql } from "./recovery/task-runs.fork.js";
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { freshAfterUnfinishedRun } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { nativeCancelledTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
 import { cameAfter } from "./native-runtime/native-run-order.fork.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, getTableColumns, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, toolInvocations, type Db,
@@ -44,7 +45,8 @@ import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
-import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { activeIssueInteractionCondition, askedBeforeAnswer } from "./issue-question-context.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { gitStateSaveRest, readSystemRecovery, spentProviderSave, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { EXECUTION_RECONCILIATION_INTERVAL_MS } from "./execution-control-deadline.js";
@@ -54,7 +56,7 @@ import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture, stoppedWriterOwesSave } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
-import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
+import { answersBlockedTask, crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
 import { transferRetryAt } from "./native-runtime/transfer-retry-at.fork.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
@@ -362,17 +364,20 @@ export async function restartInputChangesPerson(db: Db, input: {
 }): Promise<boolean> {
   const { companyId, issueId, agentId, runId, context } = input;
   let firstLossId = input.verifiedRetrySourceId;
-  // Fork: a held keep has the same newest-first loss proof. In particular
-  // a snapshot download is not a restart-class error, so its author window
-  // cannot be inferred from the automatic restart links below. The selector
-  // still revalidates the whole pin before it can use the checkpoint.
+  // A held recovery can use either a settled pin or a stage pin. Consecutive
+  // failed uploads in a stage pin need not have automatic retry links. Start
+  // the author check at the oldest upload in either proof (newest first).
+  // The selector still revalidates the whole pin before using the checkpoint.
   if (!firstLossId && typeof context.recoveryActionId === "string" && isUuidLike(context.recoveryActionId)) {
     const [held] = await db.select({
       first: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,keptCheckpoint,uploads,-1}'`,
     }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.returnOwnerAgentId, agentId),
       eq(issueRecoveryActions.id, context.recoveryActionId), sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${runId}`,
-      sql`${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint,held}' = 'true'::jsonb`));
+      or(sql`${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint,held}' = 'true'::jsonb`,
+        sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,trigger}' = 'held_recovery'
+          and ${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint,stage}' = 'true'::jsonb
+          and ${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint,uploads,1}' is not null`)));
     if (held) {
       if (!held.first || !isUuidLike(held.first)) return true;
       firstLossId = held.first;
@@ -705,9 +710,18 @@ export async function personOwnedTaskWait(tx: Db, input: { companyId: string; is
   )).where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issue.id),
     inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
   if (approval) return "approval_pending";
+  // Fork: an answer that waits here for its run gets past the questions that it gets past at its own start. Only one that this continuation
+  // hands on counts. Another request would lift the wait, and the agent would get a turn without the answer: one for another agent, one that
+  // is kept for the person's next message, one that starts no run by itself, and the one that shows a new card to the agent.
+  const owedAnswer = exists(tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(waitingPersonReceipt(companyId, issue.id),
+    eq(agentWakeupRequests.agentId, run.agentId), isNull(agentWakeupRequests.runId), notStopHeldAnswer,
+    sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+    sql`${agentWakeupRequests.payload}->>'interactionId' = answer.id::text and ${agentWakeupRequests.payload}->>'interactionStatus' = answer.status
+      and ${agentWakeupRequests.requestedByActorId} = answer.resolved_by_user_id`)));
   const [question] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
-    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
+    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition(),
+    sql`${askedBeforeAnswer(owedAnswer)} is not true`)).limit(1);
   if (question) return "question_pending";
   const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState }).from(agents)
     .where(and(eq(agents.companyId, companyId), eq(agents.id, run.agentId)));
@@ -899,7 +913,9 @@ async function failedWriterFilesWait(tx: Db, input: { run: typeof heartbeatRuns.
  * approval or question (`personOwnedTaskWait`), a hold a user owns, or an
  * operator decision recorded on the hold (an owner-gone attestation, an
  * explicit continuation, a reconciliation). The fallback never retires or
- * bypasses one.
+ * bypasses one. Fork: an ordinary question is no longer such a gate once the
+ * person has answered another one after it and that answer waits for its run
+ * (`askedBeforeAnswer`).
  *
  * Everything else is system uncertainty, however it is labelled: a
  * no-replay record (`automaticRecovery.replay: blocked`, "outcome unknown after
@@ -1153,9 +1169,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     ? holds.find(blocksExecution) : undefined;
 
   const [refused] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
-    or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+    eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`, runOfTaskSql(companyId, issue.id),
     sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`,
     eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.startedAt), eq(heartbeatRuns.errorCode, "execution_reconciliation_required")))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
@@ -1222,9 +1236,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // (a) Something already follows this run: a newer run of the task, a linked
   // replacement, or an operator's continuation.
   const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
-    or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+    eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`, runOfTaskSql(companyId, issue.id),
     sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
     // Fork: a run made later can have worked before this one, while this one waited.
     or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES), cameAfter(companyId, run.id)))).limit(1);
@@ -1334,11 +1346,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // leaves that wait for the person (R53).
   const restoreBesideWait = gitStateRetry && (taskWait === "question_pending" || taskWait === "approval_pending");
   if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
+  // Fork: the crashed start only answered a comment on a task that another one blocks. Its answer goes on, and the block stays.
+  const answersBlocked = crash !== undefined && answersBlockedTask(crash.evidence) && crashDecisionCurrent(issue, crash.evidence);
   const setupHold = run.runtimeMode === "native" && failedBeforeTurn(run) && owned.find(hold =>
     hold.cause === "native_continuation_requires_reconciliation" && hold.status === "resolved" && hold.outcome === "blocked"
     && hold.evidence.runId === run.id && object(hold.evidence.automaticRecovery).replay === "blocked");
   let verifiedWait = false;
-  if (issue.status === "blocked") {
+  if (issue.status === "blocked" && !answersBlocked) {
     const readiness = (await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx)).get(issue.id);
     // Fork: a message starts a run also on a task that waits for other tasks. That wait is older than the failure, and it
     // is nobody's decision against going on: it ends when those tasks are done. A later bare Block wins, even if the failure
@@ -1357,7 +1371,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     return { kind: "person_owned", reason: "retry_needed" };
   const newInput = setupHold ? await readSetupHoldInput(tx, setupHold) : null;
   const dependencyBlock = verifiedWait && newInput?.blockerEnded;
-  if (setupHold && issue.status === "blocked" && !dependencyBlock && !ownsBlock)
+  if (setupHold && issue.status === "blocked" && !answersBlocked && !dependencyBlock && !ownsBlock)
     return { kind: "person_owned", reason: "blocked_by_another_decision" };
   if (setupHold && issue.status !== "blocked") {
     const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
@@ -1640,7 +1654,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: a verified answer resumes work in progress; dispatch would cancel it
   // on todo. Record the actual release under the lock, including the version
   // written by the trigger. A later board decision can still stop delivery.
-  const released = delivery !== "restore_only" && issue.status === "blocked"
+  const released = delivery !== "restore_only" && issue.status === "blocked" && !answersBlocked
     ? (await tx.update(issues).set({ status: answer ? "in_progress" : "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)))
         .returning({ status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId }))[0]!
@@ -1791,7 +1805,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // Blocked so no sweep starts a turn that would repeat the refused run's actions.
     await issueService(tx).addComment(issue.id, GIT_STATE_RESTORED_TEXT, {}, { authorType: "system",
       presentation: systemNoticePresentation({ tone: "info", title: "Last saved files restored" }) });
-  } else if (issue.status === "blocked") {
+  } else if (issue.status === "blocked" && !answersBlocked) {
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
       entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
       details: { status: released.status, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,

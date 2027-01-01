@@ -1,10 +1,11 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentRuntimeState, agentTaskSessions, chatConversations, chatEndpoints, companyLogos, createDb, emailEndpoints, issueComments, issueThreadInteractions, routineRuns, statusCards, statusCardUpdates, toolApplications, toolConnections } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
+import { mintFoundryRunMcpToken } from "../services/native-runtime/foundry-mcp-auth.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { freePort, signUp, startServerProcess, STARTUP_DEADLINE_MS, type ServerProcess } from "./helpers/private-work-switch.js";
 import { removeTestHome } from "./remove-test-home.js";
@@ -388,5 +389,56 @@ describe("the readers of a private task", () => {
       expect.soft(await max("POST", "/tool-gateway/sessions", { companyId, ...body })).toMatchObject({ status: 404, body: { error: "Issue not found" } });
 
     expect.soft(await ok(max("POST", `/agents/${quiet}/runtime-state/reset-session`, {}))).toMatchObject({ lastRunId: null, lastRunStatus: null, stateJson: {} });
+  }, 60_000);
+
+  it("C11 let an agent read or change it by the tools of a Foundry run only if it is let in", async () => {
+    const hand = await hire("Foundry hand", "sleep 120");
+    const at = await task("Open errand of a Foundry hand", "open", { assigneeAgentId: hand });
+    const runId = await running(hand);
+    const hidden = await task("Private errand without a run", "private", { description: "Private words" });
+    const { identifier } = await ok(kim("GET", `/issues/${hidden}`));
+    // The run's own token, as the server makes it: its secret and its instance's name are in the helper.
+    const secret = vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "private-work-switch-agent-jwt").stubEnv("PAPERCLIP_INSTANCE_ID", "private-work-switch");
+    const { token, urlPath } = mintFoundryRunMcpToken({ runId, companyId, agentId: hand, issueId: at });
+    secret.unstubAllEnvs();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const answer = await fetch(`${origin}${urlPath}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      const { result } = await answer.json() as any;
+      return { refused: result.isError === true, text: result.content[0].text as string };
+    };
+    const calls = [["paperclip_get_task", {}], ["paperclip_comment_on_task", { body: "By a Foundry hand" }], ["paperclip_update_task_status", { status: "blocked", comment: "By a Foundry hand" }]] as const;
+    expect((await call("paperclip_get_task", {})).text, "its own task").toContain("Open errand of a Foundry hand");
+    const absent = await call("paperclip_get_task", { issueId: randomUUID() });
+    expect(absent.refused).toBe(true);
+    const before = await ok(kim("GET", `/issues/${hidden}`));
+    for (const issueId of [hidden, identifier]) for (const [name, args] of calls) expect.soft(await call(name, { ...args, issueId }), `${name}, by ${issueId === hidden ? "its long id" : "its number"}`).toEqual(absent);
+    expect.soft((await ok(kim("GET", `/issues/${hidden}`))).status).toBe(before.status);
+    expect.soft(JSON.stringify(await ok(kim("GET", `/issues/${hidden}/comments`)))).not.toContain("By a Foundry hand");
+    await ok(kim("POST", `/issues/${hidden}/access-grants`, { subjectType: "agent", subjectId: hand }));
+    for (const [name, args] of calls) expect((await call(name, { ...args, issueId: hidden })), `let in: ${name}`).toMatchObject({ refused: false });
+    expect((await ok(kim("GET", `/issues/${hidden}`))).status, "let in").toBe("blocked");
+  });
+
+  it("C12 name it on a request for a secret to its readers only, in an agent's own list too", async () => {
+    // Each agent asks in its own run, with the token of that run. The lead stays in its run: started again, it would ask a second time.
+    const ask = (file: string, more = "") => `curl -s "$PAPERCLIP_API_URL/api/agents/me/secret-proposals" -H "authorization: Bearer $PAPERCLIP_API_KEY"${more} > ${join(home, file)}.part; mv ${join(home, file)}.part ${join(home, file)}`;
+    const answer = (file: string) => vi.waitFor(async () => JSON.parse(await readFile(join(home, file), "utf8")), { timeout: 30_000, interval: 250 });
+    const secretId = (await ok(kim("POST", `/companies/${companyId}/secrets`, { name: "Deploy key", key: "DEPLOY_KEY", provider: "local_encrypted", value: "made-up" }))).id;
+    const report = await hire("Report", ask("report.json"));
+    const request = { kind: "binding", secretId, targetAgentId: report, configPath: "env.DEPLOY_KEY", justification: "It deploys" };
+    const lead = await hire("Lead", `${ask("asked.json", ` -H "content-type: application/json" -d '${JSON.stringify(request)}'`)}; ${ask("lead.json")}; sleep 120`);
+    await ok(kim("PATCH", `/agents/${report}`, { reportsTo: lead }));
+    const at = await task("Private errand of a lead", "private", { assigneeAgentId: lead });
+    const asked = await answer("asked.json");
+    expect(asked, JSON.stringify(asked)).toMatchObject({ targetId: report, originIssue: { id: at, title: "Private errand of a lead" } });
+    expect((await answer("lead.json")).proposals).toMatchObject([{ id: asked.id, originIssue: { title: "Private errand of a lead" } }]);
+    await task("Open errand of a report", "open", { assigneeAgentId: report });
+    const listed = (await answer("report.json")).proposals;
+    expect(listed).toMatchObject([{ id: asked.id, configPath: "env.DEPLOY_KEY" }]);
+    expect.soft(listed[0].originIssue, "the report's list").toBeNull();
+    const board = `/companies/${companyId}/secret-proposals`;
+    expect(await ok(kim("GET", board))).toMatchObject([{ id: asked.id, originIssue: { title: "Private errand of a lead" } }]);
+    expect(await ok(max("GET", board))).toMatchObject([{ id: asked.id, originIssue: null }]);
   }, 60_000);
 });

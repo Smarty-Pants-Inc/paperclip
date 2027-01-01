@@ -594,6 +594,9 @@ export {
   PAUSE_REASONS,
   AI_BILLING_POLICIES,
   AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE,
+  AGENT_SECRET_BINDING_POLICY_MODES,
+  DEFAULT_AGENT_SECRET_BINDING_POLICY_MODE,
+  AGENT_SECRET_SORT_CHOICES,
   PROJECT_COLORS,
   APPROVAL_TYPES,
   APPROVAL_STATUSES,
@@ -809,6 +812,8 @@ export {
   type RoutineRunSource,
   type PauseReason,
   type AiBillingPolicy,
+  type AgentSecretBindingPolicyMode,
+  type AgentSecretSortChoice,
   type BudgetRunAttemptTrigger,
   type BudgetRunAttemptOutcome,
   type ApprovalType,
@@ -1636,6 +1641,7 @@ export type {
   SecretProposalAgentRef,
   SecretProposalIssueRef,
   SecretProposalView,
+  AgentSecretBindingPolicyView,
   ApproveSecretProposalInput,
   RejectSecretProposalInput,
   ConnectToolAppAuthChallenge,
@@ -2503,6 +2509,8 @@ export {
   rotateSecretSchema,
   secretBindingTargetSchema,
   updateSecretSchema,
+  updateAgentSecretBindingPolicySchema,
+  type UpdateAgentSecretBindingPolicy,
   createToolActionRequestSchema,
   toolApplicationTypeSchema,
   toolApplicationStatusSchema,
@@ -2724,6 +2732,7 @@ export {
   type BoardCliAuthAccessLevel,
   type CreateCliAuthChallenge,
   type ResolveCliAuthChallenge,
+  type OwnComputerTarget,
   type CreateBoardApiKey,
   type CurrentUserProfile,
   type AuthSession,
@@ -3325,3 +3334,6 @@ export * from "./validators/primary-agent-link.js";
 export * from "./types/primary-agent-link-message.js";
 export * from "./validators/primary-agent-link-message.js";
 export * from "./microsoft-foundry.js";
+export * from "./smart-documents.js";
+// Fork: the task text page sends a description the way the server keeps it.
+export { normalizeEscapedLineBreaks } from "./validators/text.js";

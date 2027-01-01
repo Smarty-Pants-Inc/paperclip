@@ -89,7 +89,7 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
   if (reconnecting) return { label: "Reconnecting", working: true };
   const parsedLabel = taskChatActivityLabel(items);
   // Until the stream shows work, the run's startup step names the wait instead of 'Starting' or 'Working'.
-  if (!parsedLabel && startupLabel) return { label: startupLabel, working: true };
+  if (!parsedLabel && startupLabel) return { label: clean(startupLabel), working: !startupLabel.startsWith("Waiting") };
   const label = activityLabel === "Running a tool"
     ? parsedLabel ?? "Using a tool"
     : activityLabel ? normalize(activityLabel)

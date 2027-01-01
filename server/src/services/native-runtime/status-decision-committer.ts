@@ -18,6 +18,7 @@ import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
 import { withoutLeftNativeReviewers } from "./native-review-round.js";
 import { planNativePersonReview } from "./native-review-person.js";
+import { CODING_PROVIDER_HANDOFF, codingRefusalHandoff } from "../heartbeat/coding-provider-choice.js";
 import { retireNativeStatusRetriesContinuedBy, withoutStoppedRunRetry } from "./native-status-retry-supersession.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
@@ -112,7 +113,7 @@ import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../issue-dependency-wakeups.js";
+import { buildIssueBlockersResolvedWakeIdempotencyKey, childCompletionSummaryFields } from "../issue-dependency-wakeups.js";
 import {
   persistActivity,
   publishActivity,
@@ -842,8 +843,12 @@ async function materializeDecisionEffect(input: {
       companyId: input.companyId,
       issueId: input.issue.id,
       agentId: effect.agentId,
-      reason: "issue_status_changed",
+      // A new assignee has a new session, not a replay of the previous owner's turn.
+      reason: effect.reason === CODING_PROVIDER_HANDOFF ? "issue_assigned" : "issue_status_changed",
       idempotencyKey: `native-status:${input.decisionId}:notify-owner`,
+      ...(effect.reason === CODING_PROVIDER_HANDOFF ? { contextSnapshot: {
+        forceFreshSession: true, codingProviderHandoff: input.runId,
+      } } : {}),
       payload: {
         nativeDecisionId: input.decisionId,
         notificationReason: effect.reason,
@@ -1034,6 +1039,13 @@ async function materializeDecisionEffect(input: {
         eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, effect.agentId), eq(heartbeatRuns.nativeIssueId, input.issue.id),
       )).limit(1);
+      // A finished task's report is tried again by its own delivery, which tells that turn what to report. A second
+      // try from here would not be told.
+      if (run?.contextSnapshot?.wakeReason === "chat_task_completed" && Array.isArray(run.contextSnapshot.chatCompletionDeliveryIds) &&
+          run.contextSnapshot.chatCompletionDeliveryIds.length > 0) {
+        return { effectKind: effect.kind, targetType: "agent_wakeup_request", targetId: null, deliveryState: "skipped" as const,
+          payload: { cause: effect.cause, summary: effect.summary } };
+      }
       if (run && (executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0 || executionRetryAccounting(run).stallContinuations))
         capAccounting = executionRetryAccounting(run);
       if (run?.nativeSessionId && run.runnerInstanceId) {
@@ -1925,6 +1937,7 @@ export async function commitNativeStatusDecision(input: {
   requireProviderFailureOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null;
     /** Fork: a person's Stop replaced the tool-call-limit continuation, whose own reason asks for this check. */
     noQueuedChatRequest?: boolean };
+  codingTurnRefused?: boolean;
   requireBoardResponseWaitSource?: NativeBoardResponseWaitSource;
   requireBoardResponseWaitOrigin?: NativeBoardResponseWaitOrigin;
   /** Several servers: the finalizer token that decides, and the run's Stop the decision was built on. */
@@ -2296,11 +2309,17 @@ export async function commitNativeStatusDecision(input: {
     }
     if (reasonCode === "scheduled_monitor_preserved") {
       const expected = input.requirePreservedMonitorWait;
+      const restore = input.requirePreservedResultFinalization?.monitorRestoreStatus;
+      if (restore) {
+        // A prerequisite can reopen after arbitration, even on the way back to In review.
+        const readiness = await issueService(tx as unknown as Db).getDependencyReadiness(input.issueId, tx, { lockSources: true });
+        if (readiness.unresolvedBlockerCount) throw new NativeStatusRaceError();
+      }
       const actual = expected ? await readNativePreservedMonitorWait(tx as unknown as Db, {
         companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: expected.agentId,
-      }, issue) : null;
+      }, issue, restore) : null;
       if (!expected || !actual || actual.nextCheckAt !== expected.nextCheckAt || actual.resultId !== expected.resultId ||
-          input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
+          input.decision.statusAction !== (restore ?? "preserve") || input.decision.toStatus !== (restore ?? issue.status) ||
           input.decision.effects.length !== 0 || await pendingNativeGovernance({ db: tx as unknown as Db,
             companyId: input.companyId, issueId: input.issueId, runId: input.runId, executionState: record(issue.executionState),
           })) throw new NativeStatusRaceError();
@@ -2379,7 +2398,8 @@ export async function commitNativeStatusDecision(input: {
     if (input.requirePreservedResultFinalization) {
       let current;
       try {
-        current = await readPreservedNativeResultFinalization(tx as unknown as Db, input.requirePreservedResultFinalization, true);
+        current = await readPreservedNativeResultFinalization(tx as unknown as Db, input.requirePreservedResultFinalization,
+          true, !!input.requirePreservedResultFinalization.monitorRestoreStatus);
       } catch (error) {
         if (isExternalChatWaitAuthorizationContention(error)) throw new NativeStatusRaceError();
         throw error;
@@ -2548,6 +2568,18 @@ export async function commitNativeStatusDecision(input: {
       reasonCode = review.decision.reasonCode ?? reasonCode;
     }
     input = { ...input, decision: await withoutStoppedRunRetry(tx as unknown as Db, input) };
+    // Replace only an ordinary refusal hold or a still-authorized same-provider retry. Record the
+    // handoff, release and new owner's wake in the same decision so restart cannot repeat it.
+    const handoff = input.codingTurnRefused && (
+      (reasonCode === PROVIDER_POLICY_REFUSAL && input.decision.statusAction === "blocked") ||
+      (reasonCode === "run_failed_partial_evidence_preserved" && input.decision.effects.some(effect => effect.kind === "schedule_retry"))
+    ) ? await codingRefusalHandoff(tx as unknown as Db, input.runId, issue) : null;
+    if (handoff) {
+      reasonCode = CODING_PROVIDER_HANDOFF;
+      input = { ...input, decision: { ...input.decision, statusAction: "in_progress", toStatus: "in_progress",
+        reasonCode, unblockDescriptor: null, effects: [{ kind: "release_checkout" },
+          { kind: "notify_owner", agentId: handoff.assigneeAgentId, reason: reasonCode }] } };
+    }
     let externalChatReviewPresentation = null;
     if (
       reasonCode === "governed_response_waiting" &&
@@ -2879,6 +2911,7 @@ export async function commitNativeStatusDecision(input: {
         input.issueId,
         {
           ...(reviewStage?.kind === "starts" ? reviewStage.patch : {}),
+          ...handoff,
           ...(materializedSchemaBlocks !== null
             ? { schemaBlocks: materializedSchemaBlocks }
             : {}),
@@ -3017,9 +3050,7 @@ export async function commitNativeStatusDecision(input: {
                 completedChildIssueId: input.issueId,
                 ...childCompletionDelivery,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               }
             : null;
         const wakeId = await enqueueWake({
@@ -3078,17 +3109,13 @@ export async function commitNativeStatusDecision(input: {
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
             childIssueIds: parent.childIssueIds,
-            childIssueSummaries: parent.childIssueSummaries,
-            onboardingCompletion: parent.onboardingCompletion,
-            childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+            ...childCompletionSummaryFields(parent),
           },
           contextSnapshot: {
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
             childIssueIds: parent.childIssueIds,
-            childIssueSummaries: parent.childIssueSummaries,
-            onboardingCompletion: parent.onboardingCompletion,
-            childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+            ...childCompletionSummaryFields(parent),
           },
         });
         const reportDenial = await refusedWakePolicy(tx as unknown as Db, input.companyId, wakeId);
@@ -3101,11 +3128,7 @@ export async function commitNativeStatusDecision(input: {
             parentIssueId: parent.id,
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
-            ...(reportDenial ? { interactionPermissionDenials: { assignment: reportDenial } } : {
-              childIssueSummaries: parent.childIssueSummaries,
-              onboardingCompletion: parent.onboardingCompletion,
-              childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
-            }),
+            ...(reportDenial ? { interactionPermissionDenials: { assignment: reportDenial } } : childCompletionSummaryFields(parent)),
           },
         });
       }

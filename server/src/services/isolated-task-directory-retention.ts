@@ -11,6 +11,7 @@ import { openRestorePoint, sealRestorePoint, verifyRestorePointPayloadCandidate 
 import { notifyGitRestorePointWork } from "./git-restore-point-ledger.js";
 import { abandonGitRestorePoint, activateGitRestorePoints, readRestorePointObject, storeSealedRestorePoint } from "./git-restore-point-storage.js";
 import { allocatedBytes, describeGitExpirationFailure, expirationScope, isGitWorkspaceExpirationEligible, type GitExpirationFailure } from "./git-workspace-expiration.js";
+import { withWorkspaceLifecycleTransaction } from "./execution-workspace-lifecycle-lock.js";
 import { IsolatedRepositorySourceBusy, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
 import { logActivity } from "./activity-log.js";
 import {
@@ -235,7 +236,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
   }
   try {
     return await withIsolatedRepositorySourceLock(db, snapshot.companyId, snapshot.sourceIssueId!, () =>
-      withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+      withDedicatedDbConnection(db, connection => withWorkspaceLifecycleTransaction(connection, async (tx, assertHeld) => {
         const acquired = await tx.execute<{ locked: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${snapshot.id}`}, 0)) as locked`);
         if (!acquired[0]?.locked) throw new Error("lifecycle_busy");
         let [workspace] = await db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, snapshot.id),
@@ -270,6 +271,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
           const metadata = { ...workspace.metadata, lifecycleGeneration: generation, [TASK_DIRECTORY_RETENTION_KEY]: state };
           const archive = closed ? { metadata, updatedAt: options.now } : { status: "archived", closedAt: options.now,
             cleanupEligibleAt: options.now, cleanupReason: TASK_DIRECTORY_RETENTION_REASON, metadata, updatedAt: options.now };
+          await assertHeld();
           [workspace] = await db.transaction(async archiveTx => {
             const rows = await archiveTx.update(executionWorkspaces).set(archive).where(eq(executionWorkspaces.id, workspace!.id)).returning();
             await activateGitRestorePoints(archiveTx, { ledgerIds: [stored.ledgerId], workspaceId: workspace!.id, at: options.now });
@@ -303,6 +305,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
               if (error instanceof TaskDirectorySnapshotSkip) return null;
               throw error;
             });
+          await assertHeld();
           if (!current || current.digest !== state.restorePoint.digest) {
             if (workspace.cleanupReason === TASK_DIRECTORY_RETENTION_REASON) {
               const metadata: Record<string, unknown> = { ...workspace.metadata, lifecycleGeneration: state.generation + 1 };
@@ -321,9 +324,11 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
         }
         if (await exists(state.trash)) {
           const bytes = await allocatedBytes(state.trash, () => { options.signal?.throwIfAborted(); return true; }).catch(() => result.candidateBytes);
+          await assertHeld();
           await removeTaskDirectoryTree(state.trash);
           result.reclaimedBytes = bytes;
         }
+        await assertHeld();
         const removedAt = new Date().toISOString();
         await db.update(executionWorkspaces).set({
           metadata: sql`jsonb_set(jsonb_set(${executionWorkspaces.metadata}, ${`{${TASK_DIRECTORY_RETENTION_KEY},removed}`}::text[], 'true'::jsonb),

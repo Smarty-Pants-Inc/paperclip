@@ -81,9 +81,13 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home
 let thread = lines()[0]?.id;
 // As Pi's driver does it: the turn that a person's Stop ends is a completed one, not an interrupted one.
 let personStopped = false;
+let openTurn;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
-  if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
+  if (frame.method === "item/tool/call") {
+    frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
+    if (frame.params.arguments.reportedWorkDisposition === "blocked") frame.params.tool = "paperclip_block";
+  }
   if (frame.method === "turn/completed" && personStopped) { personStopped = false; frame.params.turn.status = "completed"; }
   if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
   const give = sent => process.stdout.write(JSON.stringify(sent).replaceAll("codex-thread-1", thread).replaceAll("codex-account-session", thread) + "\\n");
@@ -144,6 +148,29 @@ createInterface({ input: process.stdin }).on("line", line => {
         phase: "turn", category: "invalid_request", ...(how === "rejected" ? {} : { providerCode: code }), retryability: "requires_action", message } });
       return;
     }
+  }
+  // A turn that says something, then stays open for a steered message until the provider breaks it off.
+  const tell = frame => process.stdout.write(JSON.stringify(frame) + "\\n");
+  if (method === "turn/start" && existsSync(shared + "/hold-break")) {
+    rmSync(shared + "/hold-break");
+    const turn = { id: "held-" + randomUUID() }, words = "I looked at the first page.", item = { id: "words-" + turn.id, type: "agentMessage", text: words };
+    openTurn = turn;
+    write({ type: "message", message: { role: "assistant", content: words } });
+    tell({ id, result: { turn } });
+    tell({ method: "turn/started", params: { threadId: thread, turn } });
+    for (const [method, text] of [["item/started", ""], ["item/completed", words]]) tell({ method, params: { threadId: thread, turnId: turn.id, item: { ...item, text } } });
+    const wait = setInterval(() => {
+      if (!existsSync(shared + "/break-now")) return;
+      clearInterval(wait); rmSync(shared + "/break-now"); openTurn = undefined;
+      tell({ method: "turn/completed", params: { threadId: thread, turn: { ...turn, status: "failed", error: { code: "provider_error", message: "The answer broke off." } } } });
+    }, 50);
+    return;
+  }
+  if (method === "turn/steer" && openTurn) {
+    write({ type: "message", message: { role: "user", content: JSON.stringify(params.input) } });
+    log({ event: "steer", thread, text: JSON.stringify(params.input) });
+    tell({ id, result: { accepted: true, turnId: openTurn.id } });
+    return;
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
@@ -230,7 +257,13 @@ type Box = Awaited<ReturnType<typeof startBox>>;
 /** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
 export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
-  const storage = createMaintenanceS3Boundary();
+  let atNextRead: ((key: string) => Promise<unknown>) | undefined;
+  const storage = createMaintenanceS3Boundary({ beforeGet: async key => {
+    if (!key.includes("/native-harness-backups/")) return;
+    const during = atNextRead;
+    atNextRead = undefined;
+    await during?.(key);
+  } });
   beforeAll(async () => {
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
     const address = storage.server.address();
@@ -245,6 +278,11 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
     await new Promise<void>(resolve => { storage.server.close(() => resolve()); storage.server.closeAllConnections(); });
     expect(storage.snapshot().errors).toEqual([]);
   });
+  /** This happens while the next download of a saved conversation waits for its first byte. It is told which object that is. */
+  return { duringNextRead: (happens: (key: string) => Promise<unknown>) => { atNextRead = happens; },
+    /** The saved conversations that the store has now: the digest of each object under its name. */
+    saves: () => Object.fromEntries(storage.snapshot().objects.filter(({ key }) => key.includes("/native-harness-backups/"))
+      .map(({ key, sha256 }) => [key, sha256])) };
 }
 
 export async function sandboxConversation(fixture: ReturnType<typeof nativeRestartFixture>,
@@ -321,13 +359,26 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const execute = (box: Box, { command, args = [], cwd = HOME, env, stdin, timeoutMs = 30_000 }: { command: string; args?: string[];
     cwd?: string; env?: Record<string, string>; stdin?: string; timeoutMs?: number }) =>
     saves.command(args, args => box.run({ command, args, cwd, stdin, timeoutMs, env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env } }));
-  /** What the stand-in model reports as its result: done, under the contract of the run it works for. */
+  let asksForHelp = false;
+  /** The model's answer under the current completion contract. */
   async function writeResult() {
     const [contract] = await db.select().from(completionContracts)
       .where(and(eq(completionContracts.companyId, companyId), eq(completionContracts.issueId, issueId)))
       .orderBy(desc(completionContracts.revision)).limit(1);
     if (!contract) return;
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
+    if (asksForHelp) {
+      await writeFile(join(shared, "result.json"), JSON.stringify({
+        schema: "paperclip.run_result.v1", reportedWorkDisposition: "blocked", summary: "Please connect the account.",
+        blocker: { owner: { kind: "system", name: "execution environment" }, scope: "task_wide",
+          reasonCode: "credential_missing", unblockAction: "Connect the account." },
+        completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: false,
+          criteria: criteria.map(c => ({ criterionId: c.id, status: "not_satisfied", evidenceRefs: [] })),
+          remainingWork: [{ description: "Check the figures", blocksCompletion: true }] },
+        evidence: [], verification: [], artifacts: [], attentionRequests: [],
+      }));
+      return;
+    }
     await writeFile(join(shared, "result.json"), JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
       summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: true,
         criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
@@ -420,6 +471,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number; files?: string[]; folder?: string; at: number }) : [];
   return { db, companyId, agentId, issueId, owner, startController, stops,
+    /** Where the server process that was started as this one (0 is the first) keeps its sessions. */
+    sessions: (server: number) => join(root, `controller-${server}`, "sessions"),
     openedAt: async () => (await model()).filter(e => e.event !== "turn").map(({ at }) => at),
     /** The box slept: reading its pack takes this long from now on. */
     coolPack: (ms: number) => { coldPack = ms; silentFrom = Infinity; packChecks.length = 0; },
@@ -461,9 +514,13 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     /** While it is true, the task's files can't be fetched from a sandbox. A conversation still can. */
     refuseDownloads: (yes: boolean) => { filesRefused = yes; },
     /** The next turns fail after some words, each in its way. The provider refuses the text, when none is named. */
+    askForHelp: (enabled: boolean) => { asksForHelp = enabled; },
     failNext: (...ends: ("refused" | "rejected" | "broken" | "gone" | "nothing")[]) => writeFile(join(shared, "fail-next"), JSON.stringify(ends.length ? ends : ["refused"])),
     /** The next model process holds its turn open until it is stopped. */
     holdNext: (more: string[] = []) => writeFile(join(shared, "hold-next"), JSON.stringify(more)),
+    /** The next turn says something and stays open, also for a steered message, until breakNow. */
+    holdBreak: () => writeFile(join(shared, "hold-break"), ""),
+    breakNow: () => writeFile(join(shared, "break-now"), ""),
     /** The next model process never answers the opening of the saved conversation. */
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),

@@ -192,11 +192,11 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/references/routines.md:adding-triggers:128 | optional_agent_tool | skills/paperclip/references/routines.md:128 |
 | skill:skills/paperclip/references/routines.md:schedule-cron:138 | optional_agent_tool | skills/paperclip/references/routines.md:138 |
 | skill:skills/paperclip/references/routines.md:webhook:152 | optional_agent_tool | skills/paperclip/references/routines.md:152 |
-| skill:skills/paperclip/references/routines.md:api-manual-only:169 | optional_agent_tool | skills/paperclip/references/routines.md:169 |
-| skill:skills/paperclip/references/routines.md:updating-and-deleting-triggers:181 | optional_agent_tool | skills/paperclip/references/routines.md:181 |
-| skill:skills/paperclip/references/routines.md:manual-run:198 | optional_agent_tool | skills/paperclip/references/routines.md:198 |
-| skill:skills/paperclip/references/routines.md:updating-a-routine:214 | optional_agent_tool | skills/paperclip/references/routines.md:214 |
-| skill:skills/paperclip/references/routines.md:reading-routines-and-runs:225 | optional_agent_tool | skills/paperclip/references/routines.md:225 |
+| skill:skills/paperclip/references/routines.md:api-manual-only:172 | optional_agent_tool | skills/paperclip/references/routines.md:172 |
+| skill:skills/paperclip/references/routines.md:updating-and-deleting-triggers:184 | optional_agent_tool | skills/paperclip/references/routines.md:184 |
+| skill:skills/paperclip/references/routines.md:manual-run:201 | optional_agent_tool | skills/paperclip/references/routines.md:201 |
+| skill:skills/paperclip/references/routines.md:updating-a-routine:217 | optional_agent_tool | skills/paperclip/references/routines.md:217 |
+| skill:skills/paperclip/references/routines.md:reading-routines-and-runs:228 | optional_agent_tool | skills/paperclip/references/routines.md:228 |
 | skill:skills/paperclip/references/workflows.md:paperclip-workflow-playbooks:1 | optional_agent_tool | skills/paperclip/references/workflows.md:1 |
 | skill:skills/paperclip/references/workflows.md:project-setup-ceo-manager:7 | optional_agent_tool | skills/paperclip/references/workflows.md:7 |
 | skill:skills/paperclip/references/workflows.md:openclaw-invite-ceo:22 | optional_agent_tool | skills/paperclip/references/workflows.md:22 |

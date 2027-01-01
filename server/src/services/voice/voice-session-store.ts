@@ -1,3 +1,4 @@
+import { keepsTakenOffRefs } from "../connection-taken-off-refs-grant.js";
 import { notifyVoiceInbound } from "./voice-inbound-notifications.js";
 import { notifyVoiceReplies } from "./voice-reply-notifications.js";
 import { notifyVoiceChange } from "./voice-recovery-notifications.js";
@@ -85,7 +86,7 @@ export function voiceSessionStore(db: Db, options: { allowLocalBoard: boolean; n
     // restrictions, including revoked grants. Managed grants require a current
     // install even after the final install is removed. Grant revocation keeps
     // its durable row; only the dedicated legacy channel has neither.
-    const grants = await tx.select().from(connectionGrants).where(and(eq(connectionGrants.companyId, endpoint.companyId), eq(connectionGrants.connectionId, connection.id)));
+    const grants = (await tx.select().from(connectionGrants).where(and(eq(connectionGrants.companyId, endpoint.companyId), eq(connectionGrants.connectionId, connection.id)))).filter(grant => !keepsTakenOffRefs(grant));
     const members = grants.length ? await tx.select().from(connectionGrantMembers).where(and(eq(connectionGrantMembers.companyId, endpoint.companyId), inArray(connectionGrantMembers.grantId, grants.map(g => g.id)))) : [];
     if (grants.length && !grants.some(grant => {
       if (grant.status !== "active") return false;
@@ -129,7 +130,7 @@ export function voiceSessionStore(db: Db, options: { allowLocalBoard: boolean; n
         || environment.config?.provider === "fake" || owners.length && !owners.includes(endpoint.companyId)) throw forbidden("The saved phone task sandbox is unavailable");
     }
     // Honor managed credential/install revocation without impersonating a user.
-    const grants = await tx.select().from(connectionGrants).where(and(eq(connectionGrants.companyId, endpoint.companyId), eq(connectionGrants.connectionId, context.connection.id)));
+    const grants = (await tx.select().from(connectionGrants).where(and(eq(connectionGrants.companyId, endpoint.companyId), eq(connectionGrants.connectionId, context.connection.id)))).filter(grant => !keepsTakenOffRefs(grant));
     if (grants.length && !grants.some(g => g.status === "active" && g.kind === "organization" && voiceCredentialFingerprint(g.credentialSecretRefs) === voiceCredentialFingerprint(context.connection.credentialSecretRefs))) throw forbidden("The company phone credential grant is unavailable");
     const installs = await tx.select().from(toolConnectionInstalls).where(and(eq(toolConnectionInstalls.companyId, endpoint.companyId), eq(toolConnectionInstalls.connectionId, context.connection.id)));
     if ((grants.length || installs.length) && !installs.some(i => i.targetType === "company" && i.targetId === endpoint.companyId || i.targetType === "agent" && i.targetId === endpoint.assignedAgentId)) throw forbidden("The phone agent connection was removed");

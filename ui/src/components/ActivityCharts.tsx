@@ -19,7 +19,7 @@ function formatDayLabel(dateStr: string): string {
 }
 
 function emptyRunDay(date: string): DashboardRunActivityDay {
-  return { date, succeeded: 0, failed: 0, recovered: 0, other: 0, total: 0, failedByErrorCode: {} };
+  return { date, succeeded: 0, failed: 0, recovered: 0, other: 0, otherByStatus: {}, total: 0, failedByErrorCode: {} };
 }
 
 const runSegmentColors = {
@@ -28,6 +28,20 @@ const runSegmentColors = {
   failed: "var(--status-task-icon-blocked)",
   other: "var(--hex-737373)",
 } as const;
+
+const otherRunParts = [
+  { label: "Waiting", color: "color-mix(in oklab, var(--status-task-icon-in_progress) 40%, transparent)", statuses: ["queued", "scheduled_retry"] },
+  { label: "Working", color: "var(--status-task-icon-in_progress)", statuses: ["running"] },
+  { label: "Stopped", color: runSegmentColors.other, statuses: ["cancelled", "interrupted"] },
+];
+
+/** Fork: the day's `other` runs by what they do. What the server doesn't split stays "Other". */
+function otherRuns(entry: DashboardRunActivityDay) {
+  const parts = otherRunParts.map(({ label, color, statuses }) =>
+    ({ label, color, count: statuses.reduce((sum, status) => sum + (entry.otherByStatus?.[status] ?? 0), 0) }));
+  const count = entry.other - parts.reduce((sum, part) => sum + part.count, 0);
+  return [...parts, { label: "Other", color: runSegmentColors.other, count }].filter(part => part.count > 0);
+}
 
 // Compact per-day tooltip that also attributes failures to their error class.
 function runDayTooltip(entry: DashboardRunActivityDay): string {
@@ -39,7 +53,7 @@ function runDayTooltip(entry: DashboardRunActivityDay): string {
     const codes = Object.entries(entry.failedByErrorCode ?? {}).sort((a, b) => b[1] - a[1]);
     for (const [code, count] of codes) lines.push(`    ${code}: ${count}`);
   }
-  if (entry.other > 0) lines.push(`  other: ${entry.other}`);
+  for (const { label, count } of otherRuns(entry)) lines.push(`  ${label.toLowerCase()}: ${count}`);
   return lines.join("\n");
 }
 
@@ -109,6 +123,7 @@ function aggregateRuns(runs: readonly HeartbeatRun[] = []): DashboardRunActivity
       entry.failedByErrorCode[code] = (entry.failedByErrorCode[code] ?? 0) + 1;
     } else {
       entry.other++;
+      entry.otherByStatus = { ...entry.otherByStatus, [run.status]: (entry.otherByStatus?.[run.status] ?? 0) + 1 };
     }
     entry.total++;
   }
@@ -136,7 +151,8 @@ export function RunActivityChart(props: RunChartProps) {
     { color: runSegmentColors.succeeded, label: "Succeeded" },
     ...(hasRecovered ? [{ color: runSegmentColors.recovered, label: "Recovered" }] : []),
     { color: runSegmentColors.failed, label: "Failed" },
-    { color: runSegmentColors.other, label: "Other" },
+    ...[...otherRunParts, { color: runSegmentColors.other, label: "Other" }]
+      .filter(({ label }) => activity.some(day => otherRuns(day).some(part => part.label === label))),
   ];
 
   return (
@@ -149,11 +165,12 @@ export function RunActivityChart(props: RunChartProps) {
           return (
             <div key={day} className="flex-1 h-full flex flex-col justify-end" title={runDayTooltip(entry)}>
               {total > 0 ? (
-                <div className="flex flex-col-reverse gap-px overflow-hidden" style={{ height: `${heightPct}%`, minHeight: 2 }}>
+                // Fork: the gaps shrink with a short bar, so that they never use up its colors.
+                <div className="flex flex-col-reverse overflow-hidden" style={{ height: `${heightPct}%`, minHeight: 2, gap: "min(1px, 4%)" }}>
                   {entry.succeeded > 0 && <div style={{ flex: entry.succeeded, backgroundColor: runSegmentColors.succeeded }} />}
                   {entry.recovered > 0 && <div style={{ flex: entry.recovered, backgroundColor: runSegmentColors.recovered }} />}
                   {entry.failed > 0 && <div style={{ flex: entry.failed, backgroundColor: runSegmentColors.failed }} />}
-                  {entry.other > 0 && <div style={{ flex: entry.other, backgroundColor: runSegmentColors.other }} />}
+                  {otherRuns(entry).map(({ label, color, count }) => <div key={label} style={{ flex: count, backgroundColor: color }} />)}
                 </div>
               ) : (
                 <div className="bg-muted/30 rounded-sm" style={{ height: 2 }} />

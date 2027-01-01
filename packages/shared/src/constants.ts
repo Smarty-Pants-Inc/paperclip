@@ -828,7 +828,7 @@ export type EnvironmentCustomImageSetupConnectionType =
 export const ROUTINE_STATUSES = ["active", "paused", "archived"] as const;
 export type RoutineStatus = (typeof ROUTINE_STATUSES)[number];
 
-export const ROUTINE_CONCURRENCY_POLICIES = ["coalesce_if_active", "always_enqueue", "skip_if_active"] as const;
+export const ROUTINE_CONCURRENCY_POLICIES = ["coalesce_if_active", "always_enqueue", "skip_if_active", "join_waiting"] as const;
 export type RoutineConcurrencyPolicy = (typeof ROUTINE_CONCURRENCY_POLICIES)[number];
 
 export const ROUTINE_CATCH_UP_POLICIES = ["skip_missed", "enqueue_missed_with_cap"] as const;
@@ -878,6 +878,24 @@ export type PauseReason = (typeof PAUSE_REASONS)[number];
 export const AI_BILLING_POLICIES = ["allow_paid", "subscription_only"] as const;
 export type AiBillingPolicy = (typeof AI_BILLING_POLICIES)[number];
 export const AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE = "ai_billing_policy_subscription_only" as const;
+
+/**
+ * A company's policy for an agent's binding of a company secret it already
+ * holds onto itself or one of its reports: `automatic` applies it in the same
+ * request, `approval` waits for a person. Only company admins read or change it.
+ */
+export const AGENT_SECRET_BINDING_POLICY_MODES = ["automatic", "approval"] as const;
+export type AgentSecretBindingPolicyMode = (typeof AGENT_SECRET_BINDING_POLICY_MODES)[number];
+export const DEFAULT_AGENT_SECRET_BINDING_POLICY_MODE: AgentSecretBindingPolicyMode = "automatic";
+/**
+ * How a company admin sorts a company secret, once: every company secret starts
+ * unsorted, and its bindings wait for a person until it is sorted, when it is
+ * made or later. `fine_for_agents` lets the policy apply its bindings as for
+ * any other secret; `client_data` marks it as holding a client's or another
+ * party's data, so its bindings always wait for a person.
+ */
+export const AGENT_SECRET_SORT_CHOICES = ["fine_for_agents", "client_data"] as const;
+export type AgentSecretSortChoice = (typeof AGENT_SECRET_SORT_CHOICES)[number];
 
 export const PROJECT_COLORS = [
   "#6366f1", // indigo

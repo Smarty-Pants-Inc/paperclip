@@ -264,6 +264,7 @@ export async function readManagedWorktreeInstanceOwnership(
 }
 
 export async function cleanupWorktreeInstanceArtifacts(input: {
+  assertHeld?: () => Promise<void>;
   pointer: WorktreeInstancePointer;
   workspaceId: string;
   workspacePath: string;
@@ -380,6 +381,7 @@ export async function cleanupWorktreeInstanceArtifacts(input: {
     ) {
       throw new Error(`Refusing to remove instance directory "${configuredInstanceRoot}" because its canonical path changed during cleanup.`);
     }
+    await input.assertHeld?.();
     await dependencies.removeInstanceRoot(currentInstanceRoot);
   };
 

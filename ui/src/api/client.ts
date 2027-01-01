@@ -1,3 +1,4 @@
+import { outlivesPage } from "@/float/leaving";
 import { markApiFetchNetworkFailure } from "@/lib/api-fetch-network-failure";
 import { intentionalAbortReason } from "@/lib/intentional-abort";
 import { getPageVisibility, getVisibilityHeaderValue } from "@/lib/page-visibility";
@@ -149,6 +150,7 @@ export async function requestResponse(path: string, init?: RequestInit): Promise
     credentials: "include",
     ...init,
     headers,
+    ...(outlivesPage(init?.body) ? { keepalive: true } : {}),
   });
   if (!res.ok) {
     const errorBody = await readApiJson(res);
@@ -307,8 +309,8 @@ export const api = {
       signal: options?.signal,
       headers: { "Content-Type": "application/octet-stream", ...(options?.headers ?? {}) },
     }),
-  patch: <T>(path: string, body: unknown, options?: RequestOptions) =>
-    request<T>(path, { method: "PATCH", body: JSON.stringify(body), signal: options?.signal }),
+  patch: <T>(path: string, body: unknown, options?: RequestOptions & Pick<RequestInit, "keepalive">) =>
+    request<T>(path, { method: "PATCH", body: JSON.stringify(body), signal: options?.signal, keepalive: options?.keepalive }),
   delete: <T>(path: string, bodyOrOptions?: unknown, options?: RequestOptions) => {
     const requestOptions = isRequestOptions(bodyOrOptions) ? bodyOrOptions : options;
     const body = bodyOrOptions === undefined || isRequestOptions(bodyOrOptions) ? undefined : JSON.stringify(bodyOrOptions);

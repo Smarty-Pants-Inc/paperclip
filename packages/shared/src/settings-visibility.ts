@@ -85,6 +85,7 @@ export const HIDEABLE_GENERAL_SECTIONS = [
   "instance.general.backupRetention",
   "instance.general.feedbackDataSharingPreference",
   "instance.general.uiTheme",
+  "instance.general.productName",
   "instance.general.signOut",
 ] as const;
 
@@ -115,9 +116,22 @@ export type HideableWorkspaceSection = (typeof HIDEABLE_WORKSPACE_SECTIONS)[numb
  */
 export const HIDEABLE_PRIVACY_SECTIONS = ["tasks.privacy"] as const;
 
+/**
+ * Hide the Legacy UI and Classic workspace cards and use the standard look
+ * and workspace, also in what agents are told about them. Hide thumbs in chats,
+ * task threads and documents. Pages follow from their next load; saved choices,
+ * votes and the API are unchanged.
+ */
+export const HIDEABLE_NAVIGATION_SECTIONS = ["navigation.advanced"] as const;
+
+/** The "Add webhook" button of a routine. UI-only: saved webhooks stay, and the API still adds new ones. */
+export const HIDEABLE_ROUTINE_SECTIONS = ["routines.addWebhook"] as const;
+
 export type HideableSettingKey =
   | HideableWorkspaceSection
   | (typeof HIDEABLE_PRIVACY_SECTIONS)[number]
+  | (typeof HIDEABLE_NAVIGATION_SECTIONS)[number]
+  | (typeof HIDEABLE_ROUTINE_SECTIONS)[number]
   | HideableInstancePage
   | HideableCompanyPage
   | HideableCompanySection
@@ -128,6 +142,8 @@ export type HideableSettingKey =
 export const HIDEABLE_SETTING_KEYS: readonly HideableSettingKey[] = [
   ...HIDEABLE_WORKSPACE_SECTIONS,
   ...HIDEABLE_PRIVACY_SECTIONS,
+  ...HIDEABLE_NAVIGATION_SECTIONS,
+  ...HIDEABLE_ROUTINE_SECTIONS,
   ...HIDEABLE_INSTANCE_PAGES,
   ...HIDEABLE_COMPANY_PAGES,
   ...HIDEABLE_COMPANY_SECTIONS,

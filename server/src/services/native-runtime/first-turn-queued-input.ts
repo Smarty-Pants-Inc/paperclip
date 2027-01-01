@@ -226,7 +226,7 @@ function chatJoinHasOneMessage(issue: { conversationAgentId: string | null } | u
 }
 
 /** The chat's own report run (chat-completion-delivery.ts) and a message of the chat's person, in the chat's current session. */
-function chatReportRunTakesPersonMessage(
+export function chatReportRunTakesPersonMessage(
   wake: { requestedByActorType: string | null; requestedByActorId: string | null },
   run: { agentId: string; responsibleUserId: string | null; contextSnapshot?: unknown },
   issue: { conversationAgentId: string | null; conversationUserId: string | null; conversationSessionGeneration: number | null },
@@ -684,7 +684,6 @@ export function firstTurnWakePayloadFields(payload: typeof agentWakeupRequests.p
 export function firstTurnWakeContextFields(payload: typeof agentWakeupRequests.payload) {
   return sql`${HANDED_ON_FOR}::text, ${payload}->'_paperclipWakeContext'->${HANDED_ON_FOR}::text,
     'wakeReason', ${payload}->'_paperclipWakeContext'->'wakeReason',
-    'conversationSessionGeneration', ${payload}->'_paperclipWakeContext'->'conversationSessionGeneration',
     'interactionId', ${payload}->'_paperclipWakeContext'->'interactionId',
     'interactionStatus', ${payload}->'_paperclipWakeContext'->'interactionStatus',
     'resumeIntent', ${payload}->'_paperclipWakeContext'->'resumeIntent',

@@ -13,6 +13,7 @@ import supertest from "supertest";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
 import { environmentLeases, environments, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -21,6 +22,7 @@ import { getStorageService } from "../../storage/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { STORAGE_OUTAGE_WAIT } from "../../storage/storage-unavailable.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -33,7 +35,7 @@ const WORDS = "Check April too.";
 describeEmbeddedPostgres("a start whose saved conversation can't be read", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 5);
   type Fault = "refused" | "no answer" | "wrong byte" | "gone";
   const ANSWERS = { refused: [403, "AccessDenied"], "no answer": [503, "ServiceUnavailable"], gone: [404, "NoSuchKey"] } as const;
   let fault: Fault | null = null, only: string | null = null, asked = 0;
@@ -57,7 +59,7 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     incoming.pipe(passed);
   });
   let store = "";
-  const wait = STORAGE_OUTAGE_WAIT as { budgetMs: number }, budgetMs = wait.budgetMs, { atOnce } = LOST_SAVE;
+  const wait = STORAGE_OUTAGE_WAIT as { budgetMs: number }, budgetMs = wait.budgetMs, { atOnce } = LOST_SAVE, usualWait = { ...onlyCopyWait };
   beforeAll(async () => {
     wait.budgetMs = 3_000;
     LOST_SAVE.secondLookMs = 0; // The cases put the clock of the wait forward instead, and look at its length.
@@ -68,7 +70,7 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
   afterAll(async () => { wait.budgetMs = budgetMs; front.closeAllConnections(); await new Promise(resolve => front.close(resolve)); });
 
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, end: undefined | (() => Promise<void>);
-  afterEach(async () => { LOST_SAVE.atOnce = atOnce; await end?.(); end = undefined; });
+  afterEach(async () => { LOST_SAVE.atOnce = atOnce; Object.assign(onlyCopyWait, usualWait); await end?.(); end = undefined; });
   async function open() {
     fault = null; only = null; asked = 0; deleted.length = 0;
     t = await refusingSandboxTask(fixture);
@@ -212,7 +214,12 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
         for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups"), { recursive: true, force: true });
       }
       let asked = 0;
-      if (found !== "gone") t.provider.resume = () => asked++ ? undefined as never : "expired";
+      if (found === "expired, own copy broken") {
+        // No copy opens outside the sandbox, so the start asks the sandbox for a while, and would go on in there. This one doesn't come back.
+        const [away] = t.boxes.keys();
+        Object.assign(onlyCopyWait, { ms: 3_000, everyMs: 1_000 });
+        t.provider.resume = id => id === away ? "expired" : undefined;
+      } else if (found !== "gone") t.provider.resume = () => asked++ ? undefined as never : "expired";
       else for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
     }
     const [old] = t.boxes.keys(), saved = await save();

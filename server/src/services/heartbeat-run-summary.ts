@@ -419,7 +419,7 @@ export function hasAcceptedSemanticResult(
   );
 }
 
-function hasYieldedSemanticResult(resultJson: Record<string, unknown>) {
+export function hasYieldedSemanticResult(resultJson: Record<string, unknown>) {
   return semanticResultCandidates(resultJson).some(
     (candidate) =>
       candidate.schema === "paperclip.run_result.v1" &&
@@ -577,6 +577,10 @@ function chooseHeartbeatRunResponse(input: {
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
    * answer stands for it, not only `existingComment`. */
   runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null }> | null;
+  /** A task's turn that itself ended waiting (`waitingTurnPresentsAnswer`), whose closing message is still its answer. */
+  waitingTurnFinished?: boolean;
+  /** The closing message as `addComment` saves it, if that differs: it shortens a link on a made-up Paperclip host. */
+  finalTextAsSaved?: string | null;
   externalChatResponseWakeSummaryAuthorized?: boolean;
   /** Server-only proof of the exact accepted response after durable status
    * finalization. Never read this capability from provider/context JSON. */
@@ -799,6 +803,14 @@ function chooseHeartbeatRunResponse(input: {
       text: null,
       decision: decision("none", { commentAction: "none", reasonCodes: ["native_conversation_final_response_unavailable"] }),
     };
+  }
+  // Fork: a task's turn that ended waiting posts its agent's closing message, whole. Never the finish's summary, which can be the server's
+  // own line. If a comment of this run already holds the message, a progress report too, all stays as without this rule.
+  if (input.waitingTurnFinished && explicitProviderFinal && finalAgentText &&
+    !isStructuredSemanticResultText(finalAgentText) &&
+    !input.runComments?.some(comment => [finalAgentText, input.finalTextAsSaved ?? finalAgentText].some(text =>
+      holdsWholeLines(readCommentText(comment.body) ?? "", text)))) {
+    return resolveCompletedUpstreamResponse()!;
   }
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.

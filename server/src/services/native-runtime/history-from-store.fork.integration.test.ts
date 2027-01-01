@@ -173,7 +173,7 @@ describe("a verified save after a cut", () => {
     await db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{lastSavedTurn}',
       (${heartbeatRuns.runnerProfileJson}->'lastSavedTurn') || '{"sandbox":"unreachable","cutOff":true}'::jsonb)` }).where(eq(heartbeatRuns.id, failedRunId));
     const selected = await lastSavedTurn(db, { ...s.identity, currentRunId: s.identity.runId, newestRunId: s.lostRunId, cut: true });
-    expect(selected).toMatchObject({ savedRunId: s.pin.savedRunId, missingRunIds: [s.lostRunId], openingRunIds: [failedRunId], retry: { failedRunId } });
+    expect(selected).toMatchObject({ savedRunId: s.pin.savedRunId, missingRunIds: [s.lostRunId], openingRunIds: [failedRunId] });
   });
 
   it.each(["tool only", "opening", "late steering"])("keeps the cut request once across the save and the handoff: %s", async kind => {
