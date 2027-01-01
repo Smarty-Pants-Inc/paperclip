@@ -459,6 +459,19 @@ async function readFinalMessage(db: Db, binding: Binding, sessionId: string | nu
   });
 }
 
+/** The event up to which input counts as received before the answer: the turn's final message. Without one the answer is the
+ * closing summary, which the agent wrote when it handed in its report (run.result.proposed), or else with the accepted result.
+ * Input that came between the report and the end of the turn is not answered by it. */
+async function answerSeq(db: Db, binding: Binding, turnId: string | null, final: { seq: number } | null): Promise<number | undefined> {
+  if (final || !turnId) return final?.seq;
+  const [report] = await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, binding.companyId), eq(heartbeatRunEvents.runId, binding.runId),
+    inArray(heartbeatRunEvents.eventType, ["run.result.proposed", "run.result.accepted"]),
+    sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${turnId}`,
+  )).orderBy(desc(sql`${heartbeatRunEvents.eventType} = 'run.result.proposed'`), desc(heartbeatRunEvents.seq)).limit(1);
+  return report?.seq;
+}
+
 /** The final message of one turn, or null when the turn is not known. */
 export async function readBoundBoardFinal(db: Db, binding: Binding, sessionId: string | null, turnId: string | null) {
   return turnId ? readFinalMessage(db, binding, sessionId, turnId) : null;
@@ -553,12 +566,12 @@ const inOpeningSql = (commentId: string | typeof issueComments.id) => {
       and jsonb_path_exists(${context}, '$.executionContinuation.messages[*] ? (@.id == $id)', ${id})))`;
 };
 
-/** Acknowledgment reserves a steer. Its sourced user item shows when it entered this turn. */
+/** Acknowledgment reserves a steer. Its sourced user item shows when it entered this turn. `beforeSeq`: see answerSeq. */
 async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartbeatRuns.$inferSelect,
-  "id" | "resultJson" | "nativeSessionId" | "responsibleUserId">, turnId: string | null, finalSeq?: number, onlyId?: string) {
+  "id" | "resultJson" | "nativeSessionId" | "responsibleUserId">, turnId: string | null, beforeSeq?: number, onlyId?: string) {
   if (!run.responsibleUserId) return null;
   const steers = acknowledgedSteering(run.resultJson)
-    .filter(ack => ack.turnId === turnId && finalSeq !== undefined && ack.seq < finalSeq);
+    .filter(ack => ack.turnId === turnId && beforeSeq !== undefined && ack.seq < beforeSeq);
   const [message] = await db.select({ id: issueComments.id, body: issueComments.body, updatedAt: issueComments.updatedAt,
     // Keep outside messages in delivery order and in earlierReplies, even though we never carry their answers onto the task.
     direct: directHumanCommentCondition(),
@@ -579,14 +592,14 @@ async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartb
           where accepted.company_id = ${binding.companyId} and accepted.run_id = ${run.id}
             and accepted.event_type in ('turn.accepted', 'turn.started')
             and accepted.created_at >= date_trunc('milliseconds', ${issueComments.updatedAt}))`),
-        readAndCitedCommentSql(heartbeatRuns, finalSeq),
+        readAndCitedCommentSql(heartbeatRuns, beforeSeq),
         // Cited, and deleted since the read: never answered (eligible), but it still comes before an older message.
         and(isNotNull(issueComments.deletedAt), acceptedResultCitesCommentSql(heartbeatRuns.companyId, heartbeatRuns.id)),
         steers.length ? and(inArray(issueComments.id, steers.map(ack => ack.id)),
           sql`exists (select 1 from ${heartbeatRunEvents} entered
             where entered.company_id = ${binding.companyId} and entered.run_id = ${run.id}
               and entered.agent_id = ${binding.agentId} and entered.source_event_id is not null
-              and entered.event_type = 'item.started' and entered.seq < ${finalSeq}
+              and entered.event_type = 'item.started' and entered.seq < ${beforeSeq}
               and entered.created_at >= date_trunc('milliseconds', ${issueComments.updatedAt})
               and entered.payload #>> '{prpEvent,runId}' = ${run.id}
               and entered.payload #>> '{prpEvent,normalizedSessionId}' = ${run.nativeSessionId}
@@ -761,8 +774,9 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
   const replies: RunComments[] = [];
   const known = new Map<string, Message | null>();
   for (const [prior, ...rest] of byRun.values()) {
-    const final = await readFinalMessage(db, { ...binding, runId: prior.id }, prior.nativeSessionId, prior.turnId);
-    const received = await receivedMessage(db, binding, prior, prior.turnId, final?.seq, commentId);
+    const priorBinding = { ...binding, runId: prior.id };
+    const final = await readFinalMessage(db, priorBinding, prior.nativeSessionId, prior.turnId);
+    const received = await receivedMessage(db, binding, prior, prior.turnId, await answerSeq(db, priorBinding, prior.turnId, final), commentId);
     if (received || (received === undefined && (await continuedMessage(db, binding, prior.id, known))?.id === commentId))
       replies.push({ comments: [prior.comment, ...rest.map(row => row.comment)], resultJson: prior.resultJson });
   }
@@ -809,7 +823,8 @@ export async function readNativeCarriedMessageReply(db: Db, binding: Binding) {
   if (!run || !(await isAnswerableTask(db, binding))) return null;
   const reply = await readAcceptedReply(db, binding, run);
   if (!reply) return null;
-  const received = await receivedMessage(db, binding, run, reply.accepted.result.turnId, reply.final?.seq);
+  const { turnId } = reply.accepted.result;
+  const received = await receivedMessage(db, binding, run, turnId, await answerSeq(db, binding, turnId, reply.final));
   const comment = received === undefined ? await continuedMessage(db, binding, run.id) : received;
   if (!comment?.direct || await hasNewerCauseOrGate(db, binding, comment.id)) return null;
   return { parts: reply.parts, source: { sourceCommentId: comment.id }, carried: true };

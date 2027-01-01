@@ -45,7 +45,9 @@ type TurnError = keyof typeof turnErrors;
 
 /** The scripted provider: one turn with this final message (none: only a progress message) and an accepted report. */
 function completingBackend(db: ReturnType<typeof createDb>, final: () => string | null, failing: (runId: string) => TurnError | undefined, steer?: { send: () => Promise<void>; answer: "before steer" | "before input" | "after input" },
-  channel: () => "final" | "unknown" = () => "final"): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
+  channel: () => "final" | "unknown" = () => "final",
+  // The model hands in its report with a tool call, before its turn ends (run.result.proposed). Without this the report comes with the end.
+  handIn?: { report: (runId: string) => object | null; after: (runId: string) => Promise<void> }): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
   return execution => {
     let identity: NativeRunIdentity;
     let sourceInstanceId = "";
@@ -84,19 +86,24 @@ function completingBackend(db: ReturnType<typeof createDb>, final: () => string 
         }
         let seq = 2;
         const text = final();
-        const answer = () => event(seq++, "item.completed", { kind: "agentMessage", channel: text === null ? "progress" : channel(),
-          text: text ?? "Checking." });
-        if (steer?.answer === "before steer") yield answer();
+        const answer = async function* () {
+          yield event(seq++, "item.completed", { kind: "agentMessage", channel: text === null ? "progress" : channel(), text: text ?? "Checking." });
+          const report = handIn?.report(identity.runId);
+          if (!report) return;
+          yield event(seq++, "run.result.proposed", { ...result, ...report });
+          await handIn!.after(identity.runId);
+        };
+        if (steer?.answer === "before steer") yield* answer();
         if (steer) {
           await steer.send();
-          if (steer.answer === "before input") yield answer();
+          if (steer.answer === "before input") yield* answer();
           if (!steeredId) throw new Error("The provider did not receive the steer");
           const itemId = `${turnId}:input:${steeredId}`;
           for (const type of ["item.started", "item.completed"] as const) {
             yield { ...event(seq++, type, { kind: "userMessage", item: { id: itemId } }), itemId };
           }
         }
-        if (!steer || steer.answer === "after input") yield answer();
+        if (!steer || steer.answer === "after input") yield* answer();
         turn = Promise.withResolvers<string>();
         yield event(seq, "turn.completed", { status: "completed" });
       },
@@ -145,11 +152,16 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   let failures: TurnError[];
   const failed = new Map<string, TurnError>();
   let steer: Parameters<typeof completingBackend>[3];
+  // The model hands in its report with a tool call, and this happens right after it.
+  let handsIn: null | ((runId: string) => Promise<void>);
   // The provider no longer has the session of a run that was cut off.
   let sessionGone: boolean;
 
   const backend: () => NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = () => (execution, context) => {
-    const scripted = completingBackend(db, () => final, runId => failed.get(runId), steer, () => channel)(execution, context);
+    const report = (runId: string) => ({ reportedWorkDisposition: "yielded" as const, summary, evidence, verification: [],
+      attentionRequests: [], continuation: { kind: waitsFor, summary: "Wait for a reply.", idempotencyKey: `reply-${runId}` } });
+    const scripted = completingBackend(db, () => final, runId => failed.get(runId), steer, () => channel,
+      { report: runId => handsIn && !failed.has(runId) ? report(runId) : null, after: async runId => handsIn?.(runId) })(execution, context);
     // A warm session serves the next run too, so the run is the one attached now.
     const script = (session: Awaited<ReturnType<typeof scripted.openSession>>) => ({
       ...session,
@@ -176,9 +188,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
             : [{ kind: "review", ownerClass: "human" as const, summary: "Please look at the report." }] } };
         return { ...turn,
           terminal: { ...turn.terminal, reportedWorkDisposition: "yielded" as const },
-          result: { ...turn.result, reportedWorkDisposition: "yielded" as const, summary, evidence, verification: [],
-            attentionRequests: [], continuation: { kind: waitsFor, summary: "Wait for a reply.",
-              idempotencyKey: `reply-${runId}` } } };
+          result: { ...turn.result, ...report(runId) } };
       },
     });
     return {
@@ -206,6 +216,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     failures = [];
     failed.clear();
     sessionGone = false;
+    handsIn = null;
     userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Task owner", email: `${userId}@example.invalid`,
       createdAt: new Date(), updatedAt: new Date() });
@@ -1380,6 +1391,57 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     const { failedRunId } = await savedMessage(issueId);
     beforeReport = async runId => { await reportProgress(issueId, runId, "Checking."); };
     expect(await outcome(await retry(issueId, failedRunId))).toEqual({ ...answered, replies: ["Checking.", "Done."] });
+  }, 60_000);
+
+  // Agents often ask only in the report they hand in, without a final message. The follow-up then has to reach the turn before
+  // that report. It comes as a steer, or the agent finds it in the task's history and cites it.
+  const ask = "Should I include the appendix?";
+  it.each((["a steer", "the history"] as const).flatMap(by => [
+    { by, when: "before the report", shows: true }, { by, when: "before the end of the turn", shows: true },
+    { by, when: "after the report", shows: false },
+    // A colleague who writes into the turn is the person it works for from then on. One whose message was only read is not.
+    { by, when: "before the report, by a colleague", shows: by === "a steer" },
+    { by, when: "before the report, from an outside chat", shows: false },
+  ]))("shows a question without a final message only to a follow-up that came first ($by, $when)", async ({ by, when, shows }) => {
+    const issueId = await task();
+    const { failedRunId } = await savedMessage(issueId);
+    const colleague = when.endsWith("colleague") ? await addColleague() : null;
+    final = null;
+    summary = ask;
+    let followUp = "";
+    const arrive = async () => {
+      const [row] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: colleague ?? userId,
+        body: "And the appendix?", ...(when.endsWith("chat") ? { metadata: { version: 1, sourceChannel: "slack", sections: [] } } : {}) }).returning();
+      followUp = row!.id;
+    };
+    const read = async (runId: string) => {
+      await arrive();
+      await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId }).execute({
+        tool: "get_task_history", callId: randomUUID(), arguments: {},
+      });
+    };
+    const late = when === "after the report";
+    if (when !== "before the end of the turn") handsIn = async () => {};
+    if (by === "a steer") steer = { answer: late ? "before input" : "after input", send: async () => { await arrive(); await wake(issueId, followUp); } };
+    else if (late) {
+      // The report cites a message that the agent reads only afterwards.
+      onTurn = async () => { followUp = randomUUID(); evidence = [{ ref: `comment:${followUp}` }]; };
+      handsIn = async runId => {
+        await db.insert(issueComments).values({ id: followUp, companyId, issueId, authorType: "user", authorUserId: userId, body: "And the appendix?" });
+        await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId }).execute({
+          tool: "get_task_history", callId: randomUUID(), arguments: {},
+        });
+      };
+    } else onTurn = async runId => { if (followUp) return; await read(runId); evidence = [{ ref: `comment:${followUp}` }]; };
+    const runId = await retry(issueId, failedRunId);
+    expect(await outcome(runId)).toEqual({ ...answered, replies: shows ? [ask] : [] });
+    if (!shows) return;
+    // The same follow-up comes again: the question is there already.
+    steer = undefined;
+    const again = await wake(issueId, followUp);
+    await quiet();
+    expect((await outcome(again!.id)).replies).toEqual([]);
+    expect(await agentReplies(issueId)).toEqual([ask]);
   }, 60_000);
 
   it.each([false, true])("counts a newer message read from history only with a citation (cited: %s)", async cited => {

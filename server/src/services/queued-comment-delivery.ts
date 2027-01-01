@@ -398,7 +398,7 @@ function taskHistoryReadRevisionSql(companyId: string | SQLWrapper, runId: SQLWr
 
 /** The same run read the current comment revision and its accepted result cited it. */
 export function readAndCitedCommentSql(run: Pick<typeof heartbeatRuns, "id" | "companyId" | "finishedAt">, beforeSeq?: number) {
-  // The Board commits before finished_at is written. Its final answer is the earlier, stricter cutoff:
+  // The Board commits before finished_at is written. Its answer is the earlier, stricter cutoff:
   // the same revision must have been read before that event, not merely before the end of the run.
   const cutoff = beforeSeq === undefined
     ? sql`${run.finishedAt} >= date_trunc('milliseconds', ${issueComments.updatedAt})`
