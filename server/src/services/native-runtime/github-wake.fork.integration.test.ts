@@ -247,35 +247,12 @@ describe("GitHub events on native one-shot monitors", () => {
         }
         expect(starts).toEqual(line.map(r => r.id));
         expect((await w.read()).status).toBe("done");
-        const returning = line.find(r => r.issueId === w.issueId)!;
-        if (critical) {
-          // The other critical task has waited longer. This return starts first.
-          expect(starts[0]).toBe(returning.id);
-          expect(line[1]).toMatchObject({ priority: "critical", age: expect.any(Number) });
-          expect(line[1]!.age).toBeLessThan(returning.age);
-          expect(returning).toMatchObject({ rank: 1, lift: 3 });
-        } else {
-          expect(line.map(r => r.issueId === w.issueId ? "return" : r.priority)).toEqual(ended
-            ? ["critical", "return", "high", "medium"] : ["critical", "high", "medium", "return"]);
-          expect(returning).toMatchObject(ended ? { rank: 1.5, lift: 3 } : { rank: 3, lift: 1 });
-        }
+        // The start of an ended check waits by its task's priority and its age, like every other one.
+        expect(line.map(r => r.issueId === w.issueId ? "return" : r.priority)).toEqual(critical
+          ? ["critical", "return", "high", "medium"] : ["critical", "high", "medium", "return"]);
       }, 60_000);
 
-    it("keeps a critical return critical, but gives it no lift without agent room", async () => {
-      const { w, scheduler, free } = await fullServer();
-      await db.update(issues).set({ priority: "critical" }).where(eq(issues.id, w.issueId));
-      await w.book([check]); await w.release();
-      run = completed;
-      await tick();
-      await scheduler.tickIssueMonitors(new Date(now + 3 * minute));
-      expect((await free())[0]).toMatchObject({ issueId: w.issueId, rank: 1, lift: 3 });
-      vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "100");
-      await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() });
-      const line = lineUpForSlots(await readRunsWaitingForSlot(db, { cutoff: null }), new Set());
-      expect(line.find(row => row.issueId === w.issueId)).toMatchObject({ rank: 1, agentRoom: 0, lift: 0 });
-    });
-
-    it("starts the next booking on the same task without the lift", async () => {
+    it("marks only the start of the ended check, not the next booking on the same task", async () => {
       const { w, scheduler, waiting, free } = await fullServer();
       await w.book([check]); await w.release();
       run = completed;
@@ -294,10 +271,10 @@ describe("GitHub events on native one-shot monitors", () => {
       await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, first.wakeupRequestId!));
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, w.issueId));
       await scheduler.tickIssueMonitors(new Date(now + 121 * minute));
-      expect((await free())[3]).toMatchObject({ issueId: w.issueId, rank: 3, lift: 1 });
+      expect((await free())[3]).toMatchObject({ issueId: w.issueId, rank: 3, lift: 0 });
     });
 
-    it("keeps the place through the server's start retry, including its changed wake reason", async () => {
+    it("keeps the mark through the server's start retry, including its changed wake reason", async () => {
       const { w, scheduler, waiting, free } = await fullServer();
       await w.book([check]); await w.release();
       run = { ...completed, conclusion: "failure" };
@@ -314,7 +291,8 @@ describe("GitHub events on native one-shot monitors", () => {
       const next = (await waiting()).find(row => row.agentId === agentId)!;
       expect(next.retryOfRunId).toBe(first.id);
       expect(next.contextSnapshot?.wakeReason).not.toBe("issue_monitor_due");
-      expect((await free())[1]).toMatchObject({ id: next.id, rank: 1.5, lift: 3 });
+      expect(next.contextSnapshot?.monitorCheckEnded).toBe(true);
+      expect((await free())[3]).toMatchObject({ id: next.id, rank: 3, lift: 0 });
     });
 
     it("does not take the marker from a booking input, an agent setting, a wake or a comment", async () => {
@@ -329,7 +307,7 @@ describe("GitHub events on native one-shot monitors", () => {
       const context = { issueId: w.issueId, source: "issue.monitor", wakeReason: "issue_monitor_due", commentId: comment!.id, ...fields };
       await scheduler.wakeup(agentId, { reason: "issue_monitor_due", source: "automation", triggerDetail: "system",
         requestedByActorType: "agent", requestedByActorId: agentId, contextSnapshot: context, payload: context });
-      expect((await free())[3]).toMatchObject({ issueId: w.issueId, rank: 3, lift: 1 });
+      expect((await free())[3]).toMatchObject({ issueId: w.issueId, rank: 3, lift: 0 });
     });
   });
 
