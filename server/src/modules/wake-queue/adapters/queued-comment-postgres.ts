@@ -28,6 +28,7 @@ import { logActivity as persistActivityLogRow, type ActivityPublication } from "
 import { retryTransientLockContention } from "../../../services/transient-lock-contention.js";
 import { decideQueuedCommentReorder, decideQueuedCommentWakeLookup } from "../domain/policy.js";
 import { WAKE_DISPATCH_SLOT } from "../dispatch-order.js";
+import { moveToFirstReturnedMessage } from "./returned-place.fork.js";
 import { isChatDispatchRevision, lockChatDispatchGroup } from "./chat-dispatch-group.js";
 import { markAutomaticHolds, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
@@ -119,6 +120,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId)))
         .returning()
         .then((rows) => rows[0]);
+      await moveToFirstReturnedMessage(tx, companyId, wakeId, kept);
       return toWakeRow(row);
     },
 

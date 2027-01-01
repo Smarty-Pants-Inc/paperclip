@@ -221,10 +221,13 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
           and jsonb_array_length(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') > 0))`,
       sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
       sql`${heartbeatRuns.resultJson}->'personStop'->>'requestedAt' is null`,
-      sql`exists (select 1 from heartbeat_run_events en
+      // A turn that ended reads nothing more: a steer it acknowledged but never took in leaves the opening unanswered too.
+      sql`((${heartbeatRuns.status} in ('succeeded', 'cancelled') and jsonb_path_exists(${heartbeatRuns.resultJson},
+          '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")'))
+        or exists (select 1 from heartbeat_run_events en
         where en.company_id = ${heartbeatRuns.companyId} and en.run_id = ${heartbeatRuns.id} and en.event_type = 'item.started'
           and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
-          and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged')`));
+          and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged'))`));
   if (!row?.userId) return null;
   const context = row.context ?? {};
   const candidates = [row.commentId, context.wakeCommentIds, context.carriedQuestionCommentIds,

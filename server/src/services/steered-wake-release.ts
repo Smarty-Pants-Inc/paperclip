@@ -144,7 +144,9 @@ export async function releaseSteer(tx: Tx, input: { companyId: string; runId: st
   const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
     inArray(issueComments.id, wanted), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
   if (!live.some(row => row.id === input.commentId)) return null;
-  const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: input.runId, ...input.extra }, live.map(row => row.id));
+  // The steer that took the message in is over. Its reservation would refuse the person's edit or discard.
+  const { [input.commentId]: _spent, ...queuedSteeringReservations } = record(record(wake.payload).queuedSteeringReservations);
+  const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), queuedSteeringReservations, steeredWakeReleasedFromRun: input.runId, ...input.extra }, live.map(row => row.id));
   await tx.update(agentWakeupRequests).set({
     status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: input.now, payload,
   }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, input.companyId)));
