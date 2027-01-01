@@ -89,8 +89,9 @@ itself. `native_run_finalizations.controller_boot_id` names that server; after a
 hand-over the lease's `leaseController` can still name an earlier one. While it is
 up (not expired, stopped or fenced), every other server leaves the sandbox alone
 until the limit, counted from the mark, or from the end of the run while there is
-no mark (`peerWarmCloseHoldEnds`). No save ends that wait. It writes nothing on the
-lease: no attempt, no retry time, no boot id. A person's Stop is not waited for.
+no mark (`peerWarmCloseHoldEnds`). No save ends that wait. It is no attempt:
+a release that waited only notes on the lease, if nothing was noted yet, that it comes back at the end of the
+wait. So the sandbox is also stopped when that server goes down in the meantime. A person's Stop is not waited for.
 
 For a borrowed sandbox the mark names the server of the earlier run's session, and
 that wait ends as the next section says. The server that closes a session writes

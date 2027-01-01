@@ -296,6 +296,21 @@ export async function peerWarmCloseHoldEnds(db: Db, lease: typeof environmentLea
   return await peerOwesWarmClose(db, lease, { closing: true }) ? ends : null;
 }
 
+/**
+ * Fork: the wait for the run's own server is over, and that server can't be counted on to come back to the sandbox: it is up and
+ * never put its release off, or it went down after a hand-over while the lease still names the first server, which holds nothing.
+ */
+export async function warmCloseOverdue(db: Db, lease: typeof environmentLeases.$inferSelect, now = Date.now()): Promise<boolean> {
+  if (lease.status !== "active" || !lease.heartbeatRunId || readWarmCloseOwed(lease)?.borrowedCloseBootId) return false;
+  const [run] = await db.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
+  const since = readWarmCloseOwed(lease)?.since ?? run?.finishedAt;
+  if (!run || run.status === "cancelled" || !since || new Date(since).getTime() + WARM_CLOSE_HOLD_MS > now) return false;
+  const server = await warmSessionServer(db, lease);
+  if (!server || server === currentControllerBootId()) return false;
+  return server !== readEnvironmentLeaseController(lease.metadata)?.bootId || await peerWarmCloseHoldEnds(db, lease, 0) !== null;
+}
+
 export async function stopWarmSandboxesPastWindowWhenDue(db: Db, now = new Date()): Promise<{ stopping: number }> {
   const next = await nextWarmSandboxStopAt(db);
   if (next === null || next > now.getTime()) return { stopping: 0 };

@@ -49,7 +49,7 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
-import { peerWarmCloseHoldEnds, stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
+import { peerWarmCloseHoldEnds, stopWarmSandboxesPastWindowWhenDue, warmCloseOverdue } from "../warm-sandbox-expiry.js";
 import { registerEmergencySandboxStops } from "../own-sandbox-stop.fork.js";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
@@ -1896,8 +1896,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     // A cancelled preparation can still be legacy: it never entered native dispatch.
     const borrowedClose = readWarmCloseOwed(lease)?.borrowedCloseBootId;
-    // Fork: its server is up, but the wait is over and it never put its release off. Files still to be saved have their own road.
-    const overdue = !deferral && !borrowedClose && await peerWarmCloseHoldEnds(db, lease, 0) !== null && !await nativeWorkspaceExportPendingForLease(db, lease);
+    // Fork: nobody put this release off, and nobody else comes back to it. Files still to be saved have their own road.
+    const overdue = !deferral && !borrowedClose && await warmCloseOverdue(db, lease) && !await nativeWorkspaceExportPendingForLease(db, lease);
     if (!deferral && !borrowedClose && !overdue && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
     const [owner] = await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
