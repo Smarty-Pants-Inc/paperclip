@@ -15,6 +15,7 @@ import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecovery
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { shortenProviderWait } from "../../__tests__/helpers/short-provider-wait.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -40,7 +41,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   let t: Task;
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 4);
   beforeEach(async () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);

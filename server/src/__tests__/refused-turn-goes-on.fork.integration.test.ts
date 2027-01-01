@@ -5,7 +5,8 @@ import { createServer } from "node:http";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it as vitestIt, vi } from "vitest";
+import { inParts } from "./helpers/test-parts.fork.js";
 import { activityLog, agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { patchInstanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -36,6 +37,8 @@ const SAFEGUARDS = "Cyber safeguards flagged this message. If this is legitimate
 const SOL = "gateway/gpt-6.1-sol", FABLE = "gateway/claude-fable-5-2", OPUS = "gateway/claude-opus-5-5", ASTRA = "gateway/gpt-6.3-astra", SONNET = "gateway/claude-sonnet-5-5";
 const LIST = [{ from: SOL, to: OPUS, effort: "high" }, { from: FABLE, to: SOL, effort: "high" }, { from: OPUS, to: ASTRA, effort: "high" }] as const;
 type Entries = NonNullable<Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getGeneral"]>>["modelAfterRefusal"]>[string];
+
+const it = inParts(vitestIt, 2);
 
 describe.skipIf(!support.supported)("a refused turn goes on on another model (fork)", () => {
   const { seed, expectStarted, cleanups } = settingsChangeFixture();

@@ -12,6 +12,7 @@ import { stoppedTurnTiming } from "@paperclipai/paperclip-runner";
 import { agents, authUsers, companyMemberships, createDb, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues,
   issueThreadInteractions, nativeRunFinalizations, nativeRunnerCheckpoints, runEventsDb, runIdentityContexts, toolApplications, toolConnections } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { joinSplitServers } from "../../__tests__/helpers/split-server.fork.js";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
@@ -40,7 +41,7 @@ const WORDS = "And April, please.";
 describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>), ben: string;
   beforeEach(async () => {
     if (!boxSupported) return;
@@ -310,7 +311,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     expect(await delivered(), "Ben's own run answers it").toEqual({ steered: 1, opened: 1 });
   }, 280_000);
 
-  it.each([["when it is reserved after the next server has the run", false], ["while that sender can still send it", true]])("is left to its sender %s", async (_name, asLeftOpen) => {
+  inParts(it, 3).each([["when it is reserved after the next server has the run", false], ["while that sender can still send it", true]])("is left to its sender %s", async (_name, asLeftOpen) => {
     if (!boxSupported) return;
     const run = await annasTurn();
     // The sender has reserved the message's place, looks for its files, and has sent nothing.

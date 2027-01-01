@@ -6,6 +6,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { authUsers, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
 const GIVEN_UP = "native_workspace_sync_out_retry_exhausted";
@@ -22,7 +23,7 @@ describeEmbeddedPostgres("a failed turn whose files were saved only later", () =
   });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
 
   boxIt.each(["one server process", "several"].flatMap(processes => [
     { writer: "the same person", next: "the same server", processes }, { writer: "the same person", next: "a server that was started after it", processes }, { writer: "another person", next: "the same server", processes }]))(

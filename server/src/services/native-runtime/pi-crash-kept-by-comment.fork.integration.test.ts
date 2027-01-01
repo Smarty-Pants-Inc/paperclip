@@ -7,7 +7,8 @@ import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
 import { activityLog, agents, agentWakeupRequests, heartbeatRuns, issues } from "@paperclipai/db";
-import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, realProcessIt as nativeTest } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -18,6 +19,8 @@ import { createStorageService } from "../../storage/service.js";
 // The provider ended at thread/resume, before any work. The system holds the task and resumes the same conversation by
 // itself. A write that decides nothing about the task leaves that plan alone; a decision about the task still ends it.
 // The task's timer is part of its policy, and only says when to look again: a change of the timer alone decides nothing.
+const realProcessIt = inParts(nativeTest, 2);
+
 describeEmbeddedPostgres("a write to a task whose crashed resume the system repeats", () => {
   const task = piCrashFixture();
 
