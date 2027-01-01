@@ -129,6 +129,12 @@ test("a part counts only when the factory starts from the module it replaces", (
     "alias-other": mock("@/lib/router", spread("react-router-dom")),
     "package-other": mock("@paperclipai/db", spread(issues)),
     "package-entry": mock("@paperclipai/db", spread("@paperclipai/db/client")),
+    // A helper from a sibling file of the same package keeps nothing of the module, however it is spelled.
+    "package-sibling": mock("@paperclipai/db/client", spread("@paperclipai/db/hints")),
+    "package-sibling-path": mock("@paperclipai/db/client", spread("../../../packages/database/src/hints.js")),
+    "package-root-sibling": mock("@paperclipai/db", spread("../../../packages/database/src/client.js")),
+    "path-sibling-package": mock("../../../packages/database/src/client.js", spread("@paperclipai/db/hints")),
+    "package-copy-sibling": mock("@paperclipai/runner", spread("../vendor/runner/hints.js")),
     // The original is loaded and thrown away.
     "bare-original": mock(issues, "await orig(); return { list: () => [] };", "orig"),
     "bare-original-line": mock(issues, "\n await orig()\n return { list: () => [] }\n", "orig"),
@@ -146,6 +152,10 @@ test("a part counts only when the factory starts from the module it replaces", (
     "alias-for-path": mock("@/services/issues", spread(issues)),
     "path-for-alias": mock(issues, spread("@/services/issues.js")),
     "package-for-path": mock("@paperclipai/db", spread("../../../packages/database/src/index.js")),
+    "package-built": mock("@paperclipai/db", spread("../../../packages/database/dist/index.js")),
+    "package-client-path": mock("@paperclipai/db/client", spread("../../../packages/database/src/client.js")),
+    "path-client-package": mock("../../../packages/database/src/client.js", spread("@paperclipai/db/client")),
+    "package-export-path": mock("@paperclipai/db/testing", spread("../../../packages/database/src/fixtures/start.js")),
     "package-for-copy": mock("@paperclipai/runner", spread("../vendor/runner/index.js")),
     "name-in-variable": mock(issues, spread(issues).replace(`"${issues}"`, "name")),
     "original-returned": mock(issues, "return await orig();", "orig"),
@@ -159,7 +169,10 @@ test("a part counts only when the factory starts from the module it replaces", (
   const head = commit("mocks", {
     "package.json": '{ "name": "root" }',
     "server/package.json": '{ "name": "@paperclipai/server" }',
-    "packages/database/package.json": '{ "name": "@paperclipai/db" }',
+    "packages/database/package.json": JSON.stringify({
+      name: "@paperclipai/db",
+      exports: { ".": "./src/index.ts", "./testing": { import: "./src/fixtures/start.ts" }, "./*": "./src/*.ts" },
+    }),
     ...Object.fromEntries(files),
   });
   const expected = {};
@@ -220,6 +233,10 @@ test("a mock is read however it is written, and named when it can't be read", ()
     "spy-quoted": ["NAMED partial", 'vi.mock("./store", { "spy": true });'],
     "spy-typed": ["NAMED partial", 'vi.mock("./store", { spy: true as const });'],
     "named-partial": ["NAMED partial", 'const keep = async (load) => ({ ...(await load()), a: 1 });\nvi.mock("./store", keep);'],
+    renamed_actual: ["NAMED partial", 'vi.doMock("./store", async () => { const { importActual: real } = vi; return { ...(await real<typeof import("./store")>("./store")), now: () => 0 }; });'],
+    renamed_actual_other: ["REFUSED replaces-own-module", 'vi.doMock("./store", async () => { const { importActual: real } = vi; return { ...(await real("./other")), now: () => 0 }; });'],
+    taken_actual: ["NAMED partial", 'const real = vi.importActual.bind(vi);\nvi.mock("./store", async () => ({ ...(await real("./store")), now: () => 0 }));'],
+    taken_mock: ["REFUSED replaces-own-module", 'const { doMock: swap } = vi;\nswap("./store", () => ({}));'],
     destructured: ["NAMED partial", 'const { importActual } = vi;\nvi.mock("./store", async () => ({ ...(await importActual("./store")), a: 1 }));'],
     bracketed: ["NAMED partial", 'vi.mock("./store", (async (load) => ({ ...(await load()), a: 1 })) as any);'],
     "passed-on": ["NAMED partial", 'vi.mock("./store", (load) => withClock(load));'],

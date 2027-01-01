@@ -89,28 +89,49 @@ function readers({ nodes, parents }, name, inside) {
 
 // ---- Stand-ins for our own modules ----
 
+const stem = (path) =>
+  path
+    .replace(/\/+$/, "")
+    .replace(/\.[cm]?[jt]sx?$/, "")
+    .replace(/(?:^|\/)index$/, "");
+// The nearest package around a place: its name, its folder and what it exports.
 const packages = new Map();
 function packageOf(dir) {
   if (!packages.has(dir)) {
     const file = posix.join(dir, "package.json");
     // A path can lead out of the repository. Git has no answer there, only an error.
     const source = file.startsWith("../") ? "" : show(file);
-    const name = /"name"\s*:\s*"([^"]+)"/.exec(source)?.[1];
+    let found;
+    try {
+      const { name, exports } = JSON.parse(source || "{}");
+      if (name) found = { name, dir, exports };
+    } catch {
+      // A broken package.json names no package.
+    }
     const up = posix.dirname(dir);
-    packages.set(dir, name ?? (up === dir ? undefined : packageOf(up)));
+    packages.set(dir, found ?? (up === dir ? undefined : packageOf(up)));
   }
   return packages.get(dir);
+}
+// The files that a package gives out under "@scope/name/<subpath>", under any condition.
+function exported(exports, subpath) {
+  const files = (value) => (typeof value === "string" ? [value] : value ? Object.values(value).flatMap(files) : []);
+  const key = subpath ? "./" + subpath : ".";
+  const map = exports && Object.keys(exports).some((name) => name.startsWith(".")) && typeof exports === "object" ? exports : { ".": exports };
+  if (key in map) return files(map[key]);
+  for (const pattern of Object.keys(map)) {
+    const [start, end] = pattern.split("*");
+    if (end === undefined || !key.startsWith(start) || !key.endsWith(end)) continue;
+    const star = key.slice(start.length, key.length - end.length);
+    return files(map[pattern]).map((file) => file.replaceAll("*", star));
+  }
+  return [];
 }
 
 // Can two names in this test stand for one module? In doubt yes: the review then looks at a named file,
 // but a good test is never refused for its spelling.
 function maybeSame(test, one, other) {
   const place = (name) => {
-    const stem = (path) =>
-      path
-        .replace(/\/+$/, "")
-        .replace(/\.[cm]?[jt]sx?$/, "")
-        .replace(/(?:^|\/)index$/, "");
     const plain = name.replace(/\?.*$/, "");
     if (/^\.{1,2}(?:\/|$)/.test(plain)) return { kind: "path", at: stem(posix.join(posix.dirname(test), plain)) };
     if (/^(?:@|file:\/)?\//.test(plain)) return { kind: "alias", at: stem(plain.replace(/^[^/]*\/+/, "")) };
@@ -121,10 +142,19 @@ function maybeSame(test, one, other) {
   // What "@/" stands for is configured elsewhere, so compare the part after it.
   if (a.kind === "alias") return !a.at || ("/" + b.at).endsWith("/" + a.at) || ("/" + a.at).endsWith("/" + b.at);
   if (a.kind === b.kind) return false;
-  // A package against a path: the same only if the path lies in that package, or in a copy with its name.
-  const name = /^(?:@[^/]+\/)?[^/]+/.exec(a.at)?.[0];
-  const copy = name?.startsWith("@paperclipai/") && b.at.split("/").includes(name.slice("@paperclipai/".length));
-  return copy || packageOf(b.at) === name;
+  // A package against a path: the same only if the path leads to what the package gives out under that very name,
+  // in the package itself or in a copy of it. Another file of the package is another module.
+  const name = /^(?:@[^/]+\/)?[^/]+/.exec(a.at)?.[0] ?? "";
+  const subpath = a.at.slice(name.length + 1);
+  const around = packageOf(b.at);
+  const folders = b.at.split("/");
+  const copy = name.startsWith("@paperclipai/") ? folders.lastIndexOf(name.slice("@paperclipai/".length)) : -1;
+  if (around?.name !== name && copy < 0) return false;
+  const inside = around?.name === name ? posix.relative(around.dir, b.at) : folders.slice(copy + 1).join("/");
+  // Source and build hold the same module.
+  const module = (file) => stem(posix.normalize(file)).replace(/^(?:src|dist)(?:\/|$)/, "");
+  const given = around?.name === name ? exported(around.exports, subpath) : [];
+  return [subpath, ...given.map(module)].includes(module(inside).replace(/^\.$/, ""));
 }
 
 // Is the value thrown away? Only two plain forms count, the bare statement and a constant that nothing reads.
@@ -141,7 +171,7 @@ function thrownAway(file, node, factory) {
 
 // What a mock puts in the module's place: "whole" when nothing of the real one is left, "partial" when the factory
 // loads the module it replaces and does something with it, "unread" when that can't be told from this file.
-function standIn(file, test, vi, name, factory) {
+function standIn(file, test, called, name, factory) {
   factory = bare(factory);
   if (factory?.type === "Identifier") {
     const made = file.nodes.find((node) => node.id?.name === factory.name && (isFunction(node) || node.type === "VariableDeclarator"));
@@ -156,9 +186,7 @@ function standIn(file, test, vi, name, factory) {
 
   const loads = file.nodes.filter((node) => {
     if (node.type !== "CallExpression" || node.start < factory.start || node.end > factory.end) return false;
-    const callee = bare(node.callee);
-    // Also after const { importActual } = vi.
-    if (callee.name !== "importActual" && !(property(callee) === "importActual" && vi.has(calledOn(callee)))) return false;
+    if (called(node.callee) !== "importActual") return false;
     const actual = string(node.arguments[0]);
     return actual === undefined || maybeSame(test, name, actual);
   });
@@ -174,18 +202,46 @@ function standIn(file, test, vi, name, factory) {
   return loads.some((load) => !thrownAway(file, load, factory)) ? "partial" : "whole";
 }
 
-function standIns(file, test) {
+// Tells which of Vitest's functions a call means: vi.mock, v.mock after import { vi as v }, and load after
+// const { importActual: load } = vi or const load = vi.importActual.
+function vitestCalls(file) {
   const vi = new Set(["vi", "vitest"]);
+  const taken = new Map();
+  const called = (node) => {
+    node = bare(node);
+    if (node?.type === "Identifier") return taken.get(node.name);
+    if (node?.type === "CallExpression") return property(bare(node.callee)) === "bind" ? called(bare(node.callee).object) : undefined;
+    return node?.type === "MemberExpression" && vi.has(calledOn(node)) ? property(node) : undefined;
+  };
   for (const node of file.nodes)
     if (node.type === "ImportSpecifier" && vi.has(node.imported.name) && file.parents.get(node).source.value === "vitest") vi.add(node.local.name);
+  const made = file.nodes.filter((node) => node.type === "VariableDeclarator" && node.init);
+  // One name can come from another, in any order, so go on until nothing is new.
+  for (let known; known !== vi.size + taken.size; ) {
+    known = vi.size + taken.size;
+    for (const { id, init } of made) {
+      const all = vi.has(bare(init).name);
+      if (id.type === "Identifier") {
+        if (all) vi.add(id.name);
+        else if (called(init)) taken.set(id.name, called(init));
+      } else if (all && id.type === "ObjectPattern")
+        for (const { type, key, computed, value } of id.properties) {
+          const local = value?.type === "AssignmentPattern" ? value.left : value;
+          if (type === "Property" && local.type === "Identifier") taken.set(local.name, computed ? string(key) : (key.name ?? string(key)));
+        }
+    }
+  }
+  return called;
+}
+
+function standIns(file, test) {
+  const called = vitestCalls(file);
   const found = new Set();
   for (const node of file.nodes) {
-    if (node.type !== "CallExpression") continue;
-    const callee = bare(node.callee);
-    if (!["mock", "doMock"].includes(property(callee)) || !vi.has(calledOn(callee))) continue;
+    if (node.type !== "CallExpression" || !["mock", "doMock"].includes(called(node.callee))) continue;
     const name = string(node.arguments[0]);
     if (name === undefined) found.add("unread");
-    else if (OUR_MODULE.test(name)) found.add(standIn(file, test, vi, name, node.arguments[1]));
+    else if (OUR_MODULE.test(name)) found.add(standIn(file, test, called, name, node.arguments[1]));
   }
   return found;
 }
