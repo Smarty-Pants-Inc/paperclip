@@ -528,7 +528,9 @@ export async function crashScene(stage: Stage) {
     /** The server puts waiting messages into the running turn, where it may. */
     offersWhatWaits: async () => { for (let time = 0; time < 2; time++) await reconsiderQueuedCommentSteering(db, { companyId, issueId, agentId }); },
     /** While this holds, the server takes requests and starts no run. */
-    holdsStarts: closeProcessRunAdmission, startsGo: resetProcessRunAdmissionForTests,
+    holdsStarts: closeProcessRunAdmission,
+    /** On the server's disk runs start only while the fixture looks for work (letsRunsStart): else the routes' own heartbeat, which has no stand-in for Pi, can take one. */
+    startsGo: () => { if (stage.box) resetProcessRunAdmissionForTests(); },
     /** The agent gets a model of another provider. */
     otherProvider: async () => ok(await admin().patch(`/api/agents/${agentId}`).send({ adapterConfig: { model: "openai/gpt-other" } })),
     /** The agent works with this AI account of the company. */
