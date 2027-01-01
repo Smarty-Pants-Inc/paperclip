@@ -11,6 +11,7 @@
 // The times are those of the saved edits, so they are the same after a restart:
 // what isn't finished then is found in the log. Nothing is looked at while there
 // is nothing unfinished.
+import { kindOf } from "./kind-of.ts";
 import { PageTooLarge } from "./page-host.ts";
 import { DocumentClosed, type SmartStore } from "./store.ts";
 import { textOf } from "./text.ts";
@@ -22,6 +23,8 @@ const PAUSE_MS = 3_000;
 /** After a failure: again after this long. */
 const AGAIN_MS = 30_000;
 
+/** "never": this page can't be made into a text, however often it is tried. */
+export type Outcome = "finished" | "not now" | "never";
 type Unfinished = { first: number; last: number; timer: NodeJS.Timeout | null };
 
 export class Finisher {
@@ -31,8 +34,8 @@ export class Finisher {
   private readonly settled: (documentId: string) => Promise<void>;
   private readonly tell: () => void;
   private readonly unfinished = new Map<string, Unfinished>();
-  /** People who typed and then lost their connection, by document. */
-  private readonly lost = new Map<string, Set<string>>();
+  /** Connections that broke after their person had typed, or perhaps had, by document. */
+  private readonly lost = new Map<string, Set<{ userId: string }>>();
   private readonly turns = new Map<string, Promise<void>>();
   private over = false;
 
@@ -57,14 +60,20 @@ export class Finisher {
   }
 
   came(documentId: string, userId: string) {
-    this.lost.get(documentId)?.delete(userId);
+    for (const one of this.lost.get(documentId) ?? []) if (one.userId === userId) this.lost.get(documentId)!.delete(one);
   }
 
-  /** `left`: they went back or opened something else; if not, the connection just ended. `empty`: whether nobody has it open now. */
-  async went(documentId: string, userId: string, how: { left: boolean; typed: boolean; empty: () => boolean }) {
-    if (!how.left && how.typed) this.lost.set(documentId, (this.lost.get(documentId) ?? new Set()).add(userId));
-    if (!how.empty()) return;
+  /**
+   * `left`: they went back or opened something else; if not, the connection just ended. `typed`: whether anything of theirs
+   * was saved in it. `empty`: whether nobody has it open now.
+   */
+  async went(documentId: string, userId: string, how: { left: boolean; typed: () => boolean; empty: () => boolean }) {
+    // Their first words may still be on their way. Until that's known they count as somebody who typed, also for whoever goes after them.
+    const broke = how.left ? null : { userId };
+    if (broke) this.lost.set(documentId, (this.lost.get(documentId) ?? new Set()).add(broke));
+    else if (!how.empty()) return;
     await this.settled(documentId); // what they typed last may still be on its way
+    if (broke && !how.typed()) this.lost.get(documentId)?.delete(broke);
     if (how.empty() && this.unfinished.has(documentId) && !this.lost.get(documentId)?.size) await this.finish(documentId);
   }
 
@@ -97,8 +106,10 @@ export class Finisher {
     u.timer.unref();
   }
 
-  /** Makes a version of what is saved now. False if it couldn't be made. */
-  finish = (documentId: string): Promise<boolean> => this.inTurn(documentId, () => this.finishNow(documentId));
+  /** Makes a version of what is saved once `before` is done. */
+  finish(documentId: string, before = () => this.settled(documentId)): Promise<Outcome> {
+    return this.inTurn(documentId, () => this.finishNow(documentId, before));
+  }
 
   /** Versions of one document are made one after the other, an agent's too: each has to know of the one before. */
   inTurn<T>(documentId: string, make: () => Promise<T>): Promise<T> {
@@ -109,29 +120,29 @@ export class Finisher {
     return mine;
   }
 
-  private async finishNow(documentId: string): Promise<boolean> {
+  private async finishNow(documentId: string, before: () => Promise<void>): Promise<Outcome> {
     const u = this.unfinished.get(documentId);
     if (u?.timer) clearTimeout(u.timer);
     this.unfinished.delete(documentId);
     try {
-      await this.settled(documentId);
+      await before();
       const made = await this.withRight(async () => {
         if (!(await this.store.hasUnfinished(documentId, this.page))) return false;
         return this.store.saveVersion(documentId, this.page, await textOf(this.store, documentId, this.page));
       });
       this.lost.delete(documentId);
       if (made) this.tell();
-      return true;
+      return "finished";
     } catch (err) {
       // Locked meanwhile: its draft stays as it is until it's unlocked and somebody types again. Deleted: there is nothing left to do.
-      if (err instanceof DocumentClosed) return false;
-      console.error("[smarts] a finished version was not made:", err instanceof Error ? err.message : err);
-      if (err instanceof PageTooLarge) return false; // it won't get smaller by waiting
+      if (err instanceof DocumentClosed) return "not now";
+      console.error("[smarts] a finished version was not made:", kindOf(err));
+      if (err instanceof PageTooLarge) return "never"; // it won't get smaller by waiting
       const again = this.unfinished.get(documentId) ?? u ?? { first: Date.now(), last: Date.now(), timer: null };
       this.unfinished.set(documentId, again);
       if (again.timer) clearTimeout(again.timer);
       this.wait(documentId, again, AGAIN_MS);
-      return false;
+      return "not now";
     }
   }
 }

@@ -418,7 +418,7 @@ import {
 import { decideIssueAccess as decideIssueAccessWith, type DecidedIssue } from "./issue-access.js";
 import { smartsAsSwitched } from "../smarts/documents.js";
 import type { SmartsSupervisor } from "../smarts/supervisor.js";
-import { createSmartVersionSaver } from "../smarts/versions.js";
+import { assertFinished, createSmartVersionSaver, NotFinished } from "../smarts/versions.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectIssueWorkspaceCommandPaths,
@@ -4083,7 +4083,7 @@ export function issueRoutes(
     pluginWorkerManager?: PluginWorkerManager;
     taskWatchdogEnqueueWakeup?: TaskWatchdogServiceDeps["enqueueWakeup"] | null;
     /** The documents' process, in a server that runs it. */
-    smarts?: Pick<SmartsSupervisor, "finish" | "saveVersionsBy">;
+    smarts?: Pick<SmartsSupervisor, "whileFinished" | "saveVersionsBy">;
     recoveryActionEnqueueWakeup?: (
       agentId: string,
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
@@ -13858,9 +13858,20 @@ export function issueRoutes(
     });
   }
 
-  async function finishSmart(issueId: string, key: string) {
-    const doc = opts.smarts ? await documentsSvc.getIssueDocumentByKey(issueId, key) : null;
-    if (doc?.smart) await opts.smarts!.finish(doc.id);
+  /**
+   * Locks a document. Locked is what people have in front of them: a Smart's draft becomes the text that agents read first, too.
+   * Throws NotFinished if that didn't work, and may in a moment. A page that can't be made into a text at all is locked with the
+   * text it has, or it could never be.
+   */
+  async function lockDocument(input: { issueId: string; key: string; lockedByAgentId: string | null; lockedByUserId: string | null }) {
+    const doc = await documentsSvc.getIssueDocumentByKey(input.issueId, input.key);
+    if (!doc?.smart || doc.lockedAt || !(await smartsAsSwitched(db, [doc]))[0]!.smart) return documentsSvc.lockIssueDocument(input);
+    const lock = async (never: boolean) => {
+      if (never) return documentsSvc.lockIssueDocument(input);
+      await assertFinished(db, doc.id); // before getting in line behind a save that takes long
+      return documentsSvc.lockIssueDocument({ ...input, check: assertFinished });
+    };
+    return opts.smarts ? opts.smarts.whileFinished(doc.id, lock) : lock(false);
   }
 
   opts.smarts?.saveVersionsBy(createSmartVersionSaver(db, async ({ issueId, userId, agentId, runId }, write) => {
@@ -13959,15 +13970,21 @@ export function issueRoutes(
       return;
     }
 
-    // Locked is what people have in front of them, not the last finished version.
-    await finishSmart(issue.id, keyParsed.data);
     const actor = getActorInfo(req);
-    const result = await documentsSvc.lockIssueDocument({
+    const result = await lockDocument({
       issueId: issue.id,
       key: keyParsed.data,
       lockedByAgentId: actor.agentId ?? null,
       lockedByUserId: actor.actorType === "user" ? actor.actorId : null,
+    }).catch((err) => {
+      if (err instanceof NotFinished) return null;
+      throw err;
     });
+    if (!result) {
+      res.setHeader("Retry-After", "2");
+      res.status(503).json({ code: "not-finished", error: "This document isn't locked yet: what was typed last isn't finished. Try again in a moment." });
+      return;
+    }
 
     if (result.changed) {
       await logActivity(db, {

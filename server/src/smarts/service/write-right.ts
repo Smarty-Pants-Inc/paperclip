@@ -13,8 +13,13 @@
 //     only when every save of the one before has ended, one way or the other.
 //   - It is held only while a document is open, or for a moment to see that it
 //     can be had. With nobody there, nothing asks the database.
+//   - It is renewed on the connection on which the database says that rights may
+//     have changed (line.ts): that shows both that this process goes on, and that
+//     it still hears.
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
+
+import { Line } from "./line.ts";
 
 export const LASTS_S = 15;
 const RENEW_MS = 5_000;
@@ -25,6 +30,8 @@ const AGAIN_MS = 250;
 export class RightLost extends Error {}
 
 export class WriteRight {
+  /** Up only while the right is held. */
+  readonly line: Line;
   private readonly pool: pg.Pool;
   private readonly holder = randomUUID();
   private fence: string | null = null;
@@ -34,8 +41,17 @@ export class WriteRight {
   /** The right is gone although it was wanted: nothing that is open may go on. */
   onLost: (why: string) => void = () => undefined;
 
-  constructor(pool: pg.Pool) {
+  constructor(pool: pg.Pool, listenUrl: string) {
     this.pool = pool;
+    this.line = new Line(listenUrl, async (change) => {
+      const fence = this.fence;
+      const renewed = await change(
+        "update smart_writer set expires_at = clock_timestamp() + make_interval(secs => $3) where id = 1 and holder = $1 and fence = $2 and expires_at > clock_timestamp() returning 1",
+        [this.holder, fence, LASTS_S],
+      );
+      // It may have been given back while this was on its way, and even taken anew.
+      if (renewed === 0 && this.fence === fence) this.lost("it ran out, or another process has it");
+    });
   }
 
   get held() {
@@ -61,7 +77,8 @@ export class WriteRight {
       const { got, wait } = await this.tryOnce();
       if (got) {
         this.fence = got;
-        this.timer = setInterval(() => void this.renew(), RENEW_MS);
+        this.timer = setInterval(() => void this.line.renew(), RENEW_MS);
+        void this.line.open().catch(() => undefined);
         return;
       }
       // One look when it runs out, not one after the other until then.
@@ -95,22 +112,6 @@ export class WriteRight {
     }
   }
 
-  private async renew() {
-    const fence = this.fence;
-    if (fence === null) return;
-    try {
-      const res = await this.pool.query(
-        "update smart_writer set expires_at = clock_timestamp() + make_interval(secs => $3) where id = 1 and holder = $1 and fence = $2 and expires_at > clock_timestamp()",
-        [this.holder, fence, LASTS_S],
-      );
-      // It may have been given back while this was on its way, and even taken anew.
-      if (res.rowCount === 0 && this.fence === fence) this.lost("it ran out, or another process has it");
-    } catch (err) {
-      // The database is away. Saves fail by themselves, and the row decides when it is back.
-      console.error("[smarts] the right to write wasn't renewed:", err instanceof Error ? err.message : err);
-    }
-  }
-
   /** Also called by a save that was refused. */
   lost(why: string) {
     if (this.fence === null) return;
@@ -123,6 +124,7 @@ export class WriteRight {
     this.fence = null;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.line.close();
   }
 
   /** Gives it back, so that the next one needn't wait. Only once nothing is being saved any more. */

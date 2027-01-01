@@ -31,6 +31,7 @@ import type { WebSocket } from "ws";
 import * as Y from "yjs";
 
 import { type DocHost, type OpenDoc, ThreadDied } from "./doc-host.ts";
+import { kindOf } from "./kind-of.ts";
 import { deletesNothing, Known, reaches } from "./known.ts";
 import * as memory from "./memory.ts";
 import { metrics } from "./metrics.ts";
@@ -85,7 +86,8 @@ export type Conn = {
   outbox: Outbox;
   /** When this person last edited the document in this connection; 0 if never. */
   editedAt: number;
-  send: (msg: Record<string, unknown>) => void;
+  /** `alive`: it only shows that this connection is still there. */
+  send: (msg: Record<string, unknown>, alive?: true) => void;
 };
 
 /** `group`: what is saved together or not at all: the edits of one message. */
@@ -184,8 +186,8 @@ export function newConn(ws: WebSocket, user: Person): Conn {
     awarenessClients: new Set(),
     outbox,
     editedAt: 0,
-    send: (msg) => {
-      if (!conn.cut && ws.readyState === ws.OPEN) outbox.reply(JSON.stringify(msg));
+    send: (msg, alive) => {
+      if (!conn.cut && ws.readyState === ws.OPEN) outbox.reply(JSON.stringify(msg), alive);
     },
   };
   return conn;
@@ -461,7 +463,7 @@ export class Room implements memory.Tenant {
       .then((a) => void (this.structs = a.structs))
       .catch((err) => {
         // The log has them. A document that can't take an edit is loaded again when it is next needed.
-        if (!(err instanceof ThreadDied)) console.error(`[smarts ${this.id}] an edit did not apply`, err instanceof Error ? err.message : err);
+        if (!(err instanceof ThreadDied)) console.error(`[smarts ${this.id}] an edit did not apply`, kindOf(err));
         if (this.host === host) this.live = "no";
       })
       .finally(() => this.behind(-bytes));
@@ -498,7 +500,7 @@ export class Room implements memory.Tenant {
   private async openAgain() {
     if (this.jobs > 0 && !this.host && this.editing) return; // on its way already
     if ((this.host && !this.host.dead) || this.conns.size === 0) return;
-    await this.run(() => this.open(true)).catch((err) => console.error(`[smarts ${this.id}] could not open`, err instanceof Error ? err.message : err));
+    await this.run(() => this.open(true)).catch((err) => console.error(`[smarts ${this.id}] could not open`, kindOf(err)));
   }
 
   fold(): Promise<void> {
@@ -522,14 +524,14 @@ export class Room implements memory.Tenant {
         await host.ask({ op: "close", document: this.id });
       }
     } catch (err) {
-      if (!(err instanceof ThreadDied)) console.error(`[smarts ${this.id}] fold without a snapshot`, err);
+      if (!(err instanceof ThreadDied)) console.error(`[smarts ${this.id}] fold without a snapshot`, kindOf(err));
     }
     this.closed();
     metrics.folded += 1;
     try {
       for (const s of states) await this.written(s.docId, s.seq, s, s.of);
     } catch (err) {
-      console.error(`[smarts ${this.id}] snapshot not written`, err instanceof Error ? err.message : err);
+      console.error(`[smarts ${this.id}] snapshot not written`, kindOf(err));
     } finally {
       release();
     }
@@ -603,6 +605,15 @@ export class Room implements memory.Tenant {
   /** Ends it for everyone here: the document is gone, or the service is. What isn't committed is refused. */
   cutAll(close: Close) {
     for (const c of [...this.conns]) this.cut(c, close);
+  }
+
+  /** Saves everything that has arrived so far, and then nothing more until the returned function is called: what comes meanwhile waits. */
+  async standStill(): Promise<() => void> {
+    await Promise.all(this.arriving);
+    let go!: () => void;
+    const until = new Promise<void>((done) => (go = done));
+    await new Promise<void>((begun) => void this.run(() => (begun(), until)));
+    return go;
   }
 
   /** Once everything that has arrived so far is saved or refused. It only looks on: two who wait here at once would else wait for each other, for ever. */
@@ -684,10 +695,10 @@ export class Room implements memory.Tenant {
         try {
           await this.store.releaseSeed(this.id, conn.id);
         } catch (err) {
-          console.error(`[smarts ${this.id}] seed release not recorded`, err instanceof Error ? err.message : err);
+          console.error(`[smarts ${this.id}] seed release not recorded`, kindOf(err));
         }
         this.notify({ t: "seed-changed", done: false }, null);
-      }).catch((err) => console.error(`[smarts ${this.id}] seed release failed`, err));
+      }).catch((err) => console.error(`[smarts ${this.id}] seed release failed`, kindOf(err)));
     }
     if (this.conns.size === 0) {
       memory.leaveLine(this);
@@ -705,7 +716,7 @@ export class Room implements memory.Tenant {
         this.editing = true;
         this.forgetDocs();
         this.onEmpty(this);
-      })).catch((err) => console.error(`[smarts ${this.id}] closing failed`, err));
+      })).catch((err) => console.error(`[smarts ${this.id}] closing failed`, kindOf(err)));
     }
   }
 
@@ -759,11 +770,11 @@ export class Room implements memory.Tenant {
       case "aw":
         return this.awareness(conn, msg);
       case "seed":
-        return this.seed(conn, reqId);
+        return this.afterAsking(conn, () => this.seed(conn, reqId));
       case "seeded":
-        return this.seeded(conn, reqId);
+        return this.afterAsking(conn, () => this.seeded(conn, reqId));
       case "ping":
-        return conn.send({ t: "pong", id: reqId, at: Date.now() });
+        return conn.send({ t: "pong", id: reqId, at: Date.now() }, true);
       default:
         return conn.send({ t: "error", id: reqId, error: "unknown message" });
     }
@@ -787,7 +798,7 @@ export class Room implements memory.Tenant {
         return answer();
       })).catch((err) => {
         this.nack(conn, reqId, "pull failed");
-        console.error(`[smarts ${this.id}] pull failed`, err);
+        console.error(`[smarts ${this.id}] pull failed`, kindOf(err));
       });
       return;
     }
@@ -804,7 +815,7 @@ export class Room implements memory.Tenant {
       })
       .catch((err) => {
         this.nack(conn, reqId, "pull failed");
-        console.error(`[smarts ${this.id}] pull failed`, err);
+        console.error(`[smarts ${this.id}] pull failed`, kindOf(err));
       });
   }
 
@@ -1119,22 +1130,26 @@ export class Room implements memory.Tenant {
       this.pending.push(...edits);
       this.scheduleDrain();
     };
-    if (!conn.asked) return enter();
-    // Paperclip is asked about this person after their edit arrived. The answers come in the order of the edits.
+    this.afterAsking(conn, enter, () => conn.outbox.request(-bytes));
+  }
+
+  /** Paperclip is asked about this person after their edit or claim arrived. The answers come in the order of the questions. */
+  private afterAsking(conn: Conn, go: () => void, dropped?: () => void) {
+    if (!conn.asked) return go();
     const arrival: Promise<void> = conn.asked().then((yes) => {
       this.arriving.delete(arrival);
-      if (yes && !conn.cut) enter();
-      else conn.outbox.request(-bytes);
+      if (yes && !conn.cut) go();
+      else dropped?.();
     });
     this.arriving.add(arrival);
   }
-  /** Edits that arrived and wait for Paperclip's answer about who sent them. The room stays while there are any. */
+  /** Edits and claims that arrived and wait for Paperclip's answer about who sent them. The room stays while there are any. */
   private readonly arriving = new Set<Promise<void>>();
 
   private scheduleDrain() {
     if (this.drainScheduled) return;
     this.drainScheduled = true;
-    void this.run(() => this.drain()).catch((err) => console.error(`[smarts ${this.id}] drain failed`, err));
+    void this.run(() => this.drain()).catch((err) => console.error(`[smarts ${this.id}] drain failed`, kindOf(err)));
   }
 
   /** Every edit received so far, but of the messages of keepers only the oldest: each is compared and saved by itself, and people's edits go in between. */
@@ -1195,7 +1210,7 @@ export class Room implements memory.Tenant {
         else effective.push({ p, doc, stored: { documentId: this.id, docId: p.docId, update: p.update, ...authorOf(p.conn), connectionId: p.conn.id, opId: p.opId, yjsClientIds: p.clientIds } });
       }
     } catch (err) {
-      console.error(`[smarts ${this.id}] could not take edits`, err);
+      console.error(`[smarts ${this.id}] could not take edits`, kindOf(err));
       return this.failAndReset(batch, "store unavailable");
     }
 
@@ -1203,7 +1218,7 @@ export class Room implements memory.Tenant {
     try {
       committed = await this.store.commit(
         effective.map((e) => e.stored),
-        () => effective.some(({ p: { conn } }) => conn.cut || conn.held?.() || conn.may?.().write === false || conn.keeper?.late()),
+        () => effective.some(({ p: { conn } }) => withdrawn(conn) || conn.keeper?.late()),
         batch[0].conn.keeper?.version(),
       );
     } catch (err) {
@@ -1220,7 +1235,7 @@ export class Room implements memory.Tenant {
         if (err.why === "gone") this.cutAll(CLOSE.deleted);
         return;
       }
-      console.error(`[smarts ${this.id}] commit failed`, err);
+      console.error(`[smarts ${this.id}] commit failed`, kindOf(err));
       return this.failAndReset(batch, "store unavailable");
     }
 
@@ -1400,7 +1415,7 @@ export class Room implements memory.Tenant {
           release();
         }
       } catch (err) {
-        if (!(err instanceof ThreadDied)) console.error(`[smarts ${this.id}] no new stored copy`, err instanceof Error ? err.message : err);
+        if (!(err instanceof ThreadDied)) console.error(`[smarts ${this.id}] no new stored copy`, kindOf(err));
       } finally {
         this.copying = false;
       }
@@ -1462,6 +1477,8 @@ export class Room implements memory.Tenant {
       return conn.send({ t: "error", error: "malformed presence" });
     }
     let accepted = false;
+    // A page also sends its cursor when it hasn't moved, every 15 seconds: without that the others would take its person for gone.
+    let moved = false;
     for (const e of entries) {
       const cur = this.presence.get(e.clientId);
       // A connection speaks only for itself: presence must name the signed-in person,
@@ -1473,6 +1490,7 @@ export class Room implements memory.Tenant {
       const curClock = cur?.clock ?? -1;
       if (curClock < e.clock || (curClock === e.clock && e.state === null && cur?.state !== null)) {
         const still = cur !== undefined && JSON.stringify(cur.state) === JSON.stringify(e.state);
+        moved ||= !still;
         this.setPresence(e, conn, still ? cur.movedAt : undefined);
         if (e.state === null) conn.awarenessClients.delete(e.clientId);
         else conn.awarenessClients.add(e.clientId);
@@ -1481,7 +1499,7 @@ export class Room implements memory.Tenant {
     }
     if (accepted) {
       metrics.awarenessRelayed += 1;
-      for (const c of this.conns) if (c !== conn) c.outbox.cursors();
+      for (const c of this.conns) if (c !== conn) c.outbox.cursors(moved);
     }
   }
 
@@ -1494,7 +1512,9 @@ export class Room implements memory.Tenant {
       if (!mayClaim()) return;
       if (conn.may?.().write === false) return conn.send({ t: "seed", id: reqId, granted: false, done: false });
       const live = [...this.conns].map((c) => c.id);
-      const r = await this.store.claimSeed(this.id, conn.id, live);
+      const r = await this.store.claimSeed(this.id, conn.id, live, () => withdrawn(conn)).catch((err) => this.notWritten(err));
+      if (r === "withdrawn") return this.seed(conn, reqId);
+      if (!r) return conn.send({ t: "seed", id: reqId, granted: false, done: false });
       if (r.granted && !this.conns.has(conn)) {
         // Gone while it was written: the grant goes back, as when a holder leaves.
         await this.store.releaseSeed(this.id, conn.id);
@@ -1512,16 +1532,31 @@ export class Room implements memory.Tenant {
         if (this.conns.has(conn)) this.parkedSeeds.push({ conn, again: () => this.seeded(conn, reqId) });
         return;
       }
-      const ok = await this.store.markSeeded(this.id, conn.id);
+      const marked = conn.may?.().write !== false && (await this.store.markSeeded(this.id, conn.id, () => withdrawn(conn)).catch((err) => this.notWritten(err)));
+      if (marked === "withdrawn") return this.seeded(conn, reqId);
+      const ok = marked === true;
       if (ok && this.seedHolder === conn.id) this.seedHolder = null;
       conn.send({ t: "seeded", id: reqId, ok });
       if (ok) this.notify({ t: "seed-changed", done: true }, conn);
     }).catch(() => this.nack(conn, reqId, "seed mark failed"));
   }
+
+  /**
+   * Nothing was written, and nobody is told that it was. Null: the document was locked or deleted in Paperclip.
+   * "withdrawn": something changed about the person while it waited, and what holds for them now decides.
+   */
+  private notWritten(err: unknown): null | "withdrawn" {
+    if (err instanceof CommitWithdrawn) return "withdrawn";
+    if (!(err instanceof DocumentClosed)) throw err;
+    if (err.why === "gone") this.cutAll(CLOSE.deleted);
+    return null;
+  }
 }
 
 /** A plugin has no name. */
 const authorOf = ({ user: { id } }: Conn) => (id.startsWith("agent:") ? { actorUserId: null, actorAgentId: id.slice(6) } : { actorUserId: id || null });
+/** Asked last thing before a write is committed: whether this person may still write, as far as is known by then. */
+const withdrawn = (conn: Conn): boolean => conn.cut || Boolean(conn.held?.()) || conn.may?.().write === false;
 
 function editMessage(docId: string, data: string, seq: number, by: string): string {
   return `{"t":"update","doc":${JSON.stringify(docId)},"data":"${data}","seq":"${seq}","by":${JSON.stringify(by)}}`;

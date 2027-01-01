@@ -2,11 +2,12 @@
 // connection itself is in smarts/passthrough.ts.
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
-import { documents, issueAttachments, issueDocuments, smartDocuments, smartFiles, type Db } from "@paperclipai/db";
+import { authSessions, documents, issueAttachments, issueDocuments, smartDocuments, smartFiles, type Db } from "@paperclipai/db";
 import { issueDocumentKeySchema, newSmartOnTaskSchema, putSmartFileSchema, type OpenSmart, type SmartRefusal, type SmartRefusalCode, type SmartRights } from "@paperclipai/shared";
 import { z } from "zod";
 import { HttpError } from "../errors.js";
 import { validate } from "../middleware/validate.js";
+import { signInWasUnread } from "../services/membership-read-cache.js";
 import { accessService, instanceSettingsService, issueService, logActivity } from "../services/index.js";
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { openAsSmart } from "../smarts/existing.js";
@@ -49,10 +50,12 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
 
   /** The switch is on, and a person asks. Else it is answered here. */
   async function open(req: Request, res: Response): Promise<boolean> {
-    if (req.actor.type === "none") return refuse(res, "signed-out"), false;
+    // If the sign-in couldn't be read, that's no answer about this person, neither a yes nor a no: they may be asked about again.
+    if (req.actor.type === "none") return refuse(res, signInWasUnread() ? "failed" : "signed-out"), false;
     if (req.actor.type !== "board" || !req.actor.userId) return refuse(res, "people-only"), false;
     assertNotSupportSession(req.actor);
-    const on = people && (await settings.getExperimental()).enableSmarts;
+    // Not from memory, which may be 2 seconds old: whoever is asked about because this has changed isn't asked about again.
+    const on = people && (await settings.getExperimentalReadOnly()).enableSmarts;
     // The switch may have been turned in another server, and this one not have heard of it.
     if (on === (smarts.state() === "off")) void smarts.look();
     if (!on) refuse(res, "smarts-off");
@@ -66,8 +69,8 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
     const [smart] = !id.success ? [] : await db
       .select({ id: documents.id, title: documents.title, lockedAt: documents.lockedAt, key: issueDocuments.key, issueId: issueDocuments.issueId })
       .from(smartDocuments)
-      .innerJoin(documents, eq(documents.id, smartDocuments.documentId))
-      .innerJoin(issueDocuments, eq(issueDocuments.documentId, documents.id))
+      .innerJoin(documents, and(eq(documents.id, smartDocuments.documentId), eq(documents.companyId, smartDocuments.companyId)))
+      .innerJoin(issueDocuments, and(eq(issueDocuments.documentId, documents.id), eq(issueDocuments.companyId, smartDocuments.companyId)))
       .where(eq(smartDocuments.documentId, id.data));
     const [, error] = REFUSED["not-found"];
     // First whether they may read it, also when they want to change something: a reader is told more than a stranger.
@@ -118,10 +121,17 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
     if (found) res.json(await describe(req, found));
   });
 
-  // Asked by the documents' process too, with the person's own sign-in, while they have the document open and for each of their edits.
+  // Asked by the documents' process too, with the person's own sign-in: when they open the document, for each of their edits,
+  // and when something has changed that this answer is read from. Whatever is read here, also in the checks it calls, needs a
+  // trigger that says so (migration "smart_rights"), and may not come from memory; smart-rights.integration.test.ts looks for both.
   router.get("/smarts/:id/may", async (req, res) => {
     const found = await readable(req, res);
-    if (found) res.json({ ...(await rightsOf(req, found)), you: you(req) });
+    if (!found) return;
+    const rights = await rightsOf(req, found);
+    // Nothing changes when a sign-in runs out, so the answer says when that will be.
+    const [signIn] = req.actor.sessionId ? await db.select({ until: authSessions.expiresAt }).from(authSessions).where(eq(authSessions.id, req.actor.sessionId)) : [];
+    if (req.actor.source === "session" && !signIn) return refuse(res, "signed-out");
+    res.json({ ...rights, until: signIn?.until, you: you(req) });
   });
 
   router.get(["/smarts/:id/history", "/smarts/:id/at/:seq"], async (req, res) => {
@@ -160,9 +170,11 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
     const key = String(req.params.key);
     // Only an attachment of this document's own task: else a picture would lead out of what its readers may see.
     const [attachment] = await db.select({ id: issueAttachments.id }).from(issueAttachments)
-      .where(and(eq(issueAttachments.id, req.body.attachmentId), eq(issueAttachments.issueId, issue.id)));
+      .where(and(eq(issueAttachments.id, req.body.attachmentId), eq(issueAttachments.companyId, issue.companyId), eq(issueAttachments.issueId, issue.id)));
     if (!attachment || !FILE_KEY.test(key)) return refuse(res, "no-file");
-    await db.insert(smartFiles).values({ documentId: smart.id, key, attachmentId: attachment.id, createdByUserId: req.actor.userId }).onConflictDoNothing();
+    // The same picture saved again brings its new attachment. The one from before may be deleted, and the page still shows the picture.
+    const holds = { attachmentId: attachment.id, createdByUserId: req.actor.userId };
+    await db.insert(smartFiles).values({ documentId: smart.id, key, ...holds }).onConflictDoUpdate({ target: [smartFiles.documentId, smartFiles.key], set: holds });
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId, runId: actor.runId,
