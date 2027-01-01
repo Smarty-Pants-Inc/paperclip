@@ -183,7 +183,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { countRepeatedRefusal, FROM_OUTSIDE, isFromOutside, isMuseWireProvider, isOwnComputerAgent, ownerStartsTask, refuseOwnComputerStart, refuseOwnComputerWake } from "../../modules/external-agents/own-computer.js";
+import { countRepeatedRefusal, FROM_OUTSIDE, isFromOutside, isMuseWireProvider, isOwnComputerAgent, ownerStartsTask, refuseOwnComputerStart, refuseOwnComputerWake } from "../../modules/external-agents/index.js";
 import {
   afterTransactionCommit,
   agents,

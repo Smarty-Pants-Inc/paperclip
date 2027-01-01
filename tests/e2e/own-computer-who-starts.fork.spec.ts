@@ -138,7 +138,7 @@ test("only she answers a question that her agent asks in the middle of its work"
 
     const second = await ask();
     const refused = await second.says(bob, "Bob says rye");
-    await new Promise(resolve => setTimeout(resolve, 10_000));
+    await new Promise(resolve => setTimeout(resolve, 10_000)); // test-budget:allow-sleep: shows that his answer does not arrive, and nothing announces that
     expect(got.join(), "his answer reaches her computer").not.toContain("Bob says rye");
     expect(refused.status).toBe(403);
     expect((await second.open())?.id, "the question is still open for her").toBe(second.question.id);
@@ -197,7 +197,7 @@ test("the page says that her routines don't start by the clock on her computer, 
     await anna.ok("POST", `/routines/${id}/run`, {});
     await expect.poll(arrived, { timeout: 90_000 }).toBe(1);
     await anna.ok("POST", `/routines/${id}/triggers`, { kind: "schedule", cronExpression: "* * * * *", timezone: "UTC" });
-    await new Promise(resolve => setTimeout(resolve, 130_000));
+    await new Promise(resolve => setTimeout(resolve, 130_000)); // test-budget:allow-sleep: two turns of a real schedule have to pass without a start
     await done(await task(anna));
     expect(await arrived(), "by the clock").toBe(1);
     await expect(page.getByText(/routines? .*(schedule|clock|by themselves)/i)).toBeVisible();

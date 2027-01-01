@@ -443,7 +443,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { isOwnComputerAgent } from "../modules/external-agents/own-computer.js";
+import { isOwnComputerAgent } from "../modules/external-agents/index.js";
 import {
   ISSUE_BLOCKER_STALLED_WAKE_REASON,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,

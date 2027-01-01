@@ -38,7 +38,7 @@ import {
   readCachedInstanceAdmin,
 } from "./membership-read-cache.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
-import { AgentTurnStarted } from "../modules/external-agents/admission.js";
+import { AgentTurnStarted } from "../modules/external-agents/index.js";
 import { DEADLOCK_DETECTED_CODE, postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 
 export const BOARD_API_KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000;

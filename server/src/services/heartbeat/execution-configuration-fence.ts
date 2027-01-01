@@ -12,7 +12,7 @@ import { resolveFreshHeartbeatEnvironmentId, type HeartbeatEnvironmentSelectionS
 import { environmentService } from "../environments.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
-import { isOwnComputerBinding } from "../../modules/external-agents/own-computer.js";
+import { isOwnComputerBinding } from "../../modules/external-agents/index.js";
 
 /** A fresh preparation lost to a configuration write; no provider work is owed. */
 export class ConfigurationSupersededFailure extends Error {

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import { PROMPT_SECTIONS_BEYOND_TASK_KEY } from "../managed-ai-session-personal-use.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
-import { configuredOwnComputer, isOwnComputerBinding, type OwnComputerPlacement } from "../../modules/external-agents/own-computer.js";
+import { configuredOwnComputer, isOwnComputerBinding, type OwnComputerPlacement } from "../../modules/external-agents/index.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";

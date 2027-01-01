@@ -205,7 +205,7 @@ import { questionResponseDeliveryValues } from "./question-response-delivery.js"
 import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "./held-answer-reads.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
-import { assertMayCloseOwnComputerQuestion, ownComputerPerson, ownComputerPersonColumn } from "../modules/external-agents/own-computer.js";
+import { assertMayCloseOwnComputerQuestion, ownComputerPerson, ownComputerPersonColumn } from "../modules/external-agents/index.js";
 import {
   cancelPendingIssueInteractionChatPublications,
   enqueueIssueInteractionChatPublications,

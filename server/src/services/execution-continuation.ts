@@ -33,7 +33,7 @@ import type { NativeContinuationReadState } from "./native-runtime/native-turn-b
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.js";
 import { ANSWERING_RUNS_LOOKED_AT, answersByRun, isPersonMessage, readOpeningHistory } from "./native-runtime/opening-history-receipt.js";
-import { ownComputerPerson } from "../modules/external-agents/own-computer.js";
+import { ownComputerPerson } from "../modules/external-agents/index.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);

@@ -132,7 +132,7 @@ import {
   type AttentionPresentationBundle,
 } from "./attention-post-hydration.js";
 import { createAttentionReadTiming, type AttentionReadTiming } from "./attention-read-timing.js";
-import { ownComputerPerson } from "../modules/external-agents/own-computer.js";
+import { ownComputerPerson } from "../modules/external-agents/index.js";
 import {
   PENDING_INTERACTION_STATUSES,
   isPlanDocumentTarget,

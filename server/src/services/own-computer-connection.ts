@@ -5,7 +5,7 @@ import {
 } from "@paperclipai/db";
 import { OWN_COMPUTER_PROVIDER, type OwnComputerTarget, type ResolveCliAuthChallenge } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import { withRunningTurnsHeld, type ExternalAdmissionTransaction } from "../modules/external-agents/admission.js";
+import { withRunningTurnsHeld, type ExternalAdmissionTransaction } from "../modules/external-agents/index.js";
 import { requestIsPerson } from "../lib/request-attribution.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { initializePrimaryAgent, LOCAL_BOARD_USER_ID } from "./primary-agent.js";
