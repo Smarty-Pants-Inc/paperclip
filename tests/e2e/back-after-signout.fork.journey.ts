@@ -84,8 +84,17 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       const target = window as TaskWindow;
       if (location.href !== taskPage || target.taskProbe) return;
       const channel = crypto.randomUUID();
-      const markers = () => [...document.querySelectorAll("p, span, div")].filter(node => node.textContent === body);
-      const visible = () => markers().some(node => node.checkVisibility({ visibilityProperty: true }));
+      // Observe the boxes that contain the comment text, not their possibly visible wrappers.
+      const markers = () => {
+        const nodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const matches: Element[] = [];
+        for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+          if (node.textContent === body && node.parentElement) matches.push(node.parentElement);
+        }
+        return matches;
+      };
+      const rendered = (node: Element) => node.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+      const visible = () => markers().some(rendered);
       target.taskProbe = { channel, visible };
       const returns: Observation[] = [];
       window.addEventListener("pageshow", event => {
@@ -104,8 +113,12 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
         // Read the browser's intersection records instead of the DOM in either callback.
         let frame: number;
         let pending: IntersectionObserver | undefined;
+        const candidates = new Set<Element>();
         const record = (entries: IntersectionObserverEntry[]) => {
-          const shown = entries.find(entry => "isVisible" in entry && entry.isVisible);
+          // isVisible proves visibility, not invisibility: even slight transparency or
+          // a dot over an empty part of the box can make it false for readable text.
+          const shown = entries.find(entry => entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0 &&
+            (("isVisible" in entry && entry.isVisible) || candidates.has(entry.target)));
           if (shown && result.textAfterMs === null) {
             result.stayedHidden = false;
             result.textAfterMs = Math.round(shown.time - start);
@@ -118,7 +131,7 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
         };
         const stop = () => {
           cancelAnimationFrame(frame);
-          replacements.disconnect();
+          changes.disconnect();
           drain();
         };
         const onHide = (exit: PageTransitionEvent) => {
@@ -131,10 +144,15 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
           // The API requires delay >= 100 for repeat notifications. Use just the initial
           // snapshot of a fresh observer for each frame, without waiting for repeats.
           pending = new IntersectionObserver(record, { trackVisibility: true, delay: 100 } as IntersectionObserverInit);
-          for (const node of markers()) pending.observe(node);
+          candidates.clear();
+          for (const node of markers()) {
+            if (rendered(node)) candidates.add(node);
+            pending.observe(node);
+          }
         };
-        // A render can also replace the marked element after our animation callback.
-        const replacements = new MutationObserver(observe);
+        // Re-arm on edits, including an ancestor hiding the marker before paint.
+        // Only a browser record, never a mutation by itself, counts as a frame.
+        const changes = new MutationObserver(observe);
         const sample = () => {
           observe();
           if (result.textAfterMs !== null) {
@@ -146,7 +164,7 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
           frame = requestAnimationFrame(sample);
         };
         window.addEventListener("pagehide", onHide, { capture: true, once: true });
-        replacements.observe(document.body, { subtree: true, childList: true, characterData: true });
+        changes.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
         sample();
       }, { capture: true });
     }, { body: text, taskPage });
