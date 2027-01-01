@@ -1,6 +1,6 @@
 ---
-description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, and the instance-admin server metrics snapshot; these grant no authority, and a new exception must be added to this list.
-globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts"
+description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, the instance-admin server metrics snapshot, the instance-admin kept-storage count and the kept-storage usage row; these grant no authority, and a new exception must be added to this list.
+globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts,server/src/services/tool-access/connections/kept-storage.ts,packages/db/src/schema/kept_storage_usage.ts,server/src/index.ts,scripts/seed-needs-you-demo.ts"
 alwaysApply: false
 ---
 
@@ -36,6 +36,33 @@ company scope here.
   an instance admin can read it, it is off unless `PAPERCLIP_SERVER_METRICS` is
   set, and it returns numbers and a build revision only: no SQL, names, IDs or
   hostnames. It persists nothing and changes nothing.
+
+- **The kept-storage count** (`GET /api/instance/kept-storage`) counts the
+  rows of the stored-object deletion queue that stay stored while connection
+  content deletion is off, by kind, with their recorded bytes, and the
+  instance's limit on them. Company scope does not fit, because the limit is one
+  instance's storage budget and most kept rows belong to companies already
+  deleted. Only an instance admin can read it; it returns kinds, counts, bytes
+  and timestamps only: no object keys, names or IDs. The report is read-only.
+  It combines counts and date ranges computed with a company predicate, and
+  reads reservation figures only from usage, in one repeatable-read snapshot.
+- **The kept-storage sum and readiness marker** (migration 0648,
+  `kept-storage.ts`) apply to the instance because there is one storage limit.
+  `kept_storage_usage` has a row per company, including owners no longer in
+  `companies`. Deferred triggers maintain the charge from the company's own
+  writes. Task and attachment removals and company claims read the sum and
+  only their own records, never another company's queue or reservations.
+  A refusal names only what the action would add, not the totals or limit.
+  Removing usage rows clears `kept_storage_ready`, a marker with no company
+  data, so no server can use a partial sum. Only maintenance sets it.
+  Startup maintenance (`reconcileKeptStorageUsage`) enumerates owner IDs,
+  then recomputes each owner's kept bytes and largest reservation by that ID
+  to repair stale or missing usage after restore. It logs instance totals only.
+  Every server starts this work independently of requests, in the background
+  at startup. Until it commits, checked removals return 503 and the report says only that it is not ready;
+  after a failure, fix the cause and restart that server. The standalone demo
+  reseed (`scripts/seed-needs-you-demo.ts`) waits for the same maintenance
+  before claiming companies.
 
 ## Requirements
 

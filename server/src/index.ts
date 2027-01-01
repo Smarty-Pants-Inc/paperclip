@@ -179,6 +179,7 @@ import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
+import { reconcileKeptStorageUsage } from "./services/tool-access/connections/kept-storage.js";
 import {
   StartupRefusalError,
   migrationRefusalError,
@@ -958,6 +959,9 @@ async function startServerWithDatabaseTeardown(
     logger.info(confirmationSweep, "Expired pending confirmations superseded by newer agent requests");
   }
   startupTimeline.mark("startup_backfills");
+  // Every process, including an API-only server or a warm standby, needs its own admission
+  // gate. A slow or failed count holds only checked removals and the admin report, not startup.
+  void trackIdleWork(startupTimeline.background("kept_storage", () => reconcileKeptStorageUsage(db)));
   if (config.deploymentMode === "authenticated") {
     const {
       createBetterAuthHandler,

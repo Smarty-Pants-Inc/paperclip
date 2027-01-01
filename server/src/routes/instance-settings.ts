@@ -37,7 +37,8 @@ import { environmentService } from "../services/environments.js";
 // Loads the links' switch hooks, which the settings service calls on a real change of their kill switch or guard.
 import "../services/primary-agent-links.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
-import { assertBoard, assertBoardOrgAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrgAccess, assertInstanceAdmin, getActorInfo } from "./authz.js";
+import { keptStorageReport } from "../services/tool-access/connections/kept-storage.js";
 
 function sameJsonValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -169,6 +170,13 @@ export function instanceSettingsRoutes(
     assertBoardOrgAccess(req);
     const settings = await svc.get({ withLinkSwitches: true });
     res.json({ ...settings, general: visibleGeneral(settings.general, req), experimental: visibleExperimental(settings.experimental, req) });
+  });
+
+  // What stays in storage while connection content deletion is off, and its limit (kept-storage.ts).
+  router.get("/instance/kept-storage", async (req, res) => {
+    assertInstanceAdmin(req);
+    res.set("Cache-Control", "no-store");
+    res.json(await keptStorageReport(db));
   });
 
   router.patch(

@@ -26,7 +26,6 @@ import {
 } from "../services/cloud-support-session.js";
 import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-access/connections/google-content-retention.js";
 import { RESULT_TEXT_NOT_KEPT_INSTRUCTIONS, RESULT_TEXT_NOT_KEPT_SUMMARY } from "../services/tool-content-guards.js";
-import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
@@ -285,6 +284,7 @@ import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company
 import { emitArtifactCreatedAfterCommit } from "../services/product-telemetry.js";
 import { isUniqueViolation } from "../db-errors.js";
 import type { StorageService } from "../storage/types.js";
+import { keptObjectKeys } from "../services/tool-access/connections/kept-storage.js";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
 import * as serviceIndex from "../services/index.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
@@ -20193,7 +20193,12 @@ export function issueRoutes(
       return;
     }
 
+    // A saved response stays stored while connection content deletion is off: the removal queued it as kept, and its
+    // object is left to that row (kept-storage.ts). Any kept row of the company that names the key counts, the rows this
+    // removal just queued among them, since deleting the object would break that row's keeping too.
+    const keptKeys = await keptObjectKeys(db, issue.companyId, attachments.map((attachment) => attachment.objectKey));
     for (const attachment of attachments) {
+      if (keptKeys.has(attachment.objectKey)) continue;
       try {
         await storage.deleteObject(attachment.companyId, attachment.objectKey);
         await recordMcpAttachmentCleanup(db, await confirmMcpAttachmentCleanup(db, storage, attachment));
@@ -25161,21 +25166,23 @@ export function issueRoutes(
       return;
     if (req.actor.type === "agent") assertAgentDeletesOnlyAgentsFile(attachment);
 
-    // Withdraw shared task content before removal. The service commits the unlink and durable cleanup together.
-    await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });
+    // The trigger from migration 0587 records withdrawal with the unlink, so a refusal rolls both back.
     const removed = await svc.removeAttachment(attachmentId, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });
     if (!removed) {
       res.status(404).json({ error: "Attachment not found" });
       return;
     }
 
-    try {
-      await storage.deleteObject(removed.companyId, removed.objectKey);
-      await recordMcpAttachmentCleanup(db, await confirmMcpAttachmentCleanup(db, storage, removed));
-      await db.delete(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, removed.companyId),
-        eq(storedObjectDeletions.id, removed.cleanupId)));
-    } catch {
-      logger.warn({ attachmentId }, "attachment cleanup left to the stored-object worker");
+    // A saved response stays stored while connection content deletion is off: its queued row is kept and counted.
+    if (!removed.keptObject) {
+      try {
+        await storage.deleteObject(removed.companyId, removed.objectKey);
+        await recordMcpAttachmentCleanup(db, await confirmMcpAttachmentCleanup(db, storage, removed));
+        await db.delete(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, removed.companyId),
+          eq(storedObjectDeletions.id, removed.cleanupId)));
+      } catch {
+        logger.warn({ attachmentId }, "attachment cleanup left to the stored-object worker");
+      }
     }
 
     const actor = getActorInfo(req);
