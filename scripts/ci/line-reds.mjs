@@ -86,7 +86,8 @@ async function eachOf(list, work, width = 5) {
 function keysOf(name, { error, at }) {
   const text = (error ?? '').replace(/\b[0-9a-f]{8}-[0-9a-f-]{3,}/g, '#');
   const line = (at ?? '').replace(/^\d+(?:: |$)|:\d+$/g, '');
-  return { strict: failureKey({ title: name, error: text, at: line }), loose: failureKey({ title: name, error: text.replace(/ \| (?:detail|diff) [0-9a-f]{20}.*$/, ''), at: line }) };
+  const short = text.replace(/ \| (?:detail|diff) [0-9a-f]{20}.*$/, '');
+  return { strict: failureKey({ title: name, error: text, at: line }), loose: failureKey({ title: name, error: short, at: line }), nameless: failureKey({ title: '', error: short, at: line }) };
 }
 const only = (list) => [...new Set(list.filter(Boolean))];
 
@@ -156,13 +157,16 @@ function ageOf(last) {
 
 /** Vitest files can run alone. Browser flows, Rust tests and whole jobs can't yet. */
 const canRepeat = (red) => /\.test\.[cm]?[jt]sx?$/.test(red.file) && red.name.startsWith(whole(red.file)) && !red.file.startsWith('tests/runner-e2e/');
-const partsAt = (sha, file) => git('ls-tree', '--name-only', sha, '--', `${file.slice(0, file.lastIndexOf('/') + 1)}`).split('\n').filter((other) => whole(other) === whole(file));
-/** Where the file was split otherwise, every part has to run: the case can stand in any of them. */
+/** The file, or the parts it was split into, with what stands in each. */
+function partsAt(sha, file) {
+  return git('ls-tree', sha, '--', file.slice(0, file.lastIndexOf('/') + 1)).split('\n').map((row) => row.split('\t'))
+    .filter(([, path]) => path && whole(path) === whole(file)).map(([blob, path]) => ({ blob, path }));
+}
+const sameParts = (one, two, file) => JSON.stringify(partsAt(one, file)) === JSON.stringify(partsAt(two, file));
+/** What has to run on a commit for one case: every part, unless they are the newest commit's own. A case can move from part to part. */
+const filesFor = (sha, file, head) => (sameParts(sha, head, file) ? [file] : partsAt(sha, file).map(({ path }) => path));
 function machines(sha, files, head) {
-  const list = only(files.flatMap((file) => {
-    const there = partsAt(sha, file);
-    return there.join() === partsAt(head, file).join() ? [file] : there;
-  }));
+  const list = only(files.flatMap((file) => filesFor(sha, file, head)));
   return Array.from({ length: Math.ceil(list.length / FILES_PER_MACHINE) }, (_, index) => ({ sha, files: list.slice(index * FILES_PER_MACHINE, (index + 1) * FILES_PER_MACHINE) }));
 }
 
@@ -196,12 +200,17 @@ async function compare() {
   state.gone = [...redBefore].filter((key) => !still.has(key)).length;
   state.landings = landings(before.sha, run.head_sha);
   const listed = new Set();
+  // Gone under the old name, here with the same error on the same line: renamed in its file, or moved to another with its title.
+  const oldNames = new Map();
+  for (const red of then.reds.values()) if (red.nameless && red.file && !now.names.has(red.name)) oldNames.set(red.nameless, [...(oldNames.get(red.nameless) ?? []), red.name]);
+  const sameCase = (one, two) => one.split(' > ')[0] === two.split(' > ')[0] || one.split(' > ').slice(1).join() === two.split(' > ').slice(1).join();
   state.reds = [...now.reds.values()].filter((red) => !red.strict || (!then.reds.has(red.strict) && !designed.has(red.loose)))
     // The same failure as before, only with other values under it: new only if those values come again when it's repeated.
     .map((red) => ({ ...red, sameFailure: red.loose ? redBefore.has(red.loose) : then.names.has(red.name) }))
     .map((red) => ({ ...red, by: red.sameFailure ? 'strict' : 'loose', key: red.sameFailure ? red.strict : red.loose }))
     .filter((red) => !red.key || (!listed.has(red.key) && listed.add(red.key)))
-    .map((red) => ({ ...red, wasRed: then.names.has(red.name), ranBefore: !canRepeat(red) || [...then.ran].some((file) => whole(file) === whole(red.file)), repeat: canRepeat(red) }));
+    .map((red) => ({ ...red, oldName: then.names.has(red.name) ? undefined : oldNames.get(red.nameless)?.find((name) => sameCase(name, red.name)) }))
+    .map((red) => ({ ...red, wasRed: then.names.has(red.name), ranBefore: !canRepeat(red) || [...then.ran].some((file) => whole(file) === whole(red.file)), repeat: canRepeat(red) && !red.oldName }));
   const files = [...new Set(state.reds.filter((red) => red.repeat).map((red) => red.file))].sort();
   for (const red of state.reds) if (files.indexOf(red.file) >= MOST_FILES) red.repeat = false;
   output(state, 'again', machines(run.head_sha, files.slice(0, MOST_FILES), run.head_sha));
@@ -218,13 +227,19 @@ function readAlone(log, dirs, machine) {
   for (const chunk of text.split(/^(?=\S+ Running node \S+run-selected-vitest)/m)) {
     const file = /run-selected-vitest\.mjs .* \/home\/runner\/work\/[^/\s]+\/[^/\s]+\/(\S+)/.exec(chunk)?.[1];
     if (!file) continue;
-    const pass = { machine, file: whole(file), red: new Map(), green: new Set(), skipped: new Set() };
+    const pass = { machine, path: file, file: whole(file), red: new Map(), green: new Set(), skipped: new Set(), lines: new Map() };
     for (const failure of readFailures(chunk, dirs)) for (const shown of failure.errors) {
       const name = nameOf({ ...failure, file });
       pass.red.set(name, [...(pass.red.get(name) ?? []), keysOf(name, shown)]);
     }
-    for (const [, sign, title] of chunk.matchAll(/^\S+ +([✓↓]) (?:\S+ )?\S+\.test\.\w+ > (.*)$/gm)) {
-      pass[sign === '✓' ? 'green' : 'skipped'].add(`${pass.file} > ${plain(title.replace(/(?: \d+ms| \((?:retry|repeat) x\d+\)| \[[^\]]*\])+$/, ''))}`);
+    for (const [, sign, text] of chunk.matchAll(/^\S+ +([✓×↓]) (?:\S+ )?\S+\.test\.\w+ > (.*)$/gm)) {
+      // A case that ended has its time behind it. One that was skipped has none, but can have a reason in brackets.
+      const titles = sign === '↓' ? [text, text.replace(/ \[[^\]]*\]$/, '')] : [text.replace(/ \d+ms(?: \((?:retry|repeat) x\d+\))*$/, '')];
+      for (const title of only(titles)) {
+        const name = `${pass.file} > ${plain(title)}`;
+        pass.lines.set(name, (pass.lines.get(name) ?? 0) + 1);
+        if (sign !== '×') pass[sign === '✓' ? 'green' : 'skipped'].add(name);
+      }
     }
     // A file that didn't load, or a machine that was lost, ran none of its cases: then a missing case says nothing.
     pass.whole = /^\S+ +Tests +.*\d+ (?:passed|failed)/m.test(chunk) && !pass.red.has(pass.file);
@@ -237,21 +252,36 @@ function readAlone(log, dirs, machine) {
  * How one case ended on one commit, over all runs of its file there, and on how many machines. Red is only the very failure
  * that the full run showed: a case that fails alone with another error, for want of something a lane has, proves nothing.
  */
-function outcome(red, sha, passes, before = []) {
+function outcome(red, sha, head, passes, before = []) {
   const mine = passes.filter((pass) => pass.file === whole(red.file));
+  // The names are compared without times and retries in them. Where two cases then read the same, neither says anything.
+  if (mine.some((pass) => pass.lines.get(red.name) > 1)) return { kind: 'no result', times: 0 };
   const ended = [...before, ...mine.flatMap((pass) => {
     const shown = pass.red.get(red.name);
-    if (shown) return [{ kind: red.key && shown.some((keys) => keys[red.by] === red.key) ? 'red' : 'another error', machine: pass.machine }];
-    return pass.green.has(red.name) ? [{ kind: 'green', machine: pass.machine }] : [];
+    if (!shown) return pass.green.has(red.name) ? [{ kind: 'green', machine: pass.machine }] : [];
+    if (red.key && shown.some((keys) => keys[red.by] === red.key)) return [{ kind: 'red', machine: pass.machine }];
+    return [{ kind: 'another error', which: JSON.stringify(only(shown.map((keys) => keys.loose)).sort()), machine: pass.machine }];
   })];
   const kinds = only(ended.map(({ kind }) => kind));
   const times = new Set(ended.map(({ machine }) => machine)).size;
   if (kinds.length > 1) return { kind: kinds.includes('green') ? 'red and green' : 'changing errors', times };
+  if (kinds[0] === 'another error' && new Set(ended.map(({ which }) => which)).size > 1) return { kind: 'changing errors', times };
   if (kinds.length) return { kind: kinds[0], times };
   if (mine.some((pass) => pass.skipped.has(red.name))) return { kind: 'skipped', times };
-  if (!partsAt(sha, red.file).length) return { kind: 'not there yet', times: 2 };
-  const ran = new Set(mine.filter((pass) => pass.whole).map(({ machine }) => machine)).size;
-  return { kind: ran ? 'not there yet' : 'no result', times: ran };
+  const files = filesFor(sha, red.file, head);
+  if (!files.length) return { kind: 'not there yet', times: 2 };
+  // It's missing for sure only when every part was read to its end, and when something else stands in them than on the newest commit.
+  const ran = Math.min(...files.map((path) => new Set(mine.filter((pass) => pass.whole && pass.path === path).map(({ machine }) => machine)).size));
+  return ran && !sameParts(sha, head, red.file) ? { kind: 'not there yet', times: ran } : { kind: 'no result', times: 0 };
+}
+
+/** A case that isn't there before the landing can be an old red with a new name, or stand in a file that the landing moved. */
+function onlyMoved(red, before, after, passes) {
+  const names = new Set(passes.filter((pass) => pass.file === whole(red.file)).flatMap((pass) => [...pass.red].filter(([, shown]) => shown.some((keys) => keys.nameless && keys.nameless === red.nameless)).map(([name]) => name)));
+  if (names.size) return `before, the same failure has the name "${[...names][0].split(' > ').at(-1)}"`;
+  if (partsAt(before, red.file).length) return null;
+  const moved = git('diff', '--name-status', '-M', '--diff-filter=R', before, after).split('\n').map((row) => row.split('\t')).find(([, , to]) => to && whole(to) === whole(red.file));
+  return moved ? `its file was moved there from ${moved[1]}` : null;
 }
 
 /** Results by commit, from the jobs of this workflow or from jobs named by hand. */
@@ -276,7 +306,7 @@ async function narrow() {
   const state = JSON.parse(readFileSync(values.state, 'utf8'));
   const again = (await results(state, 'again')).get(state.run?.sha) ?? [];
   for (const red of state.reds.filter((entry) => entry.repeat)) {
-    const { kind } = outcome(red, state.run.sha, again);
+    const { kind } = outcome(red, state.run.sha, state.run.sha, again);
     red.again = kind === 'red and green' ? 'green' : kind;
   }
   const files = [...new Set(state.reds.filter((red) => red.again === 'red').map((red) => red.file))];
@@ -291,7 +321,7 @@ async function narrow() {
 
 /** From which landing on is the case red? Only an unbroken stretch of red after something else counts, with two runs that agree on every commit. */
 function findLanding(red, commits, seen, landed) {
-  const at = commits.map((sha, index) => outcome(red, sha, seen.get(sha) ?? [], index === commits.length - 1 ? [{ kind: 'red', machine: 'again' }] : []));
+  const at = commits.map((sha, index) => outcome(red, sha, commits.at(-1), seen.get(sha) ?? [], index === commits.length - 1 ? [{ kind: 'red', machine: 'again' }] : []));
   const row = commits.map((sha, index) => `${short(sha)} ${at[index].kind}${['not there yet', 'no result', 'skipped'].includes(at[index].kind) ? '' : ` (${at[index].times}x)`}`);
   const kinds = at.map(({ kind }) => kind);
   if (kinds.includes('red and green')) return { row, chance: true };
@@ -303,14 +333,19 @@ function findLanding(red, commits, seen, landed) {
   if (kinds.slice(0, first).includes('red')) return { row, chance: true };
   // Another error before is a clear "before" only for a case that was red in the older full run, too.
   if (kinds[first - 1] === 'another error' && !red.wasRed) return { row, why: 'red with another error on the commit before' };
+  if (kinds[first - 1] === 'not there yet') {
+    const moved = onlyMoved(red, commits[first - 1], commits[first], seen.get(commits[first - 1]) ?? []);
+    if (moved) return { row, why: moved };
+  }
   const from = first === 1 ? 0 : landed.findIndex((landing) => landing.sha === commits[first - 1]) + 1;
   const to = landed.findIndex((landing) => landing.sha === commits[first]);
   return from === to ? { row, landing: landed[to] } : { row, why: `one of ${to - from + 1} landings, ${short(landed[from].sha)} to ${short(landed[to].sha)}` };
 }
 
 async function pullOf(landing) {
+  // A commit belongs to every pull request that contains it; only the one that was merged as this commit landed here.
   const pulls = await ask(`${api}/commits/${landing.sha}/pulls`);
-  return (pulls.find((pull) => pull.merge_commit_sha === landing.sha) ?? pulls.find((pull) => pull.merged_at))?.number
+  return pulls.find((pull) => pull.merge_commit_sha === landing.sha)?.number
     ?? Number(/^Merge pull request #(\d+) |\(#(\d+)\)$/.exec(landing.subject)?.slice(1).find(Boolean)) ?? null;
 }
 
@@ -350,7 +385,8 @@ async function tell() {
     const open = (red, why) => (red.sameFailure ? report.varies : report.open).push({ ...red, why });
     const owners = new Map();
     for (const red of state.reds) {
-      if (!red.repeat) open(red, 'not repeated: it can\'t run alone here');
+      if (red.oldName) report.varies.push({ ...red, why: `an old red with a new name, before: ${red.oldName}` });
+      else if (!red.repeat) open(red, 'not repeated: it can\'t run alone here');
       else if (red.again === 'green') report.chance.push(red);
       else if (red.again !== 'red') open(red, { 'another error': 'alone it fails with another error than in the full run', 'changing errors': 'its error reads differently from run to run', skipped: 'it is skipped when its file runs alone' }[red.again] ?? 'the repeat gave no result');
       else {
@@ -400,7 +436,7 @@ async function tell() {
     ...list('Since a landing', report.told.filter((entry) => entry.reds.length).flatMap(({ pull, landing, link, toldBefore, reds }) => [`- ${link ? `[#${pull}](${link})` : `#${pull}`}, ${short(landing.sha)}${link ? `, told there${toldBefore ? ' before' : ''}` : ', not told (dry run)'}`, ...reds.map((red) => `  - ${shownCase(red).replace(/\n/g, '\n  ')}\n    - ${red.row.join(', ')}`)])),
     ...list('New, and no landing found', report.open.map((red) => `- ${shownCase(red)}\n  - ${red.why}${red.row ? `: ${red.row.join(', ')}` : ''}${red.ranBefore ? '' : '; the file didn\'t run in the older run'}`)),
     ...list('Red by chance: green at least once when run again', report.chance.map((red) => `- ${shownCase(red)}${red.row ? `\n  - ${red.row.join(', ')}` : ''}\n  - red by chance in ${red.count} full run${red.count === 1 ? '' : 's'}: ${red.runs.join(', ')}`)),
-    ...list('The same failure as before, with other values under it', report.varies.map((red) => `- ${red.name}\n  - ${red.why}`)),
+    ...list('The same failure as before, with other values under it or another name', report.varies.map((red) => `- ${red.name}\n  - ${red.why}`)),
     ...list('Jobs without a whole result', [...(state.run?.unread ?? []).map((row) => `- ${row}`), ...(state.before?.unread ?? []).map((row) => `- in the older run: ${row}`)])].join('\n');
   console.log(text);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
