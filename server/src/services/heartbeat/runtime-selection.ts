@@ -110,6 +110,8 @@ import type { issueService } from "../issues.js";
 import { buildPlanReviewContext } from "../plan-review-context.js";
 import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown, trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
+import { runPreparationSignal } from "../adapter-execution-control.js";
+import { withRunSkillIo } from "../skill-package-io-context.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { refusedTurnGoesOn } from "../native-runtime/refused-conversation.fork.js";
@@ -1636,9 +1638,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             : undefined;
     onProviderResourceDisposition(providerResourceDispositionForRun);
     await awaitRuntimeSelectionCommitBarrier();
-    const stagedRuntimeSkills = await measureRunPhase("runtime_selection.skill_assets", () => stageNativeRuntimeSkillAssets(db, {
-      companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef.id, execution: nativeExecution!,
-    }));
+    const stagedRuntimeSkills = await measureRunPhase("runtime_selection.skill_assets", () =>
+      withRunSkillIo(runPreparationSignal(run.id), signal => stageNativeRuntimeSkillAssets(db, {
+        signal, companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: issueRef.id, execution: nativeExecution!,
+      })));
     await beforeNativeRuntimeSelection?.(run.id);
     const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
     // Ours: the run's record keeps the continuation's masked projection, with its revision evidence (withheld-answers.ts).

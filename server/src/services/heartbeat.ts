@@ -536,6 +536,7 @@ import {
 
 import { collectRunFailureSecretValues, type RunFailureReportOptions } from "./run-failure-diagnostics.js";
 import { companySkillService } from "./company-skills.js";
+import { withRunSkillIo } from "./skill-package-io-context.js";
 import {
   budgetService,
 } from "./budgets.js";
@@ -3842,7 +3843,8 @@ export function heartbeatService(
             run, agent,
             task: { issueRef, issueContext, context, taskSession },
             policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
-            services: { issuesSvc, getPinnedSkillTestContext },
+            services: { issuesSvc, getPinnedSkillTestContext: (companyId, taskId) =>
+              withRunSkillIo(executionControl.controller.signal, () => getPinnedSkillTestContext(companyId, taskId)) },
             providerExcerpts: startExcerpts,
           })),
           persistLedgerScope,
@@ -3881,7 +3883,12 @@ export function heartbeatService(
           policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
             explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
           environment: workspaceSelection,
-          services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral, pluginWorkerManager },
+          services: { secretsSvc, appendRunEvent, finalizeAiConnectionBusyDeferral, pluginWorkerManager,
+            companySkills: {
+              withRuntimeSkillEntries: (companyId, options, consume) => withRunSkillIo(executionControl.controller.signal,
+                () => companySkills.withRuntimeSkillEntries(companyId, options, consume)),
+            },
+          },
           onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values, ...identityRedactor.protectedValues]; },
           onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
           onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },

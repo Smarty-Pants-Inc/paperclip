@@ -14,7 +14,9 @@ import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { companySkills, companySkillRepositorySnapshots as snapshots, companySkillVersions, companySkillSources, withDedicatedDbConnection, type Db, type SkillPackageFileMapping, type SkillPackageStorageReceipt, type SkillPackageRestoreRecipe, type SkillPackageUpload } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { getStorageService, type StorageService } from "../storage/index.js";
-import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "../storage/storage-unavailable.js";
+import { logger } from "../middleware/logger.js";
+import { detachedSkillIo, runSkillIo, skillIoSignal } from "./skill-package-io-context.js";
+import { isStorageUnavailableError, recordedStorageFailureDiagnostics, runSharedStorageWork } from "../storage/storage-unavailable.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, notFound } from "../errors.js";
 import { currentControllerBootId, currentControllerProcessStamp, readCurrentControllerProcessStamp } from "./controller-process-identity.js";
@@ -75,20 +77,9 @@ export async function withSkillPackageReadScope<T>(db: Db, action: () => Promise
     await Promise.all([...archives.values()].map(releaseArchive));
   }
 }
-const flights = new WeakMap<Db, Map<string, Promise<unknown>>>();
-const flightStartedAt = new WeakMap<Promise<unknown>, number>();
-function flight<T>(db: Db, key: string, action: () => Promise<T>): Promise<T> {
-  let pending = flights.get(db);
-  if (!pending) { pending = new Map(); flights.set(db, pending); }
-  const existing = pending.get(key);
-  if (existing) return existing as Promise<T>;
-  const startedAt = Date.now();
-  const work = action().finally(() => pending!.delete(key));
-  flightStartedAt.set(work, startedAt);
-  pending.set(key, work);
-  return work;
-}
-type SharedFlight = { work: Promise<unknown>; controller: AbortController; waiters: number };
+// Flights that can fail admission must not supply a run, or vice versa.
+const flightKey = (key: string) => runSkillIo() ? `run:${key}` : key;
+type SharedFlight = { work: Promise<unknown>; controller: AbortController; waiters: number; startedAt: number };
 const sharedFlights = new WeakMap<Db, Map<string, SharedFlight>>();
 type PackageFillOutcome = { published: true } | { published: false; root: string };
 type PackageFill = {
@@ -148,9 +139,10 @@ function sharedFlight<T>(db: Db, key: string, cancellation: AbortSignal | undefi
   let entry = pending.get(key);
   if (!entry) {
     const controller = new AbortController();
-    entry = { controller, waiters: 0, work: Promise.resolve() };
+    entry = { controller, waiters: 0, startedAt: Date.now(), work: Promise.resolve() };
     const created = entry;
-    entry.work = action(controller.signal).finally(() => {
+    // A subscriber's stop must not also interrupt another reader's S3 backoff.
+    entry.work = runSharedStorageWork(() => action(controller.signal)).finally(() => {
       if (pending!.get(key) === created) pending!.delete(key);
     });
     pending.set(key, entry);
@@ -183,7 +175,7 @@ export const SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY = 8;
 export const SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY = 8;
 export const SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY = 2;
 export const SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES = 2 * MAX_SKILL_PACKAGE_BYTES;
-type PackageIoWaiter = { wake: () => void; bytes: number };
+type PackageIoWaiter = { wake: () => void; bytes: number; run: boolean };
 export type PackageIoQueue = {
   active: number;
   maxConcurrency: number;
@@ -254,6 +246,8 @@ function drainPackageIoWaiters(queue: PackageIoQueue) {
 }
 export async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<T>, cancellation: AbortSignal | undefined,
   queue = storageIo, deadlineMs: number | null = null, reservedBytes = 0): Promise<T> {
+  // A shared flight supplies its own controller, not its first reader's.
+  cancellation ??= skillIoSignal();
   cancellation?.throwIfAborted();
   const bytes = queue.maxBytes === null
     ? 0
@@ -262,10 +256,13 @@ export async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<
     queue.active++;
     queue.activeBytes += bytes;
   } else {
-    if (queue.waiting.length >= 32) throw conflict("Skill package storage is busy; retry shortly.");
+    const run = runSkillIo();
+    // Waiting runs don't count: a page behind them waits its turn too, and only other callers fill the limit.
+    if (!run && queue.waiting.filter(waiter => !waiter.run).length >= 32) throw conflict("Skill package storage is busy; retry shortly.");
+    if (run && queue.waiting.length >= 32) logger.debug({ waiting: queue.waiting.length }, "Run waiting in full skill package queue");
     await new Promise<void>((resolve, reject) => {
       const ready = () => { cancellation?.removeEventListener("abort", aborted); resolve(); };
-      const waiter: PackageIoWaiter = { wake: ready, bytes };
+      const waiter: PackageIoWaiter = { wake: ready, bytes, run };
       const aborted = () => {
         const index = queue.waiting.indexOf(waiter);
         if (index >= 0) {
@@ -467,6 +464,12 @@ export function skillPackageStore(
   options: { leaseNotifyDelayMs?: number } = {},
 ) {
   const storage = () => suppliedStorage ?? getStorageService();
+  function readerSignal() {
+    const context = readScope.getStore();
+    const scoped = context?.db === db ? context.cancellation : undefined;
+    const caller = skillIoSignal();
+    return scoped && caller ? AbortSignal.any([scoped, caller]) : scoped ?? caller;
+  }
   const scope = (companyId: string, id: string) => and(eq(snapshots.companyId, companyId), eq(snapshots.id, id));
   function readableReceipt(row: Descriptor) {
     return row.storage || row.restorable || !row.upload || row.upload.legacy;
@@ -602,8 +605,7 @@ export function skillPackageStore(
   }
 
   async function manifestFor(row: Descriptor, cancellation?: AbortSignal): Promise<SkillPackageManifest> {
-    const reader = readScope.getStore();
-    if (reader?.db === db) cancellation ??= reader.cancellation;
+    cancellation ??= readerSignal();
     cancellation?.throwIfAborted();
     const paths = skillPackagePaths(row.companyId, row.id);
     const key = manifestKey(row, paths);
@@ -659,7 +661,7 @@ export function skillPackageStore(
       }
       return publishManifest(row, paths, key, bytes, signal);
     };
-    return sharedFlight(db, `manifest:${key}`, cancellation, load);
+    return sharedFlight(db, flightKey(`manifest:${key}`), cancellation, load);
   }
   async function restoreInto(row: Descriptor, manifest: SkillPackageManifest, staging: string,
     archivePath: string, signal: AbortSignal, allowRecovery = true, database = db) {
@@ -768,7 +770,7 @@ export function skillPackageStore(
     const key = `${paths.directory}:${row.storage.archiveSha256}`;
     const context = readScope.getStore();
     const archives = context?.db === db ? context.archives : undefined;
-    const cancellation = context?.db === db ? context.cancellation : undefined;
+    const cancellation = readerSignal();
     // Keep small installs off disk. At most eight 256 KiB compressed objects
     // per preparation can use this path, regardless of the number of skills.
     if (args.length === 2 && row.storage.archiveBytes <= SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES) {
@@ -830,7 +832,7 @@ export function skillPackageStore(
       pendingPasses: 1,
       latestDirectory: directory,
     };
-    const work = (async () => {
+    const work = detachedSkillIo(async () => {
       while (state.pendingPasses > 0 && !state.controller.signal.aborted) {
         state.pendingPasses--;
         const targetDirectory = state.latestDirectory;
@@ -848,7 +850,7 @@ export function skillPackageStore(
           }),
         ).catch(() => undefined);
       }
-    })().finally(() => {
+    }).finally(() => {
       activeCacheTrims.delete(state);
       if (pending!.get(trimKey) === state) pending!.delete(trimKey);
     });
@@ -872,6 +874,7 @@ export function skillPackageStore(
 
   async function withIsolatedPackage<T>(companyId: string, id: string,
     consume: (root: string, manifest: SkillPackageManifest, signal: AbortSignal) => Promise<T>, allowRecovery = true, cancellation?: AbortSignal, cacheRead = false) {
+    cancellation ??= readerSignal();
     cancellation?.throwIfAborted();
     // Preserve the caller's transaction view before taking an I/O permit. All
     // later SQL uses a private connection, so a queued transaction cannot hold
@@ -897,7 +900,8 @@ export function skillPackageStore(
         const result = await consume(staging, manifest, signal);
         if (cacheRead) {
           const { directory } = skillPackagePaths(companyId, id);
-          if (!isSkillPackageActive(directory) && !flights.get(db)?.has(`files:${directory}`)) {
+          const fills = sharedFlights.get(db);
+          if (!isSkillPackageActive(directory) && !fills?.has(`files:${directory}`) && !fills?.has(`run:files:${directory}`)) {
             published = await publishPackage(staging, directory, manifest);
           }
           if (!published && onPublishSkipped) {
@@ -918,7 +922,9 @@ export function skillPackageStore(
   async function materialize(row: Descriptor, manifest: SkillPackageManifest, allowTimeoutRetry = true): Promise<boolean> {
     const paths = skillPackagePaths(row.companyId, row.id);
     const joinedAt = Date.now();
-    const work = flight(db, `files:${paths.directory}`, async () => {
+    const key = flightKey(`files:${paths.directory}`);
+    const startedAt = sharedFlights.get(db)?.get(key)?.startedAt ?? joinedAt;
+    const work = sharedFlight(db, key, readerSignal(), async cancellation => {
       return withPackageIo(async signal => {
         const staging = await fs.mkdtemp(path.join(paths.parent, ".package-"));
         const archivePath = `${staging}.tar.gz`;
@@ -926,9 +932,8 @@ export function skillPackageStore(
           await restoreInto(row, manifest, staging, archivePath, signal);
           return await publishPackage(staging, paths.directory, manifest);
         } finally { await fs.rm(staging, { recursive: true, force: true }); await fs.rm(archivePath, { force: true }); }
-      }, undefined, storageIo, PACKAGE_IO_DEADLINE_MS);
+      }, cancellation, storageIo, PACKAGE_IO_DEADLINE_MS);
     });
-    const startedAt = flightStartedAt.get(work) ?? joinedAt;
     try {
       return await work;
     } catch (error) {
@@ -1030,8 +1035,9 @@ export function skillPackageStore(
     cancellation?.throwIfAborted();
     const manifest = skillPackageManifest(files);
     if (restore && !skillPackageManifestBytes(restore.manifest).equals(skillPackageManifestBytes(manifest))) throw new Error("Restore recipe does not describe these package bytes");
-    const prepared = await flight(db, `prepare:${companyId}:${manifest.contentHash}`, async () => {
-      const signal = cancellation ? AbortSignal.any([cancellation, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000);
+    cancellation ??= readerSignal();
+    const prepared = await sharedFlight(db, flightKey(`prepare:${companyId}:${manifest.contentHash}`), cancellation, async lifetime => {
+      const signal = runSkillIo() ? lifetime : AbortSignal.any([lifetime, AbortSignal.timeout(PACKAGE_IO_DEADLINE_MS)]);
       const token = randomUUID();
       const prefix = `${companyId}/skill-packages/${token}`;
       const ownerProcess = readCurrentControllerProcessStamp();
@@ -1105,7 +1111,7 @@ export function skillPackageStore(
       );
       const leaseNotifyTimer = setTimeout(() => { currentControllerProcessStamp(); }, leaseNotifyDelayMs);
       leaseNotifyTimer.unref?.();
-      return withPackageIo(async () => {
+      return withPackageIo(async signal => {
         const root = skillPackagePaths(companyId, existing.id).parent;
         await ensureSkillCacheDirectory(root, true);
         const staging = await fs.mkdtemp(path.join(root, ".upload-"));
@@ -1145,7 +1151,7 @@ export function skillPackageStore(
         } finally {
           await fs.rm(staging, { recursive: true, force: true });
         }
-      }, signal).catch(async error => {
+      }, signal, storageIo, runSkillIo() ? PACKAGE_IO_DEADLINE_MS : null).catch(async error => {
         await expireFailedUpload(companyId, existing.id, token);
         throw error;
       }).finally(() => {
@@ -1176,6 +1182,7 @@ export function skillPackageStore(
   }
   async function verifyDurable(companyId: string, id: string, cancellation?: AbortSignal,
     validate?: (root: string, manifest: SkillPackageManifest) => Promise<boolean>): Promise<boolean> {
+    cancellation ??= readerSignal();
     const action = async () => {
       cancellation?.throwIfAborted();
       const row = await descriptor(companyId, id);
@@ -1256,7 +1263,7 @@ export function skillPackageStore(
       pending = new Map();
       packageFills.set(cacheOwner, pending);
     }
-    const key = `${row.companyId}:${row.id}:${allowRecovery}`;
+    const key = flightKey(`${row.companyId}:${row.id}:${allowRecovery}`);
     let entry = pending.get(key);
     if (!entry) {
       const controller = new AbortController();
@@ -1281,7 +1288,7 @@ export function skillPackageStore(
       let ownerActive = true;
       let hasOwnerResult = false;
       let ownerResult: T | undefined;
-      created.work = withPackageIo(
+      created.work = runSharedStorageWork(() => withPackageIo(
         () => readIsolatedPackage(
           row,
           manifest,
@@ -1317,7 +1324,7 @@ export function skillPackageStore(
         coldResponses,
         null,
         manifest.totalBytes,
-      )
+      ))
         .then(() => {
           created.published = true;
           if (pending!.get(key) === created) pending!.delete(key);
@@ -1463,6 +1470,7 @@ export function skillPackageStore(
     }
   }
   async function versionFiles(version: StoredSkillVersion, allowRecovery = true, cancellation?: AbortSignal): Promise<CompanySkillVersionFileInventoryEntry[]> {
+    cancellation ??= readerSignal();
     cancellation?.throwIfAborted();
     if (!version.packageSnapshotId) {
       const [row] = await db.select({ ...skillVersionMetadataColumns, files: companySkillVersions.fileInventory }).from(companySkillVersions).where(and(
@@ -1493,8 +1501,8 @@ export function skillPackageStore(
       return result;
     }
     cancellation?.throwIfAborted();
-    const acquire = () => readFromPackageOrFallback(row, manifest, allowRecovery, cancellation, read);
-    return cancellation ? acquire() : flight(db, `version-read:${version.companyId}:${version.id}:${allowRecovery}`, acquire);
+    return sharedFlight(db, flightKey(`version-read:${version.companyId}:${version.id}:${allowRecovery}`), cancellation,
+      signal => readFromPackageOrFallback(row, manifest, allowRecovery, signal, read));
   }
   async function readVersionFile(version: StoredSkillVersion, relativePath: string, allowRecovery = true, maxBytes = Number.MAX_SAFE_INTEGER) {
     assertSkillSnapshotPath(relativePath);
@@ -1554,13 +1562,15 @@ export function skillPackageStore(
     };
     // An open descriptor survives eviction. Missing files fall back to storage.
     const directory = skillPackagePaths(version.companyId, id).directory;
-    const cached = await withPackageIo(signal => read(directory, signal).catch(() => null), undefined, inventoryIo, PACKAGE_IO_DEADLINE_MS);
+    const cancellation = readerSignal();
+    const cached = await withPackageIo(signal => read(directory, signal).catch(() => null), cancellation, inventoryIo, PACKAGE_IO_DEADLINE_MS);
     if (cached) {
       touchSkillPackage(directory);
       return rememberIfImmutable(cached);
     }
-    return rememberIfImmutable(await flight(db, `file-read:${version.companyId}:${version.id}:${relativePath}:${allowRecovery}`,
-      () => readFromPackageOrFallback(row, manifest, allowRecovery, undefined, read)));
+    return rememberIfImmutable(await sharedFlight(db,
+      flightKey(`file-read:${version.companyId}:${version.id}:${relativePath}:${allowRecovery}`), cancellation,
+      signal => readFromPackageOrFallback(row, manifest, allowRecovery, signal, read)));
   }
   async function versionInventory(version: StoredSkillVersion): Promise<Array<{ path: string; kind: CompanySkillVersionFileInventoryEntry["kind"] }>> {
     if (version.packageSnapshotId) {

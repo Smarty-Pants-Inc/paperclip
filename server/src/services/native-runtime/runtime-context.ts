@@ -2,6 +2,7 @@ import { MAX_ASSET_BYTES, MAX_ASSET_FILES, runtimeAssetManifest, safeRelativePat
 import { LIVE_APP_CONTRACT, NO_APP_CONTRACT } from "./app-tool-contract.js";
 import { mappedSkillPackageFiles, skillPackageManifest } from "../skill-package-files.js";
 import { repositoryRuntimeFiles, skillPackageRuntime } from "../skill-package-runtime.js";
+import { withRunSkillIo } from "../skill-package-io-context.js";
 import { cachedSkillPackageManifest, skillPackageStore, withSkillPackageReadScope, type StoredSkillVersion } from "../skill-package-store.js";
 import { readInstalledSkills, type InstalledRuntimeSkill } from "../../modules/skills/index.js";
 import { skillAccessService } from "../skill-access.js";
@@ -760,6 +761,7 @@ export async function rehydratePinnedSkillAssets(
   context: NativeRuntimeContextSnapshot,
   repairPath?: string,
   packages?: Map<number, AuthorizedSkillPackage>,
+  runSignal?: AbortSignal,
 ): Promise<NativeRuntimeContextSnapshot> {
   if (!context.skills.length) return context;
   const [run] = await db.select({ responsibleUserId: heartbeatRuns.responsibleUserId,
@@ -772,7 +774,7 @@ export async function rehydratePinnedSkillAssets(
     runId: binding.runId, source: "agent_jwt" as const,
     onBehalfOfUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId };
   const pins = run.contextSnapshot?.skillVersions;
-  return withSkillPackageReadScope(db, async () => {
+  const restore = () => withSkillPackageReadScope(db, async () => {
     const ids = context.skills.flatMap(skill => skill.versionId ? [skill.versionId] : []);
     const rows = await readInstalledSkills(db, skillAccessService(db, actor), binding.companyId,
       { keys: new Set(), versionIds: ids });
@@ -820,6 +822,8 @@ export async function rehydratePinnedSkillAssets(
     }));
     return { ...context, skills };
   });
+  // Plugin sync uses the same readers, with its own deadline and no run admission.
+  return runSignal ? withRunSkillIo(runSignal, restore) : restore();
 }
 
 /**
@@ -832,7 +836,7 @@ export async function prepareRuntimeContextSource(
   db: Db,
   binding: { companyId: string; runId: string; agentId: string },
   context: NativeRuntimeContextSnapshot,
-  options: { deferUntilStaged: boolean; remoteLaunch?: boolean },
+  options: { deferUntilStaged: boolean; remoteLaunch?: boolean; runSignal?: AbortSignal },
 ) {
   // Defer only when preparation already checked access to every admitted skill:
   // each one is pinned to its exact version in the run's saved selection.
@@ -847,7 +851,7 @@ export async function prepareRuntimeContextSource(
     : options.deferUntilStaged;
   const rehydrateContext = async (packages?: Map<number, AuthorizedSkillPackage>) => {
     const withInstructions = await rehydratePinnedInstructionAsset(db, binding, context);
-    return rehydratePinnedSkillAssets(db, binding, withInstructions, undefined, packages);
+    return rehydratePinnedSkillAssets(db, binding, withInstructions, undefined, packages, options.runSignal);
   };
   let staged = pinned || options.remoteLaunch ? null : await rehydrateContext();
   return {

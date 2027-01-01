@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { withSkillPageIo } from './skill-package-io-context.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RequestHandler } from 'express';
 import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
@@ -35,16 +36,14 @@ export const currentSkillActor = () => contexts.getStore()?.actor;
 export function withSkillActor<T>(actor: AuthorizationActor, operation: () => T): T {
   return contexts.run({ actor }, operation);
 }
-export const skillAccessRequestContext: RequestHandler = (req, _res, next) => {
+export const skillAccessRequestContext: RequestHandler = (req, res, next) => {
   const existing = contexts.getStore();
   if (existing && existing.actor === req.actor) {
     next();
     return;
   }
-  contexts.run({
-    actor: req.actor,
-    readCacheEnabled: req.method === 'GET' || req.method === 'HEAD',
-  }, next);
+  const readCacheEnabled = req.method === 'GET' || req.method === 'HEAD';
+  contexts.run({ actor: req.actor, readCacheEnabled }, readCacheEnabled ? () => withSkillPageIo(res, next) : next);
 };
 
 function ensureDbCacheMap<V>(
