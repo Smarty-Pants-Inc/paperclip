@@ -181,7 +181,9 @@ export function useRoutineWebhookDialog({
     },
     onSetPaused: (paused) => {
       if (!trigger) return;
-      void run(() => routinesApi.updateTrigger(trigger.id, { enabled: !paused }).then(() => undefined), paused ? "pause the webhook" : "resume the webhook");
+      // Resume means on: it also ends an open setup or test, in which events would be taken but start nothing.
+      const change = paused ? { enabled: false } : { enabled: true, ...(trigger.setupPending ? { setupPending: false } : {}) };
+      void run(() => routinesApi.updateTrigger(trigger.id, change).then(() => undefined), paused ? "pause the webhook" : "resume the webhook");
     },
     onRemove: () => {
       if (!trigger) return;

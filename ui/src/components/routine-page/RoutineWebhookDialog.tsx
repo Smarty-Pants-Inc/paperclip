@@ -76,7 +76,9 @@ export function RoutineWebhookDialog({
 
   const github = trigger?.signingMode === "github_hmac";
   const bearer = trigger?.signingMode === "bearer";
-  const inTest = testing && Boolean(trigger?.setupPending);
+  // A webhook that is off takes no test event: it offers Resume, not a test.
+  const takesTests = Boolean(trigger?.enabled && trigger.setupPending);
+  const inTest = testing && takesTests;
   const statusKey = trigger ? webhookStatusKey(trigger, { routineActive, testing: inTest }) : null;
   const status = statusKey ? { ...STATUS_LOOK[statusKey], ...WEBHOOK_STATUS_COPY[statusKey] } : null;
   const testReceived = statusKey === "test_received";
@@ -97,7 +99,9 @@ export function RoutineWebhookDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <fieldset disabled={busy} className="flex min-h-0 min-w-0 flex-1 flex-col gap-5 overflow-y-auto px-6 pb-6">
+        {/* A fieldset does not scroll, so the box around it does. `relative` keeps hidden status text inside that box. */}
+        <div className="relative min-h-0 flex-1 overflow-y-auto px-6 pb-6">
+        <fieldset disabled={busy} className="flex min-w-0 flex-col gap-5">
           {!trigger ? (
             <div role="radiogroup" aria-label="What’s sending the webhook?" className="flex flex-col gap-2">
               {SENDERS.map(({ sender: value, label, Icon }) => (
@@ -174,6 +178,7 @@ export function RoutineWebhookDialog({
           )}
           {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
         </fieldset>
+        </div>
 
         <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-6 py-4">
           {!trigger ? (
@@ -190,14 +195,14 @@ export function RoutineWebhookDialog({
             <>
               <div className="flex items-center gap-1">
                 <Button variant="ghost" className="text-muted-foreground" disabled={busy} onClick={onRemove}>Remove</Button>
-                {trigger.setupPending ? null : (
+                {takesTests ? null : (
                   <Button variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => onSetPaused(trigger.enabled)}>
                     {trigger.enabled ? "Pause" : "Resume"}
                   </Button>
                 )}
               </div>
               <Button onClick={() => onOpenChange(false)}>
-                {trigger.setupPending && !testReceived ? "Finish without testing" : "Done"}
+                {takesTests && !testReceived ? "Finish without testing" : "Done"}
               </Button>
             </>
           )}
