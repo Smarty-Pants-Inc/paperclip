@@ -215,7 +215,8 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
     await call();
     const count = (pattern: RegExp) => recorder.statements.filter((statement) => pattern.test(statement)).length;
     const policyAgentRead = /^select "id".* from "agents" where \("agents"\."id" = \$1 and "agents"\."company_id" = \$2\)/;
-    const policyIssueRead = /^select "company_id", "project_id" from "issues"/;
+    // #4270 adds the link-thread CASE column to the same issue read at call time.
+    const policyIssueRead = /^select "company_id", "project_id"(?:, case\b[\s\S]*?end)? from "issues"/;
     const activityCompanyRead = /^select "default_responsible_user_id" from "companies"/;
     const identityRead = /^select "active_identity_context_id" from "heartbeat_runs"/;
 
