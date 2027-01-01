@@ -1,0 +1,117 @@
+// Read a single finished Count start attempt. Only the trusted line supplies
+// executable code and exceptions. The PR supplies paths, never executable files.
+import { execFile } from 'node:child_process';
+import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+const { REPO, RUN, ATTEMPT, HEAD_SHA, TIP, LINE, SOURCE, ENDED } = process.env;
+const api = async (path, ...flags) => (await exec('gh', ['api', ...flags, `${REPO}/${path}`], {
+  maxBuffer: 1 << 28, encoding: 'utf8',
+})).stdout;
+const json = path => JSON.parse(readFileSync(path, 'utf8'));
+const finished = item => item.status === 'completed' && ['success', 'failure'].includes(item.conclusion);
+
+export async function reader(line) {
+  const counter = await import(pathToFileURL(resolve(line, 'scripts/ci/ci-count.mjs')));
+  const known = counter.checkKnown(json(resolve(line, 'scripts/ci/known-reds.json')));
+  if (typeof counter.failureKey !== 'function' || !known.standing.every(row =>
+    typeof row.at === 'string' && typeof row.file === 'string' && counter.failureKey(row))) return null;
+  const paths = (await exec('git', ['-C', line, 'ls-files', '-z', 'package.json', '*/package.json'])).stdout;
+  const dirs = Object.fromEntries(paths.split('\0').filter(Boolean).map(path =>
+    [json(resolve(line, path)).name, path.replace(/\/?package\.json$/, '')]).filter(([name]) => name));
+  return { counter, known, dirs };
+}
+
+// Only the matching run entry can supply the SHAs for a reduced plan.
+function planContext(run, pull, paths) {
+  if (run.event !== 'pull_request' || run.path !== '.github/workflows/count-start.yml' ||
+      String(run.id) !== RUN || run.head_sha !== HEAD_SHA || !Array.isArray(pull.labels)) return;
+  const matches = run.pull_requests.filter(entry => entry.number === pull.number &&
+    entry.base.ref === LINE && entry.base.sha === TIP && entry.head.sha === HEAD_SHA &&
+    entry.base.repo.id === run.repository.id && entry.head.repo.id === run.repository.id);
+  if (matches.length !== 1) return;
+  const { base, head } = matches[0];
+  return { base: base.sha, head: head.sha, files: paths, fullCi: pull.labels.some(label => label.name === 'full-ci') };
+}
+
+export function count({ jobs, files, conclusion, run, pull }, { counter, known, dirs }) {
+  const paths = files.filter(file => file.status !== 'removed').map(file => file.filename);
+  const ownTests = paths.filter(counter.holdsTests);
+  const pr = run && pull && planContext(run, pull, paths);
+  // The reusable workflow prefixes names with "suite / "; the line's summaryJobs use bare names.
+  const suite = jobs.map(job => {
+    const name = job.name.replace(/^suite \/ /, '');
+    // Only the line's reader knows which jobs may be skipped for this change.
+    if (job.status === 'completed' && job.conclusion === 'skipped') return { ...job, name };
+    let logError;
+    if (!finished(job) || !job.steps.some(step => step.name === 'Complete job' && step.conclusion === 'success')) {
+      logError = `no complete result (${job.conclusion})`;
+    } else if (!/^[\dT:.-]+Z Cleaning up orphan processes\r?$/m.test(job.log ?? '')) {
+      logError = 'missing or incomplete log';
+    }
+    return { ...job, name, logError };
+  });
+  const verdict = counter.judge({ jobs: suite, known, ownTests, dirs, ...(pr && { pr }) });
+  if (!jobs.some(job => job.name.startsWith('suite / ') && finished(job) &&
+      !known.summaryJobs.includes(job.name.slice('suite / '.length)))) {
+    verdict.unread.push('No test suite ran.');
+  }
+  if (files.some(file => [file.filename, file.previous_filename].some(path =>
+    /^\.github\/workflows\/(count-start|fix-line-ci|e2e-native)\.yml$/.test(path)))) {
+    verdict.unread.push('The change edits the test workflow. Check what it ran.');
+  }
+  const failures = suite.filter(job => job.conclusion === 'failure');
+  // A failed aggregate is only a repeat if it reports a failed dependency.
+  for (const job of failures.filter(job => known.summaryJobs.includes(job.name))) {
+    if (!job.log?.includes("actual: 'failure'")) verdict.unread.push(`${job.name}: check the summary failure`);
+  }
+  if (conclusion !== (failures.length ? 'failure' : 'success') ||
+      (failures.length && failures.every(job => known.summaryJobs.includes(job.name)))) {
+    verdict.unread.push('The run result is not explained by the test jobs.');
+  }
+  const missing = verdict.unread.length + verdict.notRun.length;
+  const fresh = verdict.own.length;
+  const state = fresh ? 'failure' : missing || verdict.state !== 'success' ? 'error' : 'success';
+  const description = state === 'success' ? 'No new failures. All required results are present.'
+    : `${fresh} new or changed failures, ${missing} missing or unverified results. Read the job summary.`;
+  return { state, description, verdict, report: counter.report(verdict, description) };
+}
+
+async function main() {
+  const source = await reader('line');
+  if (!source) return { state: 'error', description: 'The line cannot compare whole assertions yet. Read the failed tests by hand.' };
+  const pages = JSON.parse(await api(`actions/runs/${RUN}/attempts/${ATTEMPT}/jobs?per_page=100`, '--paginate', '--slurp'));
+  const jobs = pages.flatMap(page => page.jobs);
+  if (!jobs.length || jobs.length !== pages[0].total_count || new Set(jobs.map(job => job.id)).size !== jobs.length) {
+    throw new Error('Empty or incomplete job list');
+  }
+  const run = json('run.json');
+  const pull = json('pull.json');
+  const files = JSON.parse(await api(`pulls/${pull.number}/files?per_page=100`, '--paginate', '--slurp')).flat();
+  const now = JSON.parse(await api(`pulls/${pull.number}`));
+  if (files.length !== pull.changed_files || files.length !== now.changed_files ||
+      now.head.sha !== HEAD_SHA || now.base.ref !== LINE || now.base.sha !== pull.base.sha || now.state !== 'open') {
+    throw new Error('The pull request moved or the changed file list is incomplete');
+  }
+  for (let i = 0; i < jobs.length; i += 6) {
+    await Promise.all(jobs.slice(i, i + 6).map(async job => {
+      if (String(job.run_id) !== RUN || String(job.run_attempt) !== ATTEMPT || job.head_sha !== HEAD_SHA) {
+        throw new Error('Job does not belong to this head and attempt');
+      }
+      if (finished(job)) job.log = await api(`actions/jobs/${job.id}/logs`, '--allow-escape-sequences').catch(() => '');
+    }));
+  }
+  return count({ jobs, files, conclusion: ENDED, run, pull }, source);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  const result = await main();
+  // No free-form text from logs goes into workflow commands, outputs or statuses.
+  const text = (result.report ?? result.description).slice(0, 120000).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+    `Count ${RUN}, attempt ${ATTEMPT}, tested base ${TIP}. Reader: ${LINE} at ${SOURCE}.\n\n<pre>${text}</pre>\n`);
+  appendFileSync(process.env.GITHUB_OUTPUT, `state=${result.state}\ndescription=${result.description}\n`);
+}
