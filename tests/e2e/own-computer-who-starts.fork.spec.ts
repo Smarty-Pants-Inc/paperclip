@@ -169,6 +169,11 @@ test("a teammate with a key of her other agent starts nothing, also while that a
     await expect.poll(async () => (await handedOn(anna, company.id, alone)).length, { timeout: 90_000 }).toBeGreaterThan(0);
     const handed = (await handedOn(anna, company.id, alone))[0]!;
     await expect.poll(() => times(handed), { timeout: 90_000 }).toBe(1);
+
+    // Later turns rely on it that these rules let her work through. So each offer names them.
+    const offers = ((await worker.query({ query: "mailbox", after: 0 })).items as Json[]).filter(item => item.kind === "assignment");
+    expect(offers.length).toBe(worker.facts.length);
+    expect(offers.map(offer => offer.references.ownerRules)).toEqual(offers.map(() => 1));
   } finally { await worker.stop(); }
 });
 

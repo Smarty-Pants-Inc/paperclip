@@ -2,7 +2,7 @@ import { isMuseWireProvider, isUuidLike, OWN_COMPUTER_PROVIDER, type InstanceSet
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import {
   activityLog, agentApiKeys, agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns,
-  dotAgentBindings, issueComments, issueRelations, issueRequirementLinks, issues, issueThreadInteractions, museAgentBindings, museRunnerAssignments, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
+  dotAgentBindings, issueComments, issueRelations, issueRequirementLinks, issues, issueThreadInteractions, museAgentBindings, museMailboxItems, museRunnerAssignments, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { forbidden } from "../../errors.js";
 import { nativeQuestionInteractionKey } from "../../services/native-runtime/native-question-key.js";
@@ -335,14 +335,21 @@ async function othersActAsAgent(db: Reader, scope: { companyId: string; askingAg
   return false;
 }
 
-/** When the checks in this file came. What a computer took before that proves nothing about who asked for it. */
-const CHECKED_SINCE = new Date("2027-01-01T17:00:00Z");
+/**
+ * The state of the rules in this file. An offer to a computer saves it, in the same transaction in which it asks these rules.
+ * Raise it with every rule here that gets stricter. An offer with another number, or without one, proves nothing about who asked:
+ * its turn is traced back like every other.
+ */
+export const OWNER_RULES = 1;
 
-/** Whether a turn was handed to this person's own computer. Only a start of theirs gets that far, so the way back ends there. */
+/** Whether a turn went out to this person's own computer under these very rules. Only a start of theirs gets that far, so the way back ends there. */
 async function wentOutToOwnersComputer(db: Reader, turn: { id: string; companyId: string; agentId: string }, ownerId: string): Promise<boolean> {
-  const a = museRunnerAssignments, b = museAgentBindings;
-  const [work] = await db.select({ id: a.id }).from(a).innerJoin(b, eq(b.id, a.bindingId)).where(and(eq(a.companyId, turn.companyId), eq(a.runId, turn.id),
-    eq(a.agentId, turn.agentId), gte(a.claimedAt, CHECKED_SINCE), eq(b.kind, "own_computer"), eq(b.operatorId, ownerId))).limit(1);
+  const a = museRunnerAssignments, b = museAgentBindings, offer = museMailboxItems;
+  const [work] = await db.select({ id: a.id }).from(a).innerJoin(b, eq(b.id, a.bindingId))
+    .innerJoin(offer, and(eq(offer.assignmentId, a.id), eq(offer.companyId, a.companyId), eq(offer.bindingId, a.bindingId),
+      eq(offer.bindingGeneration, a.bindingGeneration), eq(offer.kind, "assignment"),
+      sql`${offer.references}->>'ownerRules' = ${String(OWNER_RULES)}`))
+    .where(and(eq(a.companyId, turn.companyId), eq(a.runId, turn.id), eq(a.agentId, turn.agentId), isNotNull(a.claimedAt), eq(b.kind, "own_computer"), eq(b.operatorId, ownerId))).limit(1);
   return work !== undefined;
 }
 

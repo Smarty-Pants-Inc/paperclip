@@ -3,12 +3,12 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agentApiKeys, agents, agentWakeupRequests, authUsers, chatActions, chatDeliveries, companies, companyMemberships, createDb,
-  heartbeatRuns, issueComments, issueRelations, issueRequirementLinks, issues, museAgentBindings, museRunnerAssignments, primaryAgentLinks, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
+  heartbeatRuns, issueComments, issueRelations, issueRequirementLinks, issues, museAgentBindings, museMailboxItems, museRunnerAssignments, primaryAgentLinks, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { refuseOwnComputerRun, refuseOwnComputerStart } from "../modules/external-agents/own-computer.js";
+import { OWNER_RULES, refuseOwnComputerRun, refuseOwnComputerStart } from "../modules/external-agents/own-computer.js";
 
 // The server starts much by itself: for a message from outside, a timer, a recovery, a plugin. On a person's own computer
 // it carries on only what that person asked for last. Nobody can press these on a screen, so they go through the server's
@@ -209,16 +209,22 @@ describe("what the server starts by itself on a person's own computer", () => {
     expect(await s.start("issue_assignment_recovery")).toEqual(Array(3).fill("refused"));
   });
 
-  const long: Array<[string, "anna" | "bob", "hers" | "second"]> = [["carries on her long work on her computer", "anna", "hers"], ["doesn't trust what her computer took before these checks came", "bob", "hers"],
+  // Only what passed the last check goes out to the computer, and the offer says which rules that were. Older offers say nothing, or another number.
+  const long: Array<[string, "anna" | "bob", "hers" | "second", rules?: number]> = [["carries on her long work on her computer", "anna", "hers", OWNER_RULES],
+    ["carries on her long work that her computer took before the rules had a number", "anna", "hers"], ["doesn't trust what her computer took before the rules had a number", "bob", "hers"],
+    ["doesn't trust what her computer took under earlier rules", "bob", "hers", OWNER_RULES - 1],
     ["carries on her long work of an agent on the server", "anna", "second"], ["finds the teammate at the beginning of long work", "bob", "second"]];
-  for (const [name, who, by] of long) it(`${name}: the agent handed on to itself thirty times`, async () => {
+  for (const [name, who, by, rules] of long) it(`${name}: the agent handed on to itself thirty times`, async () => {
     const s = await scene();
     let wake = await s.asks(s[who], "issue_assigned", "completed", s[by]);
     for (let part = 0; part < 30; part += 1) {
       const startedAt = s.next(), run = await s.turn(s[by], wake.id, {}, { status: "succeeded", startedAt, finishedAt: new Date(startedAt.getTime() + 1_500) });
-      // Only what passed the last check goes out to the computer.
-      if (by === "hers") await db.insert(museRunnerAssignments).values({ companyId: s.companyId, bindingId: s.bindingId, bindingGeneration: 1, runId: run.id, agentId: s.hers, normalizedSessionId: "s", turnId: run.id,
-        controllerGeneration: 1, catalogDigest: "d", status: "settled", projection: {}, acceptBy: startedAt, expiresAt: startedAt, claimedAt: who === "bob" ? new Date("2026-12-31T00:00:00Z") : startedAt } as unknown as typeof museRunnerAssignments.$inferInsert);
+      if (by === "hers") {
+        const [work] = await db.insert(museRunnerAssignments).values({ companyId: s.companyId, bindingId: s.bindingId, bindingGeneration: 1, runId: run.id, agentId: s.hers, normalizedSessionId: "s", turnId: run.id,
+          controllerGeneration: 1, catalogDigest: "d", status: "settled", projection: {}, acceptBy: startedAt, expiresAt: startedAt, claimedAt: startedAt }).returning();
+        await db.insert(museMailboxItems).values({ companyId: s.companyId, bindingId: s.bindingId, bindingGeneration: 1, assignmentId: work!.id, kind: "assignment", sourceEventId: randomUUID(),
+          references: { assignmentId: work!.id, runId: run.id, revision: 1, ...(rules === undefined ? {} : { ownerRules: rules }) } });
+      }
       wake = (await db.insert(agentWakeupRequests).values({ companyId: s.companyId, agentId: part === 29 ? s.hers : s[by], payload: { issueId: s.issueId }, source: "assignment", reason: "issue_assigned", status: "completed",
         requestedByActorType: "agent", requestedByActorId: s[by], requestedAt: s.next() }).returning())[0]!;
     }
