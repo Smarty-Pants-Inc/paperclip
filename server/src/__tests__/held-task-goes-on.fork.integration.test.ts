@@ -267,6 +267,24 @@ describe("a task on hold after a failed setup", () => {
     expect((await f.task()).status).toBe("blocked");
   }, 120_000);
 
+  it.each([{ earlier: false }, { earlier: true }])("stays where a person stopped it when the run fell after that (an earlier run finished: $earlier)", async ({ earlier }) => {
+    const f = earlier ? await heldTask() : await fixture();
+    if (!earlier) await f.failSetup();
+    const stopped = (await f.runs()).at(-1)!, pressedAt = new Date(stopped.finishedAt!.getTime() - 1_000).toISOString();
+    await db.update(heartbeatRuns).set({ resultJson: { ...stopped.resultJson, personStop: { requestedAt: pressedAt, userId },
+      personStopPresses: [{ pressId: randomUUID(), userId, requestId: null, pressedAt, target: "turn", attemptId: null }] } }).where(eq(heartbeatRuns.id, stopped.id));
+    f.machines.available = true;
+    await f.sweep();
+    await f.sweep(60);
+    expect.soft((await f.continuations()).map(run => run.status), "nobody has written").toEqual([]);
+    expect((await f.task()).status).toBe("blocked");
+    await f.heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", requestedByActorType: "user",
+      requestedByActorId: userId, payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, taskId: f.issueId } });
+    await f.heartbeat.resumeQueuedRuns();
+    await f.heartbeat.drainActiveRunExecutions();
+    expect((await f.runs()).at(-1), "the person's own start").toMatchObject({ status: "succeeded" });
+  }, 120_000);
+
   it("goes on although an agent repeats the status without a word", async () => {
     const f = await heldTask();
     await f.patchAsAgent({ status: "blocked" });

@@ -238,6 +238,25 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect(after.task.status).toBe(status);
   });
 
+  // The same crash after a person's Stop: the run ends as failed, and nothing goes on by itself.
+  it.each(["continues from the last save", "was saved by a sibling"])("a run that a person stopped keeps the block of its interruption's hold when it %s", async how => {
+    const f = await seed("fenced");
+    const { task: before, hold, run } = await readFacts(f);
+    const pressedAt = new Date(hold.createdAt.getTime() - 1_000).toISOString();
+    await db.update(heartbeatRuns).set({ resultJson: { ...run.resultJson, personStop: { requestedAt: pressedAt, userId: "responsible-user" } } }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issues).set({ blockedTransitionAt: new Date(hold.createdAt.getTime() + 300_000) }).where(eq(issues.id, f.issueId));
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      cause: "native_session_interrupted", fingerprint: randomUUID(), status: "cancelled", outcome: "cancelled", ownerType: "system",
+      nextAction: "The workspace recovery holds this run.", resolvedAt: hold.createdAt, evidence: { runId: f.runId, supersedingRecoveryActionId: f.actionId,
+        nativeFailureBlock: { runId: f.runId, statusVersion: Number(before.statusVersion) } } });
+    if (how === "was saved by a sibling") await savedBySibling(f);
+    expect(await settle(f)).toBe(true);
+    const after = await readFacts(f);
+    expect(after.hold).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(after.hold.evidence.continuationDelivery, "this hold starts nothing").not.toBe("pending");
+    expect(after.task.status).toBe("blocked");
+  });
+
   // An open hold still looks after its run: its own next start knows why a saved conversation can't go on, and tells the person.
   it.each(["continues from the last save", "was saved by a sibling"])("a run that %s leaves the block to its interruption's hold while that one is open", async how => {
     const f = await seed("fenced");
