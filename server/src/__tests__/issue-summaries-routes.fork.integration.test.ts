@@ -124,6 +124,6 @@ describeEmbeddedPostgres("bounded issue summaries (fork guards)", () => {
     ]);
     // It doesn't load the long text only to leave it out.
     expect(statements.some((statement) => statement.includes('from "issues"'))).toBe(true);
-    expect(statements.filter((statement) => /"issues"\."description"|select \* from "issues"/.test(statement))).toEqual([]);
+    expect(statements.filter((statement) => statement.includes('"description"'))).toEqual([]);
   });
 });
