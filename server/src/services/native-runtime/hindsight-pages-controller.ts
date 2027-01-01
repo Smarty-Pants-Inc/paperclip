@@ -593,14 +593,14 @@ export async function prepareHindsightPagesTurnInput(input: {
   const target = input.target;
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner)
     return skip("target", { kind: target?.kind ?? null, transport: target?.transport ?? null, runner: Boolean(target?.runner) });
-  // Deployment switch (Core holds no provider policy): the sandbox provider keys whose boxes carry the add-on.
-  const providers = input.providers ?? new Set((process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS ?? "").split(",").map(key => key.trim()));
-  if (!target.providerKey || !providers.has(target.providerKey)) return skip("provider_not_enabled", { providerKey: target.providerKey ?? null });
+  // Deployment switch (Core holds no provider policy): the sandbox provider keys whose boxes carry the add-on; "<key>:guard" (kill switch, wins) only guards.
+  const providers = input.providers ?? new Set((process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS ?? "").split(",").map(key => key.trim())), guardOnly = providers.has(`${target.providerKey}:guard`);
+  if (!target.providerKey || (!guardOnly && !providers.has(target.providerKey))) return skip("provider_not_enabled", { providerKey: target.providerKey ?? null });
   const box = target.sandboxLeaseAcquisition?.providerLeaseId, leaseId = target.leaseId, environmentId = target.environmentId;
   const gatewayPublicId = input.assignedMcp.url ? new URL(input.assignedMcp.url).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1] : undefined;
   if (!box || !leaseId || !environmentId) return skip("binding", { box: Boolean(box), leaseId: Boolean(leaseId), environmentId: Boolean(environmentId) });
-  // No assigned gateway at all (the agent's last connection removed) is no page tools: the box is still guarded below.
-  const binding = gatewayPublicId && input.assignedMcp.token ? { gatewayPublicId, bearerToken: input.assignedMcp.token } : null;
+  // No assigned gateway (the agent's last connection removed), or guard-only (never listed), is no page tools: the box is still guarded below.
+  const binding = !guardOnly && gatewayPublicId && input.assignedMcp.token ? { gatewayPublicId, bearerToken: input.assignedMcp.token } : null;
   const gateway = binding ? input.gateway() : null, runner = target.runner, agentId = input.binding.agentId;
   const tools = binding && gateway ? await hindsightPagesTools(gateway, binding).catch(() => null) : { toolSets: [], pageLike: [], scope: "none" };
   const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
@@ -621,7 +621,7 @@ export async function prepareHindsightPagesTurnInput(input: {
   }).catch(error => `guard:${reason(error)}`);
   pagesGuardsByBox.set(boxKey, guarded);
   void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
-  if (tools && tools.toolSets.length === 0) return (await guarded, skip(binding ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike }));
+  if (tools && tools.toolSets.length === 0) return skip(guardOnly ? "guard_only" : binding ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike, guardRefused: await guarded });
   // Another harness on this box (an agent moved off Pi) is guarded the same way, but gets no line and publishes nothing.
   if (input.providerKind !== "pi_rpc") return (await guarded, skip("provider_kind", { providerKind: input.providerKind }));
   const refused = !tools ? (await guarded, "gateway_unavailable") : await guarded, guardMs = Date.now() - guardStarted;
