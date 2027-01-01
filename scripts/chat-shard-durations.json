@@ -54,6 +54,7 @@
     "server/src/__tests__/chat-channels/slack-ingress-and-threads.integration.test.ts": 45584,
     "server/src/__tests__/chat-channels/slack-interactions-and-files.integration.test.ts": 94522,
     "server/src/__tests__/chat-channels/slack-protocol.integration.test.ts": 17846,
+    "server/src/__tests__/chat-channels/slack-publication-lock-order.fork.integration.test.ts": 4789,
     "server/src/__tests__/chat-channels/slack-setup-and-registration.integration.test.ts": 91332,
     "server/src/__tests__/chat-channels/teams-authority-and-transfer.integration.test.ts": 70577,
     "server/src/__tests__/chat-channels/teams-ingress-and-media.integration.test.ts": 57795,

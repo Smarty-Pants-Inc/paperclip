@@ -150,8 +150,11 @@ export class Paula {
 }
 const teamOf = (w: World) => `T${w.company.issuePrefix}`;
 export const paula = (w: World, endpoint: any) => new Paula(endpoint.setup.webhookUrl, endpoint.setup.command, teamOf(w));
+// A new agent is tried out by the server first; until then it can't be connected to anything.
+export const ready = async (by: Api, agent: { id: string }) => { for (const t0 = Date.now(); (await by.get(`/api/agents/${agent.id}`)).lifecycleState !== 'ready'; await pause(100)) if (Date.now() - t0 > 60_000) throw new Error('the agent does not come up'); };
 // A company whose agent answers in Slack. `linked` is the person to whom Paula's account belongs.
 export async function connectSlack({ maker, world }: Make, linked?: Api): Promise<any> {
+  await ready(maker, world.agent);
   const made = await maker.post(`/api/companies/${world.company.id}/chat-endpoints`, { provider: 'slack', assignedAgentId: world.agent.id, slackSetupMethod: 'existing', slackApp: { appName: 'alpha-paperclip', botName: 'alpha', command: '/alpha' } }), at = `/api/chat-endpoints/${made.id}`;
   const set = await maker.post(`${at}/setup`, { action: 'configure', credentials: { botToken: SLACK.key(world), signingSecret: SLACK.secret } }), her = paula(world, set);
   await her.knocks(); await maker.post(`${at}/setup`, { action: 'verify' });
