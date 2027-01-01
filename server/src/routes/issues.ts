@@ -29,6 +29,7 @@ import { RESULT_TEXT_NOT_KEPT_INSTRUCTIONS, RESULT_TEXT_NOT_KEPT_SUMMARY } from 
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
+import { withSetupWaitsAsked } from "../services/recovery/quiet-setup-wait.fork.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
@@ -11817,7 +11818,10 @@ export function issueRoutes(
       interruptionPromise,
       recordAgentChildTaskRead(db, req, issue),
     ]);
-    const stalledDependencies = rawStalledDependencies.filter((entry) =>
+    // Fork: a task that only waits for a computer asks nobody, here or on the pages of the tasks that wait for it.
+    const { ownAction, stalled: askingStalls } = await withSetupWaitsAsked(db, issue, { ownAction: revalidatedActiveRecoveryAction, interruption,
+      relationActions: recoveryActionsByRelationIssue, stalled: rawStalledDependencies });
+    const stalledDependencies = askingStalls.filter((entry) =>
       readableIssueIdSet.has(entry.stalledIssueId),
     );
     const visibleReferenceSummary = {
@@ -11896,7 +11900,7 @@ export function issueRoutes(
       executionBlocker: await withCrashStartWait(db, issue, interruption, executionBlocker), // Fork
       interruption,
       scheduledRetry,
-      activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, revalidatedActiveRecoveryAction),
+      activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, ownAction),
       stalledDependencies,
       blockedBy: visibleRelations.blockedBy,
       blocks: visibleRelations.blocks,

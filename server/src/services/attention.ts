@@ -79,7 +79,7 @@ import type {
   IssueThreadInteractionResolverPolicyProvenance,
 } from "@paperclipai/shared";
 import { withoutSqlStatementText } from "@paperclipai/shared";
-import { inUuidArray } from "../database-id-filter.js";
+import { inUuidArray, isCanonicalUuid } from "../database-id-filter.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,
@@ -1663,7 +1663,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       );
       const prefix = companyConfig.prefix;
       const collected: AttentionItem[] = [];
-      const waitingRunIds = new Set<string>(); // Fork: the failed runs whose tasks go on by themselves.
+      const setupHoldRunIds = new Set<string>();
       // Raw audience inputs and important-change facts captured per item during
       // collection, keyed by dedup key, then resolved once after dedup.
       // Presentation-only references are also tracked by dedup key so project,
@@ -1941,18 +1941,26 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         );
         // Fork: a task that waits for a computer goes on by itself: it needs a person once Paperclip stops trying, or when the sweep
         // would not take it. The sweep's own decision answers that, for the list and for the counts.
-        const setupWaits = new Map(recoveryRows.flatMap(row => { const wait = readSetupWait(row.evidence); return wait && !wait.stoppedAt ? [[row.id, wait] as const] : []; }));
-        const quietTasks = setupWaits.size ? await (await import("./recovery/quiet-setup-wait.fork.js")).tasksWithQuietSetupWait(readDb, companyId,
-          recoveryRows.flatMap(row => setupWaits.has(row.id) ? [row.sourceIssueId] : []), new Date(now)) : new Set<string>();
+        const waitingIssueIds = recoveryRows.flatMap(row => {
+          const wait = readSetupWait(row.evidence);
+          return wait && !wait.stoppedAt ? [row.sourceIssueId] : [];
+        });
+        const quietTasks = waitingIssueIds.length
+          ? await (await import("./recovery/quiet-setup-wait.fork.js")).tasksTriedAgain(readDb, companyId, waitingIssueIds, { now: new Date(now) })
+          : new Set<string>();
         for (const recovery of recoveryRows) {
-          const setupWait = setupWaits.get(recovery.id);
+          const holdWait = readSetupWait(recovery.evidence);
+          const setupWait = holdWait?.stoppedAt ? null : holdWait;
           const shownNextAction = setupWait ? setupWaitLeftText(setupWait) : withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
           const sourceIssue = getRecoveryIssue(recovery.sourceIssueId);
           if (!sourceIssue) continue;
-          if (setupWait && quietTasks.has(recovery.sourceIssueId)) {
-            if (typeof recovery.evidence?.latestRunId === "string") waitingRunIds.add(recovery.evidence.latestRunId);
-            continue;
+          // The hold owns this failure even when it needs a person. At the retry limit the new hold
+          // records runId rather than latestRunId. In either case do not add a second, agent-level card.
+          if (holdWait) {
+            const runId = recovery.evidence.latestRunId ?? recovery.evidence.runId;
+            if (typeof runId === "string" && isCanonicalUuid(runId)) setupHoldRunIds.add(runId);
           }
+          if (setupWait && quietTasks.has(recovery.sourceIssueId)) continue;
           const isChat = sourceIssue.conversationAgentId != null;
           const chatPersonActionable = isChat
             && isPersonActionableChatRecovery(recovery.cause, recovery.evidence);
@@ -2422,15 +2430,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const unresolvedErrors = erroredAgents.flatMap(agent => agent.lastRunId && !knownLimitRuns.has(agent.lastRunId)
           ? [agent.lastRunId] : []);
         for (const run of await recoveredProviderRuns(readDb, companyId, unresolvedErrors, readCondition)) knownLimitRuns.add(run.id);
-        // Fork: nor does the agent need a person because of a run whose task only waits. The agent's error carries no run, so it is the
+        // Fork: match only the error represented by the setup hold. The agent's error carries no run, so it is the
         // error of the agent's newest run that ended in these words. When that is another run, it still shows.
-        const waitingErrors = new Set(erroredAgents.length && waitingRunIds.size ? (await readDb.select({ agentId: heartbeatRuns.agentId, error: heartbeatRuns.error })
-          .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, [...waitingRunIds]),
+        const setupHoldErrors = new Set(erroredAgents.length && setupHoldRunIds.size ? (await readDb.select({ agentId: heartbeatRuns.agentId, error: heartbeatRuns.error })
+          .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, [...setupHoldRunIds]),
             sql`not exists (select 1 from heartbeat_runs later where later.company_id = ${heartbeatRuns.companyId} and later.agent_id = ${heartbeatRuns.agentId}
               and later.status in ('failed', 'timed_out') and later.error = ${heartbeatRuns.error} and later.finished_at > ${heartbeatRuns.finishedAt})`)))
           .flatMap(run => run.error ? [`${run.agentId}:${run.error}`, `${run.agentId}:${run.error.slice(0, 499)}…`] : []) : []);
         for (const agent of erroredAgents) {
-          if (waitingErrors.has(`${agent.id}:${agent.errorReason}`)) continue;
+          if (setupHoldErrors.has(`${agent.id}:${agent.errorReason}`)) continue;
           const shownError = withoutAgentErrorForSupportSession(options.actor, agent).errorReason;
           if (agent.lastRunId && knownLimitRuns.has(agent.lastRunId) && agent.lastError && agent.errorReason
             && (agent.errorReason === agent.lastError || agent.errorReason === agent.lastError.slice(0, 499) + "…")) continue;

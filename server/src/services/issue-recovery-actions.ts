@@ -589,6 +589,8 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         }
         return toReadModel(exhausted);
       }
+      // Fork: what a wait for a computer wrote is about its own failed run. The next failure replaces it, unlike words that an owner chose.
+      const { setupWait: waited, ...existingEvidence } = existing.evidence ?? {};
       const [updated] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], async tx => {
         await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
@@ -621,11 +623,11 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
             fingerprint: input.preserveExistingOwner ? existing.fingerprint : input.fingerprint,
             evidence: input.preserveExistingOwner
               ? {
-                ...(existing.evidence ?? {}),
+                ...existingEvidence,
                 ...(input.evidence ?? {}),
               }
               : input.evidence ?? existing.evidence,
-            nextAction: input.preserveExistingOwner ? existing.nextAction : input.nextAction,
+            nextAction: input.preserveExistingOwner && !waited ? existing.nextAction : input.nextAction,
             wakePolicy: input.preserveExistingOwner
               ? existing.wakePolicy
               : input.wakePolicy ?? null,

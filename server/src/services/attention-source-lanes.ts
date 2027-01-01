@@ -304,7 +304,8 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
             and ${issueRecoveryActions.cause} in ('native_provider_usage_limit', 'native_restart_recovery_blocked')
             then ${issueRecoveryActions.evidence}
             when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.evidence} ? 'setupWait'
-            then jsonb_build_object('setupWait', ${issueRecoveryActions.evidence}->'setupWait', 'latestRunId', ${issueRecoveryActions.evidence}->'latestRunId')
+            then jsonb_build_object('setupWait', ${issueRecoveryActions.evidence}->'setupWait',
+              'latestRunId', ${issueRecoveryActions.evidence}->'latestRunId', 'runId', ${issueRecoveryActions.evidence}->'runId')
             else '{}'::jsonb end`
         : sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.evidence} else '{}'::jsonb end`,
       nextAction: summaryOnly

@@ -336,9 +336,9 @@ async function stillBlocked(db: Db, companyId: string, issueId: string, action: 
 async function quietStalls(db: Db, stalls: readonly StallRow[]) {
   const quiet = new Set<string>(), waiting = stalls.filter(openSetupWait);
   if (!waiting.length) return quiet;
-  const { tasksWithQuietSetupWait } = await import("./quiet-setup-wait.fork.js");
+  const { tasksTriedAgain } = await import("./quiet-setup-wait.fork.js");
   for (const companyId of new Set(waiting.map(stall => stall.companyId)))
-    for (const id of await tasksWithQuietSetupWait(db, companyId, waiting.flatMap(stall => stall.companyId === companyId ? [stall.issueId] : []))) quiet.add(id);
+    for (const id of await tasksTriedAgain(db, companyId, waiting.flatMap(stall => stall.companyId === companyId ? [stall.issueId] : []))) quiet.add(id);
   return quiet;
 }
 function openSetupWait(stall: StallRow) {

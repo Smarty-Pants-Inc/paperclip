@@ -402,9 +402,12 @@ export function IssueBlockedNotice({
   successfulRunHandoff,
   scheduledRetry,
   agentName,
+  waitsForSetup = false,
 }: {
   issueId?: string | null;
   issueStatus?: string;
+  /** Fork: blocked only while it waits for a computer. Nobody has to move it: its status line says that it goes on. */
+  waitsForSetup?: boolean;
   /** Unresolved blockers (drives the amber notice; unchanged). */
   blockers: IssueRelationIssueSummary[];
   /**
@@ -421,6 +424,7 @@ export function IssueBlockedNotice({
   agentName?: string | null;
 }) {
   if (issueStatus === "done" || issueStatus === "cancelled") return null;
+  const needsUnblocking = issueStatus === "blocked" && !waitsForSetup;
   // A live run on this issue means an agent is already handling it — the
   // missing-disposition complaint only applies when the issue is stuck.
   // `hasLiveContinuation` is the server's view; `liveIssueIds` catches runs
@@ -449,7 +453,7 @@ export function IssueBlockedNotice({
         />
       )
       : null;
-  if (!showSuccessfulRunHandoff && blockers.length === 0 && issueStatus !== "blocked") {
+  if (!showSuccessfulRunHandoff && blockers.length === 0 && !needsUnblocking) {
     return handoffInFlightNotice;
   }
   const successfulRunRetryNow = showSuccessfulRunHandoff
@@ -657,10 +661,10 @@ export function IssueBlockedNotice({
               ) : null}
             </>
           ) : null}
-          {showSuccessfulRunHandoff && (blockers.length > 0 || issueStatus === "blocked") ? (
+          {showSuccessfulRunHandoff && (blockers.length > 0 || needsUnblocking) ? (
             <div className={uiStyle("border-t border-amber-300/60 pt-1.5 dark:border-amber-500/30", "border-t border-warning/30 pt-1.5")} />
           ) : null}
-          {blockers.length > 0 || issueStatus === "blocked" ? (
+          {blockers.length > 0 || needsUnblocking ? (
             <>
               <p className="leading-5">
                 {blockers.length > 0

@@ -19,6 +19,7 @@ import { useIssueListPages } from "../hooks/useIssueListPages";
 import { TaskListPagination } from "../components/TaskListPagination";
 import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
+import { agentErrorsToAnswer, waitsForSetup } from "../lib/inbox-setup-waits.fork";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import {
   BLOCKED_GROUP_OPTIONS,
@@ -1213,9 +1214,10 @@ export function Inbox() {
   const failedRuns = useMemo(
     () =>
       getLatestFailedRunsByAgent(heartbeatRuns ?? []).filter(
-        (r) => !isInboxEntityDismissed(dismissedAtByKey, `run:${r.id}`, r.createdAt),
+        (r) => !isInboxEntityDismissed(dismissedAtByKey, `run:${r.id}`, r.createdAt)
+          && !waitsForSetup(issueById.get(readIssueIdFromRun(r) ?? "")),
       ),
-    [heartbeatRuns, dismissedAtByKey],
+    [heartbeatRuns, dismissedAtByKey, issueById],
   );
   const approvalsToRender = useMemo(() => {
     let filtered = getApprovalsForTab(approvals ?? [], tab, allApprovalFilter, currentUserId);
@@ -2259,10 +2261,12 @@ export function Inbox() {
   const hasRunFailures = failedRuns.length > 0;
   const showCompanyAlerts = shouldShowCompanyAlerts(tab) && showAlertsCategory
     && countActiveIssueFilters(issueFilters) === 0;
+  const agentErrors = agentErrorsToAnswer(dashboard?.agents.error ?? 0, getLatestFailedRunsByAgent(heartbeatRuns ?? []),
+    (run) => issueById.get(readIssueIdFromRun(run) ?? ""), agents);
   const showAggregateAgentError =
     showCompanyAlerts &&
     !!dashboard &&
-    dashboard.agents.error > 0 &&
+    agentErrors > 0 &&
     !hasRunFailures &&
     !dismissedAlerts.has("alert:agent-errors");
   const showBudgetAlert =
@@ -3160,8 +3164,8 @@ export function Inbox() {
                   >
                     <AlertTriangle className={uiStyle("h-4 w-4 shrink-0 text-red-600 dark:text-red-400", "h-4 w-4 shrink-0 text-destructive")} />
                     <span className="text-sm">
-                      <span className="font-medium">{dashboard!.agents.error}</span>{" "}
-                      {dashboard!.agents.error === 1 ? "agent has" : "agents have"} errors
+                      <span className="font-medium">{agentErrors}</span>{" "}
+                      {agentErrors === 1 ? "agent has" : "agents have"} errors
                     </span>
                   </Link>
                   <button
