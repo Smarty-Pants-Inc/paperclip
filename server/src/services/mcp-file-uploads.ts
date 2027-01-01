@@ -13,7 +13,6 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { MCP_FILES_EXTENSION_ID, mcpResultType } from "./mcp-http.js";
-import { ToolContentValidationError } from "./tool-content-guards.js";
 
 /** Paperclip's own ceiling for one file; an app's `x-mcp-file.maxSize` can only lower it. */
 export const MCP_FILE_MAX_BYTES = 256 * 1024 * 1024;
@@ -558,12 +557,6 @@ export const unopenedMcpFiles = () => `unopened:${randomUUID()}`;
 export function mcpFileCallNeverRan(call: EarlierFileCall): boolean {
   return ["failed", "timed_out", "rate_limited"].includes(call.status) && call.approvalState === "not_required"
     && call.policyExplanation?.mcpFileAction === "not_run";
-}
-
-/** An answer that may not reach the agent still followed the action, so the agent hears that. */
-export function unreadableMcpFileAnswer(error: unknown): unknown {
-  return error instanceof ToolContentValidationError ? new ToolContentValidationError(
-    `${error.message}. The action may have run. Check in the app before you call it again.`, error.reasonCode, error.findings, error.detectorMetadata) : error;
 }
 
 /** What the same call with the same file reads when the earlier one may have run. Null when that one has an answer. */

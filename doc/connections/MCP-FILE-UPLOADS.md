@@ -93,9 +93,11 @@ for it.
 
 An app cannot run the action before it has the files. From then on, every
 `tools/call` without a usable answer has an unknown outcome, also one that
-follows a question or a "try again". An error of the app, a malformed answer
-and an answer that may not reach the agent count as unusable. The agent reads
-the app's error text with the warning.
+follows a question or a "try again". An error of the app or its action, a
+malformed answer, an answer that may not reach the agent and one that could not
+be saved count as unusable. Every such message begins with the warning that the
+action may have run, for a call that a person approved too. If the app refuses
+the call before it has the files, the action did not run.
 
 | What happened | Code | Did the action run? |
 | --- | --- | --- |

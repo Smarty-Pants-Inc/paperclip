@@ -240,7 +240,7 @@ import { connectionGrantCredentialRef, resolveConnectionGrantSecret } from "./co
 import { railwayCommandBudgetMs, createRailwayClient, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, normalizeRailwayToolName, RAILWAY_API_URL, RAILWAY_TOOL_PREFIX, RailwayError } from "./railway.js";
 import { RAILWAY_SSH_SECRET_PATH, runRailwaySshCommand } from "./railway-ssh.js";
 import { saveMcpNegotiation } from "./tool-access/mcp-protocol-config.js";
-import { hasMcpUploadTargets, mcpFileCallNeverRan, mcpFileCallNotRepeatedMessage, mcpFileHandles, McpFileUploadError, mcpPublicPaths, mcpUploadSecrets, prepareMcpFileCall, readMcpUploadRequest, sendMcpFiles, unopenedMcpFiles, unreadableMcpFileAnswer, withoutMcpUploadSecrets, type McpFileTransferRecord, type McpPreparedFileCall } from "./mcp-file-uploads.js";
+import { hasMcpUploadTargets, mcpFileCallNeverRan, mcpFileCallNotRepeatedMessage, mcpFileHandles, McpFileUploadError, mcpPublicPaths, mcpUploadSecrets, prepareMcpFileCall, readMcpUploadRequest, sendMcpFiles, unopenedMcpFiles, withoutMcpUploadSecrets, type McpFileTransferRecord, type McpPreparedFileCall } from "./mcp-file-uploads.js";
 import { changedMcpFile, watchMcpFileRun, mcpTaskFileOpener, type RunWorkspaceFileOpener } from "./mcp-task-files.js";
 import {
   initializeMcpHttpSession,
@@ -792,6 +792,8 @@ type RemoteHttpExecutionResult = {
   failureInstructions?: string;
   headerSummary?: HeaderPolicySummary;
   execution?: RemoteHttpExecutionAudit;
+  /** Only for a call with files. An app that refuses the call before it has them did not run its action. */
+  fileAction?: "not_run" | "unknown";
 };
 
 type RemoteHttpExecutionAudit = {
@@ -916,6 +918,19 @@ function approvalSnapshotsMatch(reviewed: unknown, live: Record<string, unknown>
   if (!snapshot || !Object.hasOwn(snapshot, "mcpFiles")) return approvalConnectionMatches(reviewed, live);
   const { mcpFiles: _files, ...connection } = snapshot;
   return approvalConnectionMatches(connection, live);
+}
+
+export const ACTION_MAY_HAVE_RUN = "The action may have run. Check in the app before you call it again.";
+
+/**
+ * Once an app has answered a call with files, its action may have run. Whatever goes wrong from there on (the app's own error, a
+ * blocked or unreadable answer, a failed save) says so first, where no limit on the text cuts it off.
+ */
+function mcpFileActionMayHaveRun(error: unknown) {
+  const message = `${ACTION_MAY_HAVE_RUN} ${error instanceof Error ? error.message : String(error)}`;
+  if (error instanceof ToolContentValidationError) return new ToolContentValidationError(message, error.reasonCode, error.findings, error.detectorMetadata);
+  return error instanceof ToolGatewayHttpError ? new ToolGatewayHttpError(error.status, message, error.reasonCode, { ...error.details, actionMayHaveRun: true })
+    : new ToolGatewayHttpError(502, message, "tool_execution_failed");
 }
 
 /** The files a call names, opened and hashed, or the reason one of them can't be. */
@@ -11363,7 +11378,8 @@ export function createToolGatewayService(
           "Remote MCP server responded to tools/call.",
         );
         const errorDetails = workspaceTarget?.transport === "google_mcp" && result.data.isError ? googleWorkspaceMcpErrorDetails(callResult, { readOnly: tool.risk === "read" }) : undefined;
-        return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
+        return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution,
+          ...(fileCall ? { fileAction: result.data.isError && !filesSent ? "not_run" as const : "unknown" as const } : {}) };
       }
     } catch (error) {
       if (fileAction === "unknown") await spendFileState().catch(() => undefined);
@@ -13620,6 +13636,7 @@ export function createToolGatewayService(
     const { session, tool, parameters, argumentsSummary } = prepared;
 
     const startedAt = Date.now();
+    let fileAction: RemoteHttpExecutionResult["fileAction"];
     // Keep dispatch and outcome persistence outside the preparation retry
     // boundary. Only the still-current claim may record the provider start.
     if (!(await startToolInvocation(db, invocation.id, claim))) {
@@ -13670,6 +13687,7 @@ export function createToolGatewayService(
                 "approved_execution_unsupported",
               );
             })();
+      fileAction = connectedMcpExecution?.fileAction;
       const maskSummary = await handed.mask(session);
       const resultValidation = await validateToolContent({
         maskSummary, withholdShapeDigest: handed.handedAny(),
@@ -13679,7 +13697,7 @@ export function createToolGatewayService(
         sensitiveMode: "redact",
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
         preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
-      }).catch((error: unknown) => { throw prepared.fileFingerprint ? unreadableMcpFileAnswer(error) : error; });
+      });
       const resultRecord = asRecord(resultValidation.value);
       if (resultRecord?.error) {
         const githubCode = isGitHubAccessErrorCode(resultRecord.errorCode) ? resultRecord.errorCode : null;
@@ -13736,7 +13754,8 @@ export function createToolGatewayService(
         tool,
       });
       return resultValidation.value;
-    } catch (error) {
+    } catch (failure) {
+      const error = fileAction === "unknown" ? mcpFileActionMayHaveRun(failure) : failure;
       // The provider is still working on the approved action. Keep the
       // approval: the next execution attaches to the same task instead of
       // asking the person again or starting the work twice.
@@ -17467,6 +17486,7 @@ export function createToolGatewayService(
         },
       });
 
+      let fileAction: RemoteHttpExecutionResult["fileAction"];
       try {
         await assertCurrentGatewayIssuer(session, tool, effectiveParameters, invocationId, !!input.approvedActionRequestId);
         const executionTimeoutMs = timeoutMs(input.timeoutMs, tool);
@@ -17511,6 +17531,7 @@ export function createToolGatewayService(
                   invocationId,
                 )
               : null;
+        fileAction = connectedMcpExecution?.fileAction;
         const result = recoveredGitHubPublication ?? (connectedMcpExecution
           ? connectedMcpExecution.result
           : tool.providerType === "paperclip_plugin_connection"
@@ -17545,7 +17566,7 @@ export function createToolGatewayService(
           sensitiveMode: "redact",
           promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocationId, { approvedAction: Boolean(input.approvedActionRequestId), signal: input.signal }),
           preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
-        }).catch((error: unknown) => { throw openFiles.of || fileApproval?.fingerprint ? unreadableMcpFileAnswer(error) : error; });
+        });
         const completedAt = new Date();
         const validatedMcpResult = connectedMcpExecution || tool.providerType === "paperclip_plugin_connection"
           ? asRecord(resultValidation.value)
@@ -17678,6 +17699,7 @@ export function createToolGatewayService(
                 err.details,
               )
             : err;
+        if (fileAction === "unknown") normalizedError = mcpFileActionMayHaveRun(normalizedError);
         const status =
           normalizedError instanceof ToolGatewayHttpError
             ? normalizedError.status
@@ -17713,7 +17735,7 @@ export function createToolGatewayService(
             errorCode: reasonCode,
             errorMessage: message,
             // The action certainly did not run: the same call may go out again, in this run and in one that continues it.
-            ...(executionAuditFromError(normalizedError)?.fileAction === "not_run"
+            ...((fileAction ?? executionAuditFromError(normalizedError)?.fileAction) === "not_run"
               ? { policyExplanation: sql`coalesce(${toolInvocations.policyExplanation}, '{}'::jsonb) || '{"mcpFileAction":"not_run"}'::jsonb` } : {}),
             completedAt,
             updatedAt: completedAt,
