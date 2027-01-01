@@ -19,7 +19,7 @@ import { and, desc, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it as everyCase, vi } from "vitest";
 import {
   activityLog, agentApiKeys, agentRuntimeState, agentSessionGoalActions, agentTaskSessions, agentWakeupRequests, agents, approvalComments, approvals, authUsers, builtInManagedResources, channels, companySecretBindings,
   chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatMessageLinks,
@@ -40,6 +40,7 @@ import { restoreHeldOnClosedCards } from "../services/steered-wake-release.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { inParts } from "./helpers/test-parts.fork.js";
 
 const SESSION_HEADER = "x-test-session-user";
 const EXCHANGE = "/api/primary-agent-link-exchange";
@@ -81,6 +82,8 @@ type Proxy = { origin: string; attempts(actId: string): string[]; statements(com
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("acts over a link between a person's primary agents on two servers", () => {
   const previousEnv: Record<string, string | undefined> = {};
+  // In 5 parts, or the file is too long for one CI job: the files with ".part-2" and so on in their names play the other cases.
+  const it = inParts(everyCase, 5);
   let a: TestServer;
   let b: TestServer;
   let proxy: Proxy;
