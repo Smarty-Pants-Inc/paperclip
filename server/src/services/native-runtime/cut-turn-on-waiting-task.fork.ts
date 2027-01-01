@@ -1,17 +1,23 @@
-import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueComments, issues, issueThreadInteractions, personStopReceipts,
-  type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, approvals, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issues,
+  issueThreadInteractions, nativeRunFinalizations, personStopReceipts, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueService } from "../issues.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
+import { NATIVE_TERMINAL_HOLD_CAUSE, runOnlyCancellationCondition } from "./native-terminal-hold.js";
 
 type Task = typeof issues.$inferSelect;
-type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "status" | "createdAt" | "contextSnapshot" | "resultJson" | "wakeupRequestId">;
+type EndedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "status" | "createdAt">;
+type Run = EndedRun & Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot" | "resultJson" | "wakeupRequestId">;
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -22,7 +28,7 @@ const REQUESTED_STOP_KEYS = ["startupCancellation", "nativeCancellation", "execu
   "operatorInterrupted", "treeHoldTurnStop", "pauseTurnStop", "pauseStop", "personStopHeld", "reassignmentStopRequested"];
 
 /** Read anew under the task's lock: a Stop can have been recorded since the caller read the run. */
-async function stopWasAskedFor(tx: Db, run: Run): Promise<boolean> {
+async function stopWasAskedFor(tx: Db, run: EndedRun): Promise<boolean> {
   const [row] = await tx.select({ result: heartbeatRuns.resultJson, receipt: sql<boolean>`exists (select 1 from ${personStopReceipts}
     where ${personStopReceipts.runId} = ${heartbeatRuns.id})` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
@@ -47,7 +53,7 @@ async function waitsForPerson(tx: Db, task: Task): Promise<boolean> {
 
 /** Every task this one waits for is at work, by the rule that the task's own page uses, or the last of them ended while this run was there. Its open
  * subtasks count only when it waits for no other task by name. */
-async function waitsForLiveWork(tx: Db, task: Task, run: Run): Promise<boolean> {
+async function waitsForLiveWork(tx: Db, task: Task, run: EndedRun): Promise<boolean> {
   const tasks = issueService(tx);
   const readiness = (await tasks.listDependencyReadiness(task.companyId, [task.id], tx)).get(task.id);
   const named = readiness?.blockerIssueIds ?? [], unfinished = readiness?.unresolvedBlockerIssueIds ?? [];
@@ -60,15 +66,84 @@ async function waitsForLiveWork(tx: Db, task: Task, run: Run): Promise<boolean> 
   return Boolean(ended);
 }
 
+/** The run's own record that the server let the task go on after its cut turn. Only that, and no later look at the queue, proves it. */
+const LET_GO = "native.cut_turn_let_go";
+async function wasLetGo(tx: Db, run: EndedRun): Promise<boolean> {
+  const [letGo] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId),
+    eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, LET_GO))).limit(1);
+  return Boolean(letGo);
+}
+
+/** The newest runs of this agent on the task after this one, without those that were withdrawn before they started. */
+const laterRuns = (tx: Db, task: Task, run: EndedRun) => tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+  eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(boundRunIssueIdSql(), task.id), ne(heartbeatRuns.id, run.id),
+  gt(heartbeatRuns.createdAt, run.createdAt), sql`not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)`))
+  .orderBy(desc(heartbeatRuns.createdAt)).limit(2);
+
 /**
  * A turn was cut off although nobody asked for that, on a task that was Blocked already. The committed cancellation decides nothing for the task,
  * and there is nothing to reconcile: the task goes on when the work it waits for wakes it. A hold for the board would refuse that wake, and every
- * message. Call it under the task's lock, after the cancellation is committed. `released`: an earlier release has let this run go, and
- * something saved since then asks for the task's next turn.
+ * message. Call it under the task's lock, after the cancellation is committed. Once the task was let go, this cut never holds it again.
  */
-export async function cutTurnNeedsNoHold(tx: Db, task: Task, run: Run, released = false): Promise<boolean> {
+export async function cutTurnNeedsNoHold(tx: Db, task: Task, run: EndedRun): Promise<boolean> {
   if (run.status !== "cancelled" || task.status !== "blocked" || task.assigneeAgentId !== run.agentId || await stopWasAskedFor(tx, run)) return false;
-  return released || (!await waitsForPerson(tx, task) && await waitsForLiveWork(tx, task, run));
+  if (await wasLetGo(tx, run)) return true;
+  return !(await laterRuns(tx, task, run)).length && !await waitsForPerson(tx, task) && await waitsForLiveWork(tx, task, run);
+}
+
+/** Let the task go on, once: what the cut turn was to answer is asked again. Under the same lock as the question before it. */
+export async function letCutTurnGo(tx: Db, task: Task, run: Run): Promise<void> {
+  if (await wasLetGo(tx, run)) return;
+  await askAgainAfterCut(tx, task, run);
+  await appendHeartbeatRunEvent(tx, { companyId: run.companyId, runId: run.id, agentId: run.agentId, eventType: LET_GO, stream: "system", level: "info",
+    message: "The turn was cut short. The task goes on when the work it waits for is done." });
+}
+
+/** A page of the open holds that only a cut turn left, on tasks that were Blocked before and still belong to that run's agent. */
+export function cutTurnHolds(db: Db, limit: number, after?: string) {
+  return db.select({ id: issueRecoveryActions.id, task: issues, run: { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+    agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt } }).from(issueRecoveryActions)
+    .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.agentId, issues.assigneeAgentId),
+      eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`))))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+      eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE), sql`not (${issueRecoveryActions.evidence} ? 'nativeFailureBlock')`,
+      eq(issues.status, "blocked"), eq(heartbeatRuns.status, "cancelled"), eq(nativeRunFinalizations.phase, "committed"),
+      isNull(nativeRunFinalizations.leaseOwner), runOnlyCancellationCondition(db), after ? gt(issueRecoveryActions.id, after) : undefined))
+    .orderBy(asc(issueRecoveryActions.id)).limit(limit);
+}
+
+/**
+ * A person presses Stop on a run whose turn was cut off in the same moment. The press is kept, so that a release still to come holds the task. If
+ * the task was let go already, the hold comes back, and the message that was to be asked again is withdrawn. Returns the run that asks it, if there is
+ * one by now: the caller stops it. A later run of another kind is not what this press is about.
+ */
+export async function stopCutTurn(db: Db, stopped: { id: string; companyId: string }): Promise<string | null> {
+  return db.transaction(async rawTx => {
+    const tx = rawTx as unknown as Db, mine = and(eq(heartbeatRuns.companyId, stopped.companyId), eq(heartbeatRuns.id, stopped.id));
+    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+      createdAt: heartbeatRuns.createdAt, issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(mine);
+    if (!run?.issueId || run.status !== "cancelled") return null;
+    const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, run.issueId))).for("update");
+    if (!task || task.status !== "blocked" || task.assigneeAgentId !== run.agentId) return null;
+    await tx.insert(personStopReceipts).values({ runId: run.id }).onConflictDoNothing({ target: personStopReceipts.runId });
+    if (!await wasLetGo(tx, run)) return null;
+    const [again] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.idempotencyKey, `cut-turn:${run.id}`))).for("update");
+    const later = await laterRuns(tx, task, run);
+    if (later.some(next => next.id !== again?.runId || !["queued", "running", "scheduled_retry"].includes(next.status))) return null;
+    if (again?.status === "deferred_issue_execution") await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(),
+      updatedAt: new Date(), error: "A person pressed Stop" }).where(eq(agentWakeupRequests.id, again.id));
+    const [open] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, run.companyId),
+      eq(issueRecoveryActions.sourceIssueId, task.id), inArray(issueRecoveryActions.status, ["active", "escalated"]))).limit(1);
+    // As the release would have opened it.
+    if (!open) await issueRecoveryActionService(tx).upsertSourceScoped({ companyId: run.companyId, sourceIssueId: task.id, kind: "active_run_watchdog",
+      ownerType: "board", returnOwnerAgentId: run.agentId, cause: NATIVE_TERMINAL_HOLD_CAUSE, fingerprint: `native-continuation:${run.id}`,
+      evidence: { runId: run.id, originalFailureCode: "cancelled" }, nextAction: "The run stopped before it finished.", maxAttempts: 3, wakePolicy: null,
+      supersedeOnIdentityChange: true });
+    return later[0]?.id ?? null;
+  });
 }
 
 /**
@@ -76,7 +151,7 @@ export async function cutTurnNeedsNoHold(tx: Db, task: Task, run: Run, released 
  * place in the line, so that the task's queue sends them in the same conversation. Each message only once: when that turn is cut as well, it is not
  * sent a third time. Words of the task's own agent and the server's notices are no such messages, and a linked chat sends its own again.
  */
-export async function askAgainAfterCut(tx: Db, task: Task, run: Run): Promise<void> {
+async function askAgainAfterCut(tx: Db, task: Task, run: Run): Promise<void> {
   const context = record(run.contextSnapshot), idempotencyKey = `cut-turn:${run.id}`;
   const askedAgain = Array.isArray(context.cutTurnCommentIds) ? context.cutTurnCommentIds.filter((id): id is string => typeof id === "string") : [];
   const joined = Object.entries(record(record(run.resultJson).queuedSteeringAcknowledgements)).filter(([, receipt]) => record(receipt).status === "acknowledged");

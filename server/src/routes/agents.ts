@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { stopCrashStart } from "../services/native-runtime/crash-start-stopped.fork.js";
+import { stopCutTurn } from "../services/native-runtime/cut-turn-on-waiting-task.fork.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { assertDotWorkspaceAccessAllowed, DOT_WORKSPACE_UNSUPPORTED_MESSAGE, hostCommandsRestricted, hostWorkspaceCommandUnavailable, isDotWorkspaceAccessUnsupportedForTarget, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
@@ -8776,6 +8777,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Setup may have failed before this request even read the run. Stop still
     // owns its undelivered input, not its already-recorded terminal status.
     // A Stop that carries a request id is the ordinary door's: its request-id rules decide it.
+    // Fork: the turn was cut off in the same moment, and the server lets a waiting task go on by itself after that. This press ends that, too.
+    const stopAfterCut = async () => {
+      const next = await stopCutTurn(db, existing);
+      if (next) await heartbeat.cancelRun(next, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: req.actor.userId ?? null } });
+    };
+    if (existing.status === "cancelled") await stopAfterCut();
     if (!requestId && !["running", "queued"].includes(existing.status)) {
       // A visible scheduled retry is still withdrawable. The locked startup reread below
       // separately fences retirement renewal if the failed run still owns the task claim.
@@ -8833,7 +8840,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
             .onConflictDoNothing({ target: personStopReceipts.runId });
         });
         if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
-          .catch(error => logger.warn({ error, runId }, "person Stop could not decide review-path recovery again")); };
+          .catch(error => logger.warn({ error, runId }, "person Stop could not decide review-path recovery again"));
+        if (["missed", "accepted_result", "release"].includes(settlement)) await stopAfterCut(); };
       // Seam 0247: his messages still QUEUED behind this run (never delivered) go back to him with the Stop, beside 0237's.
       const returnQueued = async () => { const issueId = existing.nativeIssueId ?? asRecord(existing.contextSnapshot)?.issueId;
         const userId = req.actor.userId;
@@ -8842,6 +8850,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (crossProcessWorkEnabled()) {
         // One transaction admits against the current run and claim, not the route's initial status.
         const admitted = await admitPersonStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId: requestId ?? null });
+        if (admitted.kind === "no_op") await stopAfterCut();
         if (admitted.kind === "turn" || admitted.kind === "hold") await announceStop();
         if (admitted.kind === "startup" && admitted.run.status === "running") { await cancelStoppedRun(); return; }
         if (admitted.kind === "retirement_retry_stopped") await logStopActivity(admitted.run);

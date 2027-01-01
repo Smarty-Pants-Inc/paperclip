@@ -52,7 +52,7 @@ import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../../../services/native-run
 import { personStoppedBeforeRunner } from "../../../services/native-runtime/stopped-before-runner.fork.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
-import { askAgainAfterCut, cutTurnNeedsNoHold } from "../../../services/native-runtime/cut-turn-on-waiting-task.fork.js";
+import { cutTurnNeedsNoHold, letCutTurnGo } from "../../../services/native-runtime/cut-turn-on-waiting-task.fork.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -1529,7 +1529,7 @@ async function wakesWaitingOnSettledHold(tx: Db, input: { companyId: string; iss
 }
 
 async function recordNativeTerminalRecoveryIfNeeded(
-  tx: Db, run: ReleaseRun, issue: IssueRow, now: Date, acknowledgedNativeStop: boolean, resumed: boolean,
+  tx: Db, run: ReleaseRun, issue: IssueRow, now: Date, acknowledgedNativeStop: boolean,
 ): Promise<boolean> {
   const applies =
     run.runtimeMode === "native" &&
@@ -1550,8 +1550,8 @@ async function recordNativeTerminalRecoveryIfNeeded(
       eq(nativeRunFinalizations.phase, "committed")));
   if (committed && !committed.runOnly) return false;
   // Fork: a cut turn on a task that only waits for live work decided nothing, and its message is asked once more.
-  if (committed && await cutTurnNeedsNoHold(tx, issue, run, resumed)) {
-    if (!resumed) await askAgainAfterCut(tx, issue, run);
+  if (committed && await cutTurnNeedsNoHold(tx, issue, run)) {
+    await letCutTurnGo(tx, issue, run);
     return false;
   }
   // A zero-provider-work pre-dispatch failure whose retry was intentionally
@@ -2542,7 +2542,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           && !settledHoldRelease && !obsoleteStall && !refusedWaiterEnd;
         const ownRetryId = holdBranch ? await ownRetryTheDrainPromotes(tx, deps, db, run, issueRow,
           Boolean(isolatedReplacement && isolatedReplacement.continuationPending)) : null;
-        if (holdBranch && !ownRetryId && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now, acknowledgedNativeStop, input.resumeStrandedQueue === true)) {
+        if (holdBranch && !ownRetryId && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now, acknowledgedNativeStop)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
@@ -2571,7 +2571,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const result = await fn(locked, { host: buildHost(tx, deps),
           transaction: buildTransaction(tx, deps, db, run, settledHoldWakeIds, issueRow) });
         if (ownRetryId && (result.outcome.kind !== "promoted" || result.outcome.run.wakeupRequestId !== ownRetryId)) {
-          await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now, acknowledgedNativeStop, input.resumeStrandedQueue === true);
+          await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now, acknowledgedNativeStop);
         }
         // Explicit retry admission requires the exact source's task claim.
         // Preserve it only when the existing queue-first recovery policy

@@ -3,12 +3,16 @@
 // work nor a message started anything. Real queue, worker, PostgreSQL, object store, executor and Runner; the sandbox's provider and the model are
 // stand-ins.
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterEach, beforeEach, describe, expect, vi } from "vitest";
-import { agents, heartbeatRuns, issueComments, issueRelations, issues, issueThreadInteractions, nativeHarnessBackups } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, issueComments, issueRecoveryActions, issues, issueThreadInteractions, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { shareWork } from "../../__tests__/helpers/shared-work.fork.js";
+import { errorHandler } from "../../middleware/index.js";
+import { agentRoutes } from "../../routes/agents.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
 
@@ -154,33 +158,92 @@ describeEmbeddedPostgres("a cut turn on a task that waits for other work", () =>
         if (when !== "during the cut turn") return;
         await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBe(2);
         await write(LATER);
+        // The one server lets it join the running turn. It is cut there, so it is asked once more.
+        if (!shared) await expect.poll(async () => (await t.model()).filter(entry => entry.event === "steer").length, { timeout: 60_000 }).toBe(1);
         await t.releaseAnswer();
       });
-      if (when === "after it") await write(LATER);
+      if (when === "after it") {
+        // The task was let go. That holds also when the other work stands still since then.
+        await t.db.update(issues).set({ status: "todo", assigneeUserId: null }).where(eq(issues.id, awaited));
+        await write(LATER);
+      }
       await pass(3, 40);
       expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "cancelled", "succeeded"]);
       expect(await t.heard(LATER)).toBe(1);
-      // The one server lets it join the running turn. It was cut there, so it is asked once more.
-      if (!shared) expect((await t.model()).filter(entry => entry.event === "steer")).toHaveLength(when === "after it" ? 0 : 1);
       expect(await open()).toEqual([]);
       await sameConversation();
     }, 420_000);
 
-    boxIt("starts nothing by itself when a person pressed Stop as the turn was cut", async () => {
+    /** A person presses Stop on the page: the board's own route. */
+    async function stop(runId: string) {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId],
+        memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false } as never; next(); });
+      app.use("/api", agentRoutes(t.db, { pluginWorkerManager: t.pluginWorkerManager }));
+      app.use(errorHandler);
+      const answer = await request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({});
+      expect(answer.status, answer.body?.error).toBeLessThan(300);
+    }
+
+    boxIt.each(["while the turn is open", "as soon as the run shows its end", "when the task was let go already"])("starts nothing by itself after a person's Stop %s", async when => {
+      let cutRun = "";
       await cut(async () => {
         await t.waitForInput();
-        await write(WORDS);
+        const going = write(WORDS);
         await expect.poll(() => t.heard(WORDS), { timeout: 60_000 }).toBe(1);
-        // What the Stop's route records first. The end of the turn overtakes its interrupt.
-        await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-          personStop: { requestedAt: new Date().toISOString(), userId: t.owner } })}::jsonb` }).where(eq(heartbeatRuns.id, (await t.runs())[1]!.id));
+        cutRun = (await t.runs())[1]!.id;
+        if (when === "while the turn is open") await stop(cutRun);
         await t.releaseAnswer();
+        const ends = { timeout: 60_000, interval: 5 };
+        if (when === "as soon as the run shows its end") await expect.poll(async () => (await t.runs())[1]!.status, ends).toBe("cancelled");
+        if (when === "when the task was let go already") await expect.poll(async () => (await t.db.select().from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.runId, cutRun), eq(heartbeatRunEvents.eventType, "native.cut_turn_let_go")))).length, ends).toBe(1);
+        if (when !== "while the turn is open") await stop(cutRun);
+        await going;
       });
       await pass(3, 40);
+      expect((await t.runs()).filter(run => run.status === "succeeded"), "only the turn before the cut").toHaveLength(1);
+      expect(await t.heard(WORDS), "not asked again").toBe(1);
+      expect((await task()).status).toBe("blocked");
+      // A Stop that the open turn has answered leaves no hold: the end of the other work may start the task then, as before.
+      if (when === "while the turn is open") return;
+      expect((await open()).map(hold => hold.ownerType)).toEqual(["board"]);
       await finish();
       await pass(3, 40);
-      expect(await t.runs()).toHaveLength(2);
+      expect((await t.runs()).filter(run => run.status === "succeeded")).toHaveLength(1);
       expect((await task()).status).toBe("blocked");
+      await write(LATER);
+      await pass();
+      expect(await t.heard(LATER), "the person's next message goes on").toBe(1);
+    }, 420_000);
+
+    boxIt("lets a task go also behind many others that have to stay", async () => {
+      await t.db.update(issues).set({ unblockDescriptor: { owner: "board", action: "Decide on March." } }).where(eq(issues.id, t.issueId));
+      await cut(() => write(WORDS));
+      const [held] = await open(), { id: runId, completionContractId } = (await t.runs())[1]!;
+      // Thirty more tasks that were held in the same way, each newer, and before this one in the line.
+      const others = Array.from({ length: 30 }, (_, n) => `0000000${shared ? 1 : 0}-0000-4000-8000-${String(n).padStart(12, "0")}`);
+      for (const [n, other] of others.entries()) {
+        const copy = (table: string, where: SQL, change: Record<string, unknown>) => t.db.execute(sql`insert into ${sql.raw(table)}
+          select (jsonb_populate_record(source, ${JSON.stringify(change)}::jsonb)).* from ${sql.raw(table)} source where ${where}`);
+        const id = randomUUID(), run = randomUUID(), result = randomUUID(), contract = randomUUID();
+        await copy("issues", sql`source.id = ${t.issueId}`, { id, title: `Held ${n}`, execution_run_id: null, checkout_run_id: null });
+        await copy("completion_contracts", sql`source.id = ${completionContractId}`, { id: contract, issue_id: id, supersedes_contract_id: null });
+        await copy("heartbeat_runs", sql`source.id = ${runId}`, { id: run, completion_contract_id: contract, native_issue_id: id, issue_id: null, wakeup_request_id: null, context_snapshot: { issueId: id } });
+        await copy("native_run_results", sql`source.run_id = ${runId}`, { id: result, run_id: run, issue_id: id, completion_contract_id: contract });
+        await copy("native_run_finalizations", sql`source.run_id = ${runId}`, { run_id: run, issue_id: id, result_id: result, assessment_id: null, decision_id: null });
+        await copy("issue_recovery_actions", sql`source.id = ${held!.id}`, { id: other, source_issue_id: id, created_at: new Date(Date.now() + 60_000).toISOString(),
+          fingerprint: `native-continuation:${run}`, evidence: { ...held!.evidence, runId: run } });
+      }
+      const stillHeld = async () => (await t.db.select().from(issueRecoveryActions).where(and(inArray(issueRecoveryActions.id, others), eq(issueRecoveryActions.status, "active")))).length;
+      await settleUnrecoverableExecutions(t.db, new Date());
+      expect([(await open()).length, await stillHeld()]).toEqual([1, 30]);
+      await t.db.update(issues).set({ unblockDescriptor: null }).where(eq(issues.id, t.issueId));
+      await pass();
+      expect([await open(), await stillHeld()], "this one alone").toEqual([[], 30]);
+      expect((await t.runs()).filter(run => run.nativeIssueId === t.issueId).map(run => run.status)).toEqual(["succeeded", "cancelled", "succeeded"]);
+      expect(await t.heard(WORDS)).toBe(2);
     }, 420_000);
 
     boxIt.each(["the other work is not live", "the board has to act", "a question of the agent is open"])("keeps the hold while %s, and goes on after that", async why => {
