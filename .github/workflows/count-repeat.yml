@@ -66,9 +66,14 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       START: ${{ needs.plan.outputs.start }}
+      WORKERS: ${{ strategy.job-total }}
+      SIDE: repeat
+      REQUEST: ${{ toJSON(matrix.group) }}
+      EXPECTED: ${{ matrix.target.sha }}
     steps:
       - name: Leave room for the worker timeout within the shared budget
         run: |
+          echo "WORKER_START=$(date +%s)" >> "$GITHUB_ENV"
           if (( $(date +%s) - START >= 180 )); then
             echo 'Not enough time left in the 20 minute budget. Read this count by hand.' >> "$GITHUB_STEP_SUMMARY"
             exit 1
@@ -166,11 +171,16 @@ jobs:
         if: ${{ steps.runner_debug_crate.outputs.cache-hit == 'true' }}
         run: node scripts/runner-debug-crate-cache.mjs mark-current
 
-      - name: Run the selected Vitest files without retries
+      - name: First Vitest round
+        run: |
+          marker=$(uuidgen)
+          echo "::stop-commands::$marker"
+          trap 'printf "\n::%s::\n" "$marker"' EXIT
+          export REQUEST="$(jq -c '. + {sha: env.EXPECTED}' <<< "$REQUEST")"
+          python3 -I "$RUNNER_TEMP/selected-vitest.py"
+      - name: Optional second round after all first rounds
         env:
-          SIDE: repeat
-          REQUEST: ${{ toJSON(matrix.group) }}
-          EXPECTED: ${{ matrix.target.sha }}
+          ROUND: '2'
         run: |
           marker=$(uuidgen)
           echo "::stop-commands::$marker"
