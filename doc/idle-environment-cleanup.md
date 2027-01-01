@@ -80,7 +80,7 @@ the sandbox, and when that pass runs depends on what the lease records:
 | --- | --- | --- |
 | `releaseDeferral` | The borrower's runtime was chosen (`runtimeMode` is `native`) | At its saved retry time. The delays grow, but no retry skips past the limit. While the mark names the server of an earlier run's session, a retry is due every 30 seconds |
 | `borrowedCloseBootId` in the mark, and no deferral | The borrower was stopped, or failed, before its runtime was chosen | Every 30 seconds, and at the limit. Until the limit, another server releases the sandbox only when the named one has closed the session, has answered that it holds none, or is gone |
-| Neither | The run's own server is up and has not put its release off | Every 30 seconds, and at the limit. Once that server is gone, the native settlement or the ownership pass takes the lease |
+| Neither | The run's own server is up and has not put its release off | Every 30 seconds, and at the limit. Once that server is gone, the native settlement or the ownership pass takes the lease. If the lease still names another server after a hand-over, the next pass is at the limit |
 
 ## Another server comes to a finished run's sandbox
 
@@ -90,8 +90,19 @@ hand-over the lease's `leaseController` can still name an earlier one. While it 
 up (not expired, stopped or fenced), every other server leaves the sandbox alone
 until the limit, counted from the mark, or from the end of the run while there is
 no mark (`peerWarmCloseHoldEnds`). No save ends that wait. It is no attempt:
-a release that waited only notes on the lease, if nothing was noted yet, that it comes back at the end of the
-wait. So the sandbox is also stopped when that server goes down in the meantime. A person's Stop is not waited for.
+a release that waited only notes on the lease that it comes back at the end of the wait, or at the earlier time
+that was noted before. So the sandbox is also stopped when that server goes down in the meantime. A person's Stop is not waited for.
+
+After a wait the sandbox is always stopped and kept, whatever the release had asked for: without a saved session a
+removal is refused, and would be tried again and again. Once a noted release stops and keeps, a later one that is put
+off does not turn that into a removal.
+
+The server that closes a session is not always the one that the run's row names. Two things count as well:
+
+- The mark. The server whose release wrote it holds the session, and put its own name on the lease with it. Every other
+  server waits for that one, too (`warmClosingServers`).
+- What a server holds itself. The ownership pass can come to a lease on the very server that still holds the session,
+  for example right after a close that failed. It leaves the sandbox alone until the limit (`warmClosePending`).
 
 For a borrowed sandbox the mark names the server of the earlier run's session, and
 that wait ends as the next section says. The server that closes a session writes
