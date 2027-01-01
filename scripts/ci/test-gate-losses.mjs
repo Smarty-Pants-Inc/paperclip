@@ -45,7 +45,10 @@ function serverPlan(cwd) {
 // Read the commands, not comments, from the workflow. These are the direct
 // test invocations and the tests[] arrays used by the policy job.
 function commands(job) {
-  return (job?.steps ?? []).filter(step => step.run && step.if !== false)
+  // YAML parses bare false as a boolean, but Actions expressions are strings.
+  const disabled = value => value === false || /^\s*(?:false|\$\{\{\s*false\s*\}\})\s*$/i.test(value);
+  if (disabled(job?.if)) return [];
+  return (job?.steps ?? []).filter(step => step.run && !disabled(step.if))
     .map(step => step.run.replace(/(^|\s)#.*$/gm, "$1"));
 }
 
@@ -81,7 +84,9 @@ function nodeFiles(cwd, jobs, node) {
 function browserFiles(cwd, jobs, node) {
   const files = new Set();
   function list(config, ...args) {
-    const report = JSON.parse(node("node_modules/@playwright/test/cli.js", "test", "--list", "--reporter=json",
+    // Only discovery may return an empty list: compare it to the base so
+    // every lost journey is named. Collection errors must still fail.
+    const report = JSON.parse(node("node_modules/@playwright/test/cli.js", "test", "--list", "--pass-with-no-tests", "--reporter=json",
       "--config", "tests/e2e/" + config, ...args));
     if (report.errors.length) throw new Error("Playwright discovery failed: " + config);
     for (const suite of report.suites) files.add(relative(cwd, join(report.config.rootDir, suite.file)));
@@ -163,14 +168,19 @@ function moves() {
 }
 
 // Only an unmodified, conflict-free Git revert of one first-parent change
-// qualifies. Try the last landing touching the missing guard, in the disposable
-// base checkout. A shallow or otherwise unprovable rollback stays red.
+// qualifies. Test the candidate in the disposable base checkout. A shallow
+// or otherwise unprovable rollback stays red.
 function exactRevert(before, file) {
   try {
     if (!run(before, "git", "show", "-s", "--format=%P", base).trim()) {
       run(before, "git", "fetch", "--quiet", "--no-tags", "--filter=blob:none", "--depth=64", "origin", base);
     }
-    const landed = run(before, "git", "log", "--first-parent", "-1", "--format=%H", base, "--", file).trim();
+    // A workflow-only revert changes selection without touching the test.
+    // Use the sole changed path in that case, never as a substitute for
+    // checking the complete tree produced by Git below.
+    const changed = run(head, "git", "diff", "--name-only", "--no-renames", "-z", base, "--").split("\0").filter(Boolean);
+    const candidate = changed.length === 1 ? changed[0] : file;
+    const landed = run(before, "git", "log", "--first-parent", "-1", "--format=%H", base, "--", candidate).trim();
     if (!landed) return false;
     run(before, "git", "revert", "--no-commit", "--mainline", "1", landed);
     const expected = run(before, "git", "write-tree").trim();

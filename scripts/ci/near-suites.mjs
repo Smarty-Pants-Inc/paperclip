@@ -33,7 +33,7 @@ const WHOLE = [
   /(?:^|\/)vite(?:st)?\.(?:config|setup|workspace)\.[cm]?[jt]s$/, /^(?!tests\/).*tsconfig[^/]*\.json$/, /^turbo\.json$/,
   /^scripts\/run-vitest-stable[^/]*\.mjs$/, /^scripts\/(?:general-server|chat)-shard[^/]*\.mjs$/,
   /^scripts\/ci\/(?:near-suites|nightly-only-suites|vitest-[^/]*)\.mjs$/, /^scripts\/ci\/near-suites\.json$/,
-  /^\.github\/workflows\/fix-line-ci\.yml$/, /^\.github\/actions\//,
+  /^\.github\/workflows\/(?:count-start|fix-line-ci|e2e-native)\.yml$/, /^\.github\/actions\//,
   /^packages\/paperclip-runner\/(?:runner|scripts)\//,
   // Nearly every test uses the tables, and reaches them through three index files.
   /^packages\/db\/src\/(?:schema|migrations)\//,
