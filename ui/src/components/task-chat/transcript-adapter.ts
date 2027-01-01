@@ -35,6 +35,7 @@ import type {
 import {
   humanizeToolName,
   isGenericToolName,
+  summaryFamily,
   toolActivityPresentation,
   toolTaxonomy,
 } from "./tool-taxonomy";
@@ -2172,7 +2173,7 @@ function phaseSummary(
       generic += 1;
       continue;
     }
-    const family = toolTaxonomy(item.rawName ?? item.name).family;
+    const { family } = summaryFamily(toolActivityPresentation({ name: item.rawName ?? item.name }));
     counts.set(family, (counts.get(family) ?? 0) + 1);
   }
   const phrases: Array<{ text: string; count: number }> = [];
