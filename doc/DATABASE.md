@@ -275,23 +275,33 @@ a page of issues. Other long texts run unprepared. A transaction-mode pooler
 (PgBouncer 1.22 or later, Neon `-pooler` hosts) shares prepared statements by
 SQL text across clients, so after a migration changes a column type, the
 pooler's statement for an affected text keeps failing with `cached plan must
-not change result type` for every client and every process. When a statement
-fails with that error, `prepared statement does not exist` (26000), or a
-duplicate statement name (42P05), the client stops preparing that text for the
-rest of the process and retries once without preparation. A pooled statement
-is retried on its own. When the failed statement is the first one that the
-transaction ran (after `SET TRANSACTION` only) and no other statement of the
-transaction is waiting, the client rolls back, begins again with the same
-options, repeats the `SET TRANSACTION` statements, and runs the statement
-unprepared on the same connection. The transaction callback does not run again
-and receives the result. A later statement in a transaction, or a statement in a
-savepoint or on a reserved connection, is not retried, so that transaction or
-savepoint fails once for each affected text in each process. A statement that is
-read through a cursor or a row callback, or that is only described, is not
-retried either. `preparedStatementStats(db)`
-reports the first-come slots taken (`texts`, demoted texts included), the pinned
-texts held (`pinned`, not counting the long one), and the unprepared, demoted,
-retried, and restarted counts.
+not change result type` for every client and every process.
+
+Postgres.js may prepare a lost or stale statement again by itself. If that
+works, the caller gets the result, and the client demotes and counts nothing.
+The rest of this section is about the case in which the driver still reports
+that error, `prepared statement does not exist` (26000), or a duplicate
+statement name (42P05). The client then stops preparing that text for the rest
+of the process. In two cases it also attempts the statement once more, without
+preparation:
+
+- A pooled statement is sent again on its own.
+- For the first statement that a transaction ran (after `SET TRANSACTION` only),
+  with no other statement of the transaction waiting, the client attempts to
+  restart the transaction. It asks for a rollback, begins again with the same
+  options, repeats the `SET TRANSACTION` statements, and sends the statement
+  unprepared on the same connection. The transaction callback does not run
+  again. If the restart succeeds, it receives the result.
+
+The client adds no such attempt for a later statement in a transaction, for a
+statement in a savepoint or on a reserved connection, or for one that uses a
+cursor, a row callback or `onexecute`, or that is only described. The caller
+then gets the error, and a transaction or savepoint around it fails.
+
+`preparedStatementStats(db)` reports the first-come slots taken (`texts`,
+demoted texts included), the pinned texts held (`pinned`, not counting the long
+one), and the unprepared and demoted counts. `retried` and
+`restartedTransactions` count attempts, also those that do not succeed.
 
 ## Switching between modes
 
