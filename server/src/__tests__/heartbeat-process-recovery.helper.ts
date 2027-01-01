@@ -1493,6 +1493,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     kind?: string;
     previousOwnerAgentId?: string | null;
     returnOwnerAgentId?: string | null;
+    /** Fork: the run failed in setup, so the assigned-work sweep starts the task again and nobody has to press Retry. */
+    startsAgainByItself?: boolean;
   }) {
     const action = await waitForValue(async () =>
       db
@@ -1535,6 +1537,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       expect(action.nextAction).toContain("The reviewer did not finish the review");
     } else if (input.cause === "process_lost") {
       expect(action.nextAction).toContain("Press Retry to start it again from the saved work");
+    } else if (input.startsAgainByItself) {
+      expect(action.nextAction).toContain("tries again automatically");
+      expect(action.nextAction).not.toMatch(/press Retry/i);
     } else {
       expect(action.nextAction).toContain(
         input.kind === "deliberate_wait_without_target" ? "without saying what happens next" : input.kind === "missing_disposition"
@@ -13673,6 +13678,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       runId,
       previousStatus: "in_progress",
       retryReason: null,
+      startsAgainByItself: true,
     });
 
     const runs = await selectRecoveryRunsByAgent(agentId);

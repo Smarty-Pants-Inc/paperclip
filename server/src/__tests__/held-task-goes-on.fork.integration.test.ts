@@ -432,6 +432,45 @@ describe("a task on hold after a failed setup", () => {
     expect((await f.task()).status).toBe("blocked");
   }, 120_000);
 
+  it("is not blocked again, nor told to press Retry, while the sweep's next try is being started", async () => {
+    const f = await fixture();
+    await f.failSetup();
+    const notices = async () => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId),
+      eq(issueComments.authorType, "system")))).map(notice => notice.body);
+    const before = await notices();
+    expect(before).toHaveLength(1);
+    f.machines.available = true;
+    // The other recovery loop looks at the task after the sweep lifted the block and before its run exists.
+    let seen: { status: string; notices: string[] } | undefined;
+    await f.sweep(20, undefined, async () => {
+      await f.heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+      seen = { status: (await f.task()).status, notices: await notices() };
+    });
+    expect.soft(seen).toEqual({ status: "in_progress", notices: before });
+    expect.soft(await notices()).toEqual(before);
+    expect.soft(await f.blockedRecords()).toEqual([HOLD]);
+    expect((await f.continuations()).map(run => run.status)).toEqual(["succeeded"]);
+  }, 120_000);
+
+  it("is held again, with the same one notice, when the server stopped before the sweep's next try had a run", async () => {
+    const f = await fixture();
+    await f.failSetup();
+    f.machines.available = true;
+    let seen: unknown;
+    await f.sweep(20, undefined, async () => {
+      // Ten minutes later the record of the next try is still without a run.
+      await f.age(10);
+      await f.heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+      const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
+      seen = { status: (await f.task()).status, notices: notices.map(notice => notice.body), ...await f.shown() };
+    });
+    const message = "This run couldn’t get a computer yet. The agent starts automatically as soon as there is one.";
+    expect.soft(seen).toMatchObject({ status: "blocked", notices: [message], holdText: message, asks: 0, setupWait: { state: "waiting", message } });
+    // And the sweep does go on with it.
+    await f.sweep(40);
+    expect((await f.continuations()).map(run => run.status)).toEqual(["succeeded"]);
+  }, 120_000);
+
   it.each([[1, "an hour"], [23, "23 hours"], [24, "24 hours"], [30, "30 hours"], [47, "47 hours"], [48, "2 days"], [71, "2 days"], [72, "3 days"]])(
     "says how long it tried: %i hours are %s", (hours, words) => {
     const since = new Date("2026-12-01T00:00:00Z"), stoppedAt = new Date(since.getTime() + hours * 60 * 60_000).toISOString();

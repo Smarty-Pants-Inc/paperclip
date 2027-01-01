@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
@@ -56,6 +56,23 @@ export async function sharedContinuationAttempts(db: Db, companyId: string, issu
   ]);
   return [...plainContinuations.map(row => row.createdAt), ...retries.map(row => row.createdAt), ...fresh.map(record => record.at)]
     .sort((a, b) => a.getTime() - b.getTime());
+}
+
+/** Fork: how long a recorded continuation may take to get its run before it counts as lost, for example because its server stopped. */
+const CONTINUATION_START_MS = 2 * 60_000;
+
+/**
+ * Fork: the assigned-work sweep's own record that it goes on with this task after `since`. The sweep lifts the block first and creates the run
+ * after that, so for a moment the task has neither a block nor a run. "starting" is that moment; "queued" says that the run was created.
+ */
+export async function automaticContinuationSince(db: Db, companyId: string, issueId: string, since: Date, now = new Date()):
+  Promise<"starting" | "queued" | null> {
+  const [record] = await db.select({ createdAt: activityLog.createdAt, outcome: sql<string | null>`${activityLog.details}->>'outcome'` })
+    .from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+      eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION), gte(activityLog.createdAt, since)))
+    .orderBy(desc(activityLog.createdAt)).limit(1);
+  if (record?.outcome === "queued") return "queued";
+  return record?.outcome === "pending" && now.getTime() - record.createdAt.getTime() < CONTINUATION_START_MS ? "starting" : null;
 }
 
 function toValidDate(value: unknown): Date | null {

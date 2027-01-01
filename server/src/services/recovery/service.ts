@@ -68,6 +68,7 @@ import { automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
 import { continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
+import { automaticContinuationSince } from "./continuation-ledger.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
@@ -3317,8 +3318,12 @@ export function recoveryService(
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
-    const setupWait = recoveryCause === "stranded_assigned_issue" && input.latestRun?.agentId === input.issue.assigneeAgentId
-      ? await setupWaitOf(database as Db, { companyId: input.issue.companyId, issueId: input.issue.id }, input.latestRun) : null;
+    // Fork: the stranded-task loop reads only a few fields of a run's result. Whether a run failed in setup stands in the others.
+    const [stored] = recoveryCause === "stranded_assigned_issue" && input.latestRun && input.latestRun.agentId === input.issue.assigneeAgentId
+      ? await database.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, input.issue.companyId), eq(heartbeatRuns.id, input.latestRun.id))) : [];
+    const setupWait = stored ? await setupWaitOf(database as Db, { companyId: input.issue.companyId, issueId: input.issue.id },
+      { ...input.latestRun!, resultJson: stored.resultJson }) : null;
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
@@ -4902,6 +4907,12 @@ export function recoveryService(
       if (!current || !sameStrandedIssue(current, input.issue)) return null;
       if (input.workspaceWait && !await input.workspaceWait.stillNeeded(tx as unknown as Db)) return null;
 
+      // Fork: the sweep already goes on after this run. A block now would stop its next try, and the notice would ask for a Retry nobody needs.
+      const continued = input.latestRun && await automaticContinuationSince(tx as unknown as Db, current.companyId, current.id,
+        input.latestRun.finishedAt ?? input.latestRun.createdAt);
+      if (continued === "starting" || (continued === "queued"
+        && await hasActiveExecutionPath(current.companyId, current.id, null, undefined, tx as unknown as Db))) return null;
+
       if (input.latestRun && await projectGitAuthorizationService(tx as unknown as Db).hasAcceptedPreparationAuthorization(
         current.companyId, current.id, input.latestRun)) return null;
 
@@ -4932,16 +4943,16 @@ export function recoveryService(
     return updated;
   }
 
-  /** Fork: the notice of the run that this run continued, when both ended before any work and nobody pressed Retry between. */
+  /** Fork: this run's own notice, or that of the run it continued, when both ended before any work and nobody pressed Retry between. */
   async function renewWaitingNotice(tx: DbTransaction, issue: Pick<RecoveryIssue, "id" | "companyId">,
     run: NonNullable<LatestIssueRun>, notice: StrandedRecoveryEscalationNotice) {
     const context = parseObject(run.contextSnapshot);
-    const previousRunId = readNonEmptyString(context.previousRunId);
-    if (!previousRunId || context.wakeReason === "task_retry" || context.explicitUserContinuation) return false;
+    const previousRunId = context.wakeReason === "task_retry" || context.explicitUserContinuation ? null
+      : readNonEmptyString(context.previousRunId);
     const renewed = await tx.update(issueComments).set({ body: notice.body, presentation: notice.presentation,
       metadata: notice.metadata, updatedAt: new Date() }).where(and(
       eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "system"),
-      isNull(issueComments.deletedAt), sql`${issueComments.metadata}->>'sourceRunId' = ${previousRunId}`,
+      isNull(issueComments.deletedAt), inArray(sql`${issueComments.metadata}->>'sourceRunId'`, previousRunId ? [run.id, previousRunId] : [run.id]),
       sql`${issueComments.presentation}->>'title' = ${notice.presentation.title ?? null}`)).returning({ id: issueComments.id });
     return renewed.length > 0;
   }
