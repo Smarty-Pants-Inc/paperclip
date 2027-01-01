@@ -24,7 +24,6 @@ import {
 import type { heartbeatService } from "./heartbeat.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { endStallHoldAtHandover } from "./stalled-turn.fork.js";
-import { handOverWaitingStarts } from "../modules/wake-queue/index.js";
 import { settingsForNewHolder } from "./main-agent-task-settings.fork.js";
 import {
   appendBoardEvent,
@@ -553,8 +552,6 @@ export async function dispatchManagedChannelPool(
         if (!updated) continue;
         // Fork: a person can take a held task from the agent that stalled and leave it to this pool.
         await endStallHoldAtHandover(tx, { id: updated.id, companyId, status: "todo" }, pool.agentId, true);
-        // And what people had written on it goes along: each of them is heard once, in a turn of their own behind the pool's start.
-        await handOverWaitingStarts(tx as unknown as Db, { companyId, issueId: updated.id, fromAgentId: null, toAgentId: pool.agentId });
 
         const identifier = updated.identifier ?? updated.id;
         items.push({ id: updated.id, identifier });
@@ -602,6 +599,13 @@ export async function dispatchManagedChannelPool(
       if (candidates.length < BATCH_SIZE) {
         break;
       }
+    }
+
+    // Fork: what people had written on these tasks goes along: each of them is heard once, in a turn of their own behind the pool's start.
+    // Loaded here, as in issues.ts: that module loads the whole executor, which must not wait for this file.
+    if (items.length) {
+      const { handOverWaitingStartsOfAll } = await import("../modules/wake-queue/index.js");
+      await handOverWaitingStartsOfAll(tx as unknown as Db, { companyId, issueIds: items.map(item => item.id), toAgentId: pool.agentId });
     }
 
     return { items, events, channel: ch, poolAgentId: pool.agentId };
