@@ -1,7 +1,7 @@
 // Fork: a conversation goes on in the sandbox it had, and the server has a newer provider pack for it. The sandbox's disk is so slow
 // that the last pack can't be deleted in any command's time. Real queue, PostgreSQL, executor, Runner, tar, mv and rm; the provider
 // is a stand-in at its plug-in RPC edge, and it cuts a command that needs longer than its limit.
-import { readdir, readlink } from "node:fs/promises";
+import { cp, readdir, readlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
@@ -12,6 +12,8 @@ import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor
 
 const WORDS = "Check April too.";
 const PACK = ".paperclip-runtime/paperclip-runner/provider-pack";
+/** Where the server looks for a pack that lies ready in the sandbox. */
+const READY = "/box/.local/share/paperclip-runner/provider-pack";
 /** A command that deletes a pack and that the start waits for. */
 const deletesAPack = (command: string) => /rm -rf [^;&|]*provider-pack/.test(command) && !command.includes(".upload-") && !command.includes("timeout 8");
 
@@ -63,5 +65,23 @@ describeEmbeddedPostgres("a new provider pack beside the last one", () => {
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect(orders.filter(command => command.includes("tar --zstd") && command.includes(" -xf "))).toEqual([]);
     expect((await packs()).link).toBe(link);
+  }, 240_000);
+
+  boxIt("takes the new pack that lies ready in the sandbox and uploads nothing, when the delete of the last one needs longer than that command had", async () => {
+    await cp(process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH!, [...t.boxes.values()][0]!.outside(READY), { recursive: true });
+    const uploads = () => orders.filter(command => command.includes("tar --zstd") && command.includes(" -xf "));
+    needs = command => deletesAPack(command) ? 12 : 0;
+    await t.say(WORDS, {});
+    const runs = await t.drain(), last = runs.at(-1)!;
+    expect(last.status, last.error ?? "second turn").toBe("succeeded");
+    expect(uploads(), "the pack is there already").toEqual([]);
+    expect((await packs()).link).toBe(READY);
+    expect([runs.length, await t.heard(WORDS), t.boxes.size]).toEqual([2, 1, 1]);
+    expect((await t.opens()).map(open => open.event)).toEqual(["start", "resume"]);
+    // The next message works from the same one.
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    await t.say("And May.", {});
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    expect([uploads(), (await packs()).link]).toEqual([[], READY]);
   }, 240_000);
 });
