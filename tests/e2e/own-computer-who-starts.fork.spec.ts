@@ -151,7 +151,7 @@ test("only she answers a question that her agent asks in the middle of its work"
 test("a teammate with a key of her other agent starts nothing, also while that agent works for her; what the agent itself asks for arrives", async () => {
   const { company, anna, bob, agentId, worker, task, times, done, stillNothing } = await bakery();
   try {
-    const finished = await task(anna), busyWith = { adapterType: "process", adapterConfig: { command: process.execPath, graceSec: 1, args: ["-e", "setTimeout(() => {}, 45_000)"] } };
+    const finished = await task(anna), busyWith = { adapterType: "process", adapterConfig: { command: process.execPath, graceSec: 1, args: ["-e", "setTimeout(() => {}, 45_000)"] } }; // test-budget:allow-sleep: the other agent is at work this long, as one on the server would be
     await done(finished);
     const helper = (await anna.ok("POST", `/companies/${company.id}/agents`, { name: "Anna's helper", role: "general", ...busyWith })).id as string;
     const key = (await bob.ok("POST", `/agents/${helper}/keys`, { name: "Bob's program" })).token as string, before = times(finished);
@@ -160,7 +160,7 @@ test("a teammate with a key of her other agent starts nothing, also while that a
     let run: Json | undefined;
     await expect.poll(async () => run = ((await bob.ok("GET", `/issues/${busy}/runs`)) as unknown as Json[]).find(run => run.status === "running"), { timeout: 60_000 }).toBeTruthy();
     const answer = await call(`/issues/${finished}`, { method: "PATCH", headers: { authorization: `Bearer ${key}`, "x-paperclip-run-id": run!.runId ?? run!.id }, body: { status: "todo" } });
-    expect(answer.status, JSON.stringify(answer.json).slice(0, 300)).toBeLessThan(300);
+    expect(answer.status, String(answer.json.code ?? answer.json.error ?? "")).toBeLessThan(300);
     await stillNothing(finished, before, "Bob reopened her task as her helper, while that worked for her");
 
     // Nobody else holds a key of this one. What it asks for in her turn arrives.
