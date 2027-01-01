@@ -8,6 +8,9 @@ import {
   ListObjectVersionsCommand,
   ListMultipartUploadsCommand,
   AbortMultipartUploadCommand,
+  CreateMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  ListPartsCommand,
 } from "@aws-sdk/client-s3";
 import { assertSourceFileSize, fileRangeMd5, putS3Multipart, putS3MultipartFile, sendFileRequestWithRetry,
   sendThrottledRequestWithRetry, withBufferedUploadBody } from "./s3-multipart.js";
@@ -236,6 +239,11 @@ function resumableBody(first: Readable, reopen: (offset: number, signal: AbortSi
     },
   });
   return stream;
+}
+
+/** Under a key service's or the caller's own key, an ETag is not the MD5 of the content. */
+function etagOpaque(output: { ServerSideEncryption?: string; SSECustomerAlgorithm?: string }) {
+  return Boolean(output.SSECustomerAlgorithm) || Boolean(output.ServerSideEncryption?.startsWith("aws:"));
 }
 
 function toDate(value: Date | undefined): Date | undefined {
@@ -482,6 +490,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           etag: output.ETag,
           lastModified: toDate(output.LastModified),
           ...(output.VersionId !== undefined ? { versionId: output.VersionId } : {}),
+          ...(etagOpaque(output) ? { etagOpaque: true as const } : {}),
         };
       } catch (err) {
         const code = (err as { name?: string }).name;
@@ -531,7 +540,55 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         expiresInSeconds: input.expiresInSeconds,
         contentType: input.contentType,
         contentLength: input.contentLength,
+        contentMd5: input.contentMd5,
+        part: input.part,
       });
+    },
+
+    directStore: `${config.endpoint ? new URL(config.endpoint).host : `s3.${region}.amazonaws.com`}/${bucket}`,
+
+    async createPartUpload(input) {
+      const { UploadId } = await sendThroughStorageOutage(() => withS3FailureDiagnostics("create_multipart_upload", () => client.send(
+        new CreateMultipartUploadCommand({ Bucket: bucket, Key: buildKey(prefix, input.objectKey), ContentType: input.contentType }),
+        { abortSignal: input.signal }), input.signal), input.signal);
+      if (!UploadId) throw new Error("S3 did not return a multipart upload id");
+      return UploadId;
+    },
+
+    async uploadedParts(input) {
+      const etags = new Map<number, string>(), announced = new Map(input.parts.map(part => [part.partNumber, part]));
+      for (let marker: string | undefined; ;) {
+        let output;
+        try {
+          output = await sendThroughStorageOutage(() => withS3FailureDiagnostics("list_parts", () => client.send(
+            new ListPartsCommand({ Bucket: bucket, Key: buildKey(prefix, input.objectKey), UploadId: input.uploadId, PartNumberMarker: marker }),
+            { abortSignal: input.signal }), input.signal), input.signal);
+        } catch (error) {
+          if ((error as { name?: string }).name === "NoSuchUpload") return null;
+          throw error;
+        }
+        for (const part of output.Parts ?? []) {
+          const expected = part.PartNumber === undefined ? undefined : announced.get(part.PartNumber);
+          if (!expected || !part.ETag || part.Size !== expected.byteSize) continue;
+          // A store that encrypts with a key of its own reports another ETag: then no part counts, and nothing goes this way.
+          if (part.ETag.replaceAll('"', "") === expected.md5) etags.set(expected.partNumber, part.ETag);
+        }
+        if (!output.IsTruncated || !output.NextPartNumberMarker || output.NextPartNumberMarker === marker) return etags;
+        marker = output.NextPartNumberMarker;
+      }
+    },
+
+    async completePartUpload(input) {
+      try {
+        await sendThroughStorageOutage(() => withS3FailureDiagnostics("complete_multipart_upload", () => client.send(
+          new CompleteMultipartUploadCommand({ Bucket: bucket, Key: buildKey(prefix, input.objectKey), UploadId: input.uploadId,
+            MultipartUpload: { Parts: [...input.etags].sort(([a], [b]) => a - b).map(([PartNumber, ETag]) => ({ PartNumber, ETag })) } }),
+          { abortSignal: input.signal }), input.signal), input.signal);
+        return true;
+      } catch (error) {
+        if ((error as { name?: string }).name === "NoSuchUpload") return false;
+        throw error;
+      }
     },
 
     async presignGetObject(input: PresignObjectInput): Promise<PresignedUrlResult> {

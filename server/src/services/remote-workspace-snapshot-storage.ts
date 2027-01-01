@@ -1,3 +1,4 @@
+import { logger } from "../middleware/logger.js";
 import { createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { decryptFileOffThread, digestFileOffThread, encryptFileOffThread, type FileDecryption } from "../storage/file-crypto-pool.js";
 import { isStorageUnavailableError, sendThroughStorageOutage, storageOutageWaitFor, waitOutStorageOutages } from "../storage/storage-unavailable.js";
@@ -10,22 +11,25 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { companyMemberships, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
-import type { StorageService } from "../storage/types.js";
+import type { AnnouncedPart, StorageService } from "../storage/types.js";
 import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAttemptKeys, REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } from "./remote-workspace-snapshot-retention.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
-  COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES, WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
+  COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES, expandedWorkspaceArchiveBytes, WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_HEAD_BYTES,
+  WORKSPACE_ARCHIVE_IO_BUFFER_BYTES, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 const SCHEMA = "paperclip.workspace-snapshot.v1";
 const KEY_SCHEMA = "paperclip.workspace-snapshot-key.v1";
 const MAGIC = Buffer.from("PCWSE1\n");
 const DOWNLOAD_IDLE_TIMEOUT_MS = 5 * 60_000;
 type SnapshotRow = typeof executionWorkspaceSnapshots.$inferSelect;
+type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export interface WorkspaceSnapshotRef {
   schema: typeof SCHEMA;
   id: string;
@@ -40,7 +44,27 @@ export interface WorkspaceSnapshotRef {
   /** Set only when the archive is not in the first format, whose references and upload journals stay as they were. */
   format?: typeof COMPRESSED_WORKSPACE_ARCHIVE_FORMAT;
 }
-type UploadAttempt = Omit<WorkspaceSnapshotRef, "schema" | "companyId" | "workspaceId" | "generation" | "id">;
+type UploadAttempt = Omit<WorkspaceSnapshotRef, "schema" | "companyId" | "workspaceId" | "generation" | "id"> & {
+  /** Set when the agent's computer sends this object itself. The server never saw its bytes, so it keeps what the store must say. */
+  direct?: DirectUpload;
+};
+/** What the server announced and signed for one object that the agent's computer sends. Nothing in it is secret. */
+export type DirectUpload = {
+  /** The ETag that the store gives exactly this content: its MD5, or for parts the MD5 of their MD5s and their number. */
+  etag: string;
+  upload?: { id: string; parts: AnnouncedPart[] };
+  /** Which packing program made it. */
+  packer: string;
+  /** Decided by the server before the upload, and never told to the computer: this save will be opened and compared. */
+  check: boolean;
+};
+/** On a published save that came this way: `metadata.directSave`. */
+export type DirectSaveMark = { packer: string;
+  check: { state: "none" | "due" | "opened" | "failed"; at?: string; reason?: string; attempts?: number; claimedUntil?: string } };
+export function directSaveMark(row: { metadata: Record<string, unknown> | null }): DirectSaveMark | null {
+  const mark = row.metadata?.directSave as DirectSaveMark | undefined;
+  return mark && typeof mark === "object" && typeof mark.packer === "string" && mark.check && typeof mark.check === "object" ? mark : null;
+}
 function failure(reason: string): never { throw new Error(`remote_workspace_snapshot_${reason}`); }
 const aad = (ref: Pick<WorkspaceSnapshotRef, "companyId" | "workspaceId" | "id" | "generation">) =>
   Buffer.from(JSON.stringify([SCHEMA, ref.companyId, ref.workspaceId, ref.id, ref.generation]));
@@ -179,6 +203,8 @@ export async function findUnchangedWorkspaceSnapshot(input: {
       eq(executionWorkspaceSnapshots.manifestDigest, input.manifestDigest)));
     if (!parent) return null;
     const ref = reference(parent);
+    // A save that turned out bad when it was opened is no parent to reuse: these files are saved again.
+    if (directSaveMark(parent)?.check.state === "failed") return null;
     const key = await snapshotKey(ref);
     if (key.plaintextSha256 !== input.archiveSha256 || key.plaintextBytes !== input.archiveBytes) return null;
     const head = await input.storage.headObject(ref.companyId, ref.objectKey);
@@ -346,7 +372,8 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
   const publish = async (attempt: UploadAttempt) => {
     const updated = await input.db.transaction(async tx => {
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${input.workspaceId}`);
-      return (await tx.update(executionWorkspaceSnapshots).set({ ...attempt, status: "uploaded", updatedAt: new Date() })
+      if (attempt.direct?.check) await notifyDeliveryWork(tx, DELIVERY_QUEUES.directSaveChecks, `snapshot:${input.snapshotId}`);
+      return (await tx.update(executionWorkspaceSnapshots).set({ ...publishedColumns(attempt), status: "uploaded", updatedAt: new Date() })
         .where(and(scope(input), eq(executionWorkspaceSnapshots.status, "pending"))).returning())[0];
     });
     const winning = updated ?? (await input.db.select().from(executionWorkspaceSnapshots).where(scope(input)))[0];
@@ -363,8 +390,13 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     for (const attempt of attempts) {
       input.signal?.throwIfAborted();
       if (!recapture && attempt.manifestDigest !== input.manifestDigest) failure("operation_content_changed");
-      const ref = { schema: SCHEMA, ...identity, ...attempt } as WorkspaceSnapshotRef;
+      const ref = attemptReference(identity, attempt);
       validateReference(ref);
+      // The store answers for an object that the agent's computer sent; its bytes aren't read back through the server.
+      if (attempt.direct) {
+        if (await openDirectUpload(input.storage, ref, attempt.direct, input.signal)) return attempt;
+        continue;
+      }
       if ((await input.storage.headObject(ref.companyId, ref.objectKey, { signal: input.signal })).exists) {
         await verifyTimed(ref); return attempt;
       }
@@ -458,6 +490,142 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
+type SnapshotIdentity = Pick<WorkspaceSnapshotRef, "id" | "companyId" | "workspaceId" | "generation">;
+const identityOf = (row: SnapshotRow): SnapshotIdentity => ({ id: row.id, companyId: row.companyId, workspaceId: row.executionWorkspaceId, generation: row.generation });
+function attemptReference(identity: SnapshotIdentity, attempt: UploadAttempt): WorkspaceSnapshotRef {
+  const { direct: _direct, ...stored } = attempt;
+  return { schema: SCHEMA, ...identity, ...stored };
+}
+/** The row's columns for an upload that counts, and for a direct one the mark that says so. */
+function publishedColumns(attempt: UploadAttempt) {
+  const { direct, ...stored } = attempt;
+  if (!direct) return stored;
+  const mark: DirectSaveMark = { packer: direct.packer, check: { state: direct.check ? "due" : "none" } };
+  return { ...stored, metadata: sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ directSave: mark })}::jsonb` };
+}
+
+/** What a saved archive says about itself, read from the store: its format, its list and the folders in it. */
+export type SavedArchiveList = { manifest: Buffer; directories: Set<string>; format: string };
+
+/**
+ * Opens only the head and the list of a saved archive, in memory. That proves the stored object's mark, its key and its
+ * list: the list has to have the digest that the save is bound to. The files behind it are not read.
+ */
+export async function readSavedArchiveList(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal): Promise<SavedArchiveList> {
+  const ranges = await openWorkspaceSnapshotRanges({ storage, reference: ref, signal });
+  try {
+    const read = async (start: number, length: number) => Buffer.concat(await collect(await ranges.read(start, length, signal), length));
+    if (ranges.plaintextBytes < WORKSPACE_ARCHIVE_HEAD_BYTES) failure("archive_invalid");
+    const head = await read(0, WORKSPACE_ARCHIVE_HEAD_BYTES), format = workspaceArchiveFormat(head), size = head.readUInt32BE(WORKSPACE_ARCHIVE_HEAD_BYTES - 4);
+    if (format !== (ref.format ?? WORKSPACE_ARCHIVE_FORMAT) || size > 64 * 1024 * 1024 || WORKSPACE_ARCHIVE_HEAD_BYTES + size > ranges.plaintextBytes) failure("archive_invalid");
+    const manifest = await read(WORKSPACE_ARCHIVE_HEAD_BYTES, size);
+    if (manifest.length !== size || createHash("sha256").update(manifest).digest("hex") !== ref.manifestDigest) failure("archive_invalid");
+    if (format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT
+      && await expandedWorkspaceArchiveBytes(ranges.plaintextBytes, read) > COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES) failure("expanded_too_large");
+    const list = JSON.parse(manifest.toString("utf8")) as { schema?: unknown; entries?: Array<{ type?: unknown; path?: unknown }> };
+    if (list?.schema !== WORKSPACE_ARCHIVE_FORMAT || !Array.isArray(list.entries)) failure("archive_invalid");
+    return { manifest, format: format!, directories: new Set(list.entries!.flatMap(entry =>
+      entry?.type === "directory" && typeof entry.path === "string" ? [entry.path] : [])) };
+  } finally { ranges.close(); }
+}
+
+/**
+ * The list of an object that the agent's computer sent, or null while the store doesn't hold exactly what was announced.
+ * Only the store is asked: a finished upload in parts is put together here, whoever sent the last one, so a server that
+ * takes over can enter a save whose computer sleeps. A store that can't be reached is waited for, then reported as such.
+ */
+export async function openDirectUpload(storage: StorageService, ref: WorkspaceSnapshotRef, direct: DirectUpload, signal?: AbortSignal): Promise<SavedArchiveList | null> {
+  let head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
+  if (!head.exists && direct.upload && storage.uploadedParts && storage.completePartUpload) {
+    const { id, parts } = direct.upload, etags = await storage.uploadedParts(ref.companyId, ref.objectKey, { uploadId: id, parts, signal });
+    if (etags && etags.size === parts.length) await storage.completePartUpload(ref.companyId, ref.objectKey, { uploadId: id, etags, signal });
+    head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
+  }
+  if (!head.exists) return null;
+  // The permission was good for this length and this MD5 only, so an object under this name is the announced one. Both are
+  // compared all the same. Where the store encrypts with a key of its own, its ETag says nothing and the length has to do.
+  if (head.contentLength !== ref.byteSize || !head.etagOpaque && head.etag?.replaceAll('"', "") !== direct.etag) {
+    logger.warn({ snapshotId: ref.id, code: "direct_save_object_differs" }, "A directly sent save is not what was announced");
+    return null;
+  }
+  try { return await readSavedArchiveList(storage, ref, signal); }
+  catch (error) {
+    signal?.throwIfAborted();
+    if (isStorageUnavailableError(error)) throw error;
+    logger.warn({ snapshotId: ref.id, code: "direct_save_list_unreadable" }, "A directly sent save does not open");
+    return null;
+  }
+}
+
+/** The fresh secret of one direct save and what the sealed file starts with. The caller erases `key`. */
+export async function beginDirectUpload(db: Db, input: { companyId: string; workspaceId: string; snapshotId: string }) {
+  const [row] = await db.select().from(executionWorkspaceSnapshots).where(scope(input));
+  if (!row || row.status !== "pending") return null;
+  const key = randomBytes(32), iv = randomBytes(12), identity = identityOf(row);
+  return { identity, key, iv, head: Buffer.concat([MAGIC, iv]), aad: aad(identity) };
+}
+
+/**
+ * Writes the announced object on the save's row before any permission exists, so that whoever takes over finds it.
+ * `assertWriter` runs in the same transaction, with the workspace locked: a turn that lost its folder gets no permission.
+ */
+export async function recordDirectUpload(db: Db, input: {
+  identity: SnapshotIdentity; key: Buffer; archive: { sha256: string; byteSize: number; manifestDigest: string; format: string };
+  sealed: { sha256: string; byteSize: number }; objectKey: string; direct: DirectUpload; assertWriter: (tx: Transaction) => Promise<void>;
+}): Promise<WorkspaceSnapshotRef> {
+  const { identity, archive } = input;
+  if (input.sealed.byteSize !== GCM_HEADER_BYTES + archive.byteSize + GCM_TAG_BYTES || archive.byteSize > GCM_MAX_PLAINTEXT_BYTES) failure("object_size_mismatch");
+  const { material } = await localEncryptedProvider.createVersion({ value: JSON.stringify({ schema: KEY_SCHEMA, ...identity,
+    dataKey: input.key.toString("base64"), plaintextSha256: archive.sha256, plaintextBytes: archive.byteSize }) });
+  const attempt: UploadAttempt = { objectKey: input.objectKey, ...input.sealed, key: material, manifestDigest: archive.manifestDigest,
+    ...(archive.format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT ? { format: COMPRESSED_WORKSPACE_ARCHIVE_FORMAT } : {}), direct: input.direct };
+  const ref = attemptReference(identity, attempt), where = { companyId: identity.companyId, workspaceId: identity.workspaceId, snapshotId: identity.id };
+  validateReference(ref);
+  await db.transaction(async tx => {
+    await input.assertWriter(tx);
+    const [current] = await tx.select().from(executionWorkspaceSnapshots).where(scope(where)).for("update");
+    if (!current || current.status !== "pending") failure("publication_changed");
+    const previous = Array.isArray(current!.metadata?.uploads) ? current!.metadata.uploads as UploadAttempt[] : [];
+    if (previous.some(saved => saved.manifestDigest !== archive.manifestDigest)) failure("operation_content_changed");
+    await notifyRemoteWorkspaceSnapshots(tx, `workspace:${identity.workspaceId}`);
+    await tx.update(executionWorkspaceSnapshots).set({ metadata: { ...current!.metadata, uploads: [...previous, attempt] }, updatedAt: new Date() }).where(scope(where));
+  });
+  return ref;
+}
+
+/**
+ * Enters a direct upload that the store holds whole, if the save still waits for one. Used right after the upload, and by
+ * the next server when the first one ended in between: that needs neither the agent's computer nor a new capture, because
+ * a save's archive never changes once it's captured. Returns null when there is none, and the save goes on as if new.
+ */
+export async function enterDirectUpload(input: { db: Db; storage: StorageService; companyId: string; workspaceId: string; snapshotId: string;
+  signal?: AbortSignal }): Promise<{ saved: WorkspaceSnapshotRef; list: SavedArchiveList } | null> {
+  return waitOutStorageOutages(() => storageOutageWaitFor("saving the workspace", async () => {
+    const [row] = await input.db.select().from(executionWorkspaceSnapshots).where(scope(input));
+    if (!row || row.status !== "pending") return null;
+    const attempts = Array.isArray(row.metadata?.uploads) ? row.metadata.uploads as UploadAttempt[] : [];
+    for (const attempt of attempts) {
+      if (!attempt.direct) continue;
+      const ref = attemptReference(identityOf(row), attempt);
+      validateReference(ref);
+      const list = await openDirectUpload(input.storage, ref, attempt.direct, input.signal);
+      if (!list) continue;
+      const [entered] = await input.db.transaction(async tx => {
+        await notifyRemoteWorkspaceSnapshots(tx, `workspace:${input.workspaceId}`);
+        if (attempt.direct!.check) await notifyDeliveryWork(tx, DELIVERY_QUEUES.directSaveChecks, `snapshot:${row.id}`);
+        return tx.update(executionWorkspaceSnapshots).set({ ...publishedColumns(attempt), status: "uploaded", updatedAt: new Date() })
+          .where(and(scope(input), eq(executionWorkspaceSnapshots.status, "pending"))).returning();
+      });
+      // Another server was faster. Its entry counts if it is this object; any other is its own save's business.
+      const saved = entered ? reference(entered) : await getWorkspaceSnapshot(input.db, input);
+      if (!saved || saved.objectKey !== ref.objectKey) failure("publication_changed");
+      if (entered) await abortSnapshotAttemptUploads(input.storage, saved!.companyId, snapshotAttemptKeys(entered));
+      return { saved: saved!, list };
+    }
+    return null;
+  }));
+}
+
 async function snapshotKey(ref: WorkspaceSnapshotRef) {
   validateReference(ref);
   const wrapped = JSON.parse(await localEncryptedProvider.resolveVersion({ material: ref.key, externalRef: null }));
@@ -466,6 +634,16 @@ async function snapshotKey(ref: WorkspaceSnapshotRef) {
     || !Number.isSafeInteger(wrapped.plaintextBytes) || wrapped.plaintextBytes < 0) failure("key_binding_invalid");
   return wrapped;
 }
+
+/** What a process of its own needs to open exactly this save, as it goes to that process. */
+export async function openWorkspaceSnapshotSecret(ref: WorkspaceSnapshotRef) {
+  const wrapped = await snapshotKey(ref);
+  return { key: wrapped.dataKey as string, aad: aad(ref).toString("base64"), magic: MAGIC.toString("base64"),
+    plaintextSha256: wrapped.plaintextSha256 as string, plaintextBytes: wrapped.plaintextBytes as number };
+}
+
+/** The reference of a save that was entered, whatever became of it since. */
+export const publishedSnapshotReference = (row: SnapshotRow): WorkspaceSnapshotRef => reference(row);
 
 export async function assertWorkspaceSnapshotKeyReadable(reference: WorkspaceSnapshotRef): Promise<void> {
   await snapshotKey(reference);

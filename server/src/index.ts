@@ -76,7 +76,8 @@ import {
 } from "./services/native-runtime/native-harness-backup-expiration.js";
 import { registerNativeRunnerEvidenceRetentionWork } from "./services/native-runtime/native-runner-evidence-retention-work.js";
 import { gitRestorePointRetentionService, registerGitRestorePointWork } from "./services/git-restore-point-ledger.js";
-import { loadRemoteWorkspaceSnapshotRetention } from "./storage/config.js";
+import { loadDirectWorkspaceSaves, loadRemoteWorkspaceSnapshotRetention } from "./storage/config.js";
+import { directSaveCheckService, registerDirectSaveCheckWork } from "./services/remote-workspace-save-check.js";
 import { canRegisterSnapshotRetention, remoteWorkspaceSnapshotRetentionService, registerRemoteWorkspaceSnapshotRetentionWork } from "./services/remote-workspace-snapshot-retention.js";
 import { startStandardInitialSeed } from "./services/remote-workspace-transport.js";
 import {
@@ -1912,6 +1913,10 @@ async function startServerWithDatabaseTeardown(
           if (result.deleted || result.failed) logger.info(result, "remote workspace snapshot retention");
         });
     }));
+    // Opt-in (PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_COMPANIES and _STORES): opens the chosen ones of the saves that the agents' computers sent.
+    if (loadDirectWorkspaceSaves().companyIds.length) registerDirectSaveCheckWork(deliveryWork, directSaveCheckService(db, { storage: storageService }), result => {
+      if (result.opened || result.failed || result.unknown) logger.info(result, "directly sent workspace saves opened");
+    });
     // Opt-in (PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE=created-seed): the known first version of a new empty folder.
     startStandardInitialSeed();
     if (config.nativeWorkspaceSyncRetentionEnabled) {

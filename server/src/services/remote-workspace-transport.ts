@@ -30,6 +30,8 @@ import {
   workspaceArchiveFormat,
 } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
+import { directSaveProgram, packingProgramDigest, readDirectAnswer, type DirectSealed, type DirectSealInput, type DirectSendInput, type DirectSent,
+  type DirectStopped } from "./remote-workspace-direct-program.js";
 
 export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>
   | (Extract<AdapterExecutionTarget, { transport: "ssh" }> & { runner: CommandManagedRuntimeRunner });
@@ -167,7 +169,7 @@ const SANDBOX_SETUP_CAUSE = /^remote_workspace_(prepare|repository|restore)_fail
 const SANDBOX_RECOVERY_ATTACHMENT_CAUSE =
   /^remote_workspace_recovery_attachment_invalid: reason=(?:invalid_attachment|unsafe_attachment|missing_workspace|attachment_proof_changed|filesystem)(?: code=E[A-Z0-9]{1,20})?$/;
 
-type RemoteWorkspaceOperation = "prepare" | "repository" | "archive_helper" | "capture" | "download" | "upload" | "restore" | "cleanup" | "recovery_attachment";
+type RemoteWorkspaceOperation = "prepare" | "repository" | "archive_helper" | "capture" | "direct_save" | "download" | "upload" | "restore" | "cleanup" | "recovery_attachment";
 
 export class RemoteWorkspaceOperationTimeoutError extends Error {
   constructor(readonly operation: RemoteWorkspaceOperation, readonly timeoutMs: number) {
@@ -477,9 +479,10 @@ const TREE_SIZE_SCRIPT = String.raw`const treeBytes=(root,limit,ms)=>new Promise
   done(Math.min(bytes,limit));})().catch(()=>done(null));});`;
 
 async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspaceOperation,
-  args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) {
+  args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS, stdin?: string) {
   const execute = () => target.runner!.execute({ command: "node", args, cwd: target.remoteCwd,
-    env: { NODE_OPTIONS: "", NODE_PATH: "", ...env, NODE_NO_WARNINGS: "1" }, timeoutMs, bypassSession: true });
+    env: { NODE_OPTIONS: "", NODE_PATH: "", ...env, NODE_NO_WARNINGS: "1" }, timeoutMs, bypassSession: true,
+    ...(stdin === undefined ? {} : { stdin }) });
   // Copy-back and restore record why the provider refused the command.
   const result = operation === "capture" || operation === "archive_helper" || operation === "restore"
     ? await execute().catch((error: unknown) => { noteProviderRefusal(operation, error); throw error; })
@@ -848,6 +851,12 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
   return treeBytes;
 }
 
+let packer: string | undefined;
+/** The programs that pack and send on the agent's computer, by their text. */
+export function currentPackingProgram(): string {
+  return packer ??= packingProgramDigest(remoteWorkspaceArchiveScript() + CAPTURE_FINGERPRINT);
+}
+
 // The helper travels in the command itself, and many providers send a command as one shell string. Linux takes at
 // most 131,071 bytes there. With the built helper and this script the string has about 119,000.
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
@@ -915,6 +924,19 @@ export type RemoteWorkspaceSavePhaseTiming = {
   entries?: number;
 };
 
+/** The longest that one command of a direct save may take. A longer one would leave some providers' private way for input. */
+const DIRECT_SAVE_COMMAND_MAX_MS = 600_000;
+
+/** Runs one step of a direct save on the agent's computer. The input holds the save's key, so it goes in on standard input only. */
+export function runDirectSaveStep(target: RemoteWorkspaceTarget, input: DirectSealInput): Promise<DirectSealed | DirectStopped>;
+export function runDirectSaveStep(target: RemoteWorkspaceTarget, input: DirectSendInput): Promise<DirectSent | DirectStopped>;
+export async function runDirectSaveStep(target: RemoteWorkspaceTarget, input: DirectSealInput | DirectSendInput) {
+  // 60 s, and a second for every 2 MiB: 17 Mbit/s are enough to keep it.
+  const timeoutMs = Math.min(DIRECT_SAVE_COMMAND_MAX_MS, 60_000 + Math.ceil(input.byteSize / (2 * 1024 ** 2)) * 1_000);
+  const output = await command(target, "direct_save", ["-e", directSaveProgram()], undefined, timeoutMs, JSON.stringify(input));
+  return input.step === "seal" ? readDirectAnswer(output, "seal") : readDirectAnswer(output, "send");
+}
+
 const elapsedSince = (started: number) => Math.max(0, Math.round(performance.now() - started));
 
 export type CapturedWorkspaceReceipt = { manifestDigest: string; sha256: string; byteSize: number; entries: number };
@@ -946,6 +968,13 @@ export async function captureRemoteWorkspaceArchive(input: {
    * the server's read-only fallback always writes v1.
    */
   compressFiles?: boolean;
+  /** Offered the finished archive where it lies. True means it is saved already, so it isn't downloaded (`archiveSentDirectly`). */
+  sendDirectly?: (receipt: CapturedWorkspaceReceipt, sandboxArchive: string) => Promise<boolean>;
+  /**
+   * Asked when the sandbox says that nothing changed. True packs the folder in full all the same. If the result differs,
+   * `claimedUnchanged` returns the list that the claim stood for, so that the caller sees what it missed.
+   */
+  proveUnchanged?: () => boolean;
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -1074,8 +1103,11 @@ async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
   compressFiles?: boolean;
+  sendDirectly?: (receipt: CapturedWorkspaceReceipt, sandboxArchive: string) => Promise<boolean>;
+  proveUnchanged?: () => boolean;
 }) {
   const timing = input.timing ?? {};
+  let claimedUnchanged: Buffer | undefined;
   const captureStarted = performance.now();
   // A tree whose metadata still matches the last full capture's record reuses that capture's receipt
   // without reading its files, but only when the caller proves those bytes are the saved parent.
@@ -1086,7 +1118,8 @@ async function captureSandboxWorkspaceArchive(input: {
     const manifest = recorded ? await downloadVerifiedManifest(input.target, input.operationId, recorded.manifestPath,
       recorded.manifestBytes, recorded.receipt.manifestDigest).catch(() => null) : null;
     if (recorded && manifest) {
-      if (await input.reusesSavedArchive(recorded.receipt)) {
+      if (input.proveUnchanged?.()) claimedUnchanged = await readFile(manifest.archivePath);
+      else if (await input.reusesSavedArchive(recorded.receipt)) {
         timing.captureMs = elapsedSince(captureStarted); timing.byteSize = recorded.receipt.byteSize;
         timing.entries = recorded.receipt.entries; timing.unchangedTree = true;
         return { ...recorded.receipt, ...manifest, archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
@@ -1172,12 +1205,18 @@ async function captureSandboxWorkspaceArchive(input: {
   timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
   if (Number.isSafeInteger(receipt.entries) && receipt.entries >= 0) timing.entries = receipt.entries;
   const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive;
+  const claim = claimedUnchanged && createHash("sha256").update(claimedUnchanged.subarray(10)).digest("hex") !== receipt.manifestDigest
+    ? { claimedUnchanged: claimedUnchanged.subarray(10) } : {};
   // These exact bytes are already saved: publication needs only the manifest, which the
   // receipt's digest proves. If the manifest cannot be fetched, download the archive as usual.
   if (input.reusesSavedArchive && await input.reusesSavedArchive(receipt)) {
     const manifest = await transferCapturedManifest(input.target, input.operationId, staged.directory, sandboxArchive,
       receipt.manifestDigest).catch(() => null);
     if (manifest) return { ...receipt, ...manifest, archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
+      ...(sandboxAvailableBytes !== undefined ? { sandboxAvailableBytes } : {}) };
+  }
+  if (input.sendDirectly && await input.sendDirectly(receipt, sandboxArchive)) {
+    return { ...receipt, ...claim, archivePath: "", cleanup: async () => undefined, archiveSentDirectly: true as const, usedReadOnlyFallback: false as const,
       ...(sandboxAvailableBytes !== undefined ? { sandboxAvailableBytes } : {}) };
   }
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-upload-"));
@@ -1192,6 +1231,7 @@ async function captureSandboxWorkspaceArchive(input: {
     if (!transferred.isFile() || transferred.size !== receipt.byteSize) throw new Error(REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH);
     return {
       ...receipt,
+      ...claim,
       archivePath,
       cleanup: () => rm(root, { recursive: true, force: true }),
       usedReadOnlyFallback: false as const,

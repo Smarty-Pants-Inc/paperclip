@@ -170,6 +170,8 @@ export const DELIVERY_QUEUES = {
   connectionContinuity: "connection-continuity",
   gitRestorePoints: "git-restore-points",
   remoteWorkspaceSnapshots: "remote-workspace-snapshots",
+  /** Saves that the agent's computer sent into the store itself and that the server now opens and compares. */
+  directSaveChecks: "direct-save-checks",
   nativeWorkspaceSyncRetention: "native-workspace-sync-retention",
   question: "question-responses",
   pluginSchedules: "plugin-schedules",

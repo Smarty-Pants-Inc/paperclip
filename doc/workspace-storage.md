@@ -661,6 +661,72 @@ Disaster recovery requires the database, object store, and original master key.
 Unsaved live sandbox edits remain outside that saved-version guarantee. See
 [setup and explicit local import](workspace-storage.md#experimental-native-remote-workspace-storage).
 
+### Large folders sent straight into the store
+
+By default every saved folder passes the server: it downloads the archive from the sandbox, encrypts it on its own disk
+and uploads it. With the direct way, the sandbox encrypts the archive itself and uploads it with a permission that the
+server signs. The stored object has exactly the format that the server writes, so every reader, cleanup included, works
+as before, and **switching it off is the whole way back**.
+
+It is off unless the server environment names both of these, on every controller:
+
+- `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_COMPANIES`: comma-separated company UUIDs.
+- `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_STORES`: comma-separated stores, each as `<host>/<bucket>`, for example
+  `s3.us-east-1.amazonaws.com/my-bucket` or `store.example:9000/my-bucket`. A store that isn't named gets nothing directly, so a move
+  to another store closes the direct way until an operator names that one.
+
+Two more have defaults. `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_MIN_BYTES` (100000000) is the size that an archive must
+exceed. `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_PART_BYTES` (5000000000, the most that stores take in one request) is the
+size above which a file goes in parts. An invalid value stops startup.
+
+**These saves always keep the ordinary way:**
+
+- a run whose network access is off (a low-trust preset, or `PAPERCLIP_RUNNER_NETWORK_ACCESS=disabled`);
+- an SSH environment, and a sandbox provider whose private way for a command's standard input hasn't been checked
+  (`PRIVATE_INPUT` in `server/src/services/remote-workspace-direct-save.ts`);
+- a recovery's save, the save after a stopped writer, seeds and imports.
+
+**How one save goes:**
+
+1. The sandbox captures the folder, as in every save. An unchanged folder ends here.
+2. The server sends a fresh key for this one save on standard input. The sandbox reads the archive once and answers with
+   the encrypted file's size and checksums. It writes no second file, so a full disk cannot stop it.
+3. With the workspace locked, the server checks that the run still owns the folder and writes the object's name, size,
+   key record and checksums on the save's row. Only then does it sign: one name, one length, one `Content-MD5`, `PUT`,
+   five minutes. In parts, each part has a permission of its own.
+4. The sandbox uploads. Its own report decides nothing.
+5. The server asks the store for size and checksum, and opens the object's head and file list in memory. Only then is the
+   row `uploaded`, and the ordinary publication follows, with its own checks of run and epoch.
+
+If that fails, the sandbox gets one more permission, and after that the save goes the ordinary way. The last committed
+save stays in every case. `saveTiming.direct` on the operation has the durations, or `fallback` with the reason.
+**While the store itself is down,** the save waits for it, up to five minutes as every storage call does, and then ends
+as unavailable. It doesn't carry the archive through the server to the same store. The archive stays in the sandbox for the retry.
+
+**A server that stops between upload and publication** leaves a pending row that names the object. The next attempt at the
+same save finds it in the store, puts parts together if needed, and publishes it without the sandbox. An object that
+isn't whole is never published. Retention removes it, and aborts unfinished parts, together with its row.
+
+**The key and the permission** are in no command line, environment, file, log, event or row. The row has the key only as
+every save has it, wrapped with the master key.
+
+**Nobody on the server has seen such a save,** so some are opened: the first of each company, every one in the first 24
+hours after the packing program changed (`metadata.directSave.packer`), and then one in twenty, chosen by the server and
+not told to the sandbox. `metadata.directSave.check.state` says `due`, `opened`, `failed` or `none`. A process of its own
+opens it (`remote-workspace-save-opener.ts`): without file access, child processes or the server's environment, with
+limits on size, entries, memory and time. It streams the object through memory, writes nothing, refuses unsafe paths and links, and
+compares every file with the list.
+
+A bad save logs `direct_save_check_failed` with `page: true`, writes the activity `workspace.snapshot_check_failed`, and
+closes the direct way for its company until the packing program changes. The next save of that folder is a full one even
+if nothing changed. Saves that wait longer than 12 hours for their check log `direct_save_check_overdue`.
+
+**Cleanup counts a direct save that nobody opened as no save.** So the last opened one stays until a newer one has been opened.
+If cleanup needs the newer one as the replacement, it has it opened in the same way first.
+
+One in twenty reports of an unchanged folder is proved by capturing it in full. If the report missed a change, this save has it, and
+the server logs `workspace_unchanged_claim_false` with `page: true` and the number of entries.
+
 ## Git commands of the server
 
 The server starts Git for task repositories only through `withServerGit`

@@ -67,6 +67,8 @@ export interface HeadObjectResult {
   lastModified?: Date;
   /** The object version the store would serve now, when it reports one. */
   versionId?: string;
+  /** The store encrypts with a key of its own, so `etag` says nothing about the content. */
+  etagOpaque?: true;
 }
 
 export interface HeadObjectInput extends Pick<GetObjectInput, "objectKey" | "signal"> {
@@ -79,7 +81,14 @@ export interface PresignObjectInput {
   expiresInSeconds: number;
   contentType?: string;
   contentLength?: number;
+  /** Base64 MD5 of the body. The store refuses any other content. */
+  contentMd5?: string;
+  /** Only this part of an upload in parts. */
+  part?: { uploadId: string; partNumber: number };
 }
+
+/** One part of an upload in parts, as the server announced it: nothing else counts as that part. */
+export interface AnnouncedPart { partNumber: number; byteSize: number; md5: string }
 
 export interface PresignedUrlResult {
   url: string;
@@ -98,6 +107,15 @@ export interface StorageProvider {
 
   presignPutObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
   presignGetObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
+
+  /** `<host>/<bucket>` of the store that presigned requests go to: what an operator's list of stores names. */
+  readonly directStore?: string;
+  /** Uploads in parts whose parts another machine sends with its own permission for each. */
+  createPartUpload?(input: { objectKey: string; contentType: string; signal?: AbortSignal }): Promise<string>;
+  /** The announced parts that the store holds with exactly that size and content, or null when it knows no such upload. */
+  uploadedParts?(input: { objectKey: string; uploadId: string; parts: AnnouncedPart[]; signal?: AbortSignal }): Promise<Map<number, string> | null>;
+  /** Puts the parts together. False when the store knows no such upload (any more). */
+  completePartUpload?(input: { objectKey: string; uploadId: string; etags: Map<number, string>; signal?: AbortSignal }): Promise<boolean>;
 
   putObjectConditional?(input: PutObjectInput & (
     | { ifNoneMatch: "*"; ifMatch?: never }
@@ -143,4 +161,8 @@ export interface StorageService {
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
   presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;
   presignGetObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;
+  readonly directStore?: string;
+  createPartUpload?(companyId: string, objectKey: string, options: { contentType: string; signal?: AbortSignal }): Promise<string>;
+  uploadedParts?(companyId: string, objectKey: string, options: { uploadId: string; parts: AnnouncedPart[]; signal?: AbortSignal }): Promise<Map<number, string> | null>;
+  completePartUpload?(companyId: string, objectKey: string, options: { uploadId: string; etags: Map<number, string>; signal?: AbortSignal }): Promise<boolean>;
 }

@@ -45,6 +45,42 @@ export function loadRemoteWorkspaceSnapshotCompression(env: NodeJS.ProcessEnv = 
   throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_COMPRESSION must be on or off");
 }
 
+/**
+ * Server-only opt-in for folders that the agent's computer sends into the store itself. See doc/workspace-storage.md.
+ * Both lists must name what they mean, and both are empty at first: a company that isn't named, and a store that isn't
+ * named, keep the way through the server. So a move to another store closes the direct way until somebody names that store.
+ */
+export interface DirectWorkspaceSaveConfig {
+  companyIds: string[];
+  /** `<host>/<bucket>`, as the provider names itself. */
+  stores: string[];
+  /** Only an archive above this size goes directly. */
+  minBytes: number;
+  /** A file above this size goes in parts of this size. No store takes more than 5 GB in one request. */
+  partBytes: number;
+}
+
+const DIRECT_SAVE = "PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE";
+
+export function loadDirectWorkspaceSaves(env: NodeJS.ProcessEnv = process.env): DirectWorkspaceSaveConfig {
+  const list = (name: string) => {
+    const value = env[`${DIRECT_SAVE}_${name}`];
+    return value === undefined || !value.trim() ? [] : [...new Set(value.split(",").map(entry => entry.trim().toLowerCase()))];
+  };
+  const bytes = (name: string, standard: number, least: number, most: number) => {
+    const value = env[`${DIRECT_SAVE}_${name}`];
+    if (value === undefined) return standard;
+    const count = /^\d+$/.test(value.trim()) ? Number(value.trim()) : Number.NaN;
+    if (!Number.isSafeInteger(count) || count < least || count > most) throw new Error(`${DIRECT_SAVE}_${name} must be a whole number from ${least} to ${most}`);
+    return count;
+  };
+  const companyIds = list("COMPANIES"), stores = list("STORES");
+  if (companyIds.some(id => !z.guid().safeParse(id).success)) throw new Error(`${DIRECT_SAVE}_COMPANIES must be comma-separated company UUIDs`);
+  if (stores.some(store => !/^[a-z0-9.-]+(?::\d{1,5})?\/[a-z0-9.-]+$/.test(store))) throw new Error(`${DIRECT_SAVE}_STORES must be comma-separated <host>/<bucket> names`);
+  return { companyIds, stores, minBytes: bytes("MIN_BYTES", 100_000_000, 0, Number.MAX_SAFE_INTEGER),
+    partBytes: bytes("PART_BYTES", 5_000_000_000, 5 * 1024 * 1024, 5_000_000_000) };
+}
+
 export interface StorageConfig {
   storageProvider: StorageProvider;
   storageLocalDiskBaseDir: string;

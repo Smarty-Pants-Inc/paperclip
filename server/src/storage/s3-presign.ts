@@ -21,6 +21,10 @@ export interface PresignS3UrlInput {
   expiresInSeconds: number;
   contentType?: string;
   contentLength?: number;
+  /** PUT only: base64 MD5 that the store must find in the body. Signed, so the permission is good for this content alone. */
+  contentMd5?: string;
+  /** PUT only: the one part of a multipart upload that this permission is for. */
+  part?: { uploadId: string; partNumber: number };
   now?: Date;
 }
 
@@ -144,6 +148,11 @@ export function presignS3Url(input: PresignS3UrlInput): PresignedUrlResult {
     headerEntries.push(["content-length", normalizedContentLength]);
     returnHeaders["content-length"] = normalizedContentLength;
   }
+  if (input.method === "PUT" && input.contentMd5 !== undefined) {
+    if (!/^[A-Za-z0-9+/]{22}==$/.test(input.contentMd5)) throw new Error("s3_presign_content_md5_invalid");
+    headerEntries.push(["content-md5", input.contentMd5]);
+    returnHeaders["content-md5"] = input.contentMd5;
+  }
   headerEntries.sort(([a], [b]) => a.localeCompare(b));
 
   const canonicalHeaders = `${headerEntries.map(([k, v]) => `${k}:${v}`).join("\n")}\n`;
@@ -159,10 +168,15 @@ export function presignS3Url(input: PresignS3UrlInput): PresignedUrlResult {
   if (input.credentials.sessionToken) {
     queryParams.push(["X-Amz-Security-Token", input.credentials.sessionToken]);
   }
+  if (input.method === "PUT" && input.part) {
+    queryParams.push(["partNumber", String(input.part.partNumber)], ["uploadId", input.part.uploadId]);
+  }
 
+  // The signature covers the parameters in byte order, where every capital comes before a small letter.
+  const byteOrder = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
   const encodedQuery = queryParams
     .map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as const)
-    .sort(([ka, va], [kb, vb]) => ka.localeCompare(kb) || va.localeCompare(vb));
+    .sort(([ka, va], [kb, vb]) => byteOrder(ka, kb) || byteOrder(va, vb));
   const canonicalQueryString = encodedQuery.map(([k, v]) => `${k}=${v}`).join("&");
 
   const canonicalRequest = [

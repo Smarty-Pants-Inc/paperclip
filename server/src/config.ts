@@ -34,6 +34,7 @@ import {
   resolveHomeAwarePath,
 } from "./home-paths.js";
 import {
+  loadDirectWorkspaceSaves,
   loadRemoteWorkspaceSnapshotCompression,
   loadRemoteWorkspaceSnapshotRetention,
   loadStorageConfig,
@@ -404,6 +405,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   }
   // Validate at startup, not just when the first sandbox finishes a run.
   loadRemoteWorkspaceSnapshotCompression();
+  loadDirectWorkspaceSaves();
 
   return {
     deploymentMode,

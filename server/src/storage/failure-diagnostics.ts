@@ -10,6 +10,7 @@ export type StorageFailureOperation =
   | "delete_object"
   | "create_multipart_upload"
   | "upload_part"
+  | "list_parts"
   | "complete_multipart_upload";
 
 export interface StorageFailureDiagnostics {

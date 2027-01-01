@@ -1192,6 +1192,18 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
   } finally { await archive.close(); }
 }
 
+/** The list of an archive on the server's disk, as it is written there. */
+export async function readRemoteWorkspaceArchiveList(archivePath: string): Promise<Buffer> {
+  const fs = await import("node:fs/promises"), archive = await fs.open(archivePath, "r");
+  try {
+    const header = Buffer.alloc(10);
+    if ((await archive.read(header, 0, 10, 0)).bytesRead !== 10 || !workspaceArchiveFormat(header)) throw new Error("remote_workspace_archive_invalid_header");
+    const bytes = Buffer.alloc(Math.min(header.readUInt32BE(6), 64 * 1024 * 1024));
+    if ((await archive.read(bytes, 0, bytes.length, 10)).bytesRead !== bytes.length) throw new Error("remote_workspace_archive_truncated");
+    return bytes;
+  } finally { await archive.close(); }
+}
+
 export function restoreRemoteWorkspaceArchive(input: { archivePath: string; targetDir: string; expectedManifestDigest: string; signal?: AbortSignal; maxEntries?: number; maxManifestBytes?: number }) {
   return runArchiveWorker({ ...input, kind: "restore" });
 }

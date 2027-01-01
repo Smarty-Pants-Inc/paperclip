@@ -184,5 +184,23 @@ export function createStorageService(provider: StorageProvider): StorageService 
           },
         }
       : {}),
+
+    ...(provider.directStore ? { directStore: provider.directStore } : {}),
+    ...(provider.createPartUpload && provider.uploadedParts && provider.completePartUpload
+      ? {
+          async createPartUpload(companyId, objectKey, options) {
+            ensureCompanyPrefix(companyId, objectKey);
+            return provider.createPartUpload!({ objectKey, ...options });
+          },
+          async uploadedParts(companyId, objectKey, options) {
+            ensureCompanyPrefix(companyId, objectKey);
+            return provider.uploadedParts!({ objectKey, ...options });
+          },
+          async completePartUpload(companyId, objectKey, options) {
+            ensureCompanyPrefix(companyId, objectKey);
+            return provider.completePartUpload!({ objectKey, ...options });
+          },
+        } satisfies Partial<StorageService>
+      : {}),
   };
 }

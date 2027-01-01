@@ -241,6 +241,9 @@ class RestoreFirst extends Error {
 /** The proof is about this company's save, these stored bytes and this list. Every later check reads the bytes again. */
 const restoreKey = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
 
+/** The agent's computer packed and sent this save itself: the server never saw what is in it. */
+const sentDirectly = (save: Snapshot) => save.metadata?.directSave !== undefined;
+
 async function passes(storage: StorageService, save: Snapshot, role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
   const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
   try {
@@ -251,6 +254,14 @@ async function passes(storage: StorageService, save: Snapshot, role: "candidate"
     logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
     return false;
   }
+}
+
+async function opensApart(db: Db, storage: StorageService, save: Snapshot, signal?: AbortSignal) {
+  const { openDirectSave } = await import("./remote-workspace-save-check.js");
+  const answer = await openDirectSave(db, storage, save, { signal });
+  signal?.throwIfAborted();
+  if (answer.outcome !== "opened") logger.warn({ snapshotId: save.id, role: "restore", errorCode: answer.reason }, "workspace save verification failed");
+  return answer.outcome === "opened";
 }
 
 async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restored: Map<string, { passed: boolean }>, signal?: AbortSignal) {
@@ -278,6 +289,14 @@ async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restor
   if (retired) return true;
   for (const successor of successors) {
     if (await explicitlyRetired(tx, successor)) continue;
+    // A direct save that nobody has opened counts as no save, so the last opened one stays. Cleanup has it opened here, in
+    // a process of its own, and under the lock only looks whether the object is still there.
+    if (sentDirectly(successor)) {
+      const proof = restored.get(restoreKey(successor));
+      if (!proof) throw new RestoreFirst(successor);
+      if (proof.passed && await passes(storage, successor, "candidate", signal)) return true;
+      continue;
+    }
     if (row.format !== WORKSPACE_ARCHIVE_FORMAT || successor.format !== WORKSPACE_ARCHIVE_FORMAT) {
       const proof = restored.get(restoreKey(successor));
       if (!proof) throw new RestoreFirst(successor);
@@ -401,7 +420,8 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         catch (error) {
           if (!(error instanceof RestoreFirst)) throw error;
           if (restores >= MAX_RESTORES_PER_CHECK) throw new Error("remote_workspace_snapshot_restore_limit");
-          restored.set(restoreKey(error.save), { passed: await passes(options.storage, error.save, "restore", signal),
+          restored.set(restoreKey(error.save), { passed: sentDirectly(error.save) ? await opensApart(db, options.storage, error.save, signal)
+            : await passes(options.storage, error.save, "restore", signal),
             until: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
         }
       }

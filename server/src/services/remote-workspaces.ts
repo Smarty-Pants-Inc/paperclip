@@ -44,12 +44,13 @@ import {
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
 import {
-  beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
+  beginWorkspaceSnapshot, directSaveMark, enterDirectUpload, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, readSavedArchiveList, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
+import { directSaveFor, missedChanges, type DirectSaveTiming } from "./remote-workspace-direct-save.js";
 import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
+import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories, readRemoteWorkspaceArchiveList } from "./remote-workspace-snapshot-archive.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { attachPreservedWorkspaceSnapshots } from "./workspace-recovery-snapshot.js";
 import { attachPreservedRemoteWorkspaceSnapshots, retainRemoteRecoveryAttachments, retiredRecoveryAttachments } from "./remote-workspace-recovery-attachments.js";
@@ -86,6 +87,8 @@ type RemoteWorkspaceSaveTiming = RemoteWorkspaceSavePhaseTiming & {
   initialSeed?: boolean;
   /** Where the upload spent its time, and the storage requests it sent. */
   storage?: WorkspaceSnapshotStorageTiming;
+  /** The agent's computer sent the archive into the store itself, or why it didn't. */
+  direct?: DirectSaveTiming;
 };
 const RETIRED_SAVE_SCHEMA = "paperclip.remote-workspace-retired-save.v1";
 type SaveWork = { schema: typeof SAVE_WORK_SCHEMA; activeIds: string[]; unknown: boolean; quiescedAt: string | null;
@@ -1064,6 +1067,18 @@ export function remoteWorkspaceSaveFailure(error: unknown): { code: string; caus
   return cause ? { code, cause } : { code };
 }
 
+/**
+ * The agent's computer said that nothing changed, and packing the folder in full showed otherwise. This save has the
+ * changes; earlier ones may have lacked them for some turns. Nobody would notice, so it's said aloud.
+ */
+async function reportFalseUnchanged(input: { db: Db; workspace: Workspace; runId: string }, operationId: string, missed: number) {
+  if (!missed) return;
+  logger.error({ page: true, code: "workspace_unchanged_claim_false", companyId: input.workspace.companyId, workspaceId: input.workspace.id,
+    runId: input.runId, operationId, missed }, "A folder was reported as unchanged although files in it had changed");
+  await input.db.transaction(tx => persistActivity(tx as unknown as Db, { companyId: input.workspace.companyId, actorType: "system", actorId: "remote-workspaces",
+    action: "workspace.unchanged_claim_false", entityType: "execution_workspace", entityId: input.workspace.id, runId: input.runId, details: { operationId, missed } }));
+}
+
 function saveTimingRecord(timing: RemoteWorkspaceSaveTiming & { startedAt: number }, outcome: "succeeded" | "failed", at: Date) {
   const { startedAt, ...phases } = timing;
   return { schema: SAVE_TIMING_SCHEMA, outcome, totalMs: Math.max(0, Math.round(performance.now() - startedAt)),
@@ -1318,8 +1333,11 @@ export async function saveRemoteWorkspace(input: {
           savedAt: completed.finishedAt.toISOString(), unchanged: true as const };
       }
     }
-    const existingUpload = snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
-      workspaceId: input.workspace.id, snapshotId: snapshot.id }) : null;
+    const scope = { companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: snapshot.id };
+    // A server can have ended between a direct upload and its entry. The store still has the file, and the row says which.
+    let sent = snapshot.status === "pending" && Array.isArray(snapshot.metadata?.uploads)
+      ? await enterDirectUpload({ db: input.db, storage: input.storage ?? getStorageService(), ...scope }) : null;
+    const existingUpload = sent?.saved ?? (snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, scope) : null);
     if (existingUpload) timing.reusedUpload = true;
     const seed = operation.metadata?.initialSeed === undefined ? null : readInitialWorkspaceSeed(operation.metadata.initialSeed);
     if (seed) { timing.initialSeed = true; timing.byteSize = seed.byteSize; timing.entries = seed.entries; }
@@ -1335,18 +1353,28 @@ export async function saveRemoteWorkspace(input: {
         archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
     };
     const reusable = readSaveWork(operation.metadata)?.unknown === false;
+    // A stopped writer's save and a recovery's keep the ordinary way.
+    const direct = existingUpload || seed || input.stoppedWriter || input.recoveryCapture ? null : await directSaveFor({ db: input.db, storage, ...scope,
+      runId: input.runId, target, computerId: expected.location.providerLeaseId, assertOwned: input.assertOwned, assertWriter: async tx => {
+        await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, operation.issueId);
+        const current = readRemoteWorkspaceAuthority((await currentWorkspace(tx, input.workspace.companyId, input.workspace.id)).metadata);
+        if (!current || current.epoch !== expected.epoch || current.writerRunId !== input.runId) throw new Error("remote_workspace_publication_fenced");
+      } });
+    if (direct) timing.direct = direct.timing;
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
       operationId: operation.id, timing,
       compressFiles: input.ordinaryRunEnd === true && loadRemoteWorkspaceSnapshotCompression()
         && await runBeganTurn(input.db, input.workspace.companyId, input.runId),
+      ...(direct ? { proveUnchanged: direct.proveUnchanged,
+        sendDirectly: async (receipt, archive) => Boolean(sent = await direct.send(receipt, archive)) } : {}),
       ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     await input.assertOwned();
     const uploadStarted = performance.now();
     if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
     if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
-    const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
+    const saved = unchanged ?? sent?.saved ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
       companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
       manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,
       ...(captured ? { expectedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } } : {}) });
@@ -1354,12 +1382,17 @@ export async function saveRemoteWorkspace(input: {
     await input.assertOwned();
     const publishStarted = performance.now();
     let publicationArchive = captured?.archivePath;
-    if (!publicationArchive) {
+    // The server never had the bytes of a direct save, and doesn't fetch them for the list of its folders.
+    if (!unchanged && !sent && existingUpload && directSaveMark(snapshot)) sent = { saved, list: await readSavedArchiveList(storage, saved) };
+    if (!publicationArchive && !sent) {
       publicationScratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-publication-"));
       publicationArchive = path.join(publicationScratch, "workspace.pcws");
       await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: publicationArchive });
     }
-    const capturedDirectories = await readRemoteWorkspaceArchiveDirectories(publicationArchive, saved.manifestDigest);
+    const capturedDirectories = sent && !unchanged ? sent.list.directories
+      : await readRemoteWorkspaceArchiveDirectories(publicationArchive!, saved.manifestDigest);
+    if (captured && "claimedUnchanged" in captured && captured.claimedUnchanged) await reportFalseUnchanged(input, operation.id,
+      missedChanges(captured.claimedUnchanged, sent?.list.manifest ?? await readRemoteWorkspaceArchiveList(publicationArchive!)));
     if (boundary === RECOVERED_REPOSITORIES && !input.repositories?.every(repo => capturedDirectories.has(repo.relativePath))) {
       throw new Error("remote_workspace_repository_missing");
     }
