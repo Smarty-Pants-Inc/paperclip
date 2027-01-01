@@ -826,6 +826,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         contextCompactionRequestId?: unknown;
         goalControlRequestId?: unknown;
         resumeSessionGoalHeartbeat?: unknown;
+        recoveryOutcomes?: unknown;
       }>`jsonb_build_object(
         'paperclipWake', ${heartbeatRuns.contextSnapshot}->'paperclipWake',
         'paperclipIssue', case when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'paperclipIssue') = 'object'
@@ -835,7 +836,9 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       ) || jsonb_strip_nulls(jsonb_build_object(
         'contextCompactionRequestId', ${heartbeatRuns.contextSnapshot}->'contextCompactionRequestId',
         'goalControlRequestId', ${heartbeatRuns.contextSnapshot}->'goalControlRequestId',
-        'resumeSessionGoalHeartbeat', ${heartbeatRuns.contextSnapshot}->'resumeSessionGoalHeartbeat'
+        'resumeSessionGoalHeartbeat', ${heartbeatRuns.contextSnapshot}->'resumeSessionGoalHeartbeat',
+        -- Fork: the decisions that the run's turn was prepared with (new-decision.fork.ts).
+        'recoveryOutcomes', nullif(${heartbeatRuns.contextSnapshot}#>'{executionContinuation,recoveryOutcomes}', '[]'::jsonb)
       ))`,
     })
     .from(heartbeatRuns)
