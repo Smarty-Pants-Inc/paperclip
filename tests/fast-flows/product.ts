@@ -163,6 +163,15 @@ export async function connectSlack({ maker, world }: Make, linked?: Api): Promis
 // ---- an app outside Paperclip: a printer's, with four actions. It runs as long as the server does, and counts what it was asked to do.
 export const PRESS = `http://127.0.0.1:${port + 1}`;
 export const ACTIONS = { list: 'List leaflets', read: 'Read a leaflet', print: 'Print a leaflet', remove: 'Delete a leaflet' };
+// A second one, for members only: it wants a sign-in, and its sign-in knows only programs that somebody has registered there.
+export const CLUB = `${PRESS}/club`;
+function club(to: string, answer: ServerResponse) {
+  const says = (body: object, status = 200, head = {}) => answer.writeHead(status, { 'content-type': 'application/json', ...head }).end(JSON.stringify(body));
+  if (to.startsWith('/club/sign-in')) return answer.writeHead(200, { 'content-type': 'text/html' }).end('<h1>The printers\u2019 club</h1>');
+  if (to.startsWith('/.well-known/oauth-protected-resource')) return says({ resource: CLUB, authorization_servers: [PRESS], scopes_supported: ['read'] });
+  if (to.startsWith('/.well-known/')) return says({ issuer: PRESS, authorization_endpoint: `${CLUB}/sign-in`, token_endpoint: `${CLUB}/token`, response_types_supported: ['code'], grant_types_supported: ['authorization_code', 'refresh_token'], code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none', 'client_secret_post'] });
+  return says({ error: 'unauthorized' }, 401, { 'www-authenticate': `Bearer resource_metadata="${PRESS}/.well-known/oauth-protected-resource"` });
+}
 async function press() {
   const tools = [['list_leaflets', ACTIONS.list, 'Shows all leaflets.'], ['read_leaflet', ACTIONS.read, 'Shows one leaflet.'], ['print_leaflet', ACTIONS.print, 'Prints one leaflet.'], ['delete_leaflet', ACTIONS.remove, 'Deletes one leaflet for good.']]
     .map(([name, title, description]) => ({ name, title, description, inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: /^(list|read)/.test(name), destructiveHint: /^delete/.test(name) } }));
@@ -173,6 +182,7 @@ async function press() {
   const server = createServer(async (asked, answer) => {
     let text = ''; for await (const part of asked) text += part;
     if (asked.url!.startsWith('/slack/')) return slack(asked, text, answer);
+    if (/^\/(club|\.well-known)/.test(asked.url!)) return club(asked.url!, answer);
     let call: any = {}; try { call = JSON.parse(text); } catch { /* asked for nothing */ }
     answer.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: call.id ?? null, result: does[call.method]?.(call.params) ?? {} }));
   });

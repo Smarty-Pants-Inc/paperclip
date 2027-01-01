@@ -152,8 +152,9 @@ import {
   grantKindFromConnection,
   useGenericDraftResume,
 } from "./useGenericDraftResume";
-import { autoExtendNotice, INSTALL_ALL_WARNING, installInfoNotice, installPayload } from "@/lib/tool-installs";
+import { autoExtendNotice, INSTALL_ALL_WARNING, installInfoNotice } from "@/lib/tool-installs";
 import { settleEnrollmentWindow } from "./enrollment-window";
+import { saveDraftInstalls } from "./saveDraftInstalls";
 
 type Step = "gallery" | "key" | "success";
 export type OAuthConnectPhase = "entry" | "starting" | "redirecting" | "error";
@@ -1775,19 +1776,14 @@ function StandardConnectionSetupFlow({
   }, [mutateOAuthStart, onPhaseChange, reserveOAuthPopup, host, connectionIntentId, trackFirstSignInDraft, beginDialogOAuthTracking]);
 
   /**
-   * Commit the Access step's agent reach for a connection. Shared by the
-   * key-path finish and the OAuth redirect, so both routes through the wizard
-   * apply the same selection.
+   * Save the Access step's agent reach on the draft before the browser leaves
+   * for the provider. The key path needs no call: `finishApp` saves it.
    */
   const applyAccessInstalls = async (connectionId: string) => {
     // The task completion endpoint adds the requester atomically with resolution.
     if (connectionIntentId) return;
-    const dedicatedIdentity = effectiveGrantKind === "agent";
-    const installState = !dedicatedIdentity && installChoice === "all"
-      ? { onAll: true, agentIds: new Set<string>() }
-      : { onAll: false, agentIds: installAgentIds };
-    const desired = installPayload(selectedCompanyId!, installState);
-    await toolsApi.putConnectionInstalls(connectionId, desired);
+    const onAll = effectiveGrantKind !== "agent" && installChoice === "all";
+    await saveDraftInstalls(selectedCompanyId!, connectionId, { onAll, agentIds: installAgentIds });
   };
 
   const effectiveGrantKind =
@@ -2434,9 +2430,8 @@ function StandardConnectionSetupFlow({
       if (requiredAgentId && installChoice !== "all" && !installAgentIds.has(requiredAgentId)) {
         throw new Error("Include the requesting agent or choose all agents to continue this task.");
       }
-      // The Access step asks one question about agent reach, so profile access
-      // and installs are committed to the same target set instead of drifting
-      // apart behind two separate wizard screens.
+      // The Access step asks one question about agent reach. The server saves
+      // profile access and installs for it together, in one transaction.
       const selection: AppAccessSelection = installChoice === "all" && effectiveGrantKind !== "agent"
         ? "all_agents"
         : { agentIds: Array.from(installAgentIds) };
@@ -2449,16 +2444,12 @@ function StandardConnectionSetupFlow({
           && reconnectConnection.firstSignInPending !== true
         ),
       );
-      const finished = await toolsApi.finishApp(selectedCompanyId!, connected.connectionId, {
+      return toolsApi.finishApp(selectedCompanyId!, connected.connectionId, {
         enabledCatalogEntryIds: enabledIds,
         askFirstCatalogEntryIds: askFirstIds,
         access: selection,
         ...(requestedAgentId || preservingSavedAccess ? { preserveExistingAccess: true } : {}),
       });
-      if (!preservingSavedAccess) {
-        await applyAccessInstalls(connected.connectionId);
-      }
-      return finished;
     },
     onSuccess: async (_finished, input) => {
       if (resumeConnectionId && input.result.connectionId === resumeConnectionId) {
