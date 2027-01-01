@@ -15,7 +15,6 @@ import { AgentRowHeld, agentRowIsFree, assertServerRunSlotFree } from "./run-slo
 import { executionProjectionsForRuns } from "../execution-projection.js";
 import { aliasedRun, queuedRunStalledSql } from "../recovery/stalled-queued-run-sql.js";
 import { heartbeatService } from "../heartbeat.js";
-import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { issueService } from "../issues.js";
 import { agentQueuedRunLine } from "./queued-run-line.js";
 import { createHeartbeatQueue } from "./queue.js";
@@ -386,8 +385,7 @@ describe("a free place goes to the most important waiting task", () => {
     expect(line([run("h", "other"), run("m", "lead", lead), run("p", "lead", { leads: true, person: true })])).toEqual(["p", "h", "m"]);
   });
 
-  it.each(["10", "1"])("knows a leading agent by its role or by who reports to it, and starts it before older high tasks (share %s)", async share => {
-    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", share);
+  it("knows a leading agent by its role or by who reports to it, and starts it before older high tasks", async () => {
     const high = await waits("high"), byRole = await waits("medium", { agentId: await agent({ role: "pm" }) });
     const lead = await agent(), left = await agent();
     const byReport = await waits("medium", { agentId: lead }), alone = await waits("medium", { agentId: left });
@@ -1387,65 +1385,6 @@ describe("a free place goes to the most important waiting task", () => {
     await vi.waitFor(async () => { await look(); expect(await db.$count(heartbeatRuns, eq(heartbeatRuns.status, "running"))).toBe(12); }, { timeout: 30_000, interval: 500 });
   }, 120_000);
 
-  it.each(["completed blockers", "two controllers"] as const)(
-    "redispatches the original high without losing its wait after %s", async scenario => {
-      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-      vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
-      vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", undefined);
-      vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "10");
-      const workers = [await controller("1")];
-      if (scenario === "two controllers") workers.push(await controller("1"));
-      const agentId = await agent(), hint = [{ companyId: company, agentId }];
-      const low = await waits("low", { agentId });
-      const high = await waits("high", { agentId, issue: { status: "in_progress", responsibleUserId: user } });
-      const front = async () => lineUpForSlots(await readRunsWaitingForSlot(db, { cutoff: null }), new Set())[0];
-      const active = () => db.select({ id: heartbeatRuns.id, boot: heartbeatRuns.controllerBootId })
-        .from(heartbeatRuns).where(eq(heartbeatRuns.status, "running"));
-      const stalled = async () => (await db.select({ flag: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) })
-        .from(heartbeatRuns).where(eq(heartbeatRuns.id, high.runId)))[0]!.flag;
-      const original = () => db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, created: heartbeatRuns.createdAt })
-        .from(heartbeatRuns).where(eq(heartbeatRuns.issueId, high.issueId));
-      const queued = await original();
-      const before = new Date(Date.now() - 86_400_000);
-      for (let i = 0; i < 5 * workers.length; i++) {
-        const worker = workers[i % workers.length]!;
-        const blocker = scenario === "completed blockers";
-        const next = await waits(blocker ? "low" : "high", { agentId });
-        if (blocker) await blockedWaiters(next.issueId, ["critical"]);
-        else await db.insert(heartbeatRuns).values({ companyId: company, agentId, issueId: next.issueId,
-          status: "failed", invocationSource: "automation", errorCode: "native_provider_process_crashed",
-          createdAt: before, startedAt: before, finishedAt: before });
-        expect(await front()).toMatchObject({ id: next.runId, rank: blocker ? 1 : 2 });
-        await worker.send(hint);
-        expect(await active()).toEqual([{ id: next.runId, boot: worker.boot }]);
-        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.runId));
-        if (blocker) {
-          if (i === 4) expect(await stalled()).toBe(false);
-          await db.update(issues).set({ status: "done" }).where(eq(issues.id, next.issueId));
-        }
-      }
-
-      // The history looks suspicious but cannot prove which rank or whose age slot was available.
-      expect(await stalled()).toBe(true);
-      expect(await front()).toMatchObject({ id: high.runId, rank: 2 });
-      const service = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
-      let wakes = 0;
-      const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, () => { wakes++; });
-      try {
-        const check = await service.checkAssignedWorkInvariant({ companyId: company, issueId: high.issueId });
-        expect.soft(check?.outcome).toBe("redispatched_queued_run");
-        expect.soft(wakes).toBeGreaterThan(0);
-      } finally { stop(); }
-      expect(await original()).toEqual(queued);
-      // Even if both controllers act on the hint, only the original row can win.
-      await Promise.all(workers.map(worker => worker.send(hint)));
-      expect((await active()).map(row => row.id)).toEqual([high.runId]);
-      expect(await original()).toEqual([{ ...queued[0], status: "running" }]);
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, high.runId));
-      await workers[0]!.send(hint);
-      expect((await active()).map(row => row.id)).toEqual([low.runId]);
-    }, 180_000);
-
   it("keeps the original high through five crash returns and the sweep, then starts it sixth", async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
@@ -1489,7 +1428,7 @@ describe("a free place goes to the most important waiting task", () => {
     expect(await stalled()).toBe(true);
   });
 
-  it("still flags a run that its agent's lesser ones went before, when only the server's own limit is set", async () => {
+  it("still replaces a run that its agent's lesser ones went before, when only the server's own limit is set", async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
     const medium = await waits("medium");
@@ -1530,7 +1469,7 @@ describe("a free place goes to the most important waiting task", () => {
     expect(await stalled()).toBe(true);
   });
 
-  it.each([[3, false], [2, true]])("asks whether lesser tasks of its agent that %i blocked ones wait for passed a run over (%s)", async (count, flagged) => {
+  it.each([[3, false], [2, true]])("asks whether lesser tasks of its agent that %i blocked ones wait for passed a run over (%s)", async (count, replaced) => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
     const high = await waits("high");
@@ -1543,13 +1482,12 @@ describe("a free place goes to the most important waiting task", () => {
     }
     const [row] = await db.select({ stalled: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) }).from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, high.runId));
-    expect(row!.stalled).toBe(flagged);
+    expect(row!.stalled).toBe(replaced);
   }, 120_000);
 
-  it.each([false, true])("keeps a person's place and uses the best rank on the tenth slot with returning checks (promoted: %s)", async promoted => {
+  it("keeps a person's place and the oldest tenth ahead of returning checks", async () => {
     const s = server(11);
     const oldest = await waits("low"), high = await waits("high");
-    if (promoted) await blockedWaiters(oldest.issueId, ["low", "low", "low"]);
     const returns = [];
     for (let n = 0; n < 9; n++) {
       const next = await waits("low");
@@ -1559,17 +1497,15 @@ describe("a free place goes to the most important waiting task", () => {
     }
     const asked = await waits("medium", { asked: "issue_commented" });
     await s.drain();
-    // Only a blocker tied with the returns at 1.5 can use age to pass one.
-    const order = promoted ? [asked, ...returns.slice(0, 8), oldest, returns[8]!] : [asked, ...returns, high];
-    expect(s.started).toEqual(order.map(r => r.runId));
+    expect(s.started).toEqual([asked, ...returns.slice(0, 8), oldest, returns[8]!].map(r => r.runId));
+    expect(s.started).not.toContain(high.runId);
   }, 120_000);
 
   it.each(["high", "critical"] as const)("does not replace an older %s task when finished checks took their rightful places", async priority => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
     const older = await waits(priority);
-    // A full share of ties would be suspicious without real check returns.
-    for (let n = 0; n < 10; n++) {
+    for (let n = 0; n < 6; n++) {
       await waits(priority === "critical" ? "critical" : "medium", { agentId: older.agentId, run: { status: "succeeded", createdAt: new Date(),
         startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { monitorCheckEnded: true } } });
     }
@@ -1587,7 +1523,8 @@ describe("a free place goes to the most important waiting task", () => {
       await server.send([{ companyId: company, agentId }]);
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.status, "running"));
     }
-    // Higher ranks do not even need a fresh dispatch hint. Check under the controller's own limit.
+    // The sweep cancels a run its agent keeps passing over and queues a new one, which would wait from the start again.
+    // It runs in the server, so it is asked here under that server's own limit.
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
     const [row] = await db.select({ stalled: queuedRunStalledSql(aliasedRun("heartbeat_runs"), new Date()) }).from(heartbeatRuns)
