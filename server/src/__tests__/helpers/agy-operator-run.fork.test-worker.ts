@@ -10,8 +10,9 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import express from "express";
 import { and, eq } from "drizzle-orm";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { ANTIGRAVITY_API_KEY_DEFAULT_MODEL, createAiConnectionSchema } from "@paperclipai/shared";
+import { LOCAL_OPERATOR_HEADER, localOperatorBrowserToken } from "@paperclipai/shared/local-operator-credential";
 import { actorMiddleware } from "../../middleware/auth.js";
 import { createLocalOperatorCredential } from "../../middleware/local-operator-credential.js";
 import { errorHandler } from "../../middleware/error-handler.js";
@@ -33,6 +34,10 @@ export interface AgyOperatorRunWorkerInput {
   connectionString: string;
   /** Hex key of the local operator credential; the caller sends the board page's header derived from it. */
   operatorKey: string;
+  /** The agent's AGENTS.md; without it the agent has no instruction files. */
+  instructions?: string;
+  /** Further messages on the task, each sent when the run before it has finished. */
+  comments?: string[];
 }
 
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
@@ -96,6 +101,14 @@ async function main() {
   process.env.PAPERCLIP_API_URL = baseUrl;
   setupRunnerPrpWebSocketServer(server);
 
+  if (input.instructions) {
+    // As the board page saves a new entry file.
+    const written = await fetch(`${baseUrl}/api/agents/${agentId}/instructions-bundle/file`, { method: "PUT",
+      headers: { "content-type": "application/json", [LOCAL_OPERATOR_HEADER]: localOperatorBrowserToken(Buffer.from(input.operatorKey, "hex")) },
+      body: JSON.stringify({ path: "AGENTS.md", content: input.instructions, baseRevisionId: null }) });
+    if (!written.ok) throw new Error(`The agent's instructions were not saved: ${written.status} ${await written.text()}`);
+  }
+
   const heartbeat = heartbeatService(db, { runtimeEnv: {} });
   // A native run works on a task: one assigned to this agent.
   const task = await issueService(db).create(companyId, { title: "Say done", description: "Reply with one word: Done.",
@@ -109,16 +122,34 @@ async function main() {
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId)));
     throw new Error(`The wake did not create a run: ${JSON.stringify(requests.map(row => ({ status: row.status, reason: row.reason, error: row.error })))}`);
   }
-  const deadline = Date.now() + 150_000;
-  let run = woken;
-  while (!TERMINAL.has(run.status)) {
-    if (Date.now() > deadline) throw new Error(`The run did not finish: ${run.status}`);
-    await new Promise(resolve => setTimeout(resolve, 250));
-    await heartbeat.resumeQueuedRuns();
-    [run] = await db.select().from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, woken.id)));
+  const finished = async (id: string) => {
+    const deadline = Date.now() + 150_000;
+    for (;;) {
+      const [run] = await db.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)));
+      if (run && TERMINAL.has(run.status)) return { runId: run.id, status: run.status, errorCode: run.errorCode ?? null };
+      if (Date.now() > deadline) throw new Error(`The run did not finish: ${run?.status}`);
+      await new Promise(resolve => setTimeout(resolve, 250));
+      await heartbeat.resumeQueuedRuns();
+    }
+  };
+  const runs = [await finished(woken.id)];
+  for (const body of input.comments ?? []) {
+    await heartbeat.drainActiveRunExecutions();
+    // A person's comment on the task, as the board's route sends it: it opens a finished task again.
+    const [{ status }] = await db.select({ status: issues.status }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, task.id))) as [{ status: string }];
+    const reopenedFrom = ["done", "blocked"].includes(status) ? status : null;
+    if (reopenedFrom) await issueService(db).update(task.id, { status: "todo" });
+    const reason = reopenedFrom ? "issue_reopened_via_comment" : "issue_commented";
+    const comment = await issueService(db).addComment(task.id, body, { userId }, { authorType: "user" });
+    const next = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason,
+      requestedByActorType: "user", requestedByActorId: userId, payload: { issueId: task.id, commentId: comment.id, reopenedFrom, mutation: "comment" },
+      contextSnapshot: { issueId: task.id, taskId: task.id, commentId: comment.id, wakeCommentId: comment.id,
+        source: reopenedFrom ? "issue.comment.reopen" : "issue.comment", wakeReason: reason, reopenedFrom } });
+    if (!next) throw new Error(`The comment did not create a run: ${JSON.stringify({ status, runs })}`);
+    runs.push(await finished(next.id));
   }
-  process.stdout.write(`\nAGY_OPERATOR_RUN ${JSON.stringify({ baseUrl, companyId, agentId, runId: run.id, status: run.status, errorCode: run.errorCode ?? null })}\n`);
+  process.stdout.write(`\nAGY_OPERATOR_RUN ${JSON.stringify({ baseUrl, companyId, agentId, ...runs[0], runs })}\n`);
   process.stdin.resume();
   await new Promise(resolve => process.stdin.once("end", resolve));
   await heartbeat.drainActiveRunExecutions?.();
