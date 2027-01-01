@@ -15461,7 +15461,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       let memoryLine: Promise<string | null> | undefined;
       const openingNotes = (staged: string) => memoryLine ??= memoryNotesAtStart(input, newTurn, staged).catch(() => null);
       const prepareAttachmentPrompt = async () => {
-        const staged = [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
+        const restarted = target?.kind === "remote" && target.transport === "sandbox" ? target.restartNotice : null;
+        const staged = [restarted, await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
         return downloadRemoteAttachment ? [staged, await openingNotes(staged)].filter(Boolean).join("\n\n") : staged;
       };
       const prepareWakeAttachmentPrompt = async () => {

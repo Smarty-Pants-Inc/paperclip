@@ -36,6 +36,7 @@ import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
 import { clearEarlierConversations } from "./native-runtime/earlier-conversation-files.fork.js";
+import { readRestartLook, restartNotice, restartQuestion, withRestartLook, type RestartLook } from "./sandbox-restart-files.fork.js";
 import type {
   Environment,
   EnvironmentLease,
@@ -936,7 +937,7 @@ export function environmentRunOrchestrator(
       effectiveExecutionWorkspaceMode,
     } = input;
     let { lease, persistedExecutionWorkspace } = input;
-    let conversationStage: string | undefined;
+    let conversationStage: string | undefined, restartLook: RestartLook | undefined;
     const assertSandboxLease = () => {
       if (input.sandboxLeaseAcquisition && lease.providerLeaseId !== input.sandboxLeaseAcquisition.providerLeaseId) {
         throw remoteRecoveryLeaseMismatch("environment_resume", "provider_lease_id");
@@ -949,11 +950,13 @@ export function environmentRunOrchestrator(
       await input.assertOwned?.();
       const cwd = typeof lease.metadata.remoteCwd === "string" ? lease.metadata.remoteCwd : "";
       const cleared = await environmentRuntime.execute({ environment, lease, command: "node",
-        args: ["-e", clearEarlierConversations, "--", cwd], cwd: "/", bypassSession: true, timeoutMs: CLEAR_CONVERSATIONS_TIMEOUT_MS });
+        // Fork: the same command looks whether the folder outlived a restart of the sandbox's kernel.
+        args: ["-e", withRestartLook(clearEarlierConversations), "--", cwd, restartQuestion(persistedExecutionWorkspace?.metadata,
+          readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata), lease.providerLeaseId)], cwd: "/", bypassSession: true, timeoutMs: CLEAR_CONVERSATIONS_TIMEOUT_MS });
       if (cleared.timedOut || cleared.exitCode !== 0) {
         throw new EnvironmentRunError("workspace_realization_failed", "Could not clear temporary conversations in the sandbox");
       }
-      conversationStage = cleared.stdout.trim();
+      ({ look: restartLook, output: conversationStage } = readRestartLook(cleared.stdout));
     }
     const withAcquisitionReceipt = (target: AdapterExecutionTarget | null): AdapterExecutionTarget | null => {
       if (target?.kind !== "remote" || target.transport !== "sandbox") return target;
@@ -986,7 +989,7 @@ export function environmentRunOrchestrator(
       const prepared = await measureRunPhase("environment.realize.remote_prepare", () => prepareRemoteWorkspace({
         db, workspace: persistedExecutionWorkspace!, runId: heartbeatRunId, issueId, lease, target,
         source: remoteAuthority.source,
-        deferInitialSave: input.deferInitialSave,
+        deferInitialSave: input.deferInitialSave, restartLook,
         assertOwned: input.assertOwned,
         provisionCommand: persistedExecutionWorkspace!.config?.provisionCommand,
         runtimeProvisionCommand: persistedExecutionWorkspace!.config?.runtimeProvisionCommand,
@@ -1018,7 +1021,8 @@ export function environmentRunOrchestrator(
       input.executionWorkspace.cwd = prepared.remoteRoot;
       const executionTarget: AdapterExecutionTarget = {
         ...target, remoteCwd: prepared.remoteRoot,
-        ...(target.transport === "ssh" ? { spec: { ...target.spec, remoteCwd: prepared.remoteRoot } } : {}),
+        ...(target.transport === "ssh" ? { spec: { ...target.spec, remoteCwd: prepared.remoteRoot } }
+          : { restartNotice: restartNotice(prepared.workspace.metadata, { providerLeaseId: lease.providerLeaseId, remoteCwd: prepared.remoteRoot }) }),
         workspaceRealization: { mode: "in_place", authoritativeRoot: prepared.remoteRoot,
           pathAliases: [], outboundRestorePaths: [] },
       };
