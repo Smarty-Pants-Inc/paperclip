@@ -4,8 +4,10 @@
  * file saved and a file downloaded. The two calls belong together only when the run log says so: the download names the
  * same file ID that the earlier answer in this turn was saved under. Nothing is guessed from order, names or folders.
  * A request that hands out a stored file (an attachment, an asset) is no look-up at all, so a real file keeps its rows.
+ * The one row stands where the latest of those calls stands, so the chat's compact line follows that call, also when
+ * another save or the agent's words came in between.
  */
-import type { TaskChatFileCall, TaskChatItem, TaskChatProviderActivityItem, TaskChatToolItem } from "./task-chat-model";
+import type { TaskChatFileCall, TaskChatItem, TaskChatLookup, TaskChatProviderActivityItem, TaskChatToolItem } from "./task-chat-model";
 import { mcpToolIdentity } from "./tool-taxonomy";
 
 type Call = TaskChatToolItem | TaskChatProviderActivityItem;
@@ -93,6 +95,7 @@ export function linkLookups(items: TaskChatItem[]): TaskChatItem[] {
   const bySaved = new Map<string, LookupRow[]>();
   const rows = new Map<Call, LookupRow>();
   const partOf = new Map<Call, Call>();
+  const lookups = new Map<Call, TaskChatLookup>();
   for (const item of items) {
     if (!isCall(item) || !item.fileCall || item.fileCall.ofFile) continue;
     const { tool, saved, fetched, operation } = item.fileCall;
@@ -113,27 +116,30 @@ export function linkLookups(items: TaskChatItem[]): TaskChatItem[] {
         saves!.push(again);
       } else {
         save.fetches.push(item);
-        partOf.set(item, save.row);
       }
     }
   }
-  return items.map(item => {
-    if (!isCall(item) || !item.fileCall || (item.kind === "tool" && item.blockedReason)) return item;
-    const save = partOf.get(item);
-    if (save) return { ...item, partOfLookup: save.id };
-    const own = rows.get(item);
-    if (!own) return item;
-    const { tool, saved, refused, httpStatus } = item.fileCall;
-    const { fetches, operation } = own;
+  for (const { row, operation, fetches } of rows.values()) {
+    if (row.kind === "tool" && row.blockedReason) continue;
+    const { tool, saved, refused, httpStatus } = row.fileCall!;
     // A saved answer is a look-up by itself. A turn from before the log kept the file's ID shows its calls as it did.
-    const lookup = tool === "save_api_response" ? Boolean(saved || refused || fetches.length) || item.status !== "completed"
+    const isLookup = tool === "save_api_response" ? Boolean(saved || refused || fetches.length) || row.status !== "completed"
       : fetches.length > 0;
-    if (!lookup) return item;
-    const calls = [item, ...fetches];
+    if (!isLookup) continue;
+    const calls = [row, ...fetches];
     const state = refused || calls.some(call => call.status === "failed") ? "failed" as const
       : calls.some(running) ? "running" as const
         : calls.some(call => call.status === "interrupted") ? "stopped" as const
           : "done" as const;
-    return { ...item, lookup: { state, ...(operation ? { operation } : {}), ...(httpStatus ? { httpStatus } : {}) } };
+    const shown = fetches.at(-1) ?? row;
+    lookups.set(shown, { state, ...(operation ? { operation } : {}), ...(httpStatus ? { httpStatus } : {}) });
+    for (const call of calls) if (call !== shown) partOf.set(call, shown);
+  }
+  return items.map(item => {
+    if (!isCall(item)) return item;
+    const shown = partOf.get(item);
+    if (shown) return { ...item, partOfLookup: shown.id };
+    const lookup = lookups.get(item);
+    return lookup ? { ...item, lookup } : item;
   });
 }

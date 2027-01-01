@@ -154,13 +154,40 @@ test("a look-up is one quiet line, in a running reply and in a finished one, on 
     release("both");
     await expect(liveLine).toHaveText("Looking something up", { timeout: 45_000 });
     await turn.getByTestId("task-chat-activity-phase-toggle").click();
-    await expect.poll(() => rows(history)).toEqual(["Looking something up", "Looked something up"]);
+    await expect.poll(() => rows(history)).toEqual(["Looked something up", "Looking something up"]);
     await shot("7b-fetching-the-first");
   });
   await reached("first");
   await expect.poll(() => rows(history), { timeout: 45_000 }).toEqual(["Looked up 2 things"]);
   release("first");
   await settled();
+
+  // The same two answers, and the fetch of the first fails: the live line says so, not what the second one did.
+  await ask("Fetch the first with a wrong hash.", [save("a"), save("b", PROJECTS), { download: "a", wrongHash: true }, { hold: "wrong" }]);
+  await reached("wrong");
+  await expect(liveLine).toHaveText("Looked something up · failed", { timeout: 45_000 });
+  await shot("7c-first-fetch-failed");
+  release("wrong");
+  await settled();
+
+  // The agent says something between a save and its download: the one line goes on under its words.
+  await ask("Save, speak, fetch.", [save("a"), { say: "One moment." }, { hold: "said" }, fetchOf("a"), { hold: "spoken" }]);
+  await reached("said");
+  await expect(turn.getByText("One moment.")).toBeVisible({ timeout: 45_000 });
+  await expect(liveLine).toHaveText("Looked something up");
+  await withLock((lock) => lock`lock table activity_log in exclusive mode`, async () => {
+    release("said");
+    await expect(liveLine).toHaveText("Looking something up", { timeout: 45_000 });
+    // One line for one look-up: the one above the words is gone.
+    await expect(turn.locator('[data-testid="task-chat-activity-viewport"], [data-completed-summary]')).toHaveCount(1);
+    await shot("7d-fetching-after-words");
+  });
+  await reached("spoken");
+  await expect(liveLine).toHaveText("Looked something up", { timeout: 45_000 });
+  release("spoken");
+  await settled();
+  await openReply(turn);
+  await expect.poll(() => rows(turn)).toEqual(["Looked something up", "Check passed Fixture outcome"]);
 
   // 5. A provider that also reports its own call of each tool draws the same lines.
   await ask("Look as the other providers do.", [...look("a"), ...look("b", PROJECTS), { download: realFile }, { say: "Read." }, ...look("c"), { hold: "native" }], true);

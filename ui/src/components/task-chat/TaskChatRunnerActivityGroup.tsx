@@ -120,7 +120,7 @@ function lookupOf(item: Activity): TaskChatLookup | undefined {
 }
 
 /**
- * Ours: the rows to draw for these calls. A look-up is one row, so its downloads have none of their own. With "Show
+ * Ours: the rows to draw for these calls. A look-up is one row, so its other calls have none of their own. With "Show
  * tools: Full" every call keeps its row and its own words.
  */
 export function shownActivities(activities: Activity[], full: boolean | undefined): Activity[] {
@@ -129,8 +129,8 @@ export function shownActivities(activities: Activity[], full: boolean | undefine
 }
 
 /**
- * Ours: what the live line shows. A look-up's download draws no row of its own, so the row begun last can be finished
- * while an earlier look-up is still being fetched: that one is what the agent does now.
+ * Ours: what the live line shows. Calls can run side by side, so the row begun last can be finished while an earlier
+ * look-up is still being fetched: that one is what the agent does now.
  */
 function liveActivity(activities: Activity[]): Activity | undefined {
   const last = activities.at(-1);
@@ -332,7 +332,8 @@ function ActivityRowContent({
   // The pinned line owns the live verb and motion; retain the icon and subject.
   const row = dockRunId && presented.running ? { ...presented, running: false,
     // Ours: on the folded line a file, command or search text ("Reading" and its subject) speaks for itself; other words stay.
-    label: folded && presented.label.includes(" ") ? presented.label : presented.target ? ""
+    // A look-up keeps its words in the opened list too: a tool's name would tell a person nothing.
+    label: lookupOf(item) || (folded && presented.label.includes(" ")) ? presented.label : presented.target ? ""
       : item.kind === "tool" ? item.rawName ?? item.name : "Activity" } : presented;
   const Icon = row.icon;
   const autoReview = itemAutoReview(item);
