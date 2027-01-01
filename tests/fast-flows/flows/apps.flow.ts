@@ -107,7 +107,9 @@ const mayNotDecide: Steps = async (x) => {
       await x.browser.reload();
       await x.see(NAME.waiting); await x.see(ACTIONS.print);
       const [answer] = await Promise.all([x.browser.waitForResponse({ method: 'POST', url: `**${path}` }), button(x.main, name).click()]);
-      expect(answer.status).toBe(403); await readsWhy(x); await expect(button(x.main, name)).toBeVisible();
+      expect(answer.status).toBe(403); await readsWhy(x);
+      // On this very card, before a reload can mend it: it's not stuck, and either button can be pressed again.
+      for (const b of [NAME.once, NAME.decline]) { await expect(button(x.main, b)).toBeVisible(); await expect(button(x.main, b)).toBeEnabled(); }
     });
     expect(await x.tries('POST', path, { companyId: x.company.id })).toBe(403);
   }
