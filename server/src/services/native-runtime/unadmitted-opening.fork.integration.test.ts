@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
 import { eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { environmentLeases, heartbeatRuns, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { agentWakeupRequests, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { personMessageAlarm } from "../person-message-alarm.js";
@@ -25,6 +25,10 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
   cases.push({ where: "task", next: "work recorded" }, { where: "task", next: "save withdrawn" });
   cases.push({ where: "task", next: "allocation timeout" }, { where: "task", next: "allocation timeout with message" },
     { where: "chat", next: "allocation timeout twice with message" }, { where: "task", next: "allocation timeout then work" });
+  cases.push({ where: "task", next: "allocation timeout, late message" }, { where: "chat", next: "allocation timeout, late message" });
+  // None of these moves the saved pointer or the task's checkout. Each must still end at the board.
+  cases.push({ where: "task", next: "allocation timeout then later run" }, { where: "task", next: "allocation timeout then run at launch" },
+    { where: "task", next: "allocation timeout then other person" }, { where: "chat", next: "allocation timeout twice, wake cancelled" });
   const invalid = ["foreign stamp", "newer stamp", "unknown retention"];
   cases.push(...invalid.map(next => ({ where: "task", next })));
   for (const where of ["task", "chat"]) {
@@ -142,7 +146,14 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         };
       }
       const timeout = next.startsWith("allocation timeout");
-      const failures = next === "allocation timeout twice with message" ? 2 : timeout ? 1 : 0;
+      const failures = next.startsWith("allocation timeout twice") ? 2 : timeout ? 1 : 0;
+      const withdrawn = next.startsWith("allocation timeout then") || next.endsWith("wake cancelled");
+      // Another run worked on the task, after the retry was made.
+      const laterRun = async () => {
+        const at = new Date();
+        await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, responsibleUserId: owner, status: "succeeded",
+          invocationSource: "automation", startedAt: at, finishedAt: at, contextSnapshot: { issueId }, resultJson: { firstTurnDispatchCommitted: true } });
+      };
       if (timeout) {
         let remaining = failures;
         const before = t.provider.before!;
@@ -154,7 +165,7 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
           }
         };
       }
-      if (next === "message" || lateFailure || next.endsWith("with message")) await say("And May.");
+      if (next === "message" || lateFailure || next.endsWith("with message") || next.endsWith("wake cancelled")) await say("And May.");
 
       await expect.poll(async () => {
         await files();
@@ -173,13 +184,29 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         if (next === "allocation timeout then work") await db.update(heartbeatRuns).set({
           resultJson: sql`${heartbeatRuns.resultJson} || '{"firstTurnDispatchCommitted":true}'::jsonb`,
         }).where(eq(heartbeatRuns.id, empty.id));
+        if (next === "allocation timeout then later run") await laterRun();
+        if (next === "allocation timeout then run at launch") {
+          const before = t.provider.before!;
+          t.provider.before = async (method, id) => {
+            await before(method, id);
+            if (method !== "environmentAcquireLease") return;
+            t.provider.before = before;
+            await laterRun();
+          };
+        }
+        if (next === "allocation timeout then other person") await db.update(heartbeatRuns).set({ responsibleUserId: "someone-else" })
+          .where(eq(heartbeatRuns.id, refused.id));
+        if (next.endsWith("wake cancelled") && attempt === 2) await db.update(agentWakeupRequests)
+          .set({ status: "cancelled", error: "scheduled_retry_superseded" }).where(eq(agentWakeupRequests.id, empty.wakeupRequestId!));
+        if (next === "allocation timeout, late message") await say("And May.");
         await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 120_000));
         await t.drain();
       }
-      const runs = await t.drain();
+      // The run another case inserts isn't part of the chain.
+      const runs = (await t.drain()).filter(run => run.wakeupRequestId);
       if (lateFailure || next === "message") expect(runs[3]?.contextSnapshot?.requireSameSession).toBe(true);
       const prefix = ["succeeded", "failed", "failed", ...Array(failures).fill("failed")];
-      if (lateFailure || next === "allocation timeout then work") {
+      if (lateFailure || withdrawn) {
         if (lateFailure) expect(changed).toBe(true);
         expect(runs.map(r => r.status), runs.at(-1)?.error ?? "no fresh turn").toEqual([...prefix, "failed"]);
         expect(runs.at(-1)!.errorCode).toBe("native_checkpoint_resume_refused");
@@ -200,10 +227,12 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         expect(await t.heard("Check April too.")).toBe(0);
         return;
       }
-      expect(runs.map(r => r.status), runs.at(-1)?.error ?? "recovery").toEqual([...prefix, "succeeded"]);
-      expect(runs.at(-1)!.nativeSessionId).toBe(first!.nativeSessionId);
       const [opened] = await t.opens();
-      expect((await t.turns()).map(turn => [turn.thread, turn.before])).toEqual([[opened!.thread, 0], [opened!.thread, 1]]);
+      // In a chat, a message sent while the retry waits gets its own turn after it. In a task the retry takes it along.
+      const ownTurn = chat && next.endsWith("late message") ? [[opened!.thread, 2]] : [];
+      expect(runs.map(r => r.status), runs.at(-1)?.error ?? "recovery").toEqual([...prefix, "succeeded", ...ownTurn.map(() => "succeeded")]);
+      expect(runs.at(-1)!.nativeSessionId).toBe(first!.nativeSessionId);
+      expect((await t.turns()).map(turn => [turn.thread, turn.before])).toEqual([[opened!.thread, 0], [opened!.thread, 1], ...ownTurn]);
       expect(await t.heard("Check April too.")).toBe(1);
       expect(await t.heard("And May.")).toBe(next === "alone" || next === "allocation timeout" ? 0 : 1);
       expect(stoppedBeforeAllocation).toBe(true);

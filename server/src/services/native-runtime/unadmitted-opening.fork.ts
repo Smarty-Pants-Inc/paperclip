@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations,
   nativeRunResults, toolInvocations, type Db } from "@paperclipai/db";
@@ -60,17 +60,20 @@ async function noWork(db: Pick<Db, "select">, companyId: string, ids: string[]) 
 // The retry must be the scheduler's delivery of the same request. A copied
 // context (or a second allocation that got as far as a lease) isn't enough.
 // Check every hop again at dispatch, including the renewed message receipt.
-export async function allocationRetryOrigin(db: Db, binding: Binding) {
+// Newest first: this run, then the empty attempts back to the first delivery.
+export async function allocationRetryChain(db: Db, binding: Binding): Promise<string[] | null> {
   const { companyId, issueId, agentId } = binding;
   const r = heartbeatRuns, prior = alias(heartbeatRuns, "allocation"), w = agentWakeupRequests;
   const ctx = r.contextSnapshot, before = prior.contextSnapshot;
   const auth = sql`${issueRecoveryActions.evidence}->'explicitUserContinuation'`;
-  let id = binding.runId;
+  const chain = [binding.runId];
   // The existing transient lane has two attempts. Never search past its root.
   for (let hop = 0; hop < 2; hop++) {
     const [parent] = await db.select({ id: prior.id, attempt: prior.scheduledRetryAttempt,
       status: prior.status, resultJson: prior.resultJson }).from(r)
       .innerJoin(w, and(eq(w.companyId, companyId), eq(w.agentId, agentId), eq(w.runId, r.id), eq(w.id, r.wakeupRequestId),
+        // Only this run's wake is still open. An empty attempt's ended with it; a withdrawn one authorizes nothing.
+        inArray(w.status, hop ? ["failed"] : ["queued", "claimed"]),
         eq(w.source, "automation"), eq(w.requestedByActorType, "system"), isNull(w.requestedByActorId),
         sql`${w.payload}->>'issueId' = ${issueId} and ${w.payload}->>'retryOfRunId' = ${r.retryOfRunId}::text
           and ${w.payload}->>'retryReason' = ${r.scheduledRetryReason} and ${w.payload}->>'scheduledRetryAttempt' = ${r.scheduledRetryAttempt}::text`))
@@ -85,7 +88,7 @@ export async function allocationRetryOrigin(db: Db, binding: Binding) {
             and ${environmentLeases.heartbeatRunId} = ${prior.id})
           and not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.companyId} = ${companyId}
             and ${nativeRunFinalizations.runId} = ${prior.id})`))
-      .where(and(eq(r.companyId, companyId), eq(r.issueId, issueId), eq(r.agentId, agentId), eq(r.id, id),
+      .where(and(eq(r.companyId, companyId), eq(r.issueId, issueId), eq(r.agentId, agentId), eq(r.id, chain[hop]!),
         eq(r.scheduledRetryReason, "transient_failure"), inArray(r.scheduledRetryAttempt, [1, 2]),
         sql`${ctx}->>'issueId' = ${issueId} and ${before}->>'issueId' = ${issueId}
           and ${ctx}->'requireSameSession' = 'true'::jsonb and ${before}->'requireSameSession' = 'true'::jsonb
@@ -113,10 +116,30 @@ export async function allocationRetryOrigin(db: Db, binding: Binding) {
     if (!parent || agentRunWritesRevoked(parent) || nativeRunHasStopRequest(parent.resultJson) ||
         !await noWork(db, companyId, [parent.id]) ||
         !await (await import("./native-session-resume.js")).nativeRunHasNoProviderWork(db, binding, parent.id)) return null;
-    if (!parent.attempt) return parent.id;
-    id = parent.id;
+    chain.push(parent.id);
+    if (parent.attempt) continue;
+    const [asked] = await db.select({ id: w.id }).from(w).innerJoin(r, and(eq(r.companyId, companyId), eq(r.id, parent.id), eq(r.wakeupRequestId, w.id)))
+      .where(and(eq(w.companyId, companyId), eq(w.agentId, agentId), eq(w.status, "failed")));
+    return asked ? chain : null;
   }
   return null;
+}
+
+/** Nothing but these starts since the refused opening, all for its person. A run that worked need not move the saved
+ * pointer, and can come after the retry was made: look again up to the first turn. One that never started did nothing. */
+export async function onlyStartsSince(db: Pick<Db, "select">, binding: Binding, refusedId: string, starts: string[]) {
+  const { companyId, issueId, agentId } = binding, refused = alias(heartbeatRuns, "refused"), run = alias(heartbeatRuns, "later");
+  const [source] = await db.select({ person: refused.responsibleUserId }).from(refused)
+    .where(and(eq(refused.companyId, companyId), eq(refused.agentId, agentId), eq(refused.id, refusedId)));
+  if (!source?.person) return false;
+  const own = await db.select({ person: run.responsibleUserId }).from(run).where(and(eq(run.companyId, companyId), inArray(run.id, starts)));
+  if (own.length !== starts.length || own.some(start => start.person !== source.person)) return false;
+  const [other] = await db.select({ id: run.id }).from(run).innerJoin(refused, and(eq(refused.companyId, companyId), eq(refused.id, refusedId)))
+    .where(and(eq(run.companyId, companyId), notInArray(run.id, [refusedId, ...starts]),
+      sql`(${run.issueId} = ${issueId} or ${run.nativeIssueId} = ${issueId} or ${run.contextSnapshot}->>'issueId' = ${issueId})`,
+      sql`greatest(${run.createdAt}, ${run.startedAt}) >= ${refused.createdAt}`,
+      sql`not (${run.startedAt} is null and ${run.status} in ('queued', 'scheduled_retry', 'cancelled'))`)).limit(1);
+  return !other;
 }
 
 /** A saved turn, a timeout opening it, then this refused attach. Never search past an intervening turn.
@@ -191,5 +214,9 @@ export async function stoppedOpening(db: Pick<Db, "select">, binding: Binding, v
     eq(nativeRunFinalizations.phase, "terminal_failure"), eq(nativeRunFinalizations.failureCode, "native_provider_process_crashed"),
     isNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.leaseOwner),
     sql`${nativeRunFinalizations.failureDetail}->'providerEventsExist' = 'false'::jsonb`));
-  return !!backup && ended.length === 2 && await noWork(db, companyId, failures);
+  // The refusal proved one person for the save and both starts. That has to hold still.
+  const people = await db.select({ person: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, [pin.writerId, ...failures])));
+  return !!backup && ended.length === 2 && people.length === 3 && !!people[0]!.person && people.every(run => run.person === people[0]!.person)
+    && await noWork(db, companyId, failures);
 }
