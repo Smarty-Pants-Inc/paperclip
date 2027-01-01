@@ -3,6 +3,7 @@ import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, ty
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
+import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
 import { mayBeBroughtBy } from "./outside-chat-answers.fork.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
 
@@ -58,6 +59,8 @@ export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId
     sql`exists (select 1 from ${agentWakeupRequests} waiting where waiting.company_id = ${input.companyId} and waiting.agent_id = ${input.agentId}
       and waiting.status in ('deferred_issue_execution', 'queued') and waiting.payload->>'interactionId' = ${issueThreadInteractions.id}::text
       and waiting.payload#>>'{executionWait,reason}' is distinct from ${PERSON_STOP_ANSWER_HOLD})`,
+    // A previous turn may have read and answered it before its queued wake was retired.
+    sql`not ${consumedInteractionResponseExists(input.companyId, input.issueId)}`,
   )).orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id);
   if (!cards.length) return null;
   // Bound the notice, not the set of answers this turn must leave for later.

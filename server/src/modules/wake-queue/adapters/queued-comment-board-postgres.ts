@@ -373,6 +373,8 @@ async function automaticAnswerDisposition(executor: IssueQueueDb, issue: Automat
   const branch = opening.header?.startsWith('{"schema":"paperclip.native-continuation.v1"') ? "resume"
     : opening.header?.startsWith('{"schema":"paperclip.native-model-envelope.v3"') ? "bootstrap" : null;
   const witnesses = parseObject(parseObject(run.runnerProfileJson).nativeOpeningHumanResponses);
+  // A compact opening can defer an answer without including it in its history. Do not steer it back into this turn.
+  if (Array.isArray(witnesses.deferred) && witnesses.deferred.includes(id)) return null;
   const witness = branch && witnesses[branch];
   if (Object.hasOwn(parseObject(witness), id) || (earlier && Object.values(witnesses).some(value => Object.hasOwn(parseObject(value), id)))) return null;
   return (branch && witness != null) || opening.at.getTime() < Date.parse(answer.resolvedAt) ? answer.resolvedByUserId : null;

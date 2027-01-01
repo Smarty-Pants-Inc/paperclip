@@ -60,6 +60,15 @@ export type Turn = {
   finish(summary: string): Promise<void>;
 };
 class Stopped extends Error {}
+
+/** A resumed turn gets the compact form of the same completion contract. */
+function contractOf(text: string) {
+  const { completionContract, completion } = JSON.parse(text) as {
+    completionContract?: { revision: string; criteria: { id: string }[] };
+    completion: { revision: string; criterionIds: string[] };
+  };
+  return completionContract ?? { revision: completion.revision, criteria: completion.criterionIds.map(id => ({ id })) };
+}
 /** The server marks a stored question for itself (question-answer-mark.fork.ts). Nothing that it hands out shows such a mark: not to the page, not to the agent. */
 const noMarks = (where: string, text: string) => { if (/answerStartsTurn|answeredOnPage/.test(text)) throw new Error(`${where} shows the server's own mark: ${text.slice(0, 2_000)}`); };
 const withoutMarksInAnswers: express.RequestHandler = (req, res, next) => {
@@ -112,7 +121,7 @@ export function chatCardTurns({ alone = false } = {}) {
         const out: PrpEvent[] = []; let more = Promise.withResolvers<void>(), seq = 0, message = 0, done = false, answers: string[] = [];
         const emit = (eventType: PrpEvent["eventType"], payload: Record<string, unknown>, itemId?: string) => {
           out.push({ schema: "paperclip.prp.event.v1", sourceKind: "runner", sourceInstanceId, sourceEventId: `${sourceInstanceId}:${identity.runId}:${++seq}`,
-            sourceSeq: seq, runId: identity.runId, normalizedSessionId: identity.sessionId, turnId, schemaVersion: 1, priority: 0,
+            sourceSeq: seq, runId: identity.runId, normalizedSessionId: identity.sessionId, ...(eventType === "turn.submitted" ? {} : { turnId }), schemaVersion: 1, priority: 0,
             emittedAt: new Date().toISOString(), eventType, ...(itemId ? { itemId } : {}),
             payload: itemId ? { ...payload, item: { id: itemId, type: payload.kind, status: "completed" } } : payload } as PrpEvent);
           more.resolve();
@@ -168,14 +177,14 @@ export function chatCardTurns({ alone = false } = {}) {
             await handled();
           },
           waitFor: async (cardId, summary) => {
-            const contract = (JSON.parse(text) as { completionContract: { revision: string; criteria: Array<{ id: string }> } }).completionContract, ref = `interaction:${cardId}`;
+            const contract = contractOf(text), ref = `interaction:${cardId}`;
             emit("run.result.proposed", { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary, completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false,
               criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "unknown", evidenceRefs: [ref] })), remainingWork: [{ description: "What depends on the answer.", blocksCompletion: true }] },
               evidence: [{ ref }], verification: [], attentionRequests: [], artifacts: [], continuation: { kind: "response_wake", summary: "Go on with the answer.", idempotencyKey: `wait:${cardId}` } });
             await handled();
           },
           goOn: async summary => {
-            const contract = (JSON.parse(text) as { completionContract: { revision: string; criteria: Array<{ id: string }> } }).completionContract;
+            const contract = contractOf(text);
             emit("run.result.proposed", { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary, completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false,
               criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "unknown", evidenceRefs: [] })), remainingWork: [{ description: "The rest.", blocksCompletion: true }] },
               evidence: [], verification: [], attentionRequests: [], artifacts: [], continuation: { kind: "same_agent", summary: "Do the rest.", idempotencyKey: `go-on:${turnId}` } });
@@ -186,7 +195,7 @@ export function chatCardTurns({ alone = false } = {}) {
             if (response.status !== 200) throw new Error(`HTTP ${response.status}: ${JSON.stringify(response.body)}`);
           }),
           finish: async summary => {
-            const contract = (JSON.parse(text) as { completionContract: { revision: string; criteria: Array<{ id: string }> } }).completionContract;
+            const contract = contractOf(text);
             emit("run.result.proposed", { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary, completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
               criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] }, evidence: [], verification: [], attentionRequests: [], artifacts: [] });
             await handled();
@@ -216,6 +225,7 @@ export function chatCardTurns({ alone = false } = {}) {
           // As the Runner records what it hands to the model. It is read before a person's answer is put into the turn.
           emit("turn.submitted", { text });
           emit("turn.started", {});
+          emit("turn.accepted", { turnId });
           await item({ kind: "userMessage", content: [] }, `${turnId}:input:opening`);
           await script(turn);
         })().then(() => { emit("turn.completed", { status: "completed" }); }, error => {

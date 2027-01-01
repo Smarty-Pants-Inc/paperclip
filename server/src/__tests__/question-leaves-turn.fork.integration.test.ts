@@ -10,6 +10,7 @@ import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issu
 import { createDurableChatWakeupRequest } from "../services/durable-chat-wakeup.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { approveOnIssue } from "../services/headless-events-schedules-interactions.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -27,6 +28,16 @@ vi.mock("../services/heartbeat.js", async load => (await import("./helpers/chat-
 const QUESTION = "Which colour?", ORDER = "Ask me for the colour, then tell the gardener.", LATER = "Is there anything else?", DONE = "The gardener knows.";
 const PLACES = [["a chat", true], ["a task", false]] as const;
 
+// Count assigned answers, never a mention in history. A compact opening carries its own events.
+function brings(text: string, id: string): boolean {
+  const opening = JSON.parse(text);
+  if (opening.schema === "paperclip.native-continuation.v1") {
+    return opening.completion.criterionIds.includes("human_response")
+      && JSON.parse(opening.events).humanResponses?.some((answer: { id: string }) => answer.id === id) === true;
+  }
+  return opening.interactionResponses?.some((answer: { interactionId: string }) => answer.interactionId === id) === true;
+}
+
 describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
   const t = chatCardTurns();
   type Chat = Awaited<ReturnType<typeof t.chat>>;
@@ -38,7 +49,7 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
   /** A later turn: it answers, and on a task it hands in its report. */
   const later = async (turn: Turn, conversation: boolean) => { await turn.final(`Answer ${turn.number}.`); if (!conversation) await turn.finish(`Answer ${turn.number}.`); };
   /** The turns that were given the answer as an answer. */
-  const given = async (f: Chat) => { const id = (await card(f)).id; return t.turns().filter(turn => turn.opening.includes(`"interactionResponses":[{"interactionId":"${id}"`)); };
+  const given = async (f: Chat) => { const id = (await card(f)).id; return t.turns().filter(turn => brings(turn.opening, id)); };
   const until = async (what: string, met: () => Promise<boolean>, f: Chat) => waitForCondition(what, met, 40_000).catch(async error => { throw new Error(`${(error as Error).message}: ${await f.dump()}`); });
   /** The question stands, and its turn has gone on or was ended there. */
   const asked = async (f: Chat, wentOn: () => boolean) => {
@@ -372,7 +383,11 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
         for (const title of titles) ids.push((await turn.card("questions", title)).id);
         await answered.promise;
         await turn.final("Asked.");
-      } else await later(turn, false);
+      } else {
+        // Let the automatic worker try the remaining answers during a compact opening, before this turn ends.
+        if (turn.number === 3) await f.putIn();
+        await later(turn, false);
+      }
     });
     await f.send(ORDER);
     try {
@@ -386,9 +401,84 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     expect(message).toContain("Please water the beds.");
     const note = message.split("they have already answered these cards of yours:")[1]?.split("The answer comes")[0];
     expect(titles.filter(title => note?.includes(title))).toEqual(titles.slice(0, 5));
-    const deliveries = t.turns().slice(2).map(turn => ids.filter(id => turn.opening.includes(`"interactionResponses":[{"interactionId":"${id}"`)));
+    const deliveries = t.turns().slice(2).map(turn => ids.filter(id => brings(turn.opening, id)));
     expect(deliveries, await f.dump()).toHaveLength(ids.length);
     expect(deliveries).toEqual(expect.arrayContaining(ids.map(id => [id])));
+    expect(await f.waiting()).toBe(0);
+  }, 180_000);
+
+  it("the agent goes on by itself before the answer: its reply does not take the promised turn", async () => {
+    const f = await t.chat(false), answered = Promise.withResolvers<void>();
+    let id = "";
+    t.play(async turn => {
+      if (turn.number === 1) {
+        id = (await turn.card("questions", QUESTION)).id;
+        await answered.promise;
+        await turn.final("Asked.");
+        await turn.goOn("More to do.");
+      } else if (turn.number === 2) {
+        await turn.final("Watered.");
+        await turn.finish("Watered.");
+      } else await later(turn, false);
+    });
+    await f.send(ORDER);
+    try {
+      await asked(f, () => !!id);
+      // Save the answer now, but let the continuation queue first. Start neither until both wakes exist.
+      closeProcessRunAdmission();
+      const [task] = await t.db().select().from(issues).where(eq(issues.id, f.issueId));
+      await issueThreadInteractionService(t.db()).answerQuestions(task!, id, { answers: [{ questionId: "q1", optionIds: ["blue"] }] }, { userId: f.userId });
+      answered.resolve();
+      await t.heartbeat().drainActiveRunExecutions();
+      await t.heartbeat().dispatchPendingNativeStatusWakeups();
+      await until("the continuation to queue", async () => (await t.db().select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "queued"),
+          sql`${heartbeatRuns.contextSnapshot}->>'statusDecisionSource' = 'native_status_decision'`))).length === 1, f);
+      await questionResponseDeliveryService(t.db(), { heartbeat: t.heartbeat() }).deliver(id);
+    } finally {
+      answered.resolve();
+      resetProcessRunAdmissionForTests();
+    }
+    await t.heartbeat().resumeQueuedRuns();
+    await f.ended();
+    expect(t.turns()[1]?.opening, await f.dump()).toContain("leave what depends on it to that turn");
+    expect(await given(f), await f.dump()).toHaveLength(1);
+    expect((await given(f))[0]).toBe(t.turns()[2]);
+    expect(await f.waiting()).toBe(0);
+  }, 180_000);
+
+  it.each([true, false])("two cards: the next turn is promised only the unused answer (message looks: %s)", async look => {
+    const f = await t.chat(false), first = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
+    const ids: string[] = [];
+    let working = false;
+    t.play(async turn => {
+      if (turn.number === 1) {
+        for (const title of [QUESTION, "Which size?"]) ids.push((await turn.card("questions", title)).id);
+        await first.promise;
+        await turn.final("Asked.");
+      } else if (turn.number === 2) {
+        working = true;
+        await second.promise;
+        if (look) await turn.look();
+        await turn.final("Watered.");
+        await turn.finish("Watered.");
+      } else await later(turn, false);
+    });
+    await f.send(ORDER);
+    try {
+      await until("both questions to stand", async () => ids.length === 2, f);
+      await f.send("Please water the beds.", { mode: "queue", runId: t.turns()[0]!.runId, revision: randomUUID(), state: "pending" });
+      await f.answer(ids[0]!);
+      first.resolve();
+      await until("the message turn to start", async () => working, f);
+      await f.answer(ids[1]!);
+    } finally { first.resolve(); second.resolve(); }
+    await f.ended();
+    const turns = t.turns();
+    expect(turns[1]?.opening, await f.dump()).toContain("leave what depends on it to that turn");
+    expect(turns.filter(turn => brings(turn.opening, ids[0]!))).toEqual([turns[2]]);
+    expect(turns[2]!.opening.includes("leave what depends on it to that turn")).toBe(!look);
+    expect(turns.filter(turn => brings(turn.opening, ids[1]!)), await f.dump()).toHaveLength(look ? 0 : 1);
     expect(await f.waiting()).toBe(0);
   }, 180_000);
 
@@ -483,7 +573,7 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     await f.ended();
     expect((await f.cards()).map(one => one.status), await f.dump()).toEqual(["answered", "pending"]);
     await f.answer(ids[1]!);
-    const brought = () => ids.map(id => t.turns().filter(turn => turn.opening.includes(`{"interactionId":"${id}","kind"`)).length);
+    const brought = () => ids.map(id => t.turns().filter(turn => brings(turn.opening, id)).length);
     await until("both answers to be brought", async () => brought().every(times => times > 0), f);
     await f.ended();
     expect({ brought: brought(), waiting: await f.waiting(), runs: await bad(f) }, await f.dump()).toEqual({ brought: [1, 1], waiting: 0, runs: [] });
@@ -646,7 +736,7 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
       if (await options.first?.(turn)) return;
       const [run] = await t.db().select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turn.runId)), context = run!.context!;
       const message = context.interactionId !== id && turn.opening.includes(WRITERS[writer].words) && !seen.some(one => one.message);
-      const answer = turn.opening.includes(`"interactionResponses":[{"interactionId":"${id}"`) || ((context.firstTurnQueuedInput as { interactionIds?: string[] } | undefined)?.interactionIds?.includes(id) ?? false);
+      const answer = brings(turn.opening, id) || ((context.firstTurnQueuedInput as { interactionIds?: string[] } | undefined)?.interactionIds?.includes(id) ?? false);
       seen.push({ message, answer, stays: context.answerStaysHere ?? null });
       if (message && options.look) await turn.look(); // It sees the answer there, and in the task's history.
       const words = [message ? "Two beds." : "", answer ? "Blue it is." : ""].filter(Boolean).join(" ") || "Going on.";
@@ -743,7 +833,7 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     t.play(async turn => {
       if (!permission) { await turn.card("confirmation", "Dig the north bed?", {}, made => { permission = made.id; }); return; }
       if (!atWork) { atWork = true; await go.promise; await turn.look(); await turn.final("I have dug."); await turn.finish("I have dug."); return; }
-      const answer = turn.opening.includes(`"interactionResponses":[{"interactionId":"${id}"`); seen.push(answer);
+      const answer = brings(turn.opening, id); seen.push(answer);
       const words = answer ? "Blue it is." : "Going on.";
       await turn.final(words); await turn.finish(words);
     });
@@ -1094,7 +1184,7 @@ for (const [server, alone] of [["works alone", true], ["shares its work with oth
       expect({ waits: queue.entries.map(entry => entry.comment.id), steer: queue.steeringDisposition }, await f.dump()).toEqual({ waits: [(await card()).id], steer: "unsupported" });
       await f.putIn();
     } finally { answered.resolve(); }
-    const { id } = await card(), opened = () => t.turns().filter(turn => turn.opening.includes(`"interactionResponses":[{"interactionId":"${id}"`)).length;
+    const { id } = await card(), opened = () => t.turns().filter(turn => brings(turn.opening, id)).length;
     await waitForCondition("the answer to be brought", async () => opened() > 0, 40_000).catch(fail);
     await f.ended();
     const [asking] = await t.db().select({ given: sql`${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(${id}::text)` }).from(heartbeatRuns).where(eq(heartbeatRuns.id, t.turns()[0]!.runId));

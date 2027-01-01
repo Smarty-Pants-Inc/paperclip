@@ -225,6 +225,8 @@ export async function hasConsumedInteractionResponse(db: Pick<Db, "select">, inp
     || (taken.runId === runId && Array.isArray(taken.commentIds) && taken.commentIds.length)
     || firstTurnClaimedCommentIds({ id: run.id, contextSnapshot: context }).size) return false;
   const profile = record(run.runnerProfileJson), witness = record(profile.nativeOpeningHumanResponses);
+  // A continuation can reply to its own work while leaving this answer to the promised turn.
+  if (Array.isArray(witness.deferred) && witness.deferred.includes(id)) return false;
   const revision = nativeSha256(answer);
   if (record(witness.bootstrap)[id] !== revision && record(witness.resume)[id] !== revision) return false;
 
