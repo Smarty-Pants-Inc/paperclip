@@ -259,13 +259,9 @@ export async function conversationTurnPresentsAnswer(input: {
   return input.finalizationPhase === "committed" && await conversationTurnAnswered(input);
 }
 
-/**
- * The one rule for whether a committed Board comment response-wait turn on an
- * ordinary task presents its written answer. A run woken by a user comment
- * that yields `response_wake` still answered the person unless this run itself
- * created a pending question or confirmation card to present the turn.
- */
-export async function boardResponseWaitPresentsAnswer(input: {
+/** A direct Board response can carry a final message even when its own card is the action.
+ * Keep the two cases distinct: a card alone should not acquire a fallback reply. */
+export async function boardResponseWaitPresentation(input: {
   db: Db;
   companyId: string;
   issueId: string;
@@ -273,25 +269,17 @@ export async function boardResponseWaitPresentsAnswer(input: {
   agentId: string;
   finalizationPhase: unknown;
   finalizationReasonCode: unknown;
-}): Promise<boolean> {
-  if (input.finalizationPhase !== "committed") return false;
-  if (
-    input.finalizationReasonCode !== "board_response_waiting" &&
-    input.finalizationReasonCode !== "board_response_wait_superseded" &&
-    input.finalizationReasonCode !== "governed_response_waiting"
-  ) {
-    return false;
+}): Promise<"answer" | "own_card" | null> {
+  if (input.finalizationPhase !== "committed") return null;
+  const answeredAtCommit = input.finalizationReasonCode === "governance_response_continuation_queued";
+  if (input.finalizationReasonCode === "governed_response_waiting" || answeredAtCommit) {
+    if (!await readNativeBoardResponseWaitOrigin(input.db, input)) return null;
+    // The answer owns the sole continuation; the original turn still owns
+    // its explicit final, but must not acquire a fallback waiting notice.
+    if (answeredAtCommit) return "own_card";
+  } else if (input.finalizationReasonCode !== "board_response_waiting" &&
+             input.finalizationReasonCode !== "board_response_wait_superseded") {
+    return null;
   }
-  if (!(await conversationTurnAnswered(input))) return false;
-  if (input.finalizationReasonCode === "governed_response_waiting") {
-    return Boolean(
-      await readNativeBoardResponseWaitOrigin(input.db, {
-        companyId: input.companyId,
-        issueId: input.issueId,
-        runId: input.runId,
-        agentId: input.agentId,
-      }),
-    );
-  }
-  return true;
+  return await conversationTurnAnswered(input) ? "answer" : "own_card";
 }
