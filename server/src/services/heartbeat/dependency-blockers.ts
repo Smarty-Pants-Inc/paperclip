@@ -1,37 +1,6 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
-import { issueRelations, issues, type Db } from "@paperclipai/db";
+import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
-
-export async function listUnresolvedBlockerSummaries(
-  dbOrTx: Pick<Db, "select">,
-  companyId: string,
-  issueId: string,
-  unresolvedBlockerIssueIds: string[],
-) {
-  const ids = [...new Set(unresolvedBlockerIssueIds.filter(Boolean))];
-  if (ids.length === 0) return [];
-  return dbOrTx
-    .select({
-      id: issues.id,
-      identifier: issues.identifier,
-      title: issues.title,
-      status: issues.status,
-      priority: issues.priority,
-      assigneeAgentId: issues.assigneeAgentId,
-      assigneeUserId: issues.assigneeUserId,
-    })
-    .from(issueRelations)
-    .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-    .where(
-      and(
-        eq(issueRelations.companyId, companyId),
-        eq(issueRelations.type, "blocks"),
-        eq(issueRelations.relatedIssueId, issueId),
-        inArray(issues.id, ids),
-      ),
-    )
-    .orderBy(asc(issues.title));
-}
+import { listUnresolvedBlockerSummaries } from "../waiting-answer-on-blocked-task.fork.js";
 
 export async function withCurrentDependencyBlockers(
   db: Db,
