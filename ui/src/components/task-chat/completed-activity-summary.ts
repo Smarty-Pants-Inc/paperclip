@@ -1,6 +1,7 @@
 import { Brain, CirclePause, Gauge, Layers3 } from "lucide-react";
 import type { TaskChatActivityPhaseItem } from "./task-chat-model";
 import {
+  summaryFamily,
   toolActivityPresentation,
   type ToolFamily,
   type ToolIcon,
@@ -55,7 +56,7 @@ export function completedActivitySummary(items: Activity[]) {
         name: item.rawName ?? item.name,
         target: item.target,
       });
-      tools.push({ ...p, order, completed: item.status === "completed" });
+      tools.push({ ...summaryFamily(p), order, completed: item.status === "completed" });
     } else if (item.kind === "protocol") {
       if (
         item.surface === "provider_activity" &&
@@ -70,7 +71,7 @@ export function completedActivitySummary(items: Activity[]) {
           namespace: value("Namespace"),
           target: value("Target"),
         });
-        tools.push({ ...p, order, completed: item.status === "completed" });
+        tools.push({ ...summaryFamily(p), order, completed: item.status === "completed" });
       } else {
         const p = protocolActivityPresentation(item);
         if (!p) continue;

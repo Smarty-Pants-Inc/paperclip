@@ -27,7 +27,13 @@ const CALLS: { name: string; input: Record<string, unknown>; line: string; raw: 
   // What a person can read stays: a search text, also one that looks like an argument, and the command as it was written.
   { name: "web_search", input: { query: "error: connection refused" }, line: "error: connection refused", raw: "error: connection refused" },
   { name: "bash", input: { command: "pnpm test" }, line: "$ pnpm test", raw: "$ pnpm test" },
+  // Their verbs are those of file work, but they touch no file: the finished line must not say so.
+  { name: "create_task", input: { title: "Sort the songs" }, line: "Sort the songs", raw: "Sort the songs" },
+  { name: "read_document", input: { key: "plan" }, line: "Reading a document", raw: "plan" },
+  { name: "search_tasks", input: { query: "songs" }, line: "songs", raw: "songs" },
 ];
+// Other products' names for real file work. The finished line goes on saying so.
+const FILE_CALLS = [{ name: "readToolCall", input: { path: "README.md" } }, { name: "grep_search", input: { query: "songs" } }];
 
 test("the condensed tool line of a running reply is in words, and the opened list keeps what was sent", async ({ page, request }) => {
   const f = await setup(request);
@@ -66,14 +72,21 @@ test("the condensed tool line of a running reply is in words, and the opened lis
       if (call.provider) await event("tool.execution.completed", itemId, execution(itemId, call.name, "completed"));
     }
     await event("item.completed", "answer", { kind: "agentMessage", text: "Eight of them invested." });
+    for (const [index, call] of FILE_CALLS.entries()) {
+      const id = `file-${index}`;
+      await event("item.started", id, { item: { type: "tool_use", id, name: call.name, input: call.input, startedAt: new Date().toISOString() } });
+      await event("item.completed", id, { item: { type: "tool_result", id, tool_use_id: id, name: call.name, result: { ok: true } } });
+    }
+    await event("item.completed", "second-answer", { kind: "agentMessage", text: "Their names are in the list." });
     await page.goto(`/${f.company.issuePrefix}/chats/${f.agent.id}`);
-    const summary = page.locator("[data-completed-summary]").last();
-    await expect(summary).toBeVisible({ timeout: 45_000 });
-    const finished = (await summary.innerText()).trim();
-    console.log("condensed-tool-line", JSON.stringify({ utc: new Date().toISOString(), lines, finished }));
+    const summaries = page.locator("[data-completed-summary]");
+    await expect(summaries).toHaveCount(2, { timeout: 45_000 });
+    const [finished, files] = (await summaries.allInnerTexts()).map(text => text.trim());
+    console.log("condensed-tool-line", JSON.stringify({ utc: new Date().toISOString(), lines, finished, files }));
     expect(lines).toEqual(CALLS.map(call => call.line));
     expect(finished, "the finished group names no file work").toBe("Used tools, ran commands, searched the web");
-    await page.getByTestId("task-chat-activity-phase-toggle").last().click();
+    expect(files, "real file work is still called that").toBe("Read files, searched files");
+    await page.getByTestId("task-chat-activity-phase-toggle").first().click();
     for (const [index, call] of CALLS.entries()) {
       await expect(page.locator(`[data-testid="task-chat-runner-activity-list"] [data-activity-item-id$="tool:call-${index}"]`)).toContainText(
         call.name === "paperclip_call_assigned_tool" ? "connected tool" : call.raw);
