@@ -34,6 +34,7 @@ import { recordRefusedTurnBeforeProviderTurn } from "./refused-turn-follower.js"
 import { nativeRunAskedForNoRunner } from "./stopped-before-runner.fork.js";
 import { recordStartupRefusalBeforeProviderTurn, settleStartupRefusedNativeWorkspace } from "./startup-refusal-follower.js";
 import { runNeverBeganAfterItsWait, waitEndedBeforeItBegan } from "./refused-waiter-end-receipt.js";
+import { besideCoordinatorFirstWriters, CoordinatorHeldError, lockSourceCoordinator } from "../source-coordinator-lock.js";
 
 const reusableLeasePolicies = ["reuse_by_environment", "reuse_by_execution_workspace"];
 
@@ -117,16 +118,15 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
   if (workspaceRecoveryReference(selected.runnerProfileJson)?.state !== "prepared") return;
   const issueId = selected.nativeIssueId ?? selected.issueId ?? selected.contextSnapshot?.issueId;
   if (typeof issueId !== "string") return;
-  return db.transaction(async tx => {
+  return besideCoordinatorFirstWriters(db, selected, () => db.transaction(async tx => {
     await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
     const [task] = await tx.select({ id: issues.id }).from(issues).where(and(
       eq(issues.id, issueId), eq(issues.companyId, selected.companyId),
     )).for("update");
     if (!task) return;
-    const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.runId, selected.id), eq(nativeRunFinalizations.companyId, selected.companyId),
-      eq(nativeRunFinalizations.issueId, issueId),
-    )).for("update");
+    const locked = await lockSourceCoordinator(tx as unknown as Db, selected.companyId, selected.id);
+    if (locked.busy) throw new CoordinatorHeldError();
+    const coordinator = locked.coordinator?.issueId === issueId ? locked.coordinator : undefined;
     if (options.requireCancelledStop && coordinator?.phase !== "terminal_failure") return;
     const claim = options.restartRecovery;
     const reference = workspaceRecoveryReference(selected.runnerProfileJson)!;
@@ -271,7 +271,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       details: { runId: run.id, leaseId: source.id, reason: "native_execution_failed_before_workspace_export" },
     });
     return retained;
-  });
+  }));
 }
 
 /**

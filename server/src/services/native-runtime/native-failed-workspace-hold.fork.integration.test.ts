@@ -29,6 +29,7 @@ import { retainedWorkspaceCandidates } from "../workspace-recovery.js";
 import { nativeSha256 } from "./canonical.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { assertNativeHarnessBackupOwner } from "./native-harness-backup-storage.js";
 
 const SAVE_SPENT = "native_workspace_sync_out_retry_exhausted";
 const SESSION_NOT_RECOVERED = "The agent's run failed. This attempt did not finish. Your message is saved. Press Retry to start it again.";
@@ -101,6 +102,44 @@ describe("a stopped run's retained files are held for the right owner with the r
     expect(hold.nextAction).toBe("The run was stopped before it finished. Press Retry to start it again.");
     expect(hold).toMatchObject({ ownerType: "board", status: "resolved", outcome: "blocked" });
     expect(hold.evidence.systemRecovery).toBeUndefined();
+  });
+
+  /** How many sessions of this test's database wait for a lock. */
+  const waiting = async () => Number((await db.execute<{ n: number }>(sql`select count(*) as n from pg_stat_activity
+    where datname = current_database() and wait_event_type = 'Lock'`))[0]!.n);
+
+  it("a Stop's record of the files and the save of the conversation meet: both go through at once", async () => {
+    const f = await stoppedNativeRun({ status: "cancelled" });
+    const { companyId, issueId, runId } = f, bootId = randomUUID();
+    await db.update(nativeRunFinalizations).set({ controllerBootId: bootId, controllerGeneration: 1 }).where(eq(nativeRunFinalizations.runId, runId));
+    // While somebody else holds the task, the Stop waits for it first. Behind it waits the conversation's save, which has the coordinator.
+    let both!: Promise<PromiseSettledResult<unknown>[]>;
+    await db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+      const stop = preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true });
+      both = Promise.allSettled([stop]);
+      await expect.poll(waiting, { interval: 5 }).toBe(1);
+      both = Promise.allSettled([stop, assertNativeHarnessBackupOwner(db, { companyId, issueId, runId, authorityRunId: runId, bootId,
+        generation: 1, leaseOwner: randomUUID() })]);
+      await expect.poll(waiting, { interval: 5 }).toBe(2);
+    });
+    expect(await both).toEqual([{ status: "fulfilled", value: expect.objectContaining({ id: runId }) }, { status: "fulfilled", value: undefined }]);
+    expect(await holdOf(issueId)).toMatchObject({ ownerType: "board", outcome: "blocked" });
+  });
+
+  it("a Stop's record of the files leaves the task free while another transaction keeps the coordinator, and asks for a later try", async () => {
+    const f = await stoppedNativeRun({ status: "cancelled" });
+    await db.transaction(async tx => {
+      await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId)).for("update");
+      const stop = Promise.allSettled([preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true })]);
+      await expect.poll(waiting, { interval: 5 }).toBe(1);
+      expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update", { noWait: true })).toHaveLength(1);
+      // The callers put off the release of the sandbox by this code.
+      const [refused] = await stop;
+      expect(refused).toMatchObject({ status: "rejected", reason: { cause: { code: "55P03" } } });
+    });
+    expect(await holdOf(f.issueId)).toBeUndefined();
+    expect(await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true })).toBeTruthy();
   });
 
   it.each([
