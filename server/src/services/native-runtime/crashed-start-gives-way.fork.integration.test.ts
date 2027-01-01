@@ -10,7 +10,7 @@ import { basename, dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, expect, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { shortenProviderWait } from "../../__tests__/helpers/short-provider-wait.fork.js";
@@ -29,6 +29,7 @@ import { settleAnsweredFailureNotice } from "./answered-failure-notice.fork.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { liveWarmConversationOwner } from "./native-restart-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { LOST_SAVE } from "./unread-saved-conversation.fork.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 
 const WORDS = "Check April too.";
@@ -39,8 +40,12 @@ type Command = Parameters<Decide["runner"]["execute"]>[0];
 describeEmbeddedPostgres("a start that fell before its turn", () => {
   let t: Task;
   const fixture = nativeRestartFixture();
-  objectStorage(fixture);
+  const store = objectStorage(fixture);
   const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 4);
+  // A save that the store calls gone is asked for again after a minute. No case waits that long.
+  const { secondLookMs } = LOST_SAVE;
+  beforeAll(() => { LOST_SAVE.secondLookMs = 200; });
+  afterAll(() => { LOST_SAVE.secondLookMs = secondLookMs; });
   beforeEach(async () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
@@ -472,8 +477,9 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
   }, 400_000);
 
-  boxIt("an older version of the conversation never becomes the save when the server's own copy is damaged: the stored one is asked", async () => {
+  boxIt.each(["gives it out", "says once that it is gone"])("an older version of the conversation never becomes the save when the server's own copy is damaged: the store is asked, and %s", async says => {
     const { first, second, one } = await twoTurnsAsleep(), other = await t.otherServer(), [sandbox] = t.boxes.keys();
+    let gone404 = 0;
     const copy = await ownCopy(), whole = await readFile(copy, "utf8");
     await chmod(copy, 0o600);
     await writeFile(copy, whole.replaceAll("Checked", "Chexked"));
@@ -481,8 +487,11 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     t.provider.beforeArchive = async path => {
       if (live) return;
       await writeFile(join(dirname(live = path), "pi-sessions", "model", "session.jsonl"), one);
+      if (says !== "gives it out") store.refuse = (method, path) => method === "GET" && path.includes("/native-harness-backups/") && !gone404++ && 404;
     };
     const fallen = await fall(() => t.say(WORDS), false, () => live);
+    delete store.refuse;
+    if (says !== "gives it out") expect(gone404, "asked a second time").toBeGreaterThan(1);
     expect(await savedRuns()).toEqual([second.id]);
     expect(await readFile(await ownCopy(), "utf8"), "the server's own copy is whole again").toBe(whole);
     // The sandbox is gone after the fallen start's files are dealt with. Only the store has the last turn now.
