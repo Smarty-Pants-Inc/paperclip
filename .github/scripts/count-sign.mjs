@@ -60,13 +60,18 @@ function hasTrailingError(log) {
   if (!log?.includes('FAIL') && !log?.includes('✖')) return false;
   let inFailure = false;
   let afterFrame = false;
+  let bareError = false;
   for (const raw of log.split('\n')) {
     const line = raw.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z /, '').trim();
+    // An error without a message prints its name alone, then a stack.
+    const stack = /^(?:❯|at)\s+/.test(line);
+    if (bareError && stack) return true;
+    bareError = afterFrame && /^\w*Error$/.test(line);
     const heading = /^(?:FAIL\s|✖ )/.test(line);
     if (heading || /^(?:⎯{3,}|##\[|test at |\[check:static\] --- )/.test(line)) {
       inFailure = heading;
       afterFrame = false;
-    } else if (inFailure && /^(?:❯ |at |\|\s*\^)/.test(line)) {
+    } else if (inFailure && (stack || /^\|\s*\^/.test(line))) {
       afterFrame = true;
     } else if (afterFrame && /^\w*Error(?: \[\w+\])?:/.test(line)) {
       return true;
