@@ -39,6 +39,13 @@ people write in it at the same time. It is off until the experimental setting
   so a late save is refused. It is held only while a document is open.
 - **Locking and deleting are in one order with the saves.** Each save locks
   Paperclip's own row of the document and looks at it.
+- **Whoever writes the first content claims it on the same terms:** Paperclip is
+  asked after the claim arrived, and the claim is written like a save.
+- **The server's log gets the kind of an error and its place, never its words**
+  (`service/kind-of.ts`). A database quotes the row it refused, and in that row is
+  what somebody typed.
+- **The edits are kept as long as the document.** Deleting it deletes them, as it
+  deletes the revisions of any document.
 - **Paperclip's ordinary way of writing refuses a Smart** (`409`), for people and
   agents. Reading, locking and deleting work as for any document.
 - **The way a draft is stored has a number,** `smart_documents.storage_version`.
@@ -80,7 +87,12 @@ the draft. The process makes one of the draft
 - after 5 minutes in which nobody has typed;
 - after 30 minutes of steady typing, at the next pause of 3 seconds, or 5 minutes
   later without one;
-- right before the document is locked, and when Smarts are switched off.
+- right before the document is locked, and when Smarts are switched off. What people type
+  while it is being locked waits, and the lock looks once more in its own transaction. If it can't
+  be done just then, because the process is starting for example, the document isn't
+  locked, and whoever wanted to is told to try again (`503`). A server that doesn't run
+  the process can't have it done, so there that holds as long as something is unfinished.
+  A page that can't be made into a text at all is locked with the text it has.
 
 The times come from the saved edits, so a restart in between changes nothing. A
 restart by itself finishes nothing.

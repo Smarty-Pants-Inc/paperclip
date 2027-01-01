@@ -11,6 +11,7 @@
 // The times are those of the saved edits, so they are the same after a restart:
 // what isn't finished then is found in the log. Nothing is looked at while there
 // is nothing unfinished.
+import { kindOf } from "./kind-of.ts";
 import { NoRoom } from "./own.ts";
 import { BlockTooLarge } from "./sections.ts";
 import { DocumentClosed, type SmartStore } from "./store.ts";
@@ -26,6 +27,8 @@ const REST_MAX_MS = 5_000;
 /** After a failure: again after this long. */
 const AGAIN_MS = 30_000;
 
+/** "never": this page can't be made into a text, however often it is tried. */
+export type Outcome = "finished" | "not now" | "never";
 type Unfinished = { first: number; last: number; timer: NodeJS.Timeout | null };
 
 export class Finisher {
@@ -35,9 +38,9 @@ export class Finisher {
   private readonly settled: (documentId: string) => Promise<void>;
   private readonly tell: () => void;
   private readonly unfinished = new Map<string, Unfinished>();
-  /** People who typed and then lost their connection, by document. */
-  private readonly lost = new Map<string, Set<string>>();
-  private readonly turns = new Map<string, Promise<boolean>>();
+  /** Connections that broke after their person had typed, or perhaps had, by document. */
+  private readonly lost = new Map<string, Set<{ userId: string }>>();
+  private readonly turns = new Map<string, Promise<Outcome>>();
   /** Until the next page may be made a version of, if nobody waits for it. */
   private line: Promise<unknown> = Promise.resolve();
   private over = false;
@@ -63,14 +66,20 @@ export class Finisher {
   }
 
   came(documentId: string, userId: string) {
-    this.lost.get(documentId)?.delete(userId);
+    for (const one of this.lost.get(documentId) ?? []) if (one.userId === userId) this.lost.get(documentId)!.delete(one);
   }
 
-  /** `left`: they went back or opened something else; if not, the connection just ended. `empty`: whether nobody has it open now. */
-  async went(documentId: string, userId: string, how: { left: boolean; typed: boolean; empty: () => boolean }) {
-    if (!how.left && how.typed) this.lost.set(documentId, (this.lost.get(documentId) ?? new Set()).add(userId));
-    if (!how.empty()) return;
+  /**
+   * `left`: they went back or opened something else; if not, the connection just ended. `typed`: whether anything of theirs
+   * was saved in it. `empty`: whether nobody has it open now.
+   */
+  async went(documentId: string, userId: string, how: { left: boolean; typed: () => boolean; empty: () => boolean }) {
+    // Their first words may still be on their way. Until that's known they count as somebody who typed, also for whoever goes after them.
+    const broke = how.left ? null : { userId };
+    if (broke) this.lost.set(documentId, (this.lost.get(documentId) ?? new Set()).add(broke));
+    else if (!how.empty()) return;
     await this.settled(documentId); // what they typed last may still be on its way
+    if (broke && !how.typed()) this.lost.get(documentId)?.delete(broke);
     if (how.empty() && this.unfinished.has(documentId) && !this.lost.get(documentId)?.size) await this.finish(documentId);
   }
 
@@ -82,7 +91,7 @@ export class Finisher {
   /** Everything, now. */
   async all() {
     await this.catchUp();
-    await Promise.all([...this.unfinished.keys()].map((id) => this.finish(id, true)));
+    await Promise.all([...this.unfinished.keys()].map((id) => this.finishAtOnce(id)));
   }
 
   end() {
@@ -103,52 +112,48 @@ export class Finisher {
     u.timer.unref();
   }
 
-  /** Makes a version of what is saved now. False if it couldn't be made. `now`: somebody waits for it, so it doesn't wait for its place. */
-  finish(documentId: string, now = false): Promise<boolean> {
-    return now ? this.inTurn(documentId) : this.inLine(() => this.inTurn(documentId));
-  }
-
-  /** One after the other for each document. */
-  private inTurn(documentId: string): Promise<boolean> {
-    const mine = (this.turns.get(documentId) ?? Promise.resolve(true)).then(() => this.finishNow(documentId));
-    this.turns.set(documentId, mine);
-    void mine.then(() => this.turns.get(documentId) === mine && this.turns.delete(documentId));
-    return mine;
-  }
-
-  private inLine(make: () => Promise<boolean>): Promise<boolean> {
+  /** Makes a version of what is saved now, when its turn comes: nobody waits for it. */
+  finish(documentId: string): Promise<Outcome> {
     let took = 0;
     const mine = this.line.then(() => {
       const since = performance.now();
-      return make().finally(() => (took = performance.now() - since));
+      return this.finishAtOnce(documentId).finally(() => (took = performance.now() - since));
     });
     this.line = mine.catch(() => undefined).then(() => new Promise((go) => setTimeout(go, Math.min(REST_MAX_MS, REST * took)).unref()));
     return mine;
   }
 
-  private async finishNow(documentId: string): Promise<boolean> {
+  /** The same for somebody who waits for it, of what is saved once `before` is done. One after the other for each document. */
+  finishAtOnce(documentId: string, before = () => this.settled(documentId)): Promise<Outcome> {
+    const mine = (this.turns.get(documentId) ?? Promise.resolve()).then(() => this.make(documentId, before));
+    this.turns.set(documentId, mine);
+    void mine.then(() => this.turns.get(documentId) === mine && this.turns.delete(documentId));
+    return mine;
+  }
+
+  private async make(documentId: string, before: () => Promise<void>): Promise<Outcome> {
     const u = this.unfinished.get(documentId);
     if (u?.timer) clearTimeout(u.timer);
     this.unfinished.delete(documentId);
     try {
-      await this.settled(documentId);
+      await before();
       const made = await this.withRight(async () => {
         if (!(await this.store.hasUnfinished(documentId, this.page))) return false;
         return textOf(this.store, documentId, this.page, (text) => this.store.saveVersion(documentId, this.page, text));
       });
       this.lost.delete(documentId);
       if (made) this.tell();
-      return true;
+      return "finished";
     } catch (err) {
       // Locked meanwhile: its draft stays as it is until it's unlocked and somebody types again. Deleted: there is nothing left to do.
-      if (err instanceof DocumentClosed) return false;
-      console.error("[smarts] a finished version was not made:", err instanceof Error ? err.message : err);
-      if (err instanceof BlockTooLarge || err instanceof NoRoom) return false; // it won't get smaller by waiting
+      if (err instanceof DocumentClosed) return "not now";
+      console.error("[smarts] a finished version was not made:", kindOf(err));
+      if (err instanceof BlockTooLarge || err instanceof NoRoom) return "never"; // it won't get smaller by waiting
       const again = this.unfinished.get(documentId) ?? u ?? { first: Date.now(), last: Date.now(), timer: null };
       this.unfinished.set(documentId, again);
       if (again.timer) clearTimeout(again.timer);
       this.wait(documentId, again, AGAIN_MS);
-      return false;
+      return "not now";
     }
   }
 }

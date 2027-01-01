@@ -7,6 +7,7 @@ import { newSmartOnTaskSchema, putSmartFileSchema, smartFiguresQuerySchema, type
 import { z } from "zod";
 import { HttpError } from "../errors.js";
 import { validate } from "../middleware/validate.js";
+import { signInWasUnread } from "../services/membership-read-cache.js";
 import { accessService, instanceSettingsService, issueService, logActivity } from "../services/index.js";
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { readSmartFigures } from "../smarts/figures.js";
@@ -55,7 +56,8 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
 
   /** The switch is on, and a person asks, or an agent where that is allowed. Else it is answered here. */
   async function open(req: Request, res: Response, agentsToo = false): Promise<boolean> {
-    if (req.actor.type === "none") return refuse(res, "signed-out"), false;
+    // If the sign-in couldn't be read, that's no answer about this person, neither a yes nor a no: they may be asked about again.
+    if (req.actor.type === "none") return refuse(res, signInWasUnread() ? "failed" : "signed-out"), false;
     if (!(req.actor.type === "board" ? req.actor.userId : agentsToo && req.actor.agentId)) return refuse(res, "people-only"), false;
     assertNotSupportSession(req.actor);
     // Not from memory, which may be 2 seconds old: whoever is asked about because this has changed isn't asked about again.
@@ -73,8 +75,8 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
     const [smart] = !id.success ? [] : await db
       .select({ id: documents.id, title: documents.title, lockedAt: documents.lockedAt, key: issueDocuments.key, issueId: issueDocuments.issueId })
       .from(smartDocuments)
-      .innerJoin(documents, eq(documents.id, smartDocuments.documentId))
-      .innerJoin(issueDocuments, eq(issueDocuments.documentId, documents.id))
+      .innerJoin(documents, and(eq(documents.id, smartDocuments.documentId), eq(documents.companyId, smartDocuments.companyId)))
+      .innerJoin(issueDocuments, and(eq(issueDocuments.documentId, documents.id), eq(issueDocuments.companyId, smartDocuments.companyId)))
       .where(eq(smartDocuments.documentId, id.data));
     const [, error] = REFUSED["not-found"];
     // First whether they may read it, also when they want to change something: a reader is told more than a stranger.
@@ -219,9 +221,11 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
     const key = String(req.params.key);
     // Only an attachment of this document's own task: else a picture would lead out of what its readers may see.
     const [attachment] = await db.select({ id: issueAttachments.id }).from(issueAttachments)
-      .where(and(eq(issueAttachments.id, req.body.attachmentId), eq(issueAttachments.issueId, issue.id)));
+      .where(and(eq(issueAttachments.id, req.body.attachmentId), eq(issueAttachments.companyId, issue.companyId), eq(issueAttachments.issueId, issue.id)));
     if (!attachment || !FILE_KEY.test(key)) return refuse(res, "no-file");
-    await db.insert(smartFiles).values({ documentId: smart.id, key, attachmentId: attachment.id, createdByUserId: req.actor.userId }).onConflictDoNothing();
+    // The same picture saved again brings its new attachment. The one from before may be deleted, and the page still shows the picture.
+    const holds = { attachmentId: attachment.id, createdByUserId: req.actor.userId };
+    await db.insert(smartFiles).values({ documentId: smart.id, key, ...holds }).onConflictDoUpdate({ target: [smartFiles.documentId, smartFiles.key], set: holds });
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId, runId: actor.runId,

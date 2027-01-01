@@ -939,6 +939,8 @@ export function documentService(db: Db) {
       key: string;
       lockedByAgentId?: string | null;
       lockedByUserId?: string | null;
+      /** Fork: called once nobody can write the document beside this any more. If it throws, nothing is locked. */
+      check?: (tx: Pick<Db, "select">, documentId: string) => Promise<void>;
     }) => {
       const key = normalizeDocumentKey(input.key);
       return db.transaction(async (tx) => {
@@ -972,6 +974,7 @@ export function documentService(db: Db) {
             updatedAt: now,
           })
           .where(eq(documents.id, existing.id));
+        await input.check?.(tx, existing.id);
 
         await tx
           .update(issueDocuments)

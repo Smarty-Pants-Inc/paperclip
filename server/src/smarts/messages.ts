@@ -9,6 +9,8 @@ export type ToService =
   | { t: "start"; databaseUrl: string; listenUrl: string; paperclipUrl: string; secret: string }
   /** Make a finished version of this document now, and say when that is done. */
   | { t: "finish"; id: number; documentId: string }
+  /** From "finish" on, nothing more of that document was saved. Now it may be. */
+  | { t: "go-on"; id: number }
   | { t: "switched-off" }
   | { t: "stop" };
 
@@ -19,6 +21,6 @@ export type FromService =
   | { t: "ready" }
   /** There is a finished version to save (smart_versions). */
   | { t: "version" }
-  /** The answer to "finish". */
-  | { t: "finished"; id: number }
+  /** The answer to "finish". `never`: this page can't be made into a text, however often it is tried. */
+  | { t: "finished"; id: number; never: boolean }
   | { t: "failed"; why: string };

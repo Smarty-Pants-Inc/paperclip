@@ -18,6 +18,8 @@
 import { randomUUID } from "node:crypto";
 import pg from "pg";
 
+import { kindOf } from "./kind-of.ts";
+
 const CHANNEL = "smart_rights";
 /** A renewal, or the opening of the line, takes no longer than this. */
 const PATIENCE_MS = 3_000;
@@ -25,6 +27,10 @@ const AGAIN_MS = 100;
 const AGAIN_MAX_MS = 2_000;
 /** More numbers missing than this: they aren't looked at one by one. */
 const MISSING_LIMIT = 1_000;
+
+/** What this file itself finds wrong with the line, in words for the log. */
+class LineFault extends Error {}
+const why = (err: unknown) => (err instanceof LineFault ? err.message : kindOf(err));
 
 /** What the database has given out so far. */
 const GIVEN_OUT = "(select case when is_called then last_value else 0 end from smart_rights_changes)";
@@ -83,7 +89,7 @@ export class Line {
     for (let wait = AGAIN_MS; this.wanted; wait = Math.min(2 * wait, AGAIN_MAX_MS)) {
       const client = new pg.Client({ connectionString: this.url, application_name: "paperclip-smarts-line", connectionTimeoutMillis: PATIENCE_MS });
       client.on("error", (err) => this.broke(client, err));
-      client.on("end", () => this.broke(client, new Error("the database closed it")));
+      client.on("end", () => this.broke(client, new LineFault("the database closed it")));
       client.on("notification", ({ payload }) => this.hear(payload ?? ""));
       try {
         await client.connect();
@@ -95,7 +101,7 @@ export class Line {
           return this.onUp();
         }
       } catch (err) {
-        if (this.wanted) console.error("[smarts] can't hear about changed rights, trying again:", err instanceof Error ? err.message : err);
+        if (this.wanted) console.error("[smarts] can't hear about changed rights, trying again:", why(err));
       }
       void client.end().catch(() => undefined);
       if (this.wanted) await new Promise((go) => setTimeout(go, wait));
@@ -110,7 +116,7 @@ export class Line {
       [...values, token],
     ));
     // PostgreSQL hands over what a connection has sent itself, and all that was sent before it, before it says that the statement is done.
-    if (this.echo !== null) throw new Error("no message comes through on this connection");
+    if (this.echo !== null) throw new LineFault("no message comes through on this connection");
     this.compare(Number(row.given));
     return row.changed;
   }
@@ -146,7 +152,7 @@ export class Line {
   private broke(client: pg.Client, err: unknown) {
     if (this.client !== client) return; // closed on purpose, or never up: `connect` sees that by itself
     this.client = null;
-    console.error("[smarts] can't hear about changed rights any more:", err instanceof Error ? err.message : err);
+    console.error("[smarts] can't hear about changed rights any more:", why(err));
     void client.end().catch(() => undefined);
     this.onDown();
     void this.open().catch(() => undefined);
@@ -156,7 +162,7 @@ export class Line {
 async function inTime<T>(work: Promise<T>): Promise<T> {
   let late: NodeJS.Timeout | undefined;
   try {
-    return await Promise.race([work, new Promise<never>((_, reject) => (late = setTimeout(() => reject(new Error(`no answer within ${PATIENCE_MS} ms`)), PATIENCE_MS)))]);
+    return await Promise.race([work, new Promise<never>((_, reject) => (late = setTimeout(() => reject(new LineFault(`no answer within ${PATIENCE_MS} ms`)), PATIENCE_MS)))]);
   } finally {
     clearTimeout(late);
   }

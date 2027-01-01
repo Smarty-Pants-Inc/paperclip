@@ -11,6 +11,7 @@ import v8 from "node:v8";
 import * as Y from "yjs";
 
 import type { Answer, Call, OpenDoc } from "./doc-host.ts";
+import { kindOf } from "./kind-of.ts";
 import { merged } from "./merge.ts";
 
 const port = parentPort!;
@@ -153,7 +154,7 @@ port.on("message", (calls: Asked[]) => {
       for (const one of [id, ...also]) replies.push({ id: one, value: a.value });
       transfer.push(...(a.transfer ?? []));
     } catch (err) {
-      for (const one of [id, ...also]) replies.push({ id: one, error: err instanceof Error ? err.message : String(err) });
+      for (const one of [id, ...also]) replies.push({ id: one, error: kindOf(err) });
     }
   }
   send();

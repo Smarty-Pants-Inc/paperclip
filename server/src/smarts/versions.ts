@@ -1,10 +1,11 @@
 // Saves the finished versions that the documents' process has made
 // (smart_versions), one after the other, like any other write of a document.
-import { and, asc, desc, eq, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
-import { documents, issueDocuments, issues, smartVersions, type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, exists, gt, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { documents, issueDocuments, issues, smartDocuments, smartUpdates, smartVersions, type Db } from "@paperclipai/db";
 import { documentService } from "../services/documents.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { titleOf } from "./not-smart.js";
+import { kindOf } from "./service/kind-of.js";
 
 type Lapsed = Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["expireStaleRequestConfirmationsForIssueDocument"]>>;
 /** `lapsed`: the approvals of the old text, which ended together with it; not there if that is still to be done. */
@@ -13,6 +14,20 @@ type Written = Awaited<ReturnType<ReturnType<typeof documentService>["upsertIssu
 export type AsDocumentWrite = (input: { issueId: string; userId: string }, write: () => Promise<Written | null>) => Promise<void>;
 
 type Log = { error(o: object, m: string): void; warn(o: object, m: string): void };
+
+/** What was typed last isn't in the text that agents and today's view have. */
+export class NotFinished extends Error {}
+
+/** Throws NotFinished unless every saved edit of the page is in that text. In a transaction that holds the document's row, no save can come after this. */
+export async function assertFinished(db: Pick<Db, "select">, documentId: string): Promise<void> {
+  const typed = db.select({ seq: smartUpdates.seq }).from(smartUpdates)
+    .where(and(eq(smartUpdates.documentId, documentId), eq(smartUpdates.part, "page"), gt(smartUpdates.seq, smartDocuments.finishedSeq)));
+  const waiting = db.select({ id: smartVersions.id }).from(smartVersions)
+    .where(and(eq(smartVersions.documentId, documentId), isNull(smartVersions.revisionId), isNotNull(smartVersions.byUserId)));
+  const unfinished = await db.select({ id: smartDocuments.documentId }).from(smartDocuments)
+    .where(and(eq(smartDocuments.documentId, documentId), or(exists(typed), exists(waiting))));
+  if (unfinished.length) throw new NotFinished();
+}
 
 export function createSmartVersionSaver(db: Db, asDocumentWrite: AsDocumentWrite, log: Log) {
   let turn: Promise<void> = Promise.resolve();
@@ -64,7 +79,7 @@ export function createSmartVersionSaver(db: Db, asDocumentWrite: AsDocumentWrite
       // An approval that can't be read must not keep the text from being saved.
       const lapsed = await tx.transaction((inner) => issueThreadInteractionService(inner as unknown as Db)
         .expireStaleRequestConfirmationsForIssueDocument({ id: issueId, companyId }, { id, key, latestRevisionId, latestRevisionNumber }, { userId: version.byUserId }))
-        .catch((err) => void log.warn({ err, documentId: id }, "the approvals of a Smart's old text could not end together with it"));
+        .catch((err) => void log.warn({ why: kindOf(err), documentId: id }, "the approvals of a Smart's old text could not end together with it"));
       return { ...written, lapsed: lapsed ?? undefined };
     });
   }
@@ -81,12 +96,12 @@ export function createSmartVersionSaver(db: Db, asDocumentWrite: AsDocumentWrite
           const written = await save(id, issueId);
           saved = written !== null;
           return written;
-        }).catch((err) => log.error({ err, versionId: id }, saved
+        }).catch((err) => log.error({ why: kindOf(err), versionId: id }, saved
           ? "a finished version of a Smart was saved, but not everything that follows was done"
           : "a finished version of a Smart was not saved"));
         tried.push(id);
       }
-    }).catch((err) => log.error({ err }, "the finished versions of Smarts could not be read"));
+    }).catch((err) => log.error({ why: kindOf(err) }, "the finished versions of Smarts could not be read"));
     return turn;
   };
 }
