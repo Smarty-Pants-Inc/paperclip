@@ -117,7 +117,9 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   // A task Pause routes its Pi turn interrupt through Stop delivery in split mode, but Pause is not Stop:
   // never convert unread answers into Stop holds or return queued messages to the composer.
   if (typeof asRecord(run?.result?.treeHoldTurnStop)?.holdId === "string") return;
-  await dropStoppedTaskTextTurn(tx as unknown as Db, stopped, userId); // Fork: Stop holds the presser's text change.
+  // Fork: Stop holds the presser's text change, saved up to the same press as their messages.
+  await dropStoppedTaskTextTurn(tx as unknown as Db, stopped, userId,
+    (options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt as string | undefined) ?? pressedAt);
   await answerCustody.hold(tx, { ...stopped, runId }, pressedAt);
   const wakes = options.lockedWakeIds
     ? options.lockedWakeIds.length ? await tx.select().from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.id, options.lockedWakeIds),

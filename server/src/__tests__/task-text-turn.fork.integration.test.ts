@@ -3,17 +3,19 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
+import { returnQueuedStopInput } from "../services/person-stop-before-turn.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -49,10 +51,6 @@ const support = await getEmbeddedPostgresTestSupport();
     await worker?.stop();
     await heartbeat?.drainActiveRunExecutions();
     open = false;
-    await db.transaction(async tx => {
-      await tx.execute(sql`set local client_min_messages = warning`);
-      await tx.execute(sql`truncate companies cascade`);
-    });
   });
 
   afterAll(async () => {
@@ -79,7 +77,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = "local-board";
     await db.insert(authUsers).values({ id: userId, name: "Person", email: "person@example.invalid",
       createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
-    await db.insert(companies).values({ id: companyId, name: "Text turn", issuePrefix: "TXT", defaultResponsibleUserId: userId });
+    const prefix = `T${companyId.slice(0, 6).toUpperCase()}`;
+    await db.insert(companies).values({ id: companyId, name: "Text turn", issuePrefix: prefix, defaultResponsibleUserId: userId });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
       membershipRole: "owner", status: "active" });
     const address = gate.address() as AddressInfo;
@@ -88,7 +87,7 @@ const support = await getEmbeddedPostgresTestSupport();
       adapterConfig: { command: process.execPath, cwd: process.cwd(), env: { GATE_URL: `http://127.0.0.1:${address.port}/` },
         args: ["-e", "fetch(process.env.GATE_URL).then(r => r.text())"] },
       runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } });
-    await db.insert(issues).values({ id: issueId, companyId, identifier: "TXT-1", title: "First title",
+    await db.insert(issues).values({ id: issueId, companyId, identifier: `${prefix}-1`, title: "First title",
       description: "First text", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId });
 
     heartbeat = heartbeatService(db);
@@ -99,6 +98,7 @@ const support = await getEmbeddedPostgresTestSupport();
     app.use(express.json());
     app.use(actorMiddleware(db, { deploymentMode: "local_trusted" }));
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
+    app.use("/api", agentRoutes(db));
     app.use(errorHandler);
 
     /** A person's save, through the task update. */
@@ -129,7 +129,38 @@ const support = await getEmbeddedPostgresTestSupport();
       payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" } });
     const endFirst = await nextTurn();
     void woken;
-    return { issueId, save, comment, agentSaves, task, turns, settle, reasons, endFirst };
+    /** The agent no longer starts when it is asked to, only by its timer. */
+    const switchOffWaking = () => db.update(agents)
+      .set({ runtimeConfig: { heartbeat: { wakeOnDemand: false, intervalSec: 0, maxConcurrentRuns: 1 } } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    /** The person presses Stop on the first turn. */
+    const stop = async () => {
+      const [first] = await turns();
+      await request(app).post(`/api/heartbeat-runs/${first!.id}/cancel`).send({}).expect(200);
+    };
+    const block = async () => {
+      const blockerId = randomUUID();
+      await db.insert(issues).values({ id: blockerId, companyId, identifier: `${prefix}-2`, title: "Comes first", status: "todo",
+        responsibleUserId: userId });
+      await issueService(db).update(issueId, { blockedByIssueIds: [blockerId] });
+    };
+    /** A wake that only claims to be an owed text turn, sent through the public wake route. */
+    const claimTextWake = () => request(app).post(`/api/agents/${agentId}/wakeup`).send({
+      source: "automation", triggerDetail: "system", reason: "issue_text_changed",
+      payload: { issueId, mutation: "task_text_change" },
+    });
+    /** What is saved to start later, with why it waits. */
+    const waiting = async () => (await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"))))
+      .map(wake => [wake.reason, (wake.payload?.executionWait as { reason?: string } | undefined)?.reason] as const)
+      .sort(([left], [right]) => String(left).localeCompare(String(right)));
+    /** What the Stop does with the input that waits, for a press at the given time. */
+    const handBack = async (pressedAt: string) => {
+      const [first] = await turns();
+      await db.transaction(tx => returnQueuedStopInput(tx, { id: first!.id, companyId, agentId, issueId },
+        { userId, pressedAt }));
+    };
+    return { issueId, waiting, handBack, save, comment, agentSaves, task, turns, settle, reasons, endFirst, switchOffWaking, stop, block, claimTextWake };
   }
 
   const given = (run: { contextSnapshot: Record<string, unknown> | null }) =>
@@ -211,6 +242,65 @@ const support = await getEmbeddedPostgresTestSupport();
     endFirst();
     await settle();
     expect(await reasons()).toEqual(["issue_assigned"]);
+  }, 60_000);
+
+  it("starts nothing while waking on demand is off, as for a comment", async () => {
+    const { save, comment, agentSaves, task, settle, reasons, endFirst, switchOffWaking } = await fixture();
+    await switchOffWaking();
+    await save({ description: "Changed text" });
+    await comment("And one more thing.");
+    await agentSaves({ status: "done" });
+    endFirst();
+    await settle();
+    expect(await reasons()).toEqual(["issue_assigned"]);
+    expect((await task()).status).toBe("done");
+  }, 60_000);
+
+  it("gives no turn for a change saved before the person presses Stop", async () => {
+    const { save, settle, reasons, stop } = await fixture();
+    await save({ description: "Changed text" });
+    await stop();
+    await settle();
+    expect(await reasons()).toEqual(["issue_assigned"]);
+  }, 60_000);
+
+  it("holds a change saved after the Stop as it holds a message sent then", async () => {
+    const { save, comment, waiting, turns, settle, stop } = await fixture();
+    const typedDuringTheTurn = new Date().toISOString();
+    await stop();
+    await settle();
+    await comment("Sent after the Stop.");
+    await save({ description: "Saved after the Stop", textEditStartedAt: typedDuringTheTurn });
+    // A stopped process leaves its run to be checked first. Both are kept for that, neither is thrown away.
+    await expect.poll(waiting, { timeout: 30_000 }).toEqual([
+      ["issue_commented", "execution_recovery"], ["issue_text_changed", "execution_recovery"],
+    ]);
+    expect(await turns()).toHaveLength(1);
+  }, 60_000);
+
+  it("keeps a change saved after the press when the Stop hands back what waited before it", async () => {
+    const { save, waiting, handBack, settle } = await fixture();
+    const before = new Date().toISOString();
+    await save({ description: "Changed text" });
+    await handBack(before);
+    expect(await waiting()).toEqual([["issue_text_changed", undefined]]);
+    await handBack(new Date().toISOString());
+    expect(await waiting()).toEqual([]);
+    await settle();
+  }, 60_000);
+
+  it("runs the owed turn on a blocked task, and no wake that only claims to be one", async () => {
+    const { save, turns, settle, endFirst, block, claimTextWake } = await fixture();
+    await block();
+    await save({ description: "Changed text" });
+    endFirst();
+    await settle();
+    const ran = async () => (await turns()).filter(run => run.status === "succeeded").map(run => run.contextSnapshot?.wakeReason);
+    await expect.poll(ran, { timeout: 30_000 }).toEqual(["issue_assigned", "issue_text_changed"]);
+    await settle();
+    await claimTextWake();
+    await settle();
+    expect(await ran()).toEqual(["issue_assigned", "issue_text_changed"]);
   }, 60_000);
 
   it.each(["done", "cancelled"])("gives no turn once a person sets the task to %s", async status => {

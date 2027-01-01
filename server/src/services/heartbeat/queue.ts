@@ -298,7 +298,7 @@ import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpFor
 import type { ModelSlots } from "./run-slot-settings.js";
 import { AgentRunSlotsFull, ModelRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedPlaceFreeSql, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit, memberWithOwnAgentSql } from "./run-slot-admission.js";
 import { ageInLineSql, keptPlaceSql, runsWaitInLine } from "./place-in-line.fork.js";
-import { taskTextWakeSql } from "../task-text-turn.fork.js";
+import { dropSpentTaskTextTurn, savedAfterStop, taskTextWakeSql, verifyTaskTextWake, withoutTaskTextMark } from "../task-text-turn.fork.js";
 import {
   evaluateAgentInvokability,
   evaluateAgentInvokabilityFromDb,
@@ -2579,6 +2579,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
               issueId, agentId: run.agentId, context }),
             monitorWakeVerified,
+            await verifyTaskTextWake(db, { companyId: run.companyId, issueId, agentId: run.agentId,
+              contextSnapshot: context, wakeupRequestId: run.wakeupRequestId }),
           ) &&
           // A removal restores a new wait at the locked claim instead of dropping the run.
           !savedDecision(run) && !await removalForRun(db, run)
@@ -4088,6 +4090,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Fork: a chat's turn has ended, and its reply is being written down. Its own end releases what waits, once it is known what that reply answers.
       const replyDue = latest.runtimeMode === "native" && !wake.idempotencyKey?.startsWith("chat-inbound:") ? await chatReplyDueUntil(db, latest) : null;
       if (replyDue) { scope.onDeferredDeadline?.(replyDue); continue; }
+      // Fork: a person's text saved after their Stop (task-text-turn.fork.ts).
+      if (await savedAfterStop(db, latest, wake)) {
+        // Once it says what it waits for, it is asked again only when that wait is over.
+        if (!(wake.payload?.executionWait && await getExecutionBlocker(db, wake.companyId, issueIdStr))) {
+          await resumeSavedPersonWake(wake).catch(err => {
+            if (err instanceof PersistedExecutionWaitRefusal) return;
+            scope.onError?.(err);
+            logger.warn({ err, requestId: wake.id }, "a text saved after a Stop could not start its turn");
+          });
+        }
+        continue;
+      }
       if (wake.idempotencyKey?.startsWith("chat-inbound:")) {
         const chatScope = { companyId: wake.companyId, issueId: issueIdStr, requestId: wake.id };
         await resumeDeferredChatWake(db, { ...chatScope, agentId: wake.agentId, recoverySweep: true })
@@ -5396,6 +5410,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
     admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
+    if (!executionWaitRequestId) opts = withoutTaskTextMark(opts); // Fork
     const wakeRequestedAt = new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -6494,6 +6509,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 // An answer's own saved receipt (a Pause saves it for the Resume) is its authority, as its interrupt's is.
                 !((opts.queuedCommentInterruptId || isInteractionResolutionWakePayload(pending.payload ?? {})) &&
                   await readQueuedInteractionResponse(tx as unknown as Db, agent.companyId, issueId, pending.payload)))) {
+              return { kind: "deferred" as const };
+            }
+            // Fork: a saved text turn whose text a later turn already had is spent, also when a pause is lifted.
+            if (pending.payload?.mutation === "task_text_change" &&
+                await dropSpentTaskTextTurn(tx as unknown as Db, { companyId: agent.companyId, issueId, agentId })) {
               return { kind: "deferred" as const };
             }
             // Fork: the answer keeps its own wake, with its key: another pause or a Stop before its run begins finds it by that key.
@@ -7780,6 +7800,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 contextSnapshot: enrichedContextSnapshot, requestedByActorType: opts.requestedByActorType }),
               await isVerifiedDependencyInteractionResponse(tx, { companyId: issue.companyId,
                 issueId: issue.id, agentId, context: enrichedContextSnapshot }),
+              false,
+              await verifyTaskTextWake(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId,
+                contextSnapshot: enrichedContextSnapshot, wakeupRequestId: executionWaitRequestId }),
             );
 
           if ((savedPerson?.kind === "answer" || savedResultAnswerId) && issue.status === "todo" && !await isUnstartedTaskQuestionAnswer(tx as unknown as Db, {
