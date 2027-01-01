@@ -191,7 +191,7 @@ function main() {
     const own = new Set(JSON.parse(read('scripts/run-vitest-stable-fork-native-suites.json')));
     const native = result.run.filter(suite => own.has(suite)), server = result.run.filter(suite => !own.has(suite));
     // The Runner's suites start processes: 20 minutes of them took 8 to 9 on a machine, the server's 6.
-    const lanes = matrices({ native: laneCount(native, minutes, 18, 14), server: laneCount(server, minutes, 12) },
+    const lanes = matrices({ native: laneCount(native, minutes, 24, 14), server: laneCount(server, minutes, 18) },
       [...changed].some(file => /^packages\/(?:paperclip-runner|paperclip-eval-kernel|shared)\//.test(file)), [...changed].some(file => PACKAGES.test(file)));
     for (const [name, include] of Object.entries(lanes)) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${JSON.stringify({ include })}\n`);
     console.log(`Machines: ${lanes.near_general.length} for the server and the workspaces, ${lanes.near_runner.length} for the Runner.`);
