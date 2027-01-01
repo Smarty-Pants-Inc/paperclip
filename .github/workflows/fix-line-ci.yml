@@ -2185,7 +2185,7 @@ jobs:
           if (( count != 16 || shard != ${{ strategy.job-index }} + 1 )); then
             echo "::error::Incomplete or out-of-order e2e matrix"; exit 1
           fi
-          specs="$(node ./scripts/e2e-shard.mjs --shard-index "$((shard - 1))" --shard-count "$count")"
+          specs="$(node ./scripts/e2e-shard.mjs --fork-hosted --shard-index "$((shard - 1))" --shard-count "$count")"
           echo "shard $shard/$count specs: ${specs:?Empty shard would run every spec}"
           # Each command says how it ended: the count of own reds reads that, so a red spec can't cover journeys that never started.
           rc=0; ended() { echo "ci-count: $1 ended with $2"; if [[ "$2" != 0 ]]; then rc=$2; fi; }
@@ -2193,7 +2193,7 @@ jobs:
           # shellcheck disable=SC2086
           code=0; pnpm run test:e2e $specs || code=$?; ended specs "$code"
           # The fork's own browser specs (*.fork.journey.ts) sit outside upstream's partition; each shard runs its share,
-          # and the last shard also runs the serial ones on one worker.
+          # and a lighter shard also runs the serial ones on one worker.
           # Each run writes its own report and results folders (FORK_JOURNEYS_RUN).
           journeys="node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts"
           # Playwright exits zero for an empty --shard, so check its test list first.
@@ -2201,7 +2201,7 @@ jobs:
           FORK_JOURNEYS_RUN=parallel $journeys "${parallel[@]}" --list --reporter=list | grep -E '^Total: [1-9]'
           code=0; FORK_JOURNEYS_RUN=parallel $journeys "${parallel[@]}" || code=$?
           ended journeys "$code"
-          if (( shard == count )); then
+          if (( shard == 5 )); then
             code=0; FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 || code=$?; ended serial-journeys "$code"
           fi
           exit $rc
