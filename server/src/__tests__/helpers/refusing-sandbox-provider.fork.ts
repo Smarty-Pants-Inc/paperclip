@@ -12,7 +12,7 @@ import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { createServer, getCACertificates, setDefaultCACertificates } from "node:tls";
 import { and, asc, desc, eq } from "drizzle-orm";
-import { afterAll, beforeAll, expect, onTestFinished, vi } from "vitest";
+import { afterAll, beforeAll, expect, onTestFinished, TestRunner, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import { environmentSyncErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environments, heartbeatRuns,
@@ -507,11 +507,15 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   // A failed case can outlive its afterEach timeout. Restore process-wide
   // trust at the case boundary, not in a late close of an earlier sandbox.
   // Multiple tasks in one case unwind in reverse registration order.
-  onTestFinished(() => {
+  const restoreTls = () => {
     boxAgent.destroy();
     https.globalAgent = agent;
     setDefaultCACertificates(authorities);
-  });
+  };
+  // A beforeAll preparing a database template has no current test. Its
+  // sandbox is closed explicitly before any of the cases begin.
+  const suiteSetup = !TestRunner.getCurrentTest();
+  if (!suiteSetup) onTestFinished(restoreTls);
   await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true, enableIsolatedWorkspaces: true, remoteWorkspaceStorageEnabled: true });
   const pack = await sealPack(join(root, "pack"), shared);
   // A finished warm turn is saved while its box stays up, so the run before always has a current save.
@@ -979,6 +983,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup", forceStopUnsettled: true } as never).catch(() => undefined);
       await endServer();
       for (const box of boxes.values()) await box.stop();
+      if (suiteSetup) restoreTls();
       for (const item of await readdir(root, { recursive: true, withFileTypes: true }).catch(() => [])) {
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700).catch(() => undefined);
       }
