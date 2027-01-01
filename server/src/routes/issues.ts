@@ -52,6 +52,7 @@ import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, no
 import { approvedPlanNeedsNewConversation } from "../services/native-runtime/approved-plan-conversation.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
+import { cancelledAtDispatch } from "../services/fresh-continuation-eligibility.js";
 import { hasNewerIssueRun } from "../services/native-runtime/native-run-ownership.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -5235,10 +5236,14 @@ export function issueRoutes(
     const decidesTask = input.statusChanged || input.assigneeChanged || input.changes?.blockedByIssueIds
       || (policy && policiesDifferBesidesMonitor(policy.from, policy.to))
       || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
-    // Once a newer run exists there is nothing left to resume, and the hold would only turn away what wakes the agent next.
-    const crashedRunId = activeRecoveryAction.evidence.runId;
-    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction) && !(typeof crashedRunId === "string" && await hasNewerIssueRun(dbOrTx as Db,
-      { companyId: input.issue.companyId, issueId: input.issue.id, runId: crashedRunId }))) return activeRecoveryAction;
+    // A newer run owns the next wake, except when the execution gate refused it before it started.
+    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction)) {
+      const runId = activeRecoveryAction.evidence.runId;
+      if (typeof runId !== "string" || !await hasNewerIssueRun(dbOrTx as Db,
+        { companyId: input.issue.companyId, issueId: input.issue.id, runId }, sql`not ${cancelledAtDispatch("heartbeat_runs")}`)) {
+        return activeRecoveryAction;
+      }
+    }
 
     if (await hasUnverifiedNativeWorkspaceFinalizationOwner(dbOrTx as Db, activeRecoveryAction)) {
       return activeRecoveryAction;
