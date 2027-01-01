@@ -510,6 +510,26 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
   }, 400_000);
 
+  boxIt("an older version in the sandbox isn't gone on with either when the server's own copy has lost its entries and the store calls every save gone: a new conversation answers and says so", async () => {
+    const { second, one } = await twoTurnsAsleep(), copy = await ownCopy();
+    let live: string | undefined, file = "";
+    t.provider.beforeArchive = async path => {
+      if (live) return;
+      await writeFile(file = join(dirname(live = path), "pi-sessions", "model", "session.jsonl"), one);
+    };
+    await fall(() => t.say(WORDS), false, () => live);
+    expect(await savedRuns()).toEqual([second.id]);
+    // As after a crash of the computer: the file is as long as before, and no line of it can be read.
+    await chmod(copy, 0o600);
+    await writeFile(copy, Buffer.alloc((await readFile(copy)).length));
+    await callEverySaveGone();
+    await expect.poll(async () => { await pass(20); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded" });
+    expect((await t.turns()).map(turn => turn.before), "never on without the last turn").toEqual([0, 1, 0]);
+    expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.startsWith("New session ·"))).toHaveLength(1);
+    expect(await readFile(file, "utf8"), "nothing was added to it").toBe(one);
+  }, 400_000);
+
   boxIt.each(["gives it out", "says once that it is gone"])("an older version of the conversation never becomes the save when the server's own copy is damaged: the store is asked, and %s", async says => {
     const { first, second, one } = await twoTurnsAsleep(), other = await t.otherServer(), [sandbox] = t.boxes.keys();
     let gone404 = 0;
