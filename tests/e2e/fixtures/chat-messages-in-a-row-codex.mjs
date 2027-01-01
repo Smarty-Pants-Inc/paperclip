@@ -6,7 +6,9 @@
 // entered since the previous final.
 // The Codex facade does not forward a steer's correlation id to a provider, so the script asks the test harness for it: a loopback
 // address (CHAT_ROWS_LOOKUP) that the spec serves. The harness looks the steered text up in the one chat it drives and answers with
-// that message's id, or null. The script reads no comment itself, holds no board access, and writes no file.
+// that message's id. The script needs it only when a final names the message, so a slow answer never holds back the steer, and it
+// stops when there is no id: a made-up one would read as a message that nobody heard. It reads no comment itself, holds no board
+// access, and writes no file.
 // A turn opened by a message that carries CHAT-ROWS-ONE-FINAL works until it has taken in both KIWI and MANGO, then writes one
 // final naming them. A turn opened by CHAT-ROWS-TWO-FINALS writes a final as soon as KIWI has entered, then stays in the run
 // until MANGO has entered and writes a second final. Any other turn answers at once. CHAT_ROWS_HOLD_MS is only the longest
@@ -30,25 +32,27 @@ const heard = (turnId, id) => {
   for (const method of ["item/started", "item/completed"]) send({ method, params: { threadId, turnId, item: { id, type: "userMessage", content: [] } } });
 };
 
-let turn = null; // { id, mode, opening, working, steers: [{ commentId, text }], taken: Set<string>, part, timer }
+let turn = null; // { id, mode, opening, working, steers: [{ commentId: Promise, text }], taken: Set<string>, part, timer, written: Promise }
 const taken = (current) => new Set([...current.taken, ...current.steers.flatMap((steer) => words(steer.text))]);
 
 function finalize(current) {
   if (turn !== current) return;
   clearTimeout(current.timer);
-  const entered = current.steers.splice(0);
-  for (const steer of entered) heard(current.id, `${current.id}:input:${steer.commentId}`);
-  const read = [...new Set([...(current.part === 1 ? current.opening : []), ...entered.flatMap((steer) => words(steer.text))])];
+  const entered = current.steers.splice(0), part = current.part;
+  const read = [...new Set([...(part === 1 ? current.opening : []), ...entered.flatMap((steer) => words(steer.text))])];
   for (const word of read) current.taken.add(word);
-  const text = `Reply ${current.id.slice(0, 6)}${current.part > 1 ? `/${current.part}` : ""}: ${read.length ? read.join(" + ") : "(nothing named)"}`;
-  message(current.id, `${current.id}:m${current.part}:b0`, text, "final_answer", { answers: entered.map((steer) => steer.commentId) });
-  if (current.mode === "two-finals" && current.part === 1) {
-    // Pi keeps the run going while its steering queue can still take input: wait for the second message.
-    current.part = 2;
-    current.timer = setTimeout(() => complete(current), holdMs);
-    return;
-  }
-  complete(current);
+  const text = `Reply ${current.id.slice(0, 6)}${part > 1 ? `/${part}` : ""}: ${read.length ? read.join(" + ") : "(nothing named)"}`;
+  // Pi keeps the run going while its steering queue can still take input: two finals wait for the second message.
+  const last = current.mode !== "two-finals" || part === 2;
+  if (last) current.working = false;
+  else { current.part = 2; current.timer = setTimeout(() => complete(current), holdMs); }
+  current.written = current.written.then(async () => {
+    const ids = await Promise.all(entered.map((steer) => steer.commentId));
+    if (turn !== current) return;
+    for (const id of ids) heard(current.id, `${current.id}:input:${id}`);
+    message(current.id, `${current.id}:m${part}:b0`, text, "final_answer", { answers: ids });
+    if (last) complete(current);
+  });
 }
 function complete(current) {
   if (turn !== current) return;
@@ -65,13 +69,13 @@ function accepted(current) {
 }
 
 async function commentIdFor(text) {
-  const answer = await fetch(`${lookup}?${new URLSearchParams({ text })}`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
-  if (!answer?.ok) return null;
-  const { id } = await answer.json().catch(() => ({}));
-  return typeof id === "string" ? id : null;
+  const answer = await fetch(`${lookup}?${new URLSearchParams({ text })}`, { signal: AbortSignal.timeout(60_000) });
+  const { id } = await answer.json();
+  if (typeof id !== "string") throw new Error(`The test harness knows no message for the steered text: ${text.slice(0, 80)}`);
+  return id;
 }
 
-createInterface({ input: process.stdin }).on("line", async (line) => {
+createInterface({ input: process.stdin }).on("line", (line) => {
   const request = JSON.parse(line);
   const { id, method } = request;
   if (!method) return;
@@ -85,7 +89,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const hello = input.includes("Respond only with hello");
     const current = { id: randomUUID(),
       mode: input.includes("CHAT-ROWS-ONE-FINAL") ? "one-final" : input.includes("CHAT-ROWS-TWO-FINALS") ? "two-finals" : "short",
-      opening: words(input), working: true, steers: [], taken: new Set(), part: 1, timer: null };
+      opening: words(input), working: true, steers: [], taken: new Set(), part: 1, timer: null, written: Promise.resolve() };
     turn = current;
     send({ id, result: { turn: { id: current.id, status: "inProgress" } } });
     send({ method: "turn/started", params: { threadId, turn: { id: current.id, status: "inProgress" } } });
@@ -104,10 +108,10 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       send({ id, error: { code: -32600, message: "no active turn to steer" } });
       return;
     }
-    const commentId = await commentIdFor(text).catch(() => null);
+    const steer = { commentId: commentIdFor(text), text };
     setTimeout(() => {
       if (turn !== current || !current.working) { send({ id, error: { code: -32600, message: "turn ended" } }); return; }
-      current.steers.push({ commentId, text });
+      current.steers.push(steer);
       send({ id, result: { accepted: true } });
       accepted(current);
     }, steerDelay);
