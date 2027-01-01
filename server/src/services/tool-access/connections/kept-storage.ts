@@ -132,13 +132,14 @@ async function reconcileKeptStorageUsageIn(tx: Pick<Db, "execute">) {
   await tx.execute(sql`lock table stored_object_deletions, companies in access share mode`);
   await tx.execute(sql`lock table kept_storage_usage in share row exclusive mode`);
   const { totals: before } = await readTotals(tx);
-  // Discover IDs only. The queue has owners no longer in companies; a stale restore may
+  // Discover IDs only, of owners with something to count: a company with no queue row, no
+  // reservation and no charge gets no row. The queue has owners no longer in companies; a stale restore may
   // also have a charge with neither source left, which must be reset to zero. Group the
   // company join before looking up reservations: PostgreSQL can use one pass over the
   // queue instead of revisiting the same pages for every owner after a large restore.
   await tx.execute(sql`with owners as (
       select distinct company_id from stored_object_deletions
-      union select id from companies
+      union select id from companies where deletion_reservations is not null
       union select company_id from kept_storage_usage
     )
     insert into kept_storage_usage (company_id, kept_bytes, reserved_bytes)
