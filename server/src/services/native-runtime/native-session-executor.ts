@@ -483,7 +483,7 @@ import {
   savedPiInputInCurrentMode,
 } from "./native-session-resume.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
-import { lookingForRunnerState, stateNotRead } from "./runner-state-gone.fork.js";
+import { lookingForRunnerState, stateNotRead, staysGone } from "./runner-state-gone.fork.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
@@ -11860,6 +11860,13 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   })) return;
   // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
   if ((await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox === "restarted") return;
+  // Fork: that Runner never worked in this sandbox, so none of its files can be here, whether its own sandbox is proven stopped yet or not. Whether
+  // its save may be brought in from there is asked where that is done.
+  if (!target.runnerTask && target.sandboxLeaseAcquisition.providerLeaseId) {
+    const workedIn = await input.db.select({ providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases)
+      .where(and(eq(environmentLeases.companyId, input.execution.binding.companyId), eq(environmentLeases.heartbeatRunId, prior.runId)));
+    if (workedIn.length && workedIn.every(lease => lease.providerLeaseId !== null && lease.providerLeaseId !== target.sandboxLeaseAcquisition!.providerLeaseId)) return;
+  }
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
@@ -14035,6 +14042,17 @@ function deterministicProviderStartupFailure(error: unknown): boolean {
     isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } })
     || failure.retryability === "requires_action" && ["authentication", "permission", "invalid_request"].includes(failure.category)
   );
+}
+
+/** Fork: the end of the text when the sandbox no longer has the conversation's files (fresh-continuation-fallback.ts reads it). */
+const CONVERSATION_FILES_GONE = "its_files_are_gone";
+
+/** Fork: before any Runner signed in, the server itself found that this save cannot be opened. A read that may pass on
+ * another try has already failed the run (recoverSession); a closing server keeps its own error. */
+function savedConversationUnusable(failure: { reason?: string; cause?: unknown }): boolean {
+  const code = nativeSessionFailureSourceCode(failure.cause);
+  return code === NATIVE_HARNESS_STATE_MISMATCH || code === "local_runtime_api_listener_unavailable"
+    || /native_runner_state_quarantined|runner_harness_state_mismatch: (?:provider_state_unreadable|resumed_unavailable: its_files_are_gone)/.test(failure.reason ?? "");
 }
 
 /** The Runner transport proved the failed runner settled and its process exited. */
@@ -20160,11 +20178,20 @@ async function executePaperclipNativeSessionAttempt(
             }),
             // Fork: a Runner that never authenticated cannot have rejected Pi state.
             retryRunnerSignIn: async (failure, saved, retried) => {
-              if (runnerExecution.provider.kind !== "pi_rpc" || failure.failureClass || failure.providerFailure) return false;
-              const authority = failedRunnerSignIn(failure.cause);
+              if (failure.failureClass || failure.providerFailure) return false;
+              const authority = runnerExecution.provider.kind === "pi_rpc" ? failedRunnerSignIn(failure.cause) : undefined;
               // A second unclassified launch failure (e.g. acquiring the endpoint)
               // is not a provider rejection either. Never fall through to a third launch.
-              if (!authority && !retried) return false;
+              if (!authority && !retried) {
+                // Nor may any other failure before the sign-in replace the conversation: the run fails with its
+                // reason, and its ordinary retry opens the same one. A save the server itself found unusable still gives way.
+                if (saved.providerRecoveryPolicy === "allow_replacement_after_resume_failure" && !executionContext?.signal.aborted
+                  && runnerdBackend?.resumeEndedBeforeSignIn?.() && !savedConversationUnusable(failure)) {
+                  throw Object.assign(new Error(`native_session_recovery_failed: ${failure.reason ?? "unknown"}`, { cause: failure.cause }),
+                    failure.runnerExitConfirmed ? { runnerExitConfirmed: true } : {});
+                }
+                return false;
+              }
               if (startupForAdmission?.stopRequested) throw new NativeCancellationPendingRecoveryError();
               const { runId, companyId } = runnerExecution.binding;
               // Fork: a second miss never gets a third start on this run.
@@ -26234,6 +26261,8 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
   providerAdmissionPersisted?(signal?: AbortSignal): Promise<void>;
   providerAdmissionRequired?(): boolean;
   providerTurnNeverIssued?(): boolean;
+  /** Fork: the last resume ended before any Runner signed in, so nothing has looked at the saved conversation yet. */
+  resumeEndedBeforeSignIn?(): boolean;
   prepareRetryInput?(execution: NativeExecutionInput, liveSession?: ReturnType<NativeSession["identity"]>): Promise<NativeExecutionInput>;
   warmAttachState?: WarmAttachReusableState;
 };
@@ -28058,6 +28087,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // transient cause across the transport's recovered:false conversion so the
   // server can take the existing fail-and-product-retry road, under any policy.
   let transientResumeProviderStateReadFailure: Error | undefined;
+  let lastStartupStep: Parameters<typeof recordNativeRunnerStartupStep>[1] | undefined;
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
     accept: "suspended" | "idle_ready" | "idle_suspended" = "suspended",
@@ -28260,7 +28290,9 @@ async function createRunnerdBackendWithinSessionClaim(
     } catch (error) {
       logger.warn({ err: error, runId: input.execution.binding.runId }, "remote provider state read failed");
       const refusal = remoteProviderStateUnreadable(error);
-      if (transientReadRefused) transientResumeProviderStateReadFailure = refusal;
+      // Fork: only the file's own bytes say something about the save. That it could not be fetched, for whatever reason, can pass.
+      const ownBytes = error instanceof Error && /^runner_remote_provider_state_unavailable: (?:invalid_json|file_exceeds_16_mib)$/.test(error.message);
+      if (transientReadRefused || !ownBytes) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
     if (accept !== "suspended" && !idleReadyHarnessStateIsSettled(runnerState, providerState,
@@ -29117,6 +29149,8 @@ async function createRunnerdBackendWithinSessionClaim(
                         state = await inspectResumed();
                       }
                     }
+                    // Fork: a sandbox that was just woken can hide a file for a moment. It is asked once more.
+                    if (state.incompleteReason === "unavailable" && !state.readTimedOut) state = await inspectResumed();
                     if (
                       !state.complete ||
                       !state.runnerState ||
@@ -29140,7 +29174,16 @@ async function createRunnerdBackendWithinSessionClaim(
                       } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || backupAvailable ||
                           !(await claimUntouchedRemoteSession())) {
                         await logMissingHarnessState();
-                        throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
+                        // Fork: a sandbox that no longer has them says the same at each start. One that only hides them for a while doesn't.
+                        const looksAgain = state.incompleteReason === "unavailable" && !state.readTimedOut && !!remoteCommandRunner;
+                        const gone = looksAgain && (await Promise.all(
+                          ["runner-state.json", runnerProviderStateFilename(input.execution)].map(file => staysGone({ runner: remoteCommandRunner!, statePath: posix.join(remoteStateDirectory!, file) })))).includes(true);
+                        // What came back during that look is read after all.
+                        if (looksAgain && !gone) state = await inspectResumed();
+                        if (!state.complete || !state.runnerState || !state.providerSessionIdentity) {
+                          throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}${gone ? `: ${CONVERSATION_FILES_GONE}` : ""}`);
+                        }
+                        await recordInPlaceHarnessReuse(state.providerSessionIdentity, reuseStartedAtMs);
                       }
                     } else {
                       await recordInPlaceHarnessReuse(
@@ -30409,8 +30452,10 @@ async function createRunnerdBackendWithinSessionClaim(
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         onCloseWait: wait => logger.debug({ runId: input.execution.binding.runId, phase: wait.phase, ms: wait.ms }, "Native session close wait"),
         // Remote launchers record their own stage and launch spans.
-        onStartupStep: (step: Parameters<typeof recordNativeRunnerStartupStep>[1]) =>
-          recordNativeRunnerStartupStep(input.trace, step, remoteTarget ? "remote" : "local"),
+        onStartupStep: (step: Parameters<typeof recordNativeRunnerStartupStep>[1]) => {
+          lastStartupStep = step;
+          recordNativeRunnerStartupStep(input.trace, step, remoteTarget ? "remote" : "local");
+        },
         onSpawn,
         ...(input.execution.provider.kind === "codex" ? { disableCodexWebSearch: "webSearch" in input.execution.provider && input.execution.provider.webSearch === "disabled" } : {}),
         homeMode: preconfiguredHome ? "preconfigured" : "isolated",
@@ -30911,6 +30956,9 @@ async function createRunnerdBackendWithinSessionClaim(
     providerTurnNeverIssued: () => replacementBackend?.providerTurnNeverIssued
       ? replacementBackend.providerTurnNeverIssued()
       : runnerControlPlane !== undefined && runnerdStateHasNoProviderTurn(runnerControlPlane.store.state as unknown as Record<string, unknown>),
+    // The launch step ends well only when the Runner signs in; the session is loaded after it.
+    resumeEndedBeforeSignIn: () => lastStartupStep?.mode === "resume" && lastStartupStep.outcome === "failed"
+      && lastStartupStep.name !== "provider.session.load",
     providerAdmissionRequired: () => replacementBackend?.providerAdmissionRequired
       ? replacementBackend.providerAdmissionRequired()
       : Boolean(artifactStorage && (providerArtifacts || !legacyProviderContinuity && !liveProviderRecovery)),
@@ -31048,6 +31096,7 @@ async function createRunnerdBackendWithinSessionClaim(
       await prepareDeferredRemoteLaunchInputs();
       cursorCloudRuntime?.register({ cleanupOnly: true });
       transientResumeProviderStateReadFailure = undefined;
+      lastStartupStep = undefined;
       try {
         const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
         // Ours (T11c): the resume was refused because the saved checkpoint is stale or missing. Fail

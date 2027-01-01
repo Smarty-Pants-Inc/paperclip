@@ -212,6 +212,19 @@ export function runRefusedBackup(run: { errorCode: string | null; error: string 
     /^(?:native_session_recovery_failed: (?:Error: )?)?runner_harness_state_mismatch: backup_without_reusable_lease$/.test(currentRunFailureText(run) ?? "");
 }
 
+const CONVERSATION_FILES_UNREAD = /runner_harness_state_mismatch: (?:provider_state_unreadable|resumed_unavailable(?<gone>: its_files_are_gone)?)$/;
+
+/** Fork: the start found the conversation's own files gone from its sandbox, or could not read them. Gone is gone. What could not be read is tried
+ * again, and only these failures count. The last retry that the hard limit permits then opens a new conversation that says why, for else nobody ever would. */
+async function conversationFilesGivenUp(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const unread = CONVERSATION_FILES_UNREAD.exec(currentRunFailureText(run) ?? "");
+  if (!unread) return false;
+  if (unread.groups?.gone !== undefined) return true;
+  const last = await tx.execute<{ error: string | null }>(sql`select error from heartbeat_runs where company_id = ${run.companyId}::uuid
+    and native_session_id = ${run.nativeSessionId}::uuid order by created_at desc limit ${FRESH_CONTINUATION_MAX_CONSECUTIVE}`);
+  return last.length === FRESH_CONTINUATION_MAX_CONSECUTIVE && [...last].every(({ error }) => CONVERSATION_FILES_UNREAD.test(error ?? ""));
+}
+
 /** True when a recorded continuation resumes the task's session rather than starting a fresh one. */
 export function freshContinuationKeepsSession(evidence: Record<string, unknown> | null | undefined): boolean {
   return object(object(evidence).freshContinuation).session === FRESH_CONTINUATION_SESSION_KEPT;
@@ -1546,7 +1559,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, signInWriter);
   // A copy the new box is not authorized to restore cannot satisfy an exact
   // resume. Neither a transient read error nor another mismatch says this.
-  const refusedBackup = runRefusedBackup(run);
+  const refusedBackup = runRefusedBackup(run) || await conversationFilesGivenUp(tx, run);
   const opening = providerCrash || stage || handover || lostRetry || spent ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, runId: run.id }, true);
   const preTurnWriter = refusedBackup ? null : opening;
