@@ -136,7 +136,7 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined || failureReason || unavailablePasses !== undefined
           ? store.defer(agent, owner, message, new Date(), {
               retryRequired,
-              ...(failureCode ? { failureCode } : {}),
+              ...(failureCode || unavailablePasses !== undefined ? { failureCode: failureCode ?? "unclassified" } : {}),
               ...(failureReason ? { failureReason } : {}),
               ...(unavailablePasses !== undefined ? { unavailablePasses } : {}),
               ...(environmentCheck ? { environmentCheck } : {}),

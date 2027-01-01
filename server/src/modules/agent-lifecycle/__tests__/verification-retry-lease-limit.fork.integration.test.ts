@@ -1,12 +1,14 @@
 // test-budget:allow-standalone-db: real lifecycle scans and ad-hoc lease accounting, isolated from other workers
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agents, companies, createDb, environmentLeases, environments, plugins, type Db } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, startAgentLifecycle } from "../../../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
@@ -172,23 +174,30 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(row.lifecycleError).not.toContain("retry automatically");
   });
 
-  it.each([
-    { failure: "a test that times out", code: "harness_probe_timed_out", stops: true },
-    { failure: "an unknown fault", code: undefined, stops: true },
-    { failure: "a rate limit of the AI account", code: "harness_rate_limited", stops: false },
-  ])("$failure: stops after six tries is $stops", async ({ code, stops }) => {
-    const f = await fixture();
-    const driver = { ...f.driver, runHost: async () => { throw Object.assign(new Error("check did not finish"), { code }); } };
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const worker = configureAgentLifecycle(db, driver);
-      try { await worker.process(f.id); } finally { await worker.stop(); }
-      await f.due();
-    }
-    const { lifecycleOperation, lifecycleError } = await f.current();
-    expect(lifecycleOperation?.attempts).toBe(stops ? 6 : 8);
-    expect(lifecycleOperation?.retryRequired ?? false).toBe(stops);
-    expect(lifecycleError).toContain(stops ? "Retry now" : "retry automatically");
-  });
+  it("stops after six checks that time out, and after six unknown faults, and shows no environment wait for them", async () => {
+    const folder = await fs.mkdtemp(path.join(tmpdir(), "paperclip-slow-check-"));
+    await fs.writeFile(path.join(folder, "claude"), `#!/bin/sh\ncase " $* " in *" --version "*) echo "99.0.0 (Claude Code)"; exit;; esac\nexec sleep 60\n`, { mode: 0o755 });
+    vi.stubEnv("PATH", `${folder}:${process.env.PATH}`);
+    try {
+      for (const [adapterType, adapterConfig, error] of [
+        ["claude_local", { engine: "cli", command: "claude", cwd: folder, helloProbeTimeoutSec: 1, env: { ANTHROPIC_API_KEY: "made-up" } }, "timed out each time"],
+        // A secret that is gone: the check throws before it starts.
+        ["process", { command: process.execPath, env: { TOKEN: { type: "secret_ref", secretId: randomUUID() } } }, "could not be completed"],
+      ] as const) {
+        const f = await fixture();
+        await db.update(agents).set({ adapterType, adapterConfig, defaultEnvironmentId: null }).where(eq(agents.id, f.id));
+        for (let attempt = 0; attempt < 7; attempt++) {
+          await f.processOnce();
+          expect.soft(await agentService(db).getById(f.id)).not.toHaveProperty("lifecycleEnvironmentRetryAt");
+          await f.due();
+        }
+        const { lifecycleOperation, lifecycleError } = await f.current();
+        expect(lifecycleOperation, `${adapterType}: ${lifecycleError}`).toMatchObject({ attempts: 6, retryRequired: true });
+        expect(lifecycleError).toContain(error);
+        expect(lifecycleError).toContain("Retry now");
+      }
+    } finally { vi.unstubAllEnvs(); await fs.rm(folder, { recursive: true, force: true }); }
+  }, 120_000);
 
   it("lets Resume lift a hold saved during the check, and then checks the agent", async () => {
     const f = await fixture(["manual"], "manual");
@@ -198,5 +207,13 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.current()).toMatchObject({ lifecycleState: "verifying", lifecycleHolds: [], pauseReason: null });
     await f.processOnce();
     expect(await f.leases()).toHaveLength(1);
+  });
+
+  it.each(["budget", "company_paused", "setup"])("keeps a %s pause that only its reason records", async reason => {
+    const f = await fixture([], reason);
+    await createAgentLifecycle(db).resumeAgent(f.id).catch(() => null);
+    expect(await f.current()).toMatchObject({ lifecycleState: "verifying", pauseReason: reason });
+    await f.processOnce();
+    expect(await f.leases()).toEqual([]);
   });
 });

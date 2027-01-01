@@ -122,7 +122,11 @@ export async function wakeStoppingAgentLifecycleInTransaction(
 async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: LifecycleRow,
   command: LifecycleCommand, options: ChangeOptions = {}, policyHolds?: string[], restartPause?: boolean) {
   if (options.version !== undefined && options.version !== agent.lifecycleVersion) return null;
-  if (command === "resume" && agent.lifecycleHolds.includes("setup")) throw new AgentLifecycleConflict("Finish agent setup before resuming");
+  // A pause saved while the agent was still being verified stops its check, so Resume has to lift it. A pause that only
+  // its reason records is read as that hold: Resume keeps a budget or company pause, whichever way it is saved.
+  const heldCheck = command === "resume" && agent.lifecycleState === "verifying" && (agent.lifecycleHolds.length > 0 || agent.pauseReason !== null);
+  const savedHolds = heldCheck && !agent.lifecycleHolds.length ? [agent.pauseReason!] : agent.lifecycleHolds;
+  if (command === "resume" && savedHolds.includes("setup")) throw new AgentLifecycleConflict("Finish agent setup before resuming");
   if (command === "complete" && (!options.owner || !agent.lifecycleOperation?.leaseUntil || agent.lifecycleOperation?.leaseOwner !== options.owner ||
     Date.parse(agent.lifecycleOperation?.leaseUntil ?? "") <= Date.now() ||
     !agent.lifecycleOperation.hostComplete || agent.lifecycleRequiredPluginIds === null ||
@@ -152,10 +156,8 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
       lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt' - 'retryRequired' - 'verificationPauseNoticePending' - 'verificationFailures' - 'unavailablePasses' - 'failureCode' - 'failureReason' - 'environmentCheck' - 'leaseOwner' - 'leaseUntil' - 'leaseHolder' - 'waitingForSignal' - 'recheckRequested'`, updatedAt: new Date() }).where(eq(agents.id, agent.id)).returning();
     return updated;
   }
-  // A hold saved while the agent was still being verified stops its check, so Resume has to lift that hold.
-  const heldCheck = command === "resume" && agent.lifecycleState === "verifying" && (agent.lifecycleHolds.length > 0 || agent.pauseReason !== null);
   if (command === "resume" && !heldCheck && !["ready", "paused", "pausing", "resuming"].includes(agent.lifecycleState)) transition(agent.lifecycleState, command);
-  let holds = policyHolds ?? agent.lifecycleHolds;
+  let holds = policyHolds ?? savedHolds;
   const reason = options.reason ?? "manual";
   if (command === "reconcile" && policyHolds === undefined) {
     if (["pending_approval", "terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState)) return agent;

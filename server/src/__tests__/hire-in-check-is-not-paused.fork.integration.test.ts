@@ -2,25 +2,30 @@
 // A new hire has status "paused" while it is set up and checked. An agent that read only that told its person that
 // somebody had to resume the hire, and the hire's task said the same. The hire started by itself a minute later.
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, agents, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
 import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 
 const support = await getEmbeddedPostgresTestSupport();
-type Check = "going_on" | "stopped";
 
 (support.supported ? describe : describe.skip)("a hire in its setup check is not paused", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: Db;
-  let check: Check = "going_on";
+  let folder: string;
+  const manager = createPluginWorkerManager();
   const companyId = randomUUID(), smartyId = randomUUID(), smartyTaskId = randomUUID(), smartyRunId = randomUUID();
   const workers: Array<{ stop(): Promise<void> }> = [];
   let app: express.Express;
@@ -29,6 +34,15 @@ type Check = "going_on" | "stopped";
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paperclip-hire-in-check-");
     db = createDb(database.connectionString);
+    // The AI program of the check: it answers as the real one does, as soon as the file "go" is there.
+    folder = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hire-in-check-"));
+    await fs.writeFile(path.join(folder, "claude"), `#!/bin/sh
+case " $* " in *" --version "*) echo "99.0.0 (Claude Code)"; exit;; esac
+while [ ! -e "${folder}/go" ]; do sleep 0.1; done
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]},"session_id":"test"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"test"}'
+`, { mode: 0o755 });
+    vi.stubEnv("PATH", `${folder}:${process.env.PATH}`);
     await db.insert(companies).values({ id: companyId, name: "Hire check", issuePrefix: "HIC", issueCounter: 100 });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
     await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: "board", permissionKey: "agents:create" });
@@ -50,23 +64,29 @@ type Check = "going_on" | "stopped";
     app.use("/api", agentRoutes(db));
     app.use(errorHandler);
   }, 90_000);
-  afterEach(async () => { check = "going_on"; for (const worker of workers.splice(0)) await worker.stop(); });
-  afterAll(async () => { await database?.cleanup(); });
+  const answer = () => fs.writeFile(path.join(folder, "go"), "");
+  afterEach(async () => {
+    await answer();
+    for (const worker of workers.splice(0)) await worker.stop();
+    await fs.rm(path.join(folder, "go"), { force: true });
+  });
+  afterAll(async () => { await manager.stopAll(); await database?.cleanup(); vi.unstubAllEnvs(); await fs.rm(folder, { recursive: true, force: true }); });
 
-  async function hire() {
-    const response = await request(app).post(`/api/companies/${companyId}/agents`).send({ name: `Worker ${randomUUID()}`, adapterType: "process" });
+  const row = async (id: string) => (await db.select().from(agents).where(eq(agents.id, id)))[0]!;
+  async function hire(config: Record<string, unknown>) {
+    const response = await request(app).post(`/api/companies/${companyId}/agents`).send({ name: `Worker ${randomUUID()}`, ...config });
     expect(response.status, JSON.stringify(response.body)).toBe(201);
     const id = response.body.id as string;
-    const worker = configureAgentLifecycle(db, {
-      requiredPluginIds: async () => [], runPlugin: async () => "complete",
-      runHost: async agent => {
-        if (agent.lifecycleState !== "verifying") return "complete";
-        if (check === "stopped") throw Object.assign(new Error("No model"), { code: "harness_model_unavailable" });
-        return "pending";
-      },
-    });
+    const worker = configureAgentLifecycle(db, createLifecycleDriver(db, manager));
     workers.push(worker);
-    return { id, hired: response.body, step: () => worker.process(id) };
+    return { id, hired: response.body, setup: () => worker.process(id) };
+  }
+  /** A hire whose check is going on right now, in the real adapter. */
+  async function hireInCheck() {
+    const hired = await hire({ adapterType: "claude_local", runner: "legacy", adapterConfig: { engine: "cli", command: "claude", cwd: folder, env: { ANTHROPIC_API_KEY: "made-up" } } });
+    const ended = hired.setup();
+    await expect.poll(async () => (await row(hired.id)).lifecycleState, { timeout: 20_000 }).toBe("verifying");
+    return { ...hired, ended };
   }
   /** Everything that can tell an agent or a person about this hire. */
   async function read(id: string) {
@@ -94,26 +114,31 @@ type Check = "going_on" | "stopped";
   }
 
   it("says that the hire is being checked and starts by itself, and its task waits for nobody", async () => {
-    const { id, hired, step } = await hire();
+    const { id, hired, ended } = await hireInCheck();
     expect(hired).toMatchObject({ status: "paused", lifecycleState: "preparing", setupNotice: { state: "checking" } });
     const queued = await taskOf(id, "queued"), refused = await taskOf(id, "refused");
-    await step();
-    expect((await db.select().from(agents).where(eq(agents.id, id)))[0]).toMatchObject({ lifecycleState: "verifying", status: "paused" });
     const seen = await read(id);
     for (const agent of seen.rest) {
-      expect.soft(agent.setupNotice).toMatchObject({ state: "checking", message: expect.stringContaining("nobody has to resume it") });
+      expect.soft(agent).toMatchObject({ status: "paused", lifecycleState: "verifying",
+        setupNotice: { state: "checking", message: expect.stringContaining("nobody has to resume it") } });
       expect.soft(agent).not.toHaveProperty("lifecycleOperation");
     }
     for (const actor of seen.tools) expect.soft(actor).toMatchObject({ status: "setting_up", setupNotice: expect.stringContaining("starts by itself") });
     for (const task of [queued, refused]) expect.soft(await task()).toMatchObject({ responsibility: "system", state: "working",
       userAction: null, retryWait: { reason: "agent_setup_pending", message: expect.stringContaining("starts by itself") } });
+    await answer();
+    await ended;
+    const ready = await read(id);
+    for (const agent of [...ready.rest, ...ready.tools]) {
+      expect.soft(agent.status).toBe("idle");
+      expect.soft(agent).not.toHaveProperty("setupNotice");
+    }
   }, 60_000);
 
   it("asks for a repair or Retry now, not for Resume, once the check has stopped", async () => {
-    check = "stopped";
-    const { id, step } = await hire();
+    const { id, setup } = await hire({ adapterType: "process", adapterConfig: { command: "/no/such/command" } });
     const queued = await taskOf(id, "queued");
-    await step();
+    await setup();
     const seen = await read(id);
     for (const agent of seen.rest) {
       expect.soft(agent.setupNotice).toMatchObject({ state: "stopped", message: expect.stringContaining("Retry now") });
@@ -125,20 +150,22 @@ type Check = "going_on" | "stopped";
   }, 60_000);
 
   it("still says paused, with Resume, when somebody paused the hire during its check", async () => {
-    const { id, step } = await hire();
+    const { id, setup, ended } = await hireInCheck();
     const queued = await taskOf(id, "queued");
-    await step();
     expect((await request(app).post(`/api/agents/${id}/pause`).send({})).status).toBe(200);
-    for (let phase = 0; phase < 2; phase++) {
+    const saysPaused = async () => {
       const seen = await read(id);
       for (const agent of [...seen.rest, ...seen.tools]) {
         expect.soft(agent.status).toBe("paused");
         expect.soft(agent).not.toHaveProperty("setupNotice");
       }
       expect.soft(await queued()).toMatchObject({ responsibility: "user", state: "waiting_for_user", userAction: "resume" });
-      await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.agentId, id));
-      await step();
-    }
-    expect((await db.select().from(agents).where(eq(agents.id, id)))[0]).toMatchObject({ lifecycleState: "paused", pauseReason: "manual" });
+    };
+    await saysPaused();
+    await answer();
+    await ended;
+    await setup();
+    expect(await row(id)).toMatchObject({ lifecycleState: "paused", pauseReason: "manual" });
+    await saysPaused();
   }, 60_000);
 });
