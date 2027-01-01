@@ -13,7 +13,6 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { attentionService } from "../attention.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
-import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../recovery/blocker-stall-wakeups.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 
@@ -31,7 +30,6 @@ describeEmbeddedPostgres("a run that ends because of the Runner's events", () =>
     words = WORDS.shift()!;
     t = await refusingSandboxTask(fixture);
     t.provider.reopenRecordedFolder = true;
-    resetBacklogContinuationPacingForTests(t.db);
   });
   afterEach(async () => { await t?.close(); });
 
@@ -49,7 +47,7 @@ describeEmbeddedPostgres("a run that ends because of the Runner's events", () =>
   async function asked() {
     const cards = new Set<string>();
     for (const view of ["mine", "company"] as const) for (const item of (await attentionService(t.db).list(t.companyId, { userId: t.owner, view })).items) {
-      if (item.subject?.id === t.issueId || item.relatedIssue?.id === t.issueId) cards.add(item.sourceKind);
+      if (item.subject?.id === t.issueId || item.relatedIssue?.id === t.issueId) cards.add(item.id);
     }
     await wakeWaitersOfStalledIssues(t.db, t.heartbeat.wakeup as unknown as BlockerStallWakeup, { companyId: t.companyId });
     await t.heartbeat.drainActiveRunExecutions();
@@ -134,8 +132,10 @@ describeEmbeddedPostgres("a run that ends because of the Runner's events", () =>
     await stalled();
     t.provider.refuse = ({ direction }) => direction === "out";
     const before = await until("exhausted");
-    expect(before, await report()).toEqual(before.map(() => NOBODY));
+    // Soft, so that a run that fails here still says how many cards there are at the end.
+    expect.soft(before, await report()).toEqual(before.map(() => NOBODY));
     const after = await asked();
+    console.log(`different Inbox cards after the failed save: ${after.cards}`);
     expect(after.cards, await report()).toBe(1);
     expect(after.wakes, "the task that waits hears of it").toBeGreaterThan(0);
     for (let n = 0; n < 3; n++) await round();
