@@ -760,7 +760,9 @@ start needs a delta.
 counts. The delta of the same moment is laid beside it. Nothing about it can fail the
 save, and it holds the end of a turn for **ten seconds at most, in all**: the question about
 the base, the sandbox's work on the delta, its way to the store, and the wait for the save's
-row if somebody else holds that. Then it is given up, and no later answer can lay it. It
+row if somebody else holds that or the table. Then it is given up, and no later answer can lay
+it: a write that comes too late is rolled back. Only the database's own last step, the commit,
+can still end after the turn has gone on. It
 has no row. `metadata.beside` on the whole save's row says where it is, on which base, both
 sums, and how long it held the turn (`heldMs`). Nothing keeps the base of such a delta.
 
@@ -777,7 +779,12 @@ server removes its part of the file at once, and once more when the provider is 
 the result, its reason, the base and `heldMs`. The row has an entry from the moment the save
 counts, so a server that ends in the middle can't lose one. The turn doesn't wait for the last
 word beyond the ten seconds: if somebody else holds the row, or the database is away, the server
-tries again for an hour. Where the rules above ask for a
+tries again for an hour.
+
+**A `different` also gets an entry of its own in the company's activity log,**
+`workspace.snapshot_trial_different`, with the save's number and the reason. Nobody who holds the
+save's row can keep that from being written. So the difference counts even if the server ends
+before the row has it. Where the rules above ask for a
 whole save, or the sandbox has no list of the base, there is no trial and no entry.
 
 | `result` | meaning | `reason` |
@@ -804,8 +811,11 @@ start: each repository has the Git objects that the sandbox counted. It changes 
   When those are read, the Git objects of the folder take the place of the larger one.
 - It ends with its server, and after an hour at the latest. A pair that was waiting or being
   compared when the server ended has no result, and nobody takes it up again.
+- Before it looks at a pair, the server says so on the row (`metadata.beside.comparing`). If it
+  can't, it doesn't compare the pair now, and tries again ten seconds later. So a pair whose
+  result got lost with its server is `unfinished`, and only one that nobody looked at is `not yet`.
 - A result that can't be written to the row is tried again for an hour. The next pair doesn't
-  wait for that. A `different` also stands in the server log at once.
+  wait for that. A `different` also goes into the activity log and the server log at once.
 - **What was found stays.** If the two don't fit together, it's `different`, even if the store
   loses a part right afterwards. Only a part that is gone before it was read is `not_compared`.
 
@@ -819,17 +829,41 @@ seconds, the bytes written, the number of entries in the list and the three size
 | `not_compared` | it says nothing about the pair and never counts as equal | `base_gone`, `delta_gone`, `whole_gone`, `no_room`, `process_ended`, `process_not_started`, `failed` |
 | `left_out` | by lot, because too many waited | |
 
-One question counts them all, the trials without a delta too. Every `different` counts against
-the setting, wherever it was found. `not yet` for a pair that is older than a few hours means
-that its server ended first:
+One question counts them all, the trials without a delta too. A difference in the activity log
+counts for its save, whatever the row says:
 
 ```sql
-select coalesce(metadata->'besideResult'->>'result', metadata->'beside'->'compared'->>'result', 'not yet') as result,
-  coalesce(metadata->'besideResult'->>'reason', metadata->'beside'->'compared'->>'reason') as reason,
+with found as (select details->>'snapshotId' as save, min(details->>'reason') as reason from activity_log
+  where company_id = '<company-uuid>' and action = 'workspace.snapshot_trial_different' group by 1)
+select case when found.save is not null then 'different'
+    else coalesce(metadata->'besideResult'->>'result', metadata->'beside'->'compared'->>'result',
+      case when metadata->'beside' ? 'comparing' then 'unfinished' else 'not yet' end) end as result,
+  coalesce(found.reason, metadata->'besideResult'->>'reason', metadata->'beside'->'compared'->>'reason') as reason,
   count(*), min(created_at), max(created_at)
-from execution_workspace_snapshots
+from execution_workspace_snapshots left join found on found.save = id::text
 where company_id = '<company-uuid>' and metadata ?| array['beside', 'besideResult']
 group by 1, 2 order by 1, 2;
+```
+
+**What it says about turning `on` on:**
+
+- **Any `different` speaks against it,** wherever it was found.
+- **`unfinished` and `server_ended` are open, and an open one stops the decision.** The server
+  ended while it was at work on that save, and it may have found a difference that it could no
+  longer write anywhere but in its own log. Look for the save's number in that log: a line with
+  `different` counts as one. If the log of that time is gone, count the save as different. An
+  `unfinished` that is younger than two hours can still be at work.
+- **`not yet` for a pair older than a few hours** means that its server ended before anybody
+  looked at it. That says nothing about the two.
+
+The numbers of the open ones:
+
+```sql
+select id, created_at from execution_workspace_snapshots
+where company_id = '<company-uuid>' and (metadata->'besideResult'->>'reason' = 'server_ended'
+    or metadata->'beside' ? 'comparing' and not metadata->'beside' ? 'compared')
+  and not exists (select 1 from activity_log where activity_log.company_id = execution_workspace_snapshots.company_id
+    and action = 'workspace.snapshot_trial_different' and details->>'snapshotId' = execution_workspace_snapshots.id::text);
 ```
 
 **The way back:** turn the setting off. The next save of each folder is whole, also when
