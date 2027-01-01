@@ -16,8 +16,12 @@ it("looks up each GitHub request by issue without walking the assigned agent's u
   const db = createDb(postgres.connectionString, { prepare: true, maxConnections: 1 });
   try {
     const { companyId, agentId, endpointId, issueId: other } = await seedGitHubReviewWait(db);
-    // Capture the company's real reconstruction page before seeding requests: nothing can be acknowledged.
+    // An issue with no GitHub conversation short-circuits before the page query.
+    // Seed conversations now, but keep actions absent so nothing can be acknowledged.
     const requests = Array.from({ length: 32 }, () => ({ issueId: randomUUID(), conversationId: randomUUID(), deliveryId: randomUUID() }));
+    await db.insert(issues).values(requests.map(r => ({ companyId, id: r.issueId, title: "Review", status: "blocked" })));
+    await db.insert(chatConversations).values(requests.map(r => ({ companyId, endpointId, id: r.conversationId,
+      issueId: r.issueId, externalConversationId: r.conversationId, externalLabel: "Review" })));
     type Statement = { query: string; params: unknown[] };
     const pages: Statement[] = [], batches: Statement[] = [];
     db.$client.options.debug = (_, query, params) => {
@@ -46,9 +50,6 @@ it("looks up each GitHub request by issue without walking the assigned agent's u
     // The serving schema can predate the ordered agent index installed by a later release.
     await db.execute(sql`create index if not exists heartbeat_runs_company_agent_created_id_idx
       on heartbeat_runs (company_id, agent_id, created_at desc, id desc)`);
-    await db.insert(issues).values(requests.map(r => ({ companyId, id: r.issueId, title: "Review", status: "blocked" })));
-    await db.insert(chatConversations).values(requests.map(r => ({ companyId, endpointId, id: r.conversationId,
-      issueId: r.issueId, externalConversationId: r.conversationId, externalLabel: "Review" })));
     await db.insert(chatDeliveries).values(requests.map(r => ({ companyId, endpointId, id: r.deliveryId,
       conversationId: r.conversationId, providerEventId: r.deliveryId, deduplicationKey: r.deliveryId,
       eventKind: "message" as const, normalizedEvent: {} })));
