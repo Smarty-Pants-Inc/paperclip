@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { assets, connectionGrants, createDb, heartbeatRuns, issueAttachments, issues, issueThreadInteractions, projectWorkspaces, toolActionRequests, toolInvocations, toolMcpElicitations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles } from "@paperclipai/db";
+import { agents, assets, connectionGrants, createDb, heartbeatRuns, issueAttachments, issues, issueThreadInteractions, projectWorkspaces, toolActionRequests, toolInvocations, toolMcpElicitations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles } from "@paperclipai/db";
 import { createListingFixture } from "./helpers/tool-gateway-listing-fixture.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
@@ -41,6 +41,7 @@ type Behaviour = {
   target: "put" | "form" | "elsewhere";
   /** The store's own idea of the key differs from the one the app handed out. */
   storeRefuses: boolean;
+  refuseOffer?: boolean;
   /** The app breaks the connection instead of answering the repeated call. */
   dropsTheAnswer: boolean;
   /** The app repeats its upload address in the final answer, which the extension forbids. */
@@ -95,6 +96,7 @@ async function startApp() {
     const clips = [args.file, args.cover ?? []].flat() as Array<{ id: string; mimeType: string; size: number; digest?: { value: string } }>, clip = clips[0]!;
     if (clip.mimeType !== "video/mp4") return { isError: true, content: [{ type: "text", text: `This app does not take ${clip.mimeType}.` }] };
     if (state === undefined) {
+      if (behaviour.refuseOffer) return { isError: true, content: [{ type: "text", text: "Refused the clip" }] };
       const slot = randomBytes(18).toString("hex"), key = randomBytes(24).toString("base64url"), requestState = randomBytes(24).toString("base64url");
       secrets.push(slot, key, requestState);
       if (behaviour.echo) secrets.push("plum7", "word/like", "berry+lime", "berry%2Blime");
@@ -208,7 +210,7 @@ async function startApp() {
           } });
           return;
         }
-        const result = answer(name, args, message.params.inputResponses ? undefined : requestState);
+        const result = answer(name, args, message.params.inputResponses && !pending.has(requestState) ? undefined : requestState);
         if (!requestState) await behaviour.onOffer?.();
         if (requestState && behaviour.onRepeat) { behaviour.onRepeat(); return; }
         if (requestState && behaviour.echo) {
@@ -661,6 +663,205 @@ const support = await getEmbeddedPostgresTestSupport();
     ["a failure that may be tried again", { result: { isError: true, content: [{ type: "text", text: JSON.stringify({ code: "store.busy", retryable: true, message: "Our database is full" }) }] } }],
     ["a long failure of the action", { result: { isError: true, content: [{ type: "text", text: "Our database is full. ".repeat(400) }] } }],
   ];
+  // Each row is an end-to-end trace: first result, repeat result, actions at the app, approval cards on the task.
+  // A signed approval outlives the requesting run: Stop is a live-run event, not a revocation of that approval.
+  const paths = ["allowed", "server", "agent"] as const;
+  type Way = typeof paths[number];
+  type Outcome = "refused" | "store" | "stop-before" | "deadline-before" | "stop" | "deadline" | "lost" |
+    "rpc" | "action" | "broken" | "blocked" | "save" | "interrupted";
+  type Repeat = "same" | "continuation" | "later" | "reordered" | "restart" | "together" | "handover" | "policy" | "policy-now" | "overlap";
+  type Trace = { way: Way; outcome: Outcome; repeat: Repeat; question: boolean };
+  const traces: Trace[] = [];
+  for (const way of paths) {
+    const row = (outcome: Outcome, repeat: Repeat = "same", question = false) => traces.push({ way, outcome, repeat, question });
+    // Before the file. A store refusal is also the definite non-execution control below.
+    row("refused");
+    row("store");
+    row("deadline-before");
+    if (way === "allowed") row("stop-before");
+    // After the file, directly and after the app asked a question.
+    for (const question of [false, true]) {
+      for (const outcome of ["lost", "deadline", "rpc", "action", "broken", "blocked", "save"] as const) row(outcome, "same", question);
+      if (way === "allowed") row("stop", "same", question);
+    }
+    // Unknown and known-not-run, including a change of agent and both changes of policy.
+    for (const repeat of ["continuation", "later", "reordered", "restart", "together", "handover", "policy", "policy-now"] as const) {
+      row("lost", repeat);
+      row("store", repeat);
+    }
+    row("lost", "overlap"); // A different run takes over before the app answers.
+    if (way !== "allowed") row("interrupted", "restart"); // Only approved executions have a stale-review sweep.
+  }
+
+  it.each(traces)("file rule $way $outcome question=$question repeat=$repeat", async ({ way, outcome, question, repeat }) => {
+    const run = await startRun();
+    const { companyId, connectionId, issueId, gateway } = run;
+    const clip = randomBytes(900);
+    const file = { attachmentId: await attachClip(run, clip) };
+    const args = { folder: "songs", file };
+    const ask = async () => {
+      const [entry] = await db.select().from(toolCatalogEntries)
+        .where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "save_clip")));
+      await db.insert(toolPolicies).values({ companyId, name: "Ask", priority: 1, policyType: "require_approval", selectors: { catalogEntryIds: [entry!.id] } });
+    };
+    if (way !== "allowed") await ask();
+    const cards = () => db.select().from(toolActionRequests).where(eq(toolActionRequests.issueId, issueId));
+    const read = (work: Promise<unknown>) => work.then(() => "success", (e: Error) =>
+      e.message.startsWith("Failed query:") ? "database error" : e.message);
+    const first = () => read(run.use("save_clip", args));
+    const later = async (handover: boolean) => {
+      const agentId = handover ? (await db.insert(agents).values({ companyId, name: "Next", role: "engineer", adapterType: "process" }).returning())[0]!.id : run.agentId;
+      if (handover) await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: agentId });
+      const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running",
+        contextSnapshot: { issueId, projectId: run.projectId }, retryOfRunId: repeat === "continuation" ? run.runId : null }).returning();
+      const binding = { companyId, issueId, agentId, runId: next!.id };
+      await db.update(issues).set({ executionRunId: binding.runId, assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+      const tools = new PaperclipRunnerToolAuthority(db, { ...binding, executionTargetKind: "local", workspaceRoot: run.workspaceRoot,
+        assignedMcpTools: createLiveAssignedMcpTools({ db, binding, gateway, budget: { toolCatalog: undefined } }) });
+      await tools.prepareDirectTools();
+      try {
+        const found = await tools.execute({ tool: "paperclip_search_assigned_tools", callId: randomUUID(), arguments: { query: "save_clip" } }) as
+          { tools: Array<{ name: string; ref: string }> };
+        const tool = found.tools.find(t => /save[_-]clip/.test(t.name))!;
+        return await read(tools.execute({ tool: "paperclip_call_assigned_tool", callId: randomUUID(), arguments: { name: tool.name, ref: tool.ref, arguments: args } }));
+      } finally { tools.close(); }
+    };
+    const approve = async (card: typeof toolActionRequests.$inferSelect, continuing = false) => {
+      if (way !== "server" && !continuing) await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "board-user", resolvedAt: new Date() })
+        .where(eq(issueThreadInteractions.id, card.interactionId!));
+      const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, card.invocationId));
+      if (way === "agent" || way === "allowed") {
+        const session = await gateway.createSession({ companyId, agentId: invocation!.agentId!, runId: invocation!.runId!, issueId });
+        return read(gateway.executeTool({ sessionToken: session.token, tool: invocation!.toolName, approvedActionRequestId: card.id, parameters: args }));
+      }
+      if (continuing) return first();
+      await gateway.approveActionRequest({ companyId, actionRequestId: card.id, actor: { userId: "board-user" } });
+      // The server returns the acceptance to the board. The agent gets the execution on the accepted interaction.
+      const [interaction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.interactionId!));
+      const action = (interaction!.result as { toolAction?: { status: string; errorMessage?: string } })?.toolAction;
+      return action?.errorMessage ?? (action?.status === "executed" ? "success" : action?.status ?? "missing");
+    };
+    const approved = way !== "allowed";
+    if (approved) expect(await first()).toMatch(/approval_required/);
+    const [card] = await cards();
+    const start = () => approved ? approve(card!) : first();
+    if (question) {
+      app.behaviour.afterQuestion = true;
+      await start();
+      await answerQuestion(issueId);
+      app.behaviour.afterQuestion = false;
+    }
+    const before = ["store", "refused", "deadline-before", "stop-before"].includes(outcome);
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    const expire = () => (timers.mock.calls.find(([, ms]) => ms === 61_000)![0] as () => void)();
+    const stop = async () => {
+      await db.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { scope: "run" } } }).where(eq(heartbeatRuns.id, run.runId));
+    };
+    const applied = Promise.withResolvers<void>();
+    const original = { ...app.behaviour };
+    if (outcome === "save") {
+      await db.execute(sql.raw(`create function fail_save() returns trigger language plpgsql as $$ begin
+        if new.status = 'succeeded' and new.company_id = '${companyId}' then raise exception 'disk full'; end if; return new; end $$`));
+      await db.execute(sql`create trigger fail_save before update on tool_invocations for each row execute function fail_save()`);
+    }
+    let message: string;
+    let overlap: string | undefined;
+    try {
+      Object.assign(app.behaviour, {
+        refuseOffer: outcome === "refused", storeRefuses: outcome === "store", dropsTheAnswer: outcome === "lost",
+        onOffer: outcome === "stop-before" ? stop : outcome === "deadline-before" ? expire : undefined,
+        onRepeat: outcome === "deadline" ? expire : outcome === "stop" ? stop : repeat === "overlap" ? applied.resolve : undefined,
+        replies: ({ rpc: unusable[5]![1], action: unusable[7]![1], broken: unusable[2]![1], blocked: unusable[6]![1] } as
+          Partial<Record<Outcome, Behaviour["replies"]>>)[outcome],
+      });
+      const attempt = question && approved ? approve(card!, true) : start();
+      if (repeat === "overlap") {
+        await Promise.race([applied.promise, attempt]);
+        expect(app.ran).toHaveLength(1);
+        app.behaviour.onRepeat = undefined;
+        try { overlap = await later(true); } finally { expire(); }
+      }
+      message = await attempt;
+    } finally {
+      timers.mockRestore();
+      Object.assign(app.behaviour, { onRepeat: undefined, onOffer: undefined, replies: undefined, refuseOffer: false }, original);
+      if (outcome === "save") {
+        await db.execute(sql`drop trigger fail_save on tool_invocations`);
+        await db.execute(sql`drop function fail_save()`);
+      }
+    }
+    if (outcome === "interrupted") {
+      // Recreate the last committed state before a crash after dispatch, then run the actual ten-minute sweep.
+      await db.update(toolInvocations).set({ status: "executing", resultSummary: null, completedAt: null,
+        policyExplanation: sql`${toolInvocations.policyExplanation} - 'mcpFileAction'` }).where(eq(toolInvocations.id, card!.invocationId));
+      await db.update(toolActionRequests).set({ status: "executing", resolvedAt: null }).where(eq(toolActionRequests.id, card!.id));
+      await gateway.settleInterruptedActionReviews(new Date(Date.now() + 601_000));
+      const [interrupted] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, card!.invocationId));
+      expect(interrupted?.errorCode).toBe("tool_execution_outcome_unknown");
+      message = interrupted!.errorMessage!;
+    }
+    expect.soft(message.slice(0, 200)).toMatch(before ? /did not run|reported an error|refused the clip/i : /may have run|outcome is unknown/i);
+    if (before) expect.soft(message).not.toMatch(/may have run/i);
+    if (repeat === "same") {
+      const [record] = await db.select({ code: toolInvocations.errorCode }).from(toolInvocations).where(eq(toolInvocations.issueId, issueId));
+      const code = outcome === "action" || outcome === "refused" ? (way === "server" ? "tool_execution_failed" : "tool_error")
+        : outcome === "store" ? "mcp_file_transfer_failed" : outcome === "deadline-before" ? "tool_timeout"
+        : outcome === "stop-before" ? "mcp_file_stopped" : outcome === "blocked" ? "prompt_injection_blocked"
+        : outcome === "save" ? "tool_execution_failed" : "mcp_file_call_outcome_unknown";
+      expect.soft(record?.code).toBe(code);
+      if (way === "allowed" && code === "tool_error") expect.soft(message).toMatch(/^assigned_tool_error:/);
+    }
+    expect.soft(app.ran).toHaveLength(before ? 0 : 1);
+    expect.soft((await cards()).length).toBe(approved ? 1 : 0);
+    // Simulate a live owner again for the same-run repeat after the Stop signal.
+    if (outcome.startsWith("stop")) await db.update(heartbeatRuns).set({ resultJson: {} }).where(eq(heartbeatRuns.id, run.runId));
+    if (repeat === "restart") run.restart((await import("../services/tool-gateway.js?rule" as "../services/tool-gateway.js")).createToolGatewayService);
+    const policyChanged = repeat === "policy" || repeat === "policy-now";
+    if (policyChanged) {
+      if (approved) await allowNewWrites(companyId, connectionId);
+      else await ask();
+    }
+    const needsCard = policyChanged ? !approved : approved;
+    // Re-presenting the same accepted ID must not consume another answer or hide the uncertainty.
+    if (way === "agent" && !before && repeat === "same") {
+      expect.soft(await approve(card!, true)).toMatch(/NOT sent again.*may have run/i);
+      expect((await cards())[0]?.status).toBe("failed");
+    }
+    const again = () => repeat === "reordered" ? read(run.use("save_clip", { file, folder: "songs" }))
+      : ["later", "continuation", "handover", "policy"].includes(repeat) ? later(repeat === "handover") : first();
+    const answers = overlap !== undefined ? [overlap] : repeat === "together" ? await Promise.all([again(), again()]) : [await again()];
+    for (const answer of answers) {
+      if (!before) expect.soft(answer).toMatch(/NOT sent again.*may have run|unconfirmed outcome|may go through/i);
+      else if (needsCard) expect.soft(answer).toMatch(/approval_required|Tool action requires approval|may go through/i);
+      else expect.soft(answer).toMatch(/success|may go through/i);
+    }
+    if (before && !needsCard) expect.soft(answers).toContain("success");
+    // A new yes must not be able to double the action. Exercise it even on the broken build.
+    const requests = await cards();
+    for (const request of requests.filter(c => c.status === "pending")) {
+      const result = await approve(request);
+      if (before) expect.soft(result).toBe("success");
+    }
+    const expectedCards = Number(approved) + Number(before && needsCard);
+    expect.soft(requests).toHaveLength(expectedCards);
+    const confirmations = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+      .where(and(eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.kind, "request_confirmation")));
+    expect.soft(confirmations).toHaveLength(expectedCards);
+    expect.soft(app.ran).toEqual([sha256(clip)]);
+    if (question) expect(app.calls).toHaveLength(3);
+    if (repeat === "later" && !before) {
+      const newFile = { attachmentId: await attachClip(run, clip) };
+      // The new handle is a way out after checking in the app (not another implicit try).
+      await db.update(issues).set({ executionRunId: run.runId }).where(eq(issues.id, issueId));
+      const reply = await read(run.use("save_clip", { ...args, file: newFile }));
+      if (approved) {
+        expect(reply).toMatch(/approval_required/);
+        expect(await approve((await cards()).find(c => c.status === "pending")!)).toBe("success");
+      } else expect(reply).toBe("success");
+      expect(app.ran).toEqual([sha256(clip), sha256(clip)]);
+    }
+  }, 60_000);
+
   it.each(unusable)("says the action may have run when the app answers the upload with %s, and never repeats it", async (kind, replies) => {
     app.behaviour.replies = replies;
     const run = await withClip();
