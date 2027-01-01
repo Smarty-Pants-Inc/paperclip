@@ -1,4 +1,5 @@
 import { Brain, CirclePause, Gauge, Layers3 } from "lucide-react";
+import type { RunWorkMark } from "@/api/activity";
 import type { TaskChatActivityPhaseItem } from "./task-chat-model";
 import {
   toolActivityPresentation,
@@ -25,8 +26,27 @@ const labels: Record<ToolFamily, string> = {
   other: "Used tools",
 };
 
+const providerLabels: Record<string, string> = {
+  research: "Searched the web",
+  plan: "Worked on a plan",
+  delegation: "Worked with agents",
+  artifact: "Worked with artifacts",
+  context: "Managed context",
+  memory: "Checked memory",
+  model_identity: "Checked model settings",
+  review: "Worked in review mode",
+  hook: "Ran hooks",
+  safety: "Reviewed safety",
+  terminal: "Ran commands",
+  wait: "Waited",
+  verification: "Ran checks",
+  workspace_change: "Worked on files",
+  workspace_file: "Referenced files",
+  resource: "Added resources",
+};
+
 /** Describe observed activities, never infer success from a finished group. */
-export function completedActivitySummary(items: Activity[]) {
+export function completedActivitySummary(items: readonly Activity[] | readonly RunWorkMark[]) {
   const categories = new Map<
     string,
     { label: string; icon: ToolIcon; order: number }
@@ -50,12 +70,19 @@ export function completedActivitySummary(items: Activity[]) {
     order: number;
   }> = [];
   for (const [order, item] of items.entries()) {
-    if (item.kind === "tool") {
-      const p = toolActivityPresentation({
-        name: item.rawName ?? item.name,
-        target: item.target,
-      });
-      tools.push({ ...p, order, completed: item.status === "completed" });
+    if (item.kind === "check") add(providerLabels.verification, Layers3, order);
+    else if (item.kind === "progress" && (item.name === "hook" || item.name === "safety")) {
+      // A mark carries no result: keep it as quiet as a loaded pass.
+      const label = item.name === "hook" ? "Ran hooks" : "Auto-reviewed actions";
+      quietGovernance.push({ label, single: label, icon: Layers3, order });
+    } else if (item.kind === "progress" && item.name !== null) {
+      // Named progress is provider work; unnamed progress is the agent's prose.
+      const family = item.name === "model" ? "model_identity" : item.name;
+      add(Object.hasOwn(providerLabels, family) ? providerLabels[family] : "Activity", Layers3, order);
+    } else if (item.kind === "tool") {
+      const p = toolActivityPresentation("status" in item
+        ? { name: item.rawName ?? item.name, transport: item.transport, namespace: item.namespace, target: item.target } : { name: item.name });
+      tools.push({ ...p, order, completed: !("status" in item) || item.status === "completed" });
     } else if (item.kind === "protocol") {
       if (
         item.surface === "provider_activity" &&
@@ -108,27 +135,7 @@ export function completedActivitySummary(items: Activity[]) {
         }
         const family =
           item.surface === "provider_activity" ? item.family : item.surface;
-        const label =
-          (
-            {
-              research: "Searched the web",
-              plan: "Worked on a plan",
-              delegation: "Worked with agents",
-              artifact: "Worked with artifacts",
-              context: "Managed context",
-              memory: "Checked memory",
-              model_identity: "Checked model settings",
-              review: "Worked in review mode",
-              hook: "Ran hooks",
-              safety: "Reviewed safety",
-              terminal: "Ran commands",
-              wait: "Waited",
-              verification: "Ran checks",
-              workspace_change: "Worked on files",
-              workspace_file: "Referenced files",
-              resource: "Added resources",
-            } as Record<string, string>
-          )[family] ?? "Used tools";
+        const label = providerLabels[family] ?? "Used tools";
         add(label, p.icon, order);
       }
     }
@@ -168,7 +175,7 @@ export function completedActivitySummary(items: Activity[]) {
     else for (const quiet of quietGovernance) add(quiet.label, quiet.icon, quiet.order);
   }
   if (!categories.size) {
-    if (items.some((item) => item.kind === "thinking"))
+    if (items.some((item) => item.kind === "thinking" || item.kind === "reasoning"))
       add("Thought through the task", Brain);
     else if (items.some((item) => item.kind === "marker"))
       add("Activity stopped", CirclePause);

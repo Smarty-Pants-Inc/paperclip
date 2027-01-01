@@ -706,6 +706,8 @@ export interface PaperclipQuestionResponse {
  * values for the same `toolUseId`; a later lifecycle event may refine it.
  */
 export interface TranscriptToolDetail {
+  transport?: string;
+  namespace?: string;
   operation?: string;
   /** Command line, search pattern, URL or query. */
   subject?: string;

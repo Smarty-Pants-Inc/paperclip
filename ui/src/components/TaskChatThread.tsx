@@ -96,7 +96,7 @@ const LazyPluginChatTurnEmbeds = lazy(() =>
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
 import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, answerEndState, answerCopyText, formatAnswerDuration } from "@/components/task-chat/TaskChatAnswerFooter";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
-import { compactWorkLabel } from "@/components/task-chat/TaskChatRunnerTimeline";
+import { compactWorkLabel, isWorkNote } from "@/components/task-chat/TaskChatRunnerTimeline";
 import { ExecutionBlockerNotice, nativeFailureNoticeRunId, isConversationRecovery, isPersonStoppedRun, isExecutionRetryRefused, executionFailureDetail, type ExecutionRefusalRemedyControls } from "./ExecutionBlockerNotice";
 import type { TranscriptContentVersion, TranscriptEntry } from "@/adapters/types";
 import { isNoLiveExecutionPathNotice, isUnrecoveredFilesNotice } from "./task-chat/adjacent-errors";
@@ -2248,6 +2248,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const meta = linkedRunMetaById.get(run.id);
       if (acceptedSemanticResultDisposition(meta?.resultJson) === "yielded" ||
         pendingInteractionRunIds.has(run.id)) continue;
+      // A note between two thoughts is shown in words, which only the transcript holds.
+      if (meta?.workPreview?.some((mark, index, marks) => isWorkNote(mark) && marks[index + 1]?.kind === "reasoning")) continue;
       if (hasIndexedVisibleRunAnswer(visibleAgentCommentIdsByRun, run.id, meta?.resultJson)) deferred.add(run.id);
     }
     for (const id of inspectedRunIds.keys()) deferred.delete(id);
@@ -2659,13 +2661,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const compactReasoningByRun = useMemo(() => new Map(runs.flatMap(run => {
     const marks = linkedRunMetaById.get(run.id)?.workPreview;
     const read = !fullToolDisplay && (compactNativeRunIds.has(run.id) || deferredTranscriptRunIds.has(run.id));
-    if (!companyId || !reasoningViewerId || !isNativePaperclipRunnerRun(run) || run.status !== "succeeded" ||
+    if (!companyId || !reasoningViewerId || !isNativePaperclipRunnerRun(run) || !isTerminalRunStatus(run.status) ||
         placedWorkRunIds.has(run.id) || (!read && !inspectedRunIds.has(run.id)) ||
-        terminalFullRunIds?.has(run.id) || !marks?.some(mark => mark.kind === "reasoning") ||
+        terminalFullRunIds?.has(run.id) || !marks?.length ||
         transcriptByRun.get(run.id)?.some(entry => entry.kind === "thinking" && entry.text.trim())) return [];
-    return [[run.id, { marks, source: { companyId, viewerId: reasoningViewerId, runId: run.id, read, startedAt: run.createdAt ? toMs(run.createdAt) : 0 } }] as const];
+    const wordsRead = !cutLogRunIds.has(run.id) &&
+      transcriptByRun.get(run.id)?.some(entry => entry.kind === "assistant" && entry.text.trim());
+    return [[run.id, { marks, failed: run.status !== "succeeded", wordsRead, source: marks.some(mark => mark.kind === "reasoning")
+      ? { companyId, viewerId: reasoningViewerId, runId: run.id, read, startedAt: run.createdAt ? toMs(run.createdAt) : 0 } : undefined }] as const];
   })), [runs, companyId, reasoningViewerId, linkedRunMetaById, compactNativeRunIds, deferredTranscriptRunIds,
-    fullToolDisplay, placedWorkRunIds, inspectedRunIds, terminalFullRunIds, transcriptByRun]);
+    fullToolDisplay, placedWorkRunIds, inspectedRunIds, terminalFullRunIds, transcriptByRun, cutLogRunIds]);
 
   useCompanyLiveEvent((event) => {
     const { runId, status } = event.payload;
@@ -4438,6 +4443,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         message: historyReadFailed ? "Couldn’t load activity." : historyLoaded ? undefined : "Loading activity…",
       } : undefined;
       const deferredAnswer = sourceHasPresentationComment && Boolean(workHistory) && entries.length === 0;
+      // A failed run without a saved reply keeps its turn while its words are put off, so its work and notes stay openable.
+      const deferredFailure = source.status !== "succeeded" && Boolean(workHistory) &&
+        (deferredTranscriptRunIds.has(source.id) || inspectedRunIds.has(source.id));
       // A cold Stop can retain setup logs until reload without ever producing a display item.
       const stoppedBeforeOutput = source.runtimeMode === "legacy" && source.status === "cancelled" &&
         emptyStoppedRunIds.has(source.id) && parsedSource.length === 0;
@@ -4447,7 +4455,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           settledRunIds.add(source.id);
           continue;
         }
-        if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback && !sourcePresentationIsStopMarker) continue;
+        if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback && !sourcePresentationIsStopMarker && !deferredFailure) continue;
         // A message stopped before its run started leaves no trace once its text went back to a composer.
         // Input still shown (another person's message on a shared task) keeps one "Stopped · not sent" row.
         const stoppedBeforeStart = source.status === "cancelled" && isUserStop(source.id) && !meta?.startedAt && !sourceHasPresentationComment;
@@ -4465,7 +4473,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // A run the person stopped keeps its one 'Stopped' row, native or not (an early Stop is legacy).
         if (
           (sourceIsPaperclipRunner || (source.status === "cancelled" && isUserStop(source.id))) &&
-          (sourceAllowSummaryFallback || sourcePresentationIsStopMarker)
+          (sourceAllowSummaryFallback || sourcePresentationIsStopMarker || deferredFailure)
         ) {
           const personStopped = isUserStop(source.id) || sourcePresentationIsStopMarker;
           const savedReplyCanSeal = sourceIsPaperclipRunner && source.status === "succeeded" && !sourcePresentationIsStopMarker;
@@ -5256,6 +5264,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     compactReasoningByRun,
     visibleAgentCommentIdsByRun,
     providerRefusalByRun,
+    deferredTranscriptRunIds,
     inspectedRunIds,
     inspectRun,
     props.compactHistory,

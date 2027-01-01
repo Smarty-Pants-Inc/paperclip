@@ -73,11 +73,18 @@ function compactMarks(facts: WorkFact[]): WorkMark[] {
   return facts.filter(fact => fact.kind !== "tool" || !pairing.pairedExecution(fact.id))
     .filter(fact => fact.kind !== "compaction" || oneReceiptPerCompaction(fact))
     .sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.firstSeq - b.firstSeq)
-    .map(({ at, kind, name, firstSeq, preTokens, postTokens }) => kind === "compaction"
-      ? { at, kind, name: null, eventSeq: firstSeq, preTokens: preTokens ?? null, postTokens: postTokens ?? null }
-      : hasReasoning && kind !== "reasoning"
+    .map(({ at, kind, name: rawName, namespace, firstSeq, preTokens, postTokens }) => {
+      if (kind === "compaction") {
+        return { at, kind, name: null, eventSeq: firstSeq, preTokens: preTokens ?? null, postTokens: postTokens ?? null };
+      }
+      // Pair on bare names first. The first "__" after the prefix ends the app name.
+      const name = kind === "tool" && namespace && rawName
+        ? `mcp__${namespace.replace(/_{2,}/g, "_")}__${rawName}`
+        : rawName;
+      return hasReasoning && kind !== "reasoning"
         ? { at, kind, name, eventSeq: firstSeq }
-        : { at, kind, name });
+        : { at, kind, name };
+    });
 }
 
 const sqlLiteral = (value: string) => sql.raw(`'${value.replaceAll("'", "''")}'`);

@@ -235,10 +235,15 @@ export interface TaskChatWorkHistory {
   withoutAnswer?: boolean;
   /** Text-free work marks for one settled segment until its full history is available. */
   compact?: {
-    source: NativeRunReasoningSource;
+    /** Absent when the run wrote no thought to read. */
+    source?: NativeRunReasoningSource;
     marks: readonly RunWorkMark[];
     startMs: number;
     endMs: number;
+    /** A run that did not succeed: its open page leaves its work unfolded, and labels and words follow that. */
+    failed?: boolean;
+    /** The run's own prose is in the transcript, and no part is cut off: a saved reply alone does not count. */
+    wordsRead?: boolean;
   };
 }
 
@@ -284,6 +289,8 @@ export interface TaskChatToolItem {
   finishedAtMs?: number;
   /** Raw ACP tool name pre-collapse ("mcp__server__tool") for taxonomy lookup. */
   rawName?: string;
+  transport?: string;
+  namespace?: string;
   /** The app tool a wrapper call runs (`paperclip_call_assigned_tool`'s `name`), for its progress. */
   appToolName?: string;
   /** ACP ToolKind. */

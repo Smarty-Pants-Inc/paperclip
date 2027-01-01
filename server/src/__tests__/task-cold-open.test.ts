@@ -157,12 +157,21 @@ const support = externalDatabase ? { supported: true } : await getEmbeddedPostgr
       event(9, "item.completed", { item: { type: "tool_result", tool_use_id: "bridge-1" } }),
       event(10, "tool.execution.completed", search),
     ]);
-    expect((await preview()).filter(mark => mark.name === "search_tasks")).toHaveLength(1);
-    // A later call to the same tool has its own row.
+    const names = async () => (await preview()).map(mark => mark.name);
+    expect(await names()).toEqual(["Read", "Grep", "mcp__paperclip__search_tasks"]);
+
+    // A later bridge-only call keeps its bare name and has its own row.
+    const create = { schema: "paperclip.tool.execution.v1", name: "create_issue" };
     await db.insert(heartbeatRunEvents).values([
       event(11, "item.started", { item: { type: "tool_use", id: "bridge-2", name: "search_tasks" } }),
+      event(12, "tool.execution.completed", { ...create, executionId: "app", namespace: "linear" }),
+      event(13, "tool.execution.completed", { ...create, executionId: "local", namespace: null }),
+      event(14, "tool.execution.completed", { ...create, executionId: "other-app", namespace: "a__b" }),
     ]);
-    expect((await preview()).filter(mark => mark.name === "search_tasks")).toHaveLength(2);
+    expect(await names()).toEqual([
+      "Read", "Grep", "mcp__paperclip__search_tasks", "search_tasks",
+      "mcp__linear__create_issue", "create_issue", "mcp__a_b__create_issue",
+    ]);
   });
   it.each(["user", null] as const)("preserves initial and latest human instructions without a description (authorType=%s)", async (authorType) => {
     const bareIssueId = randomUUID();

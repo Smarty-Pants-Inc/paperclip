@@ -481,7 +481,11 @@ export function taskChatAuthoredEventSeq(item: TaskChatItem): number | undefined
 export function taskChatAuthoredAt(item: TaskChatItem): number | undefined {
   if (item.kind === "task_handoff") return item.atMs ?? Date.parse(item.handoff.createdAt);
   if (item.kind === "activity_phase") return (item.interstitial ? taskChatAuthoredAt(item.interstitial) : undefined) ?? item.items.map(taskChatAuthoredAt).find(time => time !== undefined);
-  if (item.kind === "turn") return item.items.map(taskChatAuthoredAt).find(time => time !== undefined) ?? (item.finalResponse ? taskChatAuthoredAt(item.finalResponse) : undefined);
+  if (item.kind === "turn") {
+    const at = item.items.map(taskChatAuthoredAt).find(time => time !== undefined) ?? (item.finalResponse ? taskChatAuthoredAt(item.finalResponse) : undefined);
+    // A reply saved after its run ended does not move the turn past that end, or the run's ending stands above it.
+    return at === undefined ? undefined : Math.min(at, item.finishedAtMs ?? at);
+  }
   if (item.kind === "message" && item.authoredAtMs !== undefined) return item.authoredAtMs;
   if ("atMs" in item && typeof item.atMs === "number") return item.atMs;
   if ("createdAtIso" in item && item.createdAtIso) return Date.parse(item.createdAtIso);
