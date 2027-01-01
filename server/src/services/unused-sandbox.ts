@@ -181,13 +181,14 @@ export async function retireClonePredecessors(db: Db, lease: EnvironmentLease, w
   if (!refs.length || !lease.provider || !lease.providerLeaseId || !lease.environmentId
     || lease.executionWorkspaceId !== workspaceId || lease.heartbeatRunId !== runId) return;
   const { retireReplacedReusableSandboxLease } = await import("./reusable-sandbox-resume-replacement.js");
-  const { leftSandboxUnsaved } = await import("./replaced-sandbox-cleanup.js");
   let here: SandboxSession[] | undefined;
   /** Whether a sandbox can go, asked once for each: a sandbox has a lease row for each run that used it. */
   const free = new Map<string, boolean>();
-  const canGo = async (prior: typeof environmentLeases.$inferSelect) => {
+  const canGo = async (prior: Sandbox) => {
     const sessions = await sessionsInSandbox(db, prior);
-    if (await leftSandboxUnsaved(db, prior) || await anotherTaskGoesOn(db, lease.companyId, sessions, lease.issueId)) return false;
+    // The cleanup asks the rest (leftSandboxUnsaved), and only stops a sandbox that has to stay. Unmarked, one that a crash cut a
+    // turn in would stay a candidate, and refuse every later clone of the task.
+    if (await anyTurnUnsaved(db, lease.companyId, sessions) || await anotherTaskGoesOn(db, lease.companyId, sessions, lease.issueId)) return false;
     // The saved folder alone does not show that the session arrived: a run can end before its Runner took it over, or a
     // new session can have begun instead. Only a turn of the same session here shows it.
     const own = sessions.find(session => session.save && session.issueId === lease.issueId);

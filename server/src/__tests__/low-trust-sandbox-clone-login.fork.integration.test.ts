@@ -32,6 +32,7 @@ import { environmentRunOrchestrator } from "../services/environment-run-orchestr
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { PROCESS_IDENTITY_RECORDED } from "../services/native-process-start-events.js";
+import { LAST_SAVED_TURN_KEY } from "../services/native-runtime/last-saved-turn-pin.fork.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { logger } from "../middleware/logger.js";
@@ -1003,6 +1004,26 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     await db.insert(environmentLeases).values({ ...left!, id: randomUUID(), heartbeatRunId: runId, status: "expired", cleanupStatus: null, acquiredAt: new Date(),
       metadata: await saveSession(runId, taskId, providerLeaseId, session) });
     expect((await kept()).sort()).toEqual([used, next].sort());
+  }, 120_000);
+
+  it("clones a third repository although a crash had cut a turn short in the first sandbox, which stays", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject, taskId } = await taskTurns(seeded, { oneRunnerPerTurn: true }), session = randomUUID();
+    await turn({ agent: "echo cut > $HOME/only-copy", leavesSession: "saved whole", session });
+    // The run went on from a save after its sandbox had restarted, and put the files of the turn that was cut aside there.
+    await db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ [LAST_SAVED_TURN_KEY]: { sandbox: "restarted" } })}::jsonb` })
+      .where(eq(heartbeatRuns.nativeIssueId, taskId));
+    await addToProject(SECOND);
+    await turn({ agent: "true", further: [SECOND], leavesSession: "saved whole", session });
+    await kept();
+    await addToProject(OUTSIDE);
+    await turn({ agent: "cat .paperclip-repositories/further-1/README.md", further: [SECOND, OUTSIDE], leavesSession: "saved whole", session });
+    const boxes = [...new Set(await clones())];
+    expect(boxes).toHaveLength(3);
+    expect((await kept()).sort()).toEqual([boxes[0], boxes[2]].sort());
+    expect(await readFile(path.join(boxes[0]!, "home", "only-copy"), "utf8")).toBe("cut\n");
+    expect(github.live.size).toBe(0);
   }, 120_000);
 
   it("logs no provider error in full when the folder of the side-by-side clones can't be removed", async () => {
