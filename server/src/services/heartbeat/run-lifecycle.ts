@@ -1517,10 +1517,15 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       .where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
     const rowFenceAttempts = options?.rowFenceAttempts ?? 0;
-    if (rowFence && current && fromStatuses.includes(current.run.status) && current.resultHash !== previous?.resultHash) {
+    // The queue can claim the run after the read above. A claim leaves the result as it was, so only the
+    // unstarted condition refuses the write; the fresh attempt cancels the run as the started run it now is.
+    const startedSinceRead = unstartedCancelCondition && current && (current.run.status !== previousStatus?.status ||
+      current.run.startedAt || current.run.processPid || current.run.processGroupId || current.run.runtimeMode !== "legacy");
+    if (rowFence && current && fromStatuses.includes(current.run.status) &&
+        (current.resultHash !== previous?.resultHash || startedSinceRead)) {
       if (rowFenceAttempts >= 3) {
-        logger.warn({ runId, status, attempts: rowFenceAttempts + 1 }, "run status write kept losing to concurrent result writes");
-        throw Object.assign(new Error("run status write kept losing to concurrent result writes"), { code: "40001" });
+        logger.warn({ runId, status, attempts: rowFenceAttempts + 1 }, "run status write kept losing to concurrent run writes");
+        throw Object.assign(new Error("run status write kept losing to concurrent run writes"), { code: "40001" });
       }
       const readResult = parseObject(previousStatus?.resultJson);
       const callerChanges = Object.fromEntries(Object.entries(parseObject(inputPatch?.resultJson))
