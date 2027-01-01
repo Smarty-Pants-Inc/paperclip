@@ -1,6 +1,6 @@
 {
   "id": "d13cd106-2619-456e-9173-625a123b94b8",
-  "prevId": "b629ab3d-3fb8-5fba-960d-b467a22371e0",
+  "prevId": "5d3a4b0e-6f0c-4c53-9a53-0d7a2f7c9b11",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -11963,6 +11963,38 @@
           "method": "btree",
           "with": {}
         },
+        "chat_actions_github_response_open_idx": {
+          "name": "chat_actions_github_response_open_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_response_comment'\n      and \"chat_actions\".\"status\" = 'processed' and \"chat_actions\".\"delivery_id\" is not null\n      and (coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true'\n        or (coalesce(\"chat_actions\".\"result\"->>'statusNotice', 'true') <> 'false' and \"chat_actions\".\"result\"->>'versionAt' is not null))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_actions_github_response_conversation_idx": {
+          "name": "chat_actions_github_response_conversation_idx",
+          "columns": [
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_response_comment'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "chat_actions_github_ack_work_idx": {
           "name": "chat_actions_github_ack_work_idx",
           "columns": [
@@ -12351,6 +12383,27 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_conversations_github_number_idx": {
+          "name": "chat_conversations_github_number_idx",
+          "columns": [
+            {
+              "expression": "(substring(\"external_thread_id\" from '^github:[^:]+:(?:issue:)?([1-9][0-9]*)(?::rc:[1-9][0-9]*)?$'))",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -37544,6 +37597,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "base_snapshot_id": {
+          "name": "base_snapshot_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -45994,6 +46053,18 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "primary_agent_id": {
+          "name": "primary_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "primary_agent_named_by_user_id": {
+          "name": "primary_agent_named_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -46058,6 +46129,19 @@
             "id"
           ],
           "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "invites_primary_agent_id_agents_id_fk": {
+          "name": "invites_primary_agent_id_agents_id_fk",
+          "tableFrom": "invites",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "primary_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },

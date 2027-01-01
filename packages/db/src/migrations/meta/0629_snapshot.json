@@ -1,6 +1,6 @@
 {
   "id": "7c261742-30c6-41c6-b8d2-d13292f2e006",
-  "prevId": "5d3a4b0e-6f0c-4c53-9a53-0d7a2f7c9b11",
+  "prevId": "d13cd106-2619-456e-9173-625a123b94b8",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -45817,6 +45817,20 @@
           "notNull": true,
           "default": false
         },
+        "automatic_updates": {
+          "name": "automatic_updates",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "update_channel": {
+          "name": "update_channel",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'nightly'"
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -45867,7 +45881,12 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "instance_settings_update_channel_check": {
+          "name": "instance_settings_update_channel_check",
+          "value": "\"instance_settings\".\"update_channel\" in ('nightly', 'beta', 'stable')"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.instance_user_roles": {
