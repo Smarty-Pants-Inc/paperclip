@@ -202,7 +202,7 @@ import {
   messagesAfterStop,
   type QueuedStartRun,
 } from "../lib/issue-queued-comment-queue";
-import { collectLiveIssueIds } from "../lib/liveIssueIds";
+import { collectLiveIssueIds, isLiveRunStatus } from "../lib/liveIssueIds";
 import {
   hasLegacyIssueDetailQuery,
   createIssueDetailPath,
@@ -1983,6 +1983,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         : knownRecentIssueRuns(linkedRunHistory),
     [linkedRunHistory],
   );
+  // Fork: a run that started before the live connection opened told nobody here, so read the live list for it. A run that list had and dropped has ended.
+  const listedRunIds = useRef(new Set<string>()); resolvedLiveRuns.forEach((run) => listedRunIds.current.add(run.id));
+  const unlistedRunId = knownRecentRuns.find((run) => isLiveRunStatus(run.status) && !listedRunIds.current.has(run.runId))?.runId;
+  useEffect(() => { if (unlistedRunId && liveRunsFetched) void refetchLiveRuns(); }, [unlistedRunId, liveRunsFetched, refetchLiveRuns]);
   const loadedRecentRunIds = useMemo(
     () => new Set(knownRecentRuns.map((run) => run.runId)),
     [knownRecentRuns],
