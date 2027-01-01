@@ -1,0 +1,55 @@
+name: Check database and storage fixtures
+on:
+  push:
+    branches: [ci/postgres-s3-trial]
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    name: Integration pass ${{ matrix.round }}
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+      - uses: ./.github/actions/setup-ci-dependencies
+      - name: Run selected files with disposable stores
+        env:
+          AWS_ACCESS_KEY_ID: ci-s3-access
+          AWS_SECRET_ACCESS_KEY: ci-s3-test-only
+          AWS_REGION: us-east-1
+          DO_NOT_TRACK: "1"
+          E2E_TELEMETRY_DISABLED: "1"
+        run: |
+          bash scripts/ci/start-test-stores.sh
+          cd server
+          node --import tsx ../scripts/ci/run-fixture-suites.mjs
+      - name: Report each file, including skips
+        if: ${{ !cancelled() }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs';
+          import { relative } from 'node:path';
+          const files = Object.keys(JSON.parse(readFileSync('scripts/ci/fixture-suites.json')));
+          const { testResults } = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/fixtures.json'));
+          for (const file of files) {
+            const result = testResults.find(test => relative(process.cwd(), test.name) === file);
+            const cases = result?.assertionResults ?? [];
+            const passed = cases.filter(test => test.status === 'passed').length;
+            const failed = cases.filter(test => test.status === 'failed').length;
+            const row = `${file}: ${passed} passed, ${failed} failed, ${cases.length - passed - failed} skipped`;
+            console.log(row);
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, '- ' + row + '\n');
+            if (!passed || result.status !== 'passed') process.exitCode = 1;
+          }
+          NODE

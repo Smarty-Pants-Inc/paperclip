@@ -32,5 +32,6 @@ for (const key of keys) {
 if (env.PAPERCLIP_RECOVERY_DEADLINES_TEST_DATABASE_URL) {
   env.PAPERCLIP_RECOVERY_DEADLINES_TEST_ADMIN_DATABASE_URL = env.PAPERCLIP_RECOVERY_DEADLINES_TEST_DATABASE_URL;
 }
-execFileSync("pnpm", ["exec", "vitest", "run", "--maxWorkers=2", ...files.map(file => path.relative("server", file))],
+execFileSync("pnpm", ["exec", "vitest", "run", "--maxWorkers=2", "--reporter=default", "--reporter=json",
+  `--outputFile.json=${env.RUNNER_TEMP}/fixtures.json`, ...files.map(file => path.relative("server", file))],
   { env, stdio: "inherit" });
