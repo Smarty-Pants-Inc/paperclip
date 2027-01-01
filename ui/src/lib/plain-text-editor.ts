@@ -316,7 +316,9 @@ export function $selectPlainOffset(offset: number) {
 export function movedPlainOffset(old: string, next: string, before: number, at?: number): number {
   const added = next.length - old.length;
   if (at !== undefined && added >= 0 && next.startsWith(old.slice(0, at)) && next.endsWith(old.slice(at))) {
-    return before < at || (before === at && next[at] === "\n") ? before : before + added;
+    // Put in at the very top, it stands above everything the person has: the caret goes along, also when it
+    // begins with an empty line.
+    return before < at || (before === at && at > 0 && next[at] === "\n") ? before : before + added;
   }
   // Otherwise the unchanged text before the caret, else the unchanged text after it;
   // where both are unchanged, a caret at the start of a line stays with that line.
