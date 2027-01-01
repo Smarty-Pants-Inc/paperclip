@@ -48,6 +48,8 @@ export async function leavesSaveNextAction(db: Pick<Db, "select">, input: { comp
 type Unrecoverable = Parameters<typeof unrecoverableSavedFilesNotice>[0];
 type Owed = { sourceRunId: string; workspaceId: string; failure: Unrecoverable };
 const OWED_KEY = "lastSaveNotice";
+/** The row that names the run whose files are missing. The agent's own word about them is found by it (filesNotBroughtOver). */
+const STOPPED_RUN = "Stopped run";
 /** On the settled hold: the notice waits for a start that has the task's files. */
 export const lastSaveNoticeOwed = (owed: Owed) => ({ [OWED_KEY]: owed });
 
@@ -62,9 +64,10 @@ export async function sayWhatFilesTheTurnHas(db: Db, input: { companyId: string;
     await issueService(tx as unknown as Db).addComment(input.issueId, lastSave ? CONTINUED_FROM_LAST_SAVE_NOTICE : unrecoverableSavedFilesNotice(owed.failure), {}, {
       authorType: "system",
       presentation: { ...systemNoticePresentation({ tone: "warning", title: "Some files were not recovered" }), detailsDefaultOpen: true },
-      metadata: { version: 1, kind: UNRECOVERED_FILES_NOTICE_KIND, sourceRunId: owed.sourceRunId, successorRunId: input.runId,
+      // Without `sourceRunId`: the page hides a notice about a run once a newer one is there, and here one always is.
+      metadata: { version: 1, kind: UNRECOVERED_FILES_NOTICE_KIND, successorRunId: input.runId,
         sections: [{ title: "Recovery", rows: [
-          { type: "run_link", label: "Stopped run", runId: owed.sourceRunId, title: "Earlier work" },
+          { type: "run_link", label: STOPPED_RUN, runId: owed.sourceRunId, title: "Earlier work" },
           { type: "run_link", label: "Continuing run", runId: input.runId, title: lastSave ? "Last save" : "New workspace" },
           { type: "key_value", label: "Recovery reason", value: owed.failure.code },
         ] }] },
@@ -91,6 +94,7 @@ export async function filesNotBroughtOver(db: Pick<Db, "select">, input: { compa
   if (typeof from !== "string") return null;
   const [notice] = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
     eq(issueComments.issueId, input.issueId), eq(issueComments.authorType, "system"), eq(issueComments.body, CONTINUED_FROM_LAST_SAVE_NOTICE),
-    sql`${issueComments.metadata}->>'kind' = ${UNRECOVERED_FILES_NOTICE_KIND} and ${issueComments.metadata}->>'sourceRunId' = ${from}`)).limit(1);
+    sql`${issueComments.metadata}->>'kind' = ${UNRECOVERED_FILES_NOTICE_KIND} 
+      and ${issueComments.metadata} @> ${JSON.stringify({ sections: [{ rows: [{ type: "run_link", label: STOPPED_RUN, runId: from }] }] })}::jsonb`)).limit(1);
   return notice ? said : null;
 }
