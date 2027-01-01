@@ -102,11 +102,12 @@ describeEmbeddedPostgres("POST /api/issues/:id/read narrow lookup", () => {
     expect(getByIdentifierSpy).not.toHaveBeenCalled();
 
     const uuidIssueSelects = queries.filter((q) => /select\b/i.test(q) && /\bfrom\s+"issues"/i.test(q));
-    expect(uuidIssueSelects).toHaveLength(1);
-    expect(uuidIssueSelects[0]).not.toContain('"description"');
-    expect(uuidIssueSelects[0]).not.toContain("issue_labels");
-    expect(uuidIssueSelects[0]).not.toContain("chat_message_links");
-    expect(uuidIssueSelects[0]).not.toContain("issue_thread_interactions");
+    // the task, and whether this person may read it
+    expect(uuidIssueSelects).toHaveLength(2);
+    expect(uuidIssueSelects.join()).not.toContain('"description"');
+    expect(uuidIssueSelects.join()).not.toContain("issue_labels");
+    expect(uuidIssueSelects.join()).not.toContain("chat_message_links");
+    expect(uuidIssueSelects.join()).not.toContain("issue_thread_interactions");
 
     queries.length = 0;
     const byIdRes = await request(app)
@@ -118,11 +119,11 @@ describeEmbeddedPostgres("POST /api/issues/:id/read narrow lookup", () => {
     expect(getByIdentifierSpy).not.toHaveBeenCalled();
 
     const identIssueSelects = queries.filter((q) => /select\b/i.test(q) && /\bfrom\s+"issues"/i.test(q));
-    expect(identIssueSelects).toHaveLength(1);
-    expect(identIssueSelects[0]).not.toContain('"description"');
-    expect(identIssueSelects[0]).not.toContain("issue_labels");
-    expect(identIssueSelects[0]).not.toContain("chat_message_links");
-    expect(identIssueSelects[0]).not.toContain("issue_thread_interactions");
+    expect(identIssueSelects).toHaveLength(2);
+    expect(identIssueSelects.join()).not.toContain('"description"');
+    expect(identIssueSelects.join()).not.toContain("issue_labels");
+    expect(identIssueSelects.join()).not.toContain("chat_message_links");
+    expect(identIssueSelects.join()).not.toContain("issue_thread_interactions");
 
     const activities = await ctx.db
       .select()

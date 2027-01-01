@@ -404,7 +404,8 @@ export function resolveBoardFormalApprovalAuthority(
  *   - missing resource          → 404 `{ error: notFoundMessage }`, returns null
  *   - exists but cross-tenant   → identical 404, returns null
  *   - accessible                → runs `assertCompanyAccess` (write-path
- *     membership checks on non-safe methods) and returns the resource
+ *     membership checks on non-safe methods) and returns the resource;
+ *     a route for the caller's own marks passes `assertPersonalCompanyAccess`
  *
  * Usage:
  *
@@ -420,6 +421,7 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
   resource: T | null | undefined | Promise<T | null | undefined>,
   notFoundMessage: string,
   notFoundBody: Record<string, unknown> = { error: notFoundMessage },
+  assertAccess: typeof assertCompanyAccess = assertCompanyAccess,
 ): Promise<T | null> {
   const resolved = await resource;
   // Say why, rather than that the task is missing. Lists leave it out by the same rule.
@@ -429,7 +431,7 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
     res.status(404).json(notFoundBody);
     return null;
   }
-  assertCompanyAccess(req, resolved.companyId);
+  assertAccess(req, resolved.companyId);
   markPrivateThreadAnswer(req, res, resolved);
   return resolved;
 }

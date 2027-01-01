@@ -408,6 +408,7 @@ import {
   assertAuthenticated,
   assertBoard,
   assertCompanyAccess,
+  assertPersonalCompanyAccess,
   getAccessibleResource,
   getActorInfo,
   hasCompanyAccess,
@@ -14973,12 +14974,14 @@ export function issueRoutes(
     res.json(removed);
   });
 
+  // A person's own read mark: a viewer keeps theirs too, on tasks they may read. Recents shows a task once it has one.
   router.post("/issues/:id/read", async (req, res) => {
     const id = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, id), "Issue not found");
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, id), "Issue not found", undefined, assertPersonalCompanyAccess);
     if (!issue) return;
     if (req.actor.type !== "board") { res.status(403).json({ error: "User authentication required" }); return; }
     if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const input = markIssueReadSchema.parse(req.body ?? {});
     let readAt: Date | SQL = new Date();
     if (input.throughCommentId) {
@@ -15007,6 +15010,8 @@ export function issueRoutes(
       res,
       svc.getById(id),
       "Issue not found",
+      undefined,
+      assertPersonalCompanyAccess,
     );
     if (!issue) return;
     if (req.actor.type !== "board") {
@@ -15017,6 +15022,7 @@ export function issueRoutes(
       res.status(403).json({ error: "User context required" });
       return;
     }
+    if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const removed = await svc.markUnread(
       issue.companyId,
       issue.id,
