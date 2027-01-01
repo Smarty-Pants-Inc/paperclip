@@ -72,14 +72,16 @@ export class History {
 
   /**
    * Hands over the document as it was right after edit `seq`, as one Yjs update; null if there was none. The log is put
-   * together a piece at a time, and the next one waits until this has left (`send`).
+   * together a piece at a time, and the next one waits until this has left (`send`), or whoever asked has gone.
    */
-  async at(documentId: string, docId: string, seq: string, send: (state: Uint8Array | null) => Promise<void>): Promise<void> {
+  async at(documentId: string, docId: string, seq: string, { send, gone }: { send: (state: Uint8Array | null) => Promise<void>; gone: () => boolean }): Promise<void> {
     const { rows } = await this.store.pool.query<{ bytes: string | null }>("select sum(byte_size) as bytes from smart_updates where document_id = $1 and part = $2 and seq <= $3", [documentId, docId, seq]);
     if (rows[0].bytes === null) return send(null);
     await this.inTurn(() => own.during(3 * Math.min(Number(rows[0].bytes), memory.LARGEST_BYTES), async () => {
       let whole: Uint8Array | null = null;
+      if (gone()) return;
       for await (const page of this.store.editsSince(documentId, docId, "0", seq)) {
+        if (gone()) return;
         whole = await mergedInTurns([...(whole ? [whole] : []), ...page.map((e) => e.update)]);
         memory.traffic(4 * page.reduce((n, e) => n + e.update.byteLength, 0) + whole.byteLength);
       }

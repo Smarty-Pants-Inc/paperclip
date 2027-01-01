@@ -193,7 +193,8 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
       const [, documentId, what, seq] = req.url?.match(READ) ?? [];
       if (what === "history" && !seq) return json(200, { versions: await history.list(documentId, PAGE) });
       if (what !== "at" || !seq) return json(404, { code: "no-version", error: "This version doesn't exist." });
-      await history.at(documentId, PAGE, seq, async (state) => {
+      await history.at(documentId, PAGE, seq, { gone: () => res.destroyed, send: async (state) => {
+        if (res.destroyed) return; // its "close" has been, and doesn't come again
         if (!state) return json(404, { code: "no-version", error: "This version doesn't exist." });
         // It counts against the ceiling until whoever asked has it, or has taken too long.
         const gone = new Promise((go) => res.once("close", go));
@@ -202,7 +203,7 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
         res.end(state);
         await gone;
         clearTimeout(patience);
-      });
+      } });
     })().catch((err) => {
       console.error("[smarts] a request failed:", kindOf(err));
       if (res.headersSent) res.destroy();

@@ -36,7 +36,7 @@ import { deletesNothing, Known, reaches } from "./known.ts";
 import * as memory from "./memory.ts";
 import { metrics } from "./metrics.ts";
 import { type MissedEdits, Outbox } from "./packets.ts";
-import { MESSAGE, type Share, shareOf } from "./share.ts";
+import { MESSAGE, type Share, shareOf, tellWhatWaits } from "./share.ts";
 import { BaseReplaced, type CommittedUpdate, CommitWithdrawn, DocumentClosed, type Outline, SLICE, type StoredUpdate, type SmartStore } from "./store.ts";
 import { CLOSE, type Close, type May, sayRefused } from "./words.ts";
 
@@ -65,6 +65,8 @@ export type Conn = {
   user: Person;
   /** What this person may ask of the service, over all their connections. */
   share: Share;
+  /** Why edits from here can't be saved just now. Changed by `tellWhatWaits` only, which also tells the page. */
+  waits: { noRoom: boolean; tooMuch: boolean };
   awarenessClients: Set<number>;
   /** Set by Room.cut: this person's access ended; nothing more is read from or sent to them. */
   cut?: boolean;
@@ -197,6 +199,7 @@ export function newConn(ws: WebSocket, user: Person): Conn {
     ws,
     user,
     share: shareOf(user.id),
+    waits: { noRoom: false, tooMuch: false },
     awarenessClients: new Set(),
     outbox,
     editedAt: 0,
@@ -554,7 +557,7 @@ export class Room implements memory.Tenant {
   private tellEditing(on: boolean) {
     if (this.editing === on) return;
     this.editing = on;
-    for (const c of this.conns) c.send(on ? { t: "editing", on } : { t: "editing", on, why: "no-room" });
+    for (const c of this.conns) tellWhatWaits(c, { noRoom: !on });
   }
 
   // ---- people ----
@@ -567,7 +570,7 @@ export class Room implements memory.Tenant {
     };
     conn.share.joins(conn);
     if (this.presence.size) conn.outbox.cursors();
-    if (!this.editing) conn.send({ t: "editing", on: false, why: "no-room" });
+    if (!this.editing) tellWhatWaits(conn, { noRoom: true });
     else if (!this.host && this.jobs === 0) setImmediate(() => memory.openAhead(() => this.openAgain()));
   }
 
@@ -1523,7 +1526,7 @@ export class Room implements memory.Tenant {
       const user = (e.state?.user ?? null) as { id?: string } | null;
       if (e.state !== null && user?.id !== conn.user.id) continue;
       if (e.state !== null) e.state = { ...e.state, user: { ...user, name: conn.user.name } }; // as Paperclip knows them, not as the page says
-      if (e.state !== null && JSON.stringify(e.state).length > CURSOR_BYTES) {
+      if (e.state !== null && Buffer.byteLength(JSON.stringify(e.state)) > CURSOR_BYTES) {
         const { color } = e.state;
         metrics.limits.cursors += 1;
         e.state = { user: conn.user, ...(typeof color === "string" && color.length < 100 ? { color } : {}) };

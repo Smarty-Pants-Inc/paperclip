@@ -144,24 +144,36 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
    * What takes long to read, one after the other for each person or agent: an earlier version is put together from every
    * edit before it, and figures count the whole company.
    */
-  const reads = new Map<string, { last: Promise<void>; waiting: number }>();
+  const reads = new Map<string, (() => void)[]>(); // those who wait, for everybody of whom something is being read
   async function inTurn(req: Request, res: Response, read: () => Promise<void>) {
     const reader = getActorInfo(req).actorId;
-    const mine = reads.get(reader) ?? { last: Promise.resolve(), waiting: 0 };
-    if (mine.waiting >= READS_WAITING) return refuse(res, "too-many");
-    reads.set(reader, mine);
-    mine.waiting += 1;
-    const since = Date.now();
-    const turn = mine.last.then(async () => {
-      if (res.destroyed) return; // they have gone on meanwhile
-      if (Date.now() - since > READ_WAITS_MS) return refuse(res, "too-many");
+    const line = reads.get(reader);
+    if (!line) reads.set(reader, []);
+    else if (line.length >= READS_WAITING) return refuse(res, "too-many");
+    else {
+      const how = await new Promise<"called" | "late" | "gone">((resolve) => {
+        const end = (why: "called" | "late" | "gone") => {
+          clearTimeout(patience);
+          res.off("close", gone);
+          const at = line.indexOf(called);
+          if (at >= 0) line.splice(at, 1);
+          resolve(why);
+        };
+        const called = () => end("called"), gone = () => end("gone");
+        const patience = setTimeout(() => end("late"), READ_WAITS_MS);
+        res.once("close", gone);
+        line.push(called);
+      });
+      if (how === "late") return refuse(res, "too-many");
+      if (how === "gone") return;
+    }
+    try {
       await read();
-    }).finally(() => {
-      mine.waiting -= 1;
-      if (mine.waiting === 0) reads.delete(reader);
-    });
-    mine.last = turn.catch(() => undefined);
-    await turn;
+    } finally {
+      const next = reads.get(reader)![0];
+      if (next) next();
+      else reads.delete(reader);
+    }
   }
 
   router.get(["/smarts/:id/history", "/smarts/:id/at/:seq"], async (req, res) => {

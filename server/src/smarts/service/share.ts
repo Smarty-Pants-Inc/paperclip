@@ -32,7 +32,9 @@ export const MESSAGE = KB;
 const ROW = 440;
 /** After a refused edit nothing is taken for this long, so that the page doesn't ask again at once. */
 const REST_MS = 3_000;
-const WAITS = { t: "editing", on: false, why: "too-much", say: sayRefused("too-much") };
+const ON = { t: "editing", on: true };
+const NO_ROOM = { t: "editing", on: false, why: "no-room" };
+const TOO_MUCH = { t: "editing", on: false, why: "too-much", say: sayRefused("too-much") };
 /** Of a message that isn't complete yet, this much is read from anybody. */
 const PIECE = 64 * KB;
 const LARGE_AT_ONCE = Math.max(1, Math.floor(memory.CEILING_MB / 256));
@@ -129,9 +131,9 @@ export class Share {
       metrics.limits.saved += 1;
       this.saving = setTimeout(() => {
         this.saving = null;
-        for (const c of this.windows) c.send({ t: "editing", on: true });
+        for (const c of this.windows) tellWhatWaits(c, { tooMuch: false });
       }, Math.max(REST_MS, this.saved.owed()));
-      for (const c of this.windows) c.send(WAITS);
+      for (const c of this.windows) tellWhatWaits(c, { tooMuch: true });
     }
     return false;
   }
@@ -146,7 +148,7 @@ export class Share {
     this.windows.add(conn);
     open += 1;
     if (this.reading) conn.outbox.rest(true);
-    if (this.saving) conn.send(WAITS);
+    if (this.saving) tellWhatWaits(conn, { tooMuch: true });
   }
 
   leaves(conn: Conn) {
@@ -158,6 +160,17 @@ export class Share {
   rested(): number {
     return Math.max(this.read.full(), this.saved.full(), this.asked.full(), this.opened.full());
   }
+}
+
+/**
+ * Two things can keep edits from being saved: there is no room for the document (memory.ts), and this person has sent too
+ * much. Whichever changes, the page hears what holds of both: that it can go on only when neither is in the way.
+ */
+export function tellWhatWaits(conn: Conn, change: Partial<Conn["waits"]>) {
+  const now = () => (conn.waits.noRoom ? NO_ROOM : conn.waits.tooMuch ? TOO_MUCH : ON);
+  const before = now();
+  Object.assign(conn.waits, change);
+  if (now() !== before) conn.send(now());
 }
 
 /** Everybody's windows. */

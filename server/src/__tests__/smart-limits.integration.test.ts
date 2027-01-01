@@ -21,6 +21,15 @@ async function newcomer(name: string) {
 /** Words that can't be made smaller. */
 const noise = (length: number) => Array.from({ length: Math.ceil(length / 10) }, () => Math.random().toString(36).slice(2, 12).padEnd(10, "x")).join("").slice(0, length);
 const told = (w: Window, t: string) => w.heard.filter((m) => m.t === t);
+/** A document that is small to send, and large once it's open: it has thirty thousand pieces. */
+async function large(who: Person) {
+  const pieces = new Y.Doc();
+  pieces.transact(() => { for (let n = 0; n < 30_000; n++) pieces.getMap("pieces").set(`p${n}`, n); });
+  const id = await newSmart(who, task), w = await who.open(id);
+  expect((await w.request({ t: "push", doc: "page", op: "pieces", data: Buffer.from(Y.encodeStateAsUpdate(pieces)).toString("base64") })).t).toBe("ack");
+  await w.leave();
+  return id;
+}
 
 /** A connection without a page behind it: it sends whatever it's told to, and reads only what it wants to. */
 async function bare(who: Person, id: string) {
@@ -31,37 +40,6 @@ async function bare(who: Person, id: string) {
   return Object.assign(ws, { wire: (ws as unknown as { _socket: net.Socket })._socket });
 }
 const bares: WebSocket[] = [];
-
-// Bea writes all the while, in a document of another company.
-let writing = false, lines = 0, slowest = 0, writer: Promise<void>, process_ = 0;
-beforeEach(async () => {
-  process_ = (await until("the documents' process", () => server.process())).pid;
-  const w = await bea.open(await newSmart(bea, beasTask));
-  writing = true;
-  lines = slowest = 0;
-  writer = (async () => {
-    while (writing) {
-      const at = Date.now();
-      expect((await w.type(`Line ${lines}`)).t, "her line is saved").toBe("ack");
-      lines += 1;
-      slowest = Math.max(slowest, Date.now() - at);
-      await new Promise((go) => setTimeout(go, 50));
-    }
-    expect(w.text().split("\n").filter(Boolean)).toHaveLength(lines);
-  })();
-  writer.catch(() => undefined);
-});
-afterEach(async () => {
-  writing = false;
-  await writer;
-  for (const ws of bares.splice(0)) ws.terminate();
-  await Window.leaveAll();
-  const now = server.process()!;
-  expect(now.pid, "it is the same process").toBe(process_);
-  expect(now.peakMb, "the most it ever had").toBeLessThan(512);
-  expect(lines, "she could write").toBeGreaterThan(5);
-  expect(slowest, "and didn't wait").toBeLessThan(3_000);
-});
 
 beforeAll(async () => {
   server = await TestServer.start();
@@ -79,6 +57,37 @@ beforeAll(async () => {
 afterAll(() => server?.end());
 
 describe("one person", () => {
+  // Bea writes all the while, in a document of another company.
+  let writing = false, lines = 0, slowest = 0, writer: Promise<void>, process_ = 0;
+  beforeEach(async () => {
+    process_ = (await until("the documents' process", () => server.process())).pid;
+    const w = await bea.open(await newSmart(bea, beasTask));
+    writing = true;
+    lines = slowest = 0;
+    writer = (async () => {
+      while (writing) {
+        const at = Date.now();
+        expect((await w.type(`Line ${lines}`)).t, "her line is saved").toBe("ack");
+        lines += 1;
+        slowest = Math.max(slowest, Date.now() - at);
+        await new Promise((go) => setTimeout(go, 50));
+      }
+      expect(w.text().split("\n").filter(Boolean)).toHaveLength(lines);
+    })();
+    writer.catch(() => undefined);
+  });
+  afterEach(async () => {
+    writing = false;
+    await writer;
+    for (const ws of bares.splice(0)) ws.terminate();
+    await Window.leaveAll();
+    const now = server.process()!;
+    expect(now.pid, "it is the same process").toBe(process_);
+    expect(now.peakMb, "the most it ever had").toBeLessThan(512);
+    expect(lines, "she could write").toBeGreaterThan(5);
+    expect(slowest, "and didn't wait").toBeLessThan(3_000);
+  });
+
   it("opens window after window: from the 41st on they are told so, and closing one makes room", async () => {
     const mal = await newcomer("Mal"), id = await newSmart(mal, task);
     const open = await Promise.all(Array.from({ length: 40 }, () => mal.open(id)));
@@ -187,7 +196,15 @@ describe("one person", () => {
       encoding.writeVarString(e, JSON.stringify({ user: { id: mal.id, name: "Mo" }, color: "#0a84ff", more: "y".repeat(2 * MB) }));
       all[n % all.length].send(JSON.stringify({ t: "aw", data: Buffer.from(encoding.toUint8Array(e)).toString("base64") }));
     }
-    const seen = await until("Ada sees him", () => told(w, "aw").at(-1));
+    // Three bytes a letter: 36 KB, and only 12,000 letters.
+    const wide = encoding.createEncoder();
+    encoding.writeVarUint(wide, 1);
+    encoding.writeVarUint(wide, 5_000);
+    encoding.writeVarUint(wide, 1);
+    encoding.writeVarString(wide, JSON.stringify({ user: { id: mal.id, name: "Mo" }, color: "#e5484d", more: "語".repeat(12_000) }));
+    (await bare(mal, id)).send(JSON.stringify({ t: "aw", data: Buffer.from(encoding.toUint8Array(wide)).toString("base64") }));
+    await until("Ada sees that one too", () => told(w, "aw").some((m) => Buffer.from(m.data, "base64").includes("#e5484d")));
+    const seen = told(w, "aw").find((m) => Buffer.from(m.data, "base64").includes("#0a84ff"))!;
     const cursor = Buffer.from(seen.data, "base64").toString("latin1");
     expect(cursor).toContain('"name":"Mo"');
     expect(cursor).toContain("#0a84ff");
@@ -226,7 +243,7 @@ describe("one person", () => {
     const answers = await Promise.all(Array.from({ length: 60 }, () => mal.ask("GET", `/api/smarts/${id}/at/${versions[0].seq}`)));
     const refused = answers.filter((a) => a.status !== 200);
     expect(answers.length - refused.length).toBeGreaterThan(1);
-    expect(refused.length).toBeGreaterThanOrEqual(40);
+    expect(refused.length).toBeGreaterThanOrEqual(39);
     for (const a of refused) expect(a).toMatchObject({ status: 429, body: { code: "too-many", error: "You've asked for this too many times at once. Try again in a moment." } });
     expect((await ada.ask("GET", `/api/smarts/${id}/at/${versions[0].seq}`)).status, "somebody else gets it").toBe(200);
   }, 60_000);
@@ -261,5 +278,130 @@ describe("one person", () => {
     await Promise.all(busy);
     expect(questions, "120 at once and 40 a second for him, and one for each of Bea's lines").toBeLessThan(120 + 40 * seconds + 25 * seconds + 50);
     expect(longest).toBeLessThan(1_500);
+  }, 60_000);
+
+  it("has left a page whose finished version takes long: others wait for theirs, but nobody who locks a document", async () => {
+    const mal = await newcomer("Malou"), his = await newSmart(mal, task), key = (await ada.ok("POST", `/api/issues/${task}/smarts`, { title: "To be locked" }));
+    const w = await mal.open(his), hers = await ada.open(key.id);
+    expect((await w.type("A line")).t).toBe("ack");
+    expect((await hers.type("Her last words")).t).toBe("ack");
+    const db = new pg.Client(server.databaseUrl);
+    await db.connect();
+    try {
+      const finished = async () => (await db.query("select 1 from smart_documents where document_id = $1 and finished_seq > 0", [his])).rowCount === 1;
+      // His version can't be saved as long as this holds his document.
+      await db.query("begin");
+      await db.query("select 1 from documents where id = $1 for update", [his]);
+      w.ws.close(4000, "left");
+      await w.gone();
+      await new Promise((go) => setTimeout(go, 500));
+      const at = Date.now();
+      expect((await ada.ask("POST", `/api/issues/${task}/documents/${key.key}/lock`, {})).status).toBe(200);
+      expect(Date.now() - at).toBeLessThan(2_500);
+      expect(await finished()).toBe(false);
+      await db.query("commit");
+      await until("his is finished too", finished);
+    } finally {
+      await db.end();
+    }
+  }, 60_000);
+
+  it("has sent too much, and there's no room for one of their documents: that page hears that it can go on only when both are over", async () => {
+    const mal = await newcomer("Milan");
+    const hers: string[] = [], his = await large(mal);
+    for (let n = 0; n < 24; n++) hers.push(await large(ada));
+    const fill = await mal.open(await newSmart(mal, task));
+    // All of Ada's are written in all the time, so none of them makes room.
+    const windows = await Promise.all(hers.map((id) => ada.open(id)));
+    let on = true;
+    const busy = windows.map(async (w) => { for (; on; await new Promise((go) => setTimeout(go, 1_000))) await w.type("more"); });
+    try {
+      await until("there's no room any more", () => windows.some((w) => told(w, "editing").at(-1)?.why === "no-room"));
+      const w = await mal.open(his);
+      await until("none for his either", () => told(w, "editing").at(-1)?.why === "no-room");
+      // The same large edit again and again: nothing of it is stored twice, but all of it counts as sent.
+      const edit = fill.edit((page) => page.getText("words").insert(0, noise(MB)));
+      let answer: any;
+      do answer = await fill.request(edit); while (answer.t === "ack");
+      expect(answer.error).toBe("too-much");
+      await until("he may send again", () => told(fill, "editing").at(-1)?.on === true, 90_000);
+      await new Promise((go) => setTimeout(go, 1_000));
+      expect(told(w, "editing").filter((m) => m.on), "the page without room hears nothing of that").toEqual([]);
+      on = false;
+      await Promise.all(busy);
+      await Promise.all(windows.map((one) => one.leave()));
+      await until("there is room for his", () => told(w, "editing").at(-1)!.on === true, 60_000);
+      expect((await w.type("At last")).t).toBe("ack");
+    } finally {
+      on = false;
+    }
+  }, 300_000);
+});
+
+describe("a read that takes long", () => {
+  /** Holds up every read of the edits until the returned function is called. */
+  async function holdUp() {
+    const [db, look] = [new pg.Client(server.databaseUrl), new pg.Client(server.databaseUrl)];
+    await Promise.all([db.connect(), look.connect()]);
+    await db.query("begin");
+    await db.query("lock table smart_updates in access exclusive mode");
+    const waiting = async () => Number((await look.query("select count(*) as n from pg_stat_activity where application_name = 'paperclip-smarts' and wait_event_type = 'Lock' and query ~ '(op_id like|^select sum)'")).rows[0].n);
+    return { waiting, letGo: async () => { await db.query("rollback"); await Promise.all([db.end(), look.end()]); } };
+  }
+  const get = (who: Person, route: string, signal?: AbortSignal) => fetch(`${server.origin}${route}`, { headers: { cookie: who.cookie }, signal }).then(async (r) => (await r.arrayBuffer(), r.status));
+  /** They ask, and go on to something else before there is an answer. */
+  async function breaksOff(who: Person, route: string, held: Awaited<ReturnType<typeof holdUp>>) {
+    const before = await held.waiting(), gone = new AbortController();
+    const asked = get(who, route, gone.signal).catch(() => "broken off");
+    await until("it is being read", async () => (await held.waiting()) > before);
+    gone.abort();
+    expect(await asked).toBe("broken off");
+  }
+
+  it("is broken off: the same person's next ones are answered, in every document", async () => {
+    const mal = await newcomer("Nils"), id = await newSmart(mal, task), other = await newSmart(mal, task);
+    await (await mal.open(id)).type("A line");
+    await Window.leaveAll();
+    const held = await holdUp();
+    try {
+      await breaksOff(mal, `/api/smarts/${id}/history`, held);
+      await new Promise((go) => setTimeout(go, 300)); // the server hears of it
+    } finally {
+      await held.letGo();
+    }
+    for (const route of [`${id}/history`, `${other}/history`, `${other}/figures?show=org.tasks`]) expect([route, await get(mal, `/api/smarts/${route}`, AbortSignal.timeout(5_000)).catch(() => "no answer")]).toEqual([route, 200]);
+  }, 60_000);
+
+  it("is broken off while an earlier version is put together: that holds up nobody else", async () => {
+    const mal = await newcomer("Nora"), id = await newSmart(mal, task);
+    await (await mal.open(id)).type("A line");
+    await Window.leaveAll();
+    const { versions } = await mal.ok("GET", `/api/smarts/${id}/history`), at = `/api/smarts/${id}/at/${versions[0].seq}`;
+    for (let n = 0; n < 4; n++) {
+      const held = await holdUp();
+      try {
+        await breaksOff(mal, at, held);
+        await new Promise((go) => setTimeout(go, 300));
+      } finally {
+        await held.letGo();
+      }
+    }
+    for (const who of [mal, ada]) expect([who.name, await get(who, at, AbortSignal.timeout(5_000)).catch(() => "no answer")]).toEqual([who.name, 200]);
+  }, 60_000);
+
+  it("keeps the next one waiting for ten seconds and no longer", async () => {
+    const mal = await newcomer("Nico"), id = await newSmart(mal, task);
+    const held = await holdUp();
+    try {
+      const first = get(mal, `/api/smarts/${id}/history`);
+      await until("the first is being read", async () => (await held.waiting()) > 0);
+      const since = Date.now();
+      expect(await get(mal, `/api/smarts/${id}/figures?show=org.tasks`, AbortSignal.timeout(20_000)).catch(() => "no answer")).toBe(429);
+      expect(Date.now() - since).toBeGreaterThan(9_000);
+      await held.letGo();
+      expect(await first, "the first one is still answered").toBe(200);
+    } finally {
+      await held.letGo().catch(() => undefined);
+    }
   }, 60_000);
 });
