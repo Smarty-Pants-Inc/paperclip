@@ -9,8 +9,12 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 const WORDS = "Check April too.";
-const isUnpacking = (command: string) => /tar --zstd .* -xf \S+\/provider-pack\.upload-/.test(command);
-const isDelete = (command: string) => /^sh -c rm -rf -- \S+\/provider-pack.$/.test(command);
+const isUnpacking = (command: string) => /tar --zstd .* -xf \S+\/provider-pack\.v\d+-[0-9a-f]{8}\.upload-/.test(command);
+/** A delete of the last pack that the start waits for. There is none any more while there is room for two. */
+const isDelete = (command: string) => /rm -rf -- "\$b"/.test(command);
+/** The look at the last pack and the room beside it, and the step that gives its place to the new one. */
+const isPlaceLook = (command: string) => command.includes("paperclip-pack-room=");
+const isSwitch = (command: string) => command.includes(".link-") && command.includes("mv -fT");
 /** A read that checks the pack: its files, or their identity since the last check. */
 const isCheck = (command: string) => command.includes("/provider-pack/") && command.includes("packIdentity");
 /** A look at the saved conversation: the Runner has written it, and the provider has its own file of it. */
@@ -52,7 +56,8 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
   const isStateReadBehindThePack = (command: string) => isStateRead(command) && limits(isUnpacking).length > 0 && limits(isStateRead).length === 2;
   boxIt.each([
     ["the first read of the last Runner's state needs 30 seconds", isFirstStateRead, 30],
-    ["the delete of the old pack needs 180 seconds", isDelete, 180],
+    ["the look at the last pack needs 30 seconds", isPlaceLook, 30],
+    ["the switch to the new pack needs 30", isSwitch, 30],
     ["the unpacking of the new one needs 200", isUnpacking, 200],
     ["a check of the pack needs 90", isCheck, 90],
     ["the look at the saved conversation needs 30", isFirstLook, 30],
@@ -78,7 +83,8 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
   boxIt("gives the longer limits to these commands only", async () => {
     await t.say(WORDS, {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
-    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[300_000], [300_000], [120_000], 60_000]);
+    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[], [300_000], [120_000], 60_000]);
+    expect([limits(isPlaceLook), limits(isSwitch)]).toEqual([[60_000], [60_000]]);
     expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[60_000], [60_000, 60_000], [60_000]]);
     // The next message in the same sandbox finds its pack there. Only the check of it and the very first read keep the longer limit.
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
@@ -115,7 +121,7 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     await t.say(WORDS, {});
     const failed = (await t.drain()).at(-1)!;
     expect(failed.status).toBe("failed");
-    expect([limits(isUnpacking), limits(isDelete), limits(isLook)]).toEqual([[300_000], [300_000], []]);
+    expect([limits(isUnpacking), limits(isDelete), limits(isLook)]).toEqual([[300_000], [], []]);
     expect(await t.heard(WORDS)).toBe(0);
   }, 240_000);
 });
