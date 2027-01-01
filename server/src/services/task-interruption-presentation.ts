@@ -78,6 +78,7 @@ import {
   loadBatchedRecoveryActions,
   loadDeniedProjectAccess,
   loadLatestInterruptionRuns,
+  sandboxResumeDiagnostic,
   loadRepairedAiAuthRunKeys,
   loadRetryDependencyMap,
   loadWaitingOnBlockers,
@@ -222,7 +223,7 @@ type ProjectionState = {
   modelRetryOwed?: boolean;
   /** Latest failed attempt in this input's current session, even if a later
    * successful resource-only attempt still left the person unanswered. */
-  failureRun?: Pick<ProjectionRun, "id" | "errorCode" | "failedStage" | "previousSessionUnconfirmed"> | null;
+  failureRun?: Pick<ProjectionRun, "id" | "errorCode" | "error" | "failedStage" | "previousSessionUnconfirmed"> | null;
   aiAuthenticationRepaired?: boolean;
   restoreHoldCandidate?: boolean;
   hasUnreconciledExecutionHold?: boolean;
@@ -1337,7 +1338,7 @@ export async function taskInterruptionPresentations(
   // Do not borrow a failure from another message/session/assignee. The latest
   // run can be a succeeded resource-only recovery rather than an answer.
   const owedFailures = owedInputs.size ? await db.selectDistinctOn([issues.id], { issueId: issues.id,
-    id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode,
+    id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode, error: sandboxResumeDiagnostic,
     failedStage: failedRunStage(), previousSessionUnconfirmed: previousSessionUnconfirmed() })
     .from(issues).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issues.companyId),
       eq(heartbeatRuns.agentId, issues.assigneeAgentId), eq(heartbeatRuns.status, "failed"), taskAttemptCondition(),

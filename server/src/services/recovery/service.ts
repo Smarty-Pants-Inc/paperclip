@@ -29,7 +29,7 @@ import { boundRunIssueId } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { savedFilesMissing } from "../remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
+import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, sandboxResumeAccessDenied } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE } from "../plugin-runner-task-cleanup-pending-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
@@ -241,6 +241,7 @@ import {
   buildNoRunningExecutionNoticeSeed,
   buildWaitingForSetupNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+  SANDBOX_ACCESS_FAILURE,
   type StrandedRecoveryEscalationNotice,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
@@ -3359,6 +3360,7 @@ export function recoveryService(
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
         : setupWait ? setupWaitText(setupWaitCard(setupWait))
+        : sandboxResumeAccessDenied(input.latestRun) ? SANDBOX_ACCESS_FAILURE.detail
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -5118,6 +5120,7 @@ export function recoveryService(
             errorCode: input.latestRun.errorCode,
             resultJson: parseObject(input.latestRun.resultJson),
             ...failureStage,
+            error: input.latestRun.error,
             errorSummary: summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
             savedFilesMissing: savedFilesMissing(input.latestRun.error),
           }
