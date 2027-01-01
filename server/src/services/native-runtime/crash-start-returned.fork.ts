@@ -14,6 +14,7 @@ import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.f
 import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
+import { startedAfter } from "./native-run-order.fork.js";
 import { personBlockedTaskDuringRun } from "./person-block.fork.js";
 
 const RETURNED_TEXT = "The saved conversation could not be opened. Your message is saved, and it is answered next.";
@@ -283,6 +284,16 @@ export async function returnedMessageMayStart(db: Db, run: { id: string; company
   const at = said ? new Date(said.at) : new Date(0);
   return !!open && !await personDecidedSince(db, open.task, open.run, at) && !await ownStopHolds({ id: run.id, resultJson: open.resultJson }, wake.requestedByActorId, at)
     && !await stoppersWordsAmong(db, run, issueId, wake.requestedByActorId, queuedCommentIdsFromWakePayload(wake.payload as Record<string, unknown>));
+}
+
+/** The later fallen start that this message came back from, when another run of the task is the one that looks for what waits. Null when the message
+ * names none, or when it may not start now. */
+export async function startItCameBackFrom(db: Db, run: { id: string; companyId: string; agentId: string }, issueId: string, wake: Parameters<typeof returnedMessageMayStart>[3]) {
+  const id = (wake.payload as { crashStartReturned?: unknown } | null)?.crashStartReturned;
+  if (typeof id !== "string" || !isUuidLike(id) || id === run.id) return null;
+  const [start] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, id), eq(heartbeatRuns.agentId, run.agentId)));
+  return start && await startedAfter(db, { companyId: run.companyId, runId: run.id, otherRunId: id }) && await returnedMessageMayStart(db, start, issueId, wake) ? start : null;
 }
 
 /** Whether a message that came back after this fallen start goes on in the saved conversation: it is from the person that start acted for, the
