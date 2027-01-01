@@ -9,6 +9,7 @@ import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
 import { agents, agentTaskSessions, authUsers, companyMemberships, environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -67,14 +68,8 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
 
   /** The server's own periodic work once five more minutes have passed. */
   async function fiveMinutesLater() {
-    for (const table of ["agent_wakeup_requests", "heartbeat_runs", "issue_recovery_actions"]) {
-      const columns = await t.db.execute(sql`select column_name from information_schema.columns where table_name = ${table}
-        and table_schema = 'public' and data_type = 'timestamp with time zone'`) as unknown as Array<{ column_name: string }>;
-      await t.db.execute(sql`update ${sql.identifier(table)} set ${sql.join(columns.map(({ column_name: name }) =>
-        sql`${sql.identifier(name)} = ${sql.identifier(name)} - interval '5 minutes'`), sql`, `)}`);
-    }
-    // The order of starts goes by when each was claimed, so the claims grow older with their runs.
-    await t.db.execute(sql`update native_run_finalizations set created_at = created_at - interval '5 minutes'`);
+    // Every stored time, also the next try that the recovery of a folder notes in its evidence and the one on a lease.
+    await advanceStoredTimeBesideWork(t.db, 5 * 60_000);
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
       .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });

@@ -237,24 +237,32 @@ function readNativeRecoveryCandidates(db: Pick<Db, "select">, scope: Scope | und
     .limit(100);
 }
 
-const questionCancellationCandidateStatements = preparedStatements((db: Db, shape: RunScopeShape) => {
-  const [hasCompany, hasRun, hasAfter] = shape.split(":").map(flag => flag === "1");
-  return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
+function questionCancellationCandidates(db: Pick<Db, "select">, scope: ReturnType<typeof and>) {
+  // The cancellation index covers both keys. Keep the retry proof outside the scan:
+  // otherwise a bitmap scan of failed runs opens thousands of unrelated contexts.
+  const marked = db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
     .from(heartbeatRuns)
-    .where(and(
-      hasCompany ? eq(heartbeatRuns.companyId, sql.placeholder("companyId")) : undefined,
-      hasRun ? eq(heartbeatRuns.id, sql.placeholder("runId")) : undefined,
-      hasAfter ? gt(heartbeatRuns.id, sql.placeholder("after")) : undefined,
+    .where(and(scope,
       sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`,
       sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry', 'failed')`,
-      or(
-        sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
-        pendingFailedNativeRetryCancellationCondition(),
-      ),
     ))
-    .orderBy(asc(heartbeatRuns.id))
-    .limit(100)
-    .prepare(`live_recovery_question_candidates_${shape.replaceAll(":", "_")}`);
+    .orderBy(sql`${heartbeatRuns.id} offset 0`).as("marked");
+  return db.select({ id: marked.id, companyId: marked.companyId }).from(marked)
+    .where(sql`exists (select 1 from ${heartbeatRuns}
+      where ${heartbeatRuns.id} = ${marked.id} and ${heartbeatRuns.companyId} = ${marked.companyId}
+        and (${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')
+          or ${pendingFailedNativeRetryCancellationCondition()}) offset 0)`)
+    .orderBy(asc(marked.id))
+    .limit(100);
+}
+
+const questionCancellationCandidateStatements = preparedStatements((db: Db, shape: RunScopeShape) => {
+  const [hasCompany, hasRun, hasAfter] = shape.split(":").map(flag => flag === "1");
+  return questionCancellationCandidates(db, and(
+    hasCompany ? eq(heartbeatRuns.companyId, sql.placeholder("companyId")) : undefined,
+    hasRun ? eq(heartbeatRuns.id, sql.placeholder("runId")) : undefined,
+    hasAfter ? gt(heartbeatRuns.id, sql.placeholder("after")) : undefined,
+  )).prepare(`live_recovery_question_candidates_${shape.replaceAll(":", "_")}`);
 });
 
 function readQuestionCancellationCandidates(db: Pick<Db, "select">, scope: Scope | undefined, cursor: string | undefined) {
@@ -268,21 +276,11 @@ function readQuestionCancellationCandidates(db: Pick<Db, "select">, scope: Scope
     if (cursor) params.after = cursor;
     return questionCancellationCandidateStatements(db, shape).execute(params);
   }
-  return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
-    .from(heartbeatRuns)
-    .where(and(
-      scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
-      scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
-      cursor ? gt(heartbeatRuns.id, cursor) : undefined,
-      sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`,
-      sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry', 'failed')`,
-      or(
-        sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
-        pendingFailedNativeRetryCancellationCondition(),
-      ),
-    ))
-    .orderBy(asc(heartbeatRuns.id))
-    .limit(100);
+  return questionCancellationCandidates(db, and(
+    scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
+    scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
+    cursor ? gt(heartbeatRuns.id, cursor) : undefined,
+  ));
 }
 
 const activeRecoveryCandidateStatements = preparedStatements((db: Db, shape: PeerRunScopeShape) => {

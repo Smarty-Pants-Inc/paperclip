@@ -16,7 +16,9 @@ import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../lib/agent-directory-busy-r
  */
 export const INTERRUPTED_PREPARATION_RETRY_REASON = "interrupted_preparation";
 export const INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS = PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT;
-export const AGENT_DIRECTORY_WAIT_RETRY_REASON = AGENT_DIRECTORY_BUSY_RETRY_REASON;
+// Dispatch loads retry accounting through its database adapter. Check the stored
+// reason against dispatch's type without reading its exports during startup.
+export const AGENT_DIRECTORY_WAIT_RETRY_REASON: typeof AGENT_DIRECTORY_BUSY_RETRY_REASON = "agent_directory_busy";
 
 /**
  * A run that ended only because its server process was replaced or restarted

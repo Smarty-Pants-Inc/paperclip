@@ -2130,20 +2130,21 @@ export function githubChatReviewService(
       .from(chatActions)
       .where(
         and(
-          eq(chatActions.kind, "github_review_publication"),
+          sql`${chatActions.kind} = 'github_review_publication'`,
           sql`coalesce(${publicationLeaseExpiresAt()}, now()) <= now()`,
           or(
-            eq(chatActions.status, "received"),
+            sql`${chatActions.status} = 'received'`,
             and(
-              eq(chatActions.status, "failed"),
+              sql`${chatActions.status} = 'failed'`,
               sql`${chatActions.result}->>'retryable' = 'true'`,
-              sql`(${chatActions.result}->>'retryAt')::timestamptz <= now()`,
+              // Both reads bind the JSON key: postgres.js sends zero-parameter queries unprepared.
+              sql`(${chatActions.result}->>${"retryAt"}::text)::timestamptz <= now()`,
             ),
           ),
         ),
       )
       .orderBy(chatActions.createdAt)
-      .limit(limit);
+      .limit(limit === 10 ? sql`10` as unknown as number : limit);
     for (const row of rows)
       if (
         row.status === "received" ||
@@ -2164,11 +2165,14 @@ export function githubChatReviewService(
   async function nextPendingAt(): Promise<number | null> {
     const [row] = await db.select({ at: sql<string | null>`min(greatest(
       case when ${chatActions.status} = 'received' then now()
-        else (${chatActions.result}->>'retryAt')::timestamptz end,
+        else (${chatActions.result}->>${"retryAt"}::text)::timestamptz end,
       ${publicationLeaseExpiresAt()}
     ))` }).from(chatActions).where(and(
-      eq(chatActions.kind, "github_review_publication"),
-      or(eq(chatActions.status, "received"), and(eq(chatActions.status, "failed"), sql`${chatActions.result}->>'retryable' = 'true'`)),
+      sql`${chatActions.kind} = 'github_review_publication'`,
+      or(
+        sql`${chatActions.status} = 'received'`,
+        and(sql`${chatActions.status} = 'failed'`, sql`${chatActions.result}->>'retryable' = 'true'`),
+      ),
     ));
     return row?.at ? new Date(row.at).getTime() : null;
   }

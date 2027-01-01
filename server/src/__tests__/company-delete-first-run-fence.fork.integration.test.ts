@@ -156,7 +156,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(agentWakeupRequests).values({ id:wakeId, companyId, agentId, source:"automation", status:"deferred_issue_execution", payload:{issueId} });
     const promote = (wakeId: string) => createPostgresIssueWakeAdmission(db)({ companyId, issueId }, async (_, { fresh }) => {
       const wake = await fresh.saveReceipt({ kind:"promote", wakeId, agentId, payload:{issueId} });
-      if (!wake) return { kind:"skipped" };
+      if (!wake) return { kind:"skipped", reason:"receipt_not_promoted" };
       const run = await fresh.insertQueuedRun({ agentId, scopeKind:"issue", issueId, invocationSource:"automation",
         triggerDetail:null, responsibleUserId:"fence-owner", wakeupRequestId:wake.id, retryOfRunId:null,
         contextSnapshot:{issueId}, sessionIdBefore:null, continuationAttempt:0 });
@@ -172,7 +172,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     try { expect(await claim).toBe(true); }
     finally { if (wake) await wake; }
-    expect(await wake).toMatchObject({kind:"skipped"});
+    expect(await wake).toMatchObject({kind:"skipped", reason:"company.inactive"});
     expect(await runCount(companyId)).toBe(0);
     const [saved] = await db.select({status:agentWakeupRequests.status}).from(agentWakeupRequests).where(eq(agentWakeupRequests.id,wakeId));
     expect(saved?.status).toBe("cancelled");

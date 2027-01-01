@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { heldAndNotSettled } from "./question-response-delivery.js";
+import { answersOwedToOthers } from "./answers-not-brought.fork.js";
+import { answersStartingAfter } from "./fallen-card-answer.fork.js";
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -22,6 +24,7 @@ import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { messagesKeptForTheirOwnRun } from "./heartbeat/waiting-try-person.fork.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop } from "./run-cancellation.js";
@@ -29,10 +32,12 @@ import { runOfTaskSql } from "./recovery/task-runs.fork.js";
 import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { historyExclusions, type HistoryExclusions } from "./native-runtime/crash-start-waiting.fork.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { HANDED_ON_FOR, NOT_ON_THEIR_ACCESS } from "../lib/queued-comment-context.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.js";
 import { ANSWERING_RUNS_LOOKED_AT, answersByRun, isPersonMessage, readOpeningHistory } from "./native-runtime/opening-history-receipt.js";
+import { NO_REQUEST_LEFT, takenBackByStop } from "./person-stop-result.js";
 import { ownComputerPerson } from "../modules/external-agents/index.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
@@ -400,6 +405,20 @@ export async function buildExecutionContinuation(input: {
       asc(issueThreadInteractions.createdAt),
       asc(issueThreadInteractions.id),
     );
+  // Fork: what a person had said and what came along with the task has a turn of its own, on that person's access. Until then, and if that access
+  // didn't carry it, no other turn is given it: the latest message counts as a turn's order, and one in a retry's history counts as delivered.
+  const waiting = !rows.length && !interactions.length ? [] : await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, companyId),
+      or(eq(agentWakeupRequests.status, "deferred_issue_execution"), and(eq(agentWakeupRequests.status, "cancelled"), eq(agentWakeupRequests.error, NOT_ON_THEIR_ACCESS))),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is not null`));
+  const ownIds = new Set(continuationOriginCommentIds(input.context));
+  const handedOn = new Set(waiting.flatMap(({ payload }) => queuedCommentIdsFromWakePayload(payload)).filter(id => !ownIds.has(id)));
+  // Nor is another person's turn given an answer that starts once more by itself.
+  const startsAfter = input.runId && interactions.length ? await answersStartingAfter(db, { companyId, issueId, runId: input.runId }) : new Set<string>();
+  // Nor one whose start fell, also of a confirmed card, while it waits for the person who gave it.
+  if (input.runId) for (const id of await answersOwedToOthers(db as Db, { companyId, issueId, agentId: input.agentId, runId: input.runId },
+    interactions.flatMap(row => row.resolvedByUserId && row.id !== input.context.interactionId ? [row.resolvedByUserId] : []))) startsAfter.add(id);
+  const told = interactions.filter(row => !startsAfter.has(row.id) && !waiting.some(({ payload }) => payload?.interactionId === row.id));
   const computerOwnerId = await ownComputerPerson(db, companyId, input.agentId);
   const answeredByOther = (row: { resolvedByUserId: string | null }) => computerOwnerId !== null
     && row.resolvedByUserId !== null && row.resolvedByUserId !== computerOwnerId;
@@ -483,7 +502,16 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
-  const messages = rows.map((row) => {
+  // Fork: a retry opens without the messages that wait for a run of their own.
+  const keptForTheirOwnRun = input.runId
+    ? await messagesKeptForTheirOwnRun(db, { companyId, issueId, agentId: input.agentId, runId: input.runId }) : null;
+  const isKept = (id: string) => handedOn.has(id) || (keptForTheirOwnRun?.has(id) && !originCommentIds.includes(id));
+  // Fork: a message that a Stop gave back to its sender stays, with a note. The newest other one is the current request.
+  const takenBack = await takenBackByStop(db, input);
+  const requests = rows.filter((row) => (row.authorType ?? (row.authorUserId ? "user" : "")) === "user" && !row.createdByRunId && !row.deletedAt && row.body.trim() && !isKept(row.id));
+  const currentRequest = requests.findLast((row) => !takenBack.has(row.id)) ?? requests.at(-1);
+  const noRequestLeft = currentRequest && takenBack.has(currentRequest.id) ? currentRequest.id : null;
+  const messages = rows.filter(row => !isKept(row.id)).map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);
@@ -494,7 +522,7 @@ export async function buildExecutionContinuation(input: {
         (row.authorUserId ? "user" : row.authorAgentId ? "agent" : "system"),
       authorId: row.authorUserId ?? row.authorAgentId,
       createdByRunId: row.createdByRunId,
-      body: row.deletedAt ? "" : safe.body,
+      body: row.deletedAt ? "" : (takenBack.get(row.id) ?? "") + (row.id === noRequestLeft ? `[${NO_REQUEST_LEFT}] ` : "") + safe.body,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
       deleted: row.deletedAt !== null,
@@ -782,13 +810,16 @@ export async function buildExecutionContinuation(input: {
     && !message.deleted && message.updatedAt === message.createdAt;
   const byOthers = (message: ExecutionContinuationEnvelope["messages"][number]) => message.authorType !== "system"
     && !(message.authorType === "agent" && message.authorId === input.agentId);
+  // Fork: a conversation that goes on may have such a message without its note. The message itself didn't change, so say it once.
+  const owesNote = (message: ExecutionContinuationEnvelope["messages"][number]) => takenBack.has(message.id)
+    && !(readMessages ?? deliveredMessages)?.some(prior => prior.id === message.id && sameStoredBody(readEnvelope ?? priorEnvelope, prior, message));
   const resumeDelta: ExecutionContinuationEnvelope["resumeDelta"] =
     deliveredMessages && input.previousContextRunId
       ? {
           baseRunId: input.previousContextRunId,
           messages: messages.filter(
             (message) =>
-              originCommentIds.includes(message.id) ||
+              originCommentIds.includes(message.id) || owesNote(message) ||
               // A saved snapshot without provider evidence is not authority
               // to hide a body from a selected native generation, either.
               !(omittedRevision(message) || legacyReadRevision(message) || ownComment(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
@@ -919,10 +950,7 @@ export async function buildExecutionContinuation(input: {
   // Without an answer the field only tells another agent's messages from this agent's own.
   const answeredBy = answered.lastAnswerId || messages.some(message => message.authorType === "agent" && message.authorId !== input.agentId)
     ? { agentId: input.agentId, ...answered } : undefined;
-  const latestRequest = messages.findLast(
-    (row) =>
-      row.authorType === "user" && !row.createdByRunId && !row.deleted && row.body.trim().length > 0,
-  );
+  const latestRequest = messages.find((row) => row.id === currentRequest?.id);
   const hashObjectiveSource = (value: string) => createHash("sha256").update(value.trim()).digest("hex");
   const objectiveSource = latestRequest
     ? { kind: "comment" as const, id: latestRequest.id, revision: latestRequest.updatedAt }
@@ -958,6 +986,7 @@ export async function buildExecutionContinuation(input: {
         commentIds: unmarkedIds, currentRunId: input.runId, retainedGeneration: generation });
       for (const id of earlierReads) read.add(id);
     }
+    for (const message of messages) if (owesNote(message)) read.delete(message.id);
     const lastRun = priorRuns.findLast(run => run.id !== input.runId);
     input.onNativeReadState({ ...generation, lastRunAt: (lastRun?.startedAt ?? lastRun?.createdAt)?.toISOString() ?? null, readCommentIds: [...read] });
   }
@@ -1123,14 +1152,14 @@ export async function buildExecutionContinuation(input: {
   );
   // A card can be answered already but still have its own turn waiting behind this start. Leave it out
   // of both accounts of the history, not out of the checks on the trigger and its authority above.
-  let visibleInteractions = interactions;
+  let visibleInteractions = told;
   if (input.context.leavesWaitingMessages === true && interactions.length) {
     const waiting = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
       eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`));
     const waitingCards = new Set(waiting.map(wake => queuedInteractionId(wake.payload)));
-    visibleInteractions = interactions.filter(row => row === triggerInteraction || !waitingCards.has(row.id));
+    visibleInteractions = told.filter(row => row === triggerInteraction || !waitingCards.has(row.id));
   }
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),
@@ -1146,8 +1175,8 @@ export async function buildExecutionContinuation(input: {
       sourceRunId,
       ...(retriedReason ? { retriedReason } : {}),
     },
-    originCommentIds,
-    objective: latestRequest?.body ?? issue.description ?? issue.title,
+    originCommentIds: originCommentIds.filter(id => !handedOn.has(id)),
+    objective: noRequestLeft ? NO_REQUEST_LEFT : latestRequest?.body ?? issue.description ?? issue.title,
     objectiveSource,
     messages,
     // On a person's own computer only that person decides. Somebody else's answer, such as one from before the computer

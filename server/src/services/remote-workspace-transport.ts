@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { createSshCommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/ssh";
@@ -11,6 +12,7 @@ import { findTransientEnvironmentRpcUnavailableError } from "./environment-provi
 import { isSandboxProviderDiskFullError } from "./native-runtime/native-sandbox-disk-full.js";
 import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
+import { readWorkspaceGitCheck, readWorkspaceGitCheckRuns, type WorkspaceGitCheck, type WorkspaceGitCheckRuns } from "./remote-workspace-git-check.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -22,7 +24,13 @@ import {
   sandboxSyncTimeoutMsForBytes,
   type SandboxSyncOperation,
 } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
-import { inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
+import {
+  COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES,
+  COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES,
+  inspectWorkspaceArchiveFile,
+  REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
+  workspaceArchiveFormat,
+} from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
 export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>
@@ -312,7 +320,7 @@ const TRANSPORT_FAILURE_LABELS: Array<[RegExp, string]> = [
   [/daytona_sandbox_not_found/i, "daytona_sandbox_not_found"],
   [/sandbox lease \S+ is no longer active/i, "sandbox_lease_inactive"],
   // The provider was still stopping, archiving, or starting the sandbox.
-  [/state change in progress|\bis still [a-z_]+ at its start deadline\b/i, "sandbox_state_transition"],
+  [/state change in progress|\bis still [a-z_]+ at its start deadline\b|\bis still settling cancelled work\b/i, "sandbox_state_transition"],
   [/\b(?:EACCES|EPERM|permission denied)\b/i, "permission_denied"],
   [/\b(?:not (?:started|running)|is stopped|state[^A-Za-z]{1,4}stopped|stopped sandbox|failed to resolve container ip|is the sandbox started)\b/i, "sandbox_not_running"],
   [/\b(?:timed? ?out|timeout|ETIMEDOUT)\b/i, "transport_timeout"],
@@ -396,9 +404,14 @@ function remoteWorkspaceTreeSizeLimit() {
 
 /**
  * The unchanged-tree record. After a full capture whose tree did not change while it ran, the sandbox keeps
- * the capture's receipt, its manifest, and a fingerprint of the tree's metadata: for every entry below the
- * workspace except `.paperclip-runtime`, its path, mode, size, modification and change times (ns), device,
- * inode, link count and link target. The fingerprint covers more than the capture reads (Git internals,
+ * the capture's receipt, its manifest, and a fingerprint of the tree's metadata: for every file and link below
+ * the workspace except `.paperclip-runtime` and Git's FETCH_HEAD (never saved), its path, mode, size,
+ * modification and change times (ns), device, inode, link count and link target; for a folder its path and
+ * mode, which is all the archive keeps of it; for a repository's index what it says, without the times it
+ * keeps of the checked-out files. Whether the tree changed while the capture ran is decided with
+ * the folders' times as well: a folder moved away and back leaves its files as they were, but the capture
+ * may have missed them. No record is written while a process has a file of the workspace mapped for shared
+ * writing: its next change need not move the file's times. The fingerprint covers more than the capture reads (Git internals,
  * dependency trees), so it can only call a tree changed that the capture would call unchanged, never the
  * reverse. The record is kept only when no entry changed in the 2 s before the walk (as Git treats racily
  * clean index entries), because a change in the same clock tick could leave the times unchanged. A later
@@ -406,11 +419,13 @@ function remoteWorkspaceTreeSizeLimit() {
  * only if it names the committed parent snapshot exactly. Any other case runs the full capture.
  */
 const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
-const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
+/** Exported for its own test. */
+export const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
 const ensureCaptureCacheDir=async root=>{let p=root;for(const s of ['.paperclip-runtime','workspace-capture-cache']){p=path.join(p,s);
   await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe_capture_cache');}return p;};
-const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
-  const top=await fs.lstat(root,{bigint:true});hash.update(['.',top.mode,top.dev,top.ino].join('\0')+'\n');const rootReal=await fs.realpath(root);
+const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),whole=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
+  const add=(line,times)=>{hash.update(line.join('\0')+'\n');whole.update([...line,...times].join('\0')+'\n');};
+  const top=await fs.lstat(root,{bigint:true});add(['.',top.mode,top.dev,top.ino],[]);const rootReal=await fs.realpath(root);
   const inside=async p=>{const real=await fs.realpath(p).catch(()=>null);return real!==null&&(real===rootReal||real.startsWith(rootReal+path.sep));};
   // Git state the capture reads but this walk cannot see (a linked worktree's admin directory, a shared common
   // directory or alternate objects elsewhere, a link inside Git storage) makes the tree uncoverable: no record, no reuse.
@@ -419,14 +434,33 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
     if(name==='commondir'&&s.isFile())return await inside(path.resolve(dir,(await fs.readFile(abs,'utf8')).trim()));
     if(name==='alternates'&&s.isFile()&&path.basename(dir)==='info'&&path.basename(path.dirname(dir))==='objects')return s.size===0n;
     return true;};
+  // Git's index holds, beside what is staged, the time and inode of every checked-out file. After a restore none fits, and the next
+  // "git status" writes it anew. So it counts by what it says: entries, stages and flags, and what is staged against HEAD.
+  const indexSays=async repo=>{const git=args=>require('node:util').promisify(require('node:child_process').execFile)('git',
+      ['-C',repo,'-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','protocol.allow=never',...args],{encoding:'buffer',maxBuffer:268435456,
+       timeout:Math.max(1,until-Date.now()),env:{PATH:process.env.PATH,GIT_OPTIONAL_LOCKS:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0',GIT_NO_LAZY_FETCH:'1'}});
+    const says=crypto.createHash('sha256').update((await git(['ls-files','-s','-v','-t','-z'])).stdout);
+    // Before the first commit that is the empty tree. Only this comparison tells a staged empty file from one that "git add -N" announced, which
+    // it leaves out (--ita-invisible-in-index).
+    const base=await git(['rev-parse','-q','--verify','HEAD^{commit}']).then(()=>'HEAD',async()=>(await git(['hash-object','-t','tree','/dev/null'])).stdout.toString().trim());
+    says.update((await git(['diff-index','--cached','--ita-invisible-in-index','--raw','-z',base,'--'])).stdout);
+    return says.digest('hex');};
   const walk=async rel=>{const dir=rel?path.join(root,rel):root;for(const name of (await fs.readdir(dir)).sort()){
     if(Date.now()>until)return false;if(!rel&&name==='.paperclip-runtime')continue;const r=rel?rel+'/'+name:name,abs=path.join(root,r);
-    const s=await fs.lstat(abs,{bigint:true});entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
-    hash.update([r,s.mode,s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink,s.isSymbolicLink()?await fs.readlink(abs):''].join('\0')+'\n');
+    const s=await fs.lstat(abs,{bigint:true}),folder=s.isDirectory(),of=[s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink];entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
+    // The digest counts a folder by its name and mode only, as the saved archive does: its times also move when a file in it comes
+    // and goes (every "git status" does that in .git), and whatever is in it has its own line. The whole digest counts them.
+    if(name==='FETCH_HEAD'&&s.isFile()&&r.split('/').includes('.git')&&!r.split('/').includes('refs'))continue;
+    const says=name==='index'&&s.isFile()&&path.basename(dir)==='.git'?await indexSays(path.dirname(dir)).catch(()=>null):null;
+    if(says)add([r,s.mode,'index',says],of);else if(folder)add([r,s.mode,'folder'],of);else add([r,s.mode,...of,s.isSymbolicLink()?await fs.readlink(abs):''],[]);
     if((name==='.git'||r.split('/').includes('.git'))&&!await gitCovered(dir,name,s,abs))return false;
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
   if(!await walk(''))return null;const mark=path.join(await ensureCaptureCacheDir(root),'clock');await fs.writeFile(mark,'');
-  const now=(await fs.lstat(mark,{bigint:true})).ctimeNs;return {digest:hash.digest('hex'),entries,settled:newest<now-2000000000n};};
+  const now=(await fs.lstat(mark,{bigint:true})).ctimeNs;return {digest:hash.digest('hex'),whole:whole.digest('hex'),entries,settled:newest<now-2000000000n};};
+// A process that has a file of the workspace mapped shared and writable can go on changing it without a new time on the file.
+const mappedForWriting=async root=>{const real=await fs.realpath(root);for(const pid of await fs.readdir('/proc').catch(()=>[])){if(!/^\d+$/.test(pid))continue;
+  const maps=await fs.readFile('/proc/'+pid+'/maps','utf8').catch(()=>'');
+  for(const line of maps.split('\n')){const m=/^\S+ .w.s \S+ \S+ \d+ +(\/.*)$/.exec(line);if(m&&m[1].startsWith(real+'/')&&!m[1].startsWith(real+'/.paperclip-runtime/'))return true;}}return false;};
 const readCaptureCache=async root=>{const dir=captureCacheDir(root),record=path.join(dir,'record.json'),manifest=path.join(dir,'manifest.pcws');
   const st=await fs.lstat(dir).catch(()=>null);if(!st||st.isSymbolicLink()||!st.isDirectory())return null;
   const r=await fs.lstat(record).catch(()=>null),m=await fs.lstat(manifest).catch(()=>null);
@@ -576,6 +610,10 @@ export function isRemoteRecoveryAttachmentRefusal(error: unknown): error is Remo
 // sandbox's per-command Git storage budget. Checkout of another revision can
 // fetch missing blobs, so the staged checkout steps use the clone's credentials.
 // A server without filter support ignores the filter and sends a full clone.
+// A clone that a configured ref or an existing branch replaces at once skips its own
+// checkout. With a server that filters, files that only the default branch has are
+// then not fetched; a server without filter support still sends them. Without a ref
+// or an existing branch, the clone's own checkout is the only one and stays.
 // A local path or file:// origin is cloned in full: a saved workspace keeps
 // only a promisor remote whose URL works on another machine.
 function bloblessCloneSource(repoUrl: string): boolean {
@@ -619,7 +657,7 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
  stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');let published=false;
  try{
  if(input.kind==='git'){
-  stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
+  stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),...(input.ref||input.branchMode==='existing'?['--no-checkout']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
   const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
   if(input.branchMode==='existing'){
    stage='checkout_branch';if(!input.branchName)throw Error('existing_branch_required');
@@ -655,10 +693,13 @@ ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='valid
  }finally{if(!published)await fs.rm(staged,{recursive:true,force:true}).catch(()=>{});}
 })().catch(error=>{process.stderr.write(setupFailure('remote_workspace_prepare_failed',stage,error));process.exitCode=1});`;
 
-/** Returns true only when `reportCreated` was asked and this call made the standard empty folder. */
+/**
+ * Returns true only when `reportCreated` was asked and this call made the standard empty folder.
+ * `onCloneRequired` runs once, right before a Git folder that is not there yet is cloned.
+ */
 export async function prepareRemoteWorkspaceDirectory(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; source: RemoteWorkspaceSource; resolveGitAuth: GitRemoteAuthProvider;
-  preparationIdentity: string; reportCreated?: boolean;
+  preparationIdentity: string; reportCreated?: boolean; onCloneRequired?: () => void;
   /** Fork: the branch to stand on when the remote has it. */
   pushedBranch?: string;
 }): Promise<true | undefined> {
@@ -668,6 +709,7 @@ export async function prepareRemoteWorkspaceDirectory(input: {
         authArgs: [], authEnvKeys: [], probeOnly: true })])) as { cwd?: string; cloneRequired?: boolean };
     if (prior.cwd === input.remoteCwd) return;
     if (prior.cloneRequired !== true) throw new Error("remote_workspace_root_changed");
+    input.onCloneRequired?.();
   }
   const auth = input.source.kind === "git" ? await input.resolveGitAuth(input.source.repoUrl) : null;
   const output = await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
@@ -785,11 +827,17 @@ export function remoteWorkspaceRepositoryPath(remoteRoot: string, repository: {
     : path.posix.join(remoteRoot, repository.relativePath);
 }
 
+/**
+ * `stagedClone` is a finished clone of this repository that the caller made itself: it is moved into place
+ * instead of cloning, only where nothing is there yet, and gets the same checks. A missing one is an error,
+ * never a reason to clone again. `beforeClone` runs after the login is resolved and right before the clone.
+ */
 export async function prepareRemoteRepository(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; repoUrl: string; ref: string | null;
   pinnedCommit?: string; restoreBranch?: string | null; verifyOnly?: boolean; savedArchive?: boolean; resolveGitAuth: GitRemoteAuthProvider;
   /** Fork: the branch to stand on when the remote has it. */
   pushedBranch?: string;
+  stagedClone?: string; beforeClone?: () => Promise<void>;
 }) {
   const script = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');const exec=promisify(cp.execFile);
   ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='validate';
@@ -801,10 +849,14 @@ export async function prepareRemoteRepository(input: {
    await fs.mkdir(parent,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const entry=await fs.lstat(parent);
    if(!entry.isDirectory()||entry.isSymbolicLink()||await fs.realpath(parent)!==parent)throw Error('unsafe_repository_parent');}
   stage='inspect';const existing=await fs.lstat(root).catch(e=>{if(e.code==='ENOENT')return null;throw e});
-  if(existing){if(!existing.isDirectory()||existing.isSymbolicLink())throw Error('unsafe_repository')}
+  if(existing){if(input.stagedClone)throw Error('repository_place_taken');
+   if(!existing.isDirectory()||existing.isSymbolicLink())throw Error('unsafe_repository')}
+  else if(input.stagedClone){stage='publish';const staged=await fs.lstat(input.stagedClone);
+   if(!staged.isDirectory()||staged.isSymbolicLink()||await fs.realpath(input.stagedClone)!==input.stagedClone)throw Error('unsafe_repository');
+   await fs.rename(input.stagedClone,root);}
   else{if(input.verifyOnly||input.savedArchive)throw Error('repository_missing');if(input.probeOnly){process.stdout.write(JSON.stringify({cloneRequired:true}));return;}
    stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');try{
-    stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
+    stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),...(input.ref?['--no-checkout']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
     const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
     stage='checkout_ref';
     ${checkoutConfiguredRefScript}
@@ -824,7 +876,7 @@ export async function prepareRemoteRepository(input: {
   stage='verify_commit';const head=await git(['rev-parse','HEAD']);if(input.pinnedCommit)await git(['cat-file','-e',input.pinnedCommit+'^{commit}']);
   const branch=await git(['symbolic-ref','--short','-q','HEAD']).catch(()=>null);process.stdout.write(JSON.stringify({cwd:root,pinnedCommit:input.pinnedCommit||head,branchName:branch}));
   })().catch(error=>{process.stderr.write(setupFailure('remote_workspace_repository_failed',stage,error));process.exitCode=1});`;
-  const payload = { ...input, target: undefined, resolveGitAuth: undefined };
+  const payload = { ...input, target: undefined, resolveGitAuth: undefined, beforeClone: undefined };
   const prior = JSON.parse(await command(input.target, "repository", ["-e", script, input.remoteCwd,
     JSON.stringify({ ...payload, authArgs: [], authEnvKeys: [], probeOnly: true })])) as {
       cwd?: string; pinnedCommit?: string; branchName?: string | null; cloneRequired?: boolean;
@@ -834,12 +886,23 @@ export async function prepareRemoteRepository(input: {
     return { cwd: prior.cwd, pinnedCommit: prior.pinnedCommit!, branchName: prior.branchName ?? null };
   }
   const auth = await input.resolveGitAuth(input.repoUrl);
+  await input.beforeClone?.();
   const output = await command(input.target, "repository", ["-e", script, input.remoteCwd,
     JSON.stringify({ ...payload, blobless: bloblessCloneSource(input.repoUrl),
       authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
   const value = JSON.parse(output) as { cwd: string; pinnedCommit: string; branchName: string | null };
   if (value.cwd !== input.remoteCwd || !/^[a-f0-9]{40,64}$/.test(value.pinnedCommit)) throw new Error("remote_workspace_repository_receipt_invalid");
   return value;
+}
+
+/** Removes one attempt's own staging folder, named by its exact path. A command that timed out may still write there. */
+export async function removeRemoteRepositoryStaging(target: RemoteWorkspaceTarget, stagingRoot: string) {
+  const script = String.raw`const fs=require('node:fs/promises');(async()=>{const root=process.argv[1];
+   const entry=await fs.lstat(root).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(!entry)return;
+   if(!entry.isDirectory()||entry.isSymbolicLink()||await fs.realpath(root)!==root)throw Error('unsafe');
+   await fs.rm(root,{recursive:true,force:true});
+  })().catch(()=>{process.stderr.write('remote_workspace_repository_staging_cleanup_failed');process.exitCode=1});`;
+  await command(target, "cleanup", ["-e", script, stagingRoot], undefined, 30_000);
 }
 
 /** Stage only. The writer may change the tree; the actual boundary always reinstalls and verifies it. */
@@ -849,7 +912,7 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
 }
 
 // The helper travels in the command itself, and many providers send a command as one shell string. Linux takes at
-// most 131,071 bytes there. With the built helper and this script the string has about 119,000.
+// most 131,071 bytes there. It travels compressed, because with its comments, as a plain build has it, it is longer.
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
   options: { measureTree?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
@@ -862,13 +925,13 @@ async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: st
    const existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(existing&&(!existing.isFile()||existing.isSymbolicLink()))throw Error('unsafe');
    const temp=file+'.'+require('node:crypto').randomUUID()+'.tmp';
    // A failed write can leave partial bytes. Remove only the temporary file this run created.
-   try{await fs.writeFile(temp,Buffer.from(body,'base64'),{mode:0o600,flag:'wx'});await fs.rename(temp,file);}
+   try{await fs.writeFile(temp,require('node:zlib').gunzipSync(Buffer.from(body,'base64')),{mode:0o600,flag:'wx'});await fs.rename(temp,file);}
    catch(e){if(e?.code!=='EEXIST')await fs.rm(temp,{force:true}).catch(()=>{});throw e;}
    if(limitText){const treeSize=await treeBytes(root,Number(limitText),${TREE_SIZE_BOUND_MS});
     await new Promise(done=>process.stdout.write(JSON.stringify({treeBytes:treeSize}),done));process.exit(0);}
   })().catch(error=>{const detail=failureDetail(error),message=diskFull(error)?${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_DISK_FULL)}
    :captureFailure(error)??'remote_workspace_capture_failed: stage=helper'+(detail?' '+detail:'');process.stderr.write(message);process.exitCode=1});`;
-  const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64"),
+  const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, gzipSync(remoteWorkspaceArchiveScript()).toString("base64"),
     ...(options.measureTree ? [String(remoteWorkspaceTreeSizeLimit())] : [])]);
   let treeBytes: number | null = null;
   if (options.measureTree) {
@@ -909,6 +972,8 @@ export type RemoteWorkspaceSavePhaseTiming = {
   transferMs?: number;
   /** The tree's metadata matched the last full capture, so its receipt was reused without reading the files. */
   unchangedTree?: boolean;
+  /** Git repositories in the capture, and how many of their histories and packs had to be checked, not known from the parent save. */
+  gitCheckRuns?: WorkspaceGitCheckRuns;
   /** A refused capture waited this long for a resumed sandbox's restored disk; restoreRetried says whether it then ran once more. */
   restoreWaitMs?: number; restoreRetried?: boolean;
   byteSize?: number;
@@ -935,12 +1000,19 @@ export function remoteWorkspaceSaveMetFullDisk(error: unknown): boolean {
 
 export async function captureRemoteWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  /** What the parent save's capture checked in its Git repositories (savedWorkspaceGitCheck). Without it everything is checked. */
+  checkedGit?: WorkspaceGitCheck | null;
   /**
    * Called with the sandbox's immutable capture receipt before the archive is downloaded. When it
    * returns true the caller has proven these exact bytes are already saved, so only the archive's
    * manifest is fetched (`archiveBodySkipped`); the returned archive then holds no file bodies.
    */
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
+  /**
+   * Only new captures in the sandbox may compress. A retry keeps its existing archive;
+   * the server's read-only fallback always writes v1.
+   */
+  compressFiles?: boolean;
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -1067,7 +1139,9 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 
 async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  checkedGit?: WorkspaceGitCheck | null;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
+  compressFiles?: boolean;
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
@@ -1110,7 +1184,7 @@ async function captureSandboxWorkspaceArchive(input: {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...process.argv.slice(5)],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1120,7 +1194,7 @@ async function captureSandboxWorkspaceArchive(input: {
     result=await readPair(canonical,'captured',true);if(!result)throw Error('capture_missing');
     // Keep this receipt for a later save of the same, unchanged tree. Failing to keep it costs nothing.
     if(before?.settled){const after=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null);
-     if(after?.digest===before.digest)await writeCaptureCache(root,before,result,path.join(canonical,'workspace.pcws')).catch(()=>{});}
+     if(after?.whole===before.whole&&!await mappedForWriting(root).catch(()=>true))await writeCaptureCache(root,before,result,path.join(canonical,'workspace.pcws')).catch(()=>{});}
    }
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
    const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
@@ -1139,8 +1213,12 @@ async function captureSandboxWorkspaceArchive(input: {
   });`;
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
-  const runCapture = () => command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs);
+  // The helper reads the size bounds for compression and then the parent save's Git record by their place. "0" bounds compress nothing.
+  const args = ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)];
+  if (input.compressFiles) args.push(String(COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES), String(COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES));
+  else if (input.checkedGit) args.push("0", "0");
+  if (input.checkedGit) args.push(JSON.stringify({ states: input.checkedGit.states, packs: input.checkedGit.packs }));
+  const runCapture = () => command(input.target, "capture", args, undefined, captureTimeoutMs);
   let output: string;
   try { output = await runCapture(); }
   catch (error) {
@@ -1154,22 +1232,25 @@ async function captureSandboxWorkspaceArchive(input: {
       throw retry instanceof Error && retry.message === REMOTE_WORKSPACE_RESTORE_PENDING ? new Error(REMOTE_WORKSPACE_SANDBOX_RESTORING) : retry;
     });
   }
-  const { layout, availableBytes, ...receipt } = JSON.parse(output) as {
+  const { layout, availableBytes, gitCheck: reportedGitCheck, gitCheckRuns: reportedGitCheckRuns, ...receipt } = JSON.parse(output) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
+    gitCheck?: unknown; gitCheckRuns?: unknown;
   };
+  const gitCheck = readWorkspaceGitCheck(reportedGitCheck), gitCheckRuns = readWorkspaceGitCheckRuns(reportedGitCheckRuns);
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
     ? availableBytes : undefined;
   if (!["legacy", "captured"].includes(layout) || !/^[a-f0-9]{64}$/.test(receipt.manifestDigest) || !/^[a-f0-9]{64}$/.test(receipt.sha256)
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0) throw new Error("remote_workspace_capture_receipt_invalid");
   timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
   if (Number.isSafeInteger(receipt.entries) && receipt.entries >= 0) timing.entries = receipt.entries;
+  if (gitCheckRuns) timing.gitCheckRuns = gitCheckRuns;
   const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive;
   // These exact bytes are already saved: publication needs only the manifest, which the
   // receipt's digest proves. If the manifest cannot be fetched, download the archive as usual.
   if (input.reusesSavedArchive && await input.reusesSavedArchive(receipt)) {
     const manifest = await transferCapturedManifest(input.target, input.operationId, staged.directory, sandboxArchive,
       receipt.manifestDigest).catch(() => null);
-    if (manifest) return { ...receipt, ...manifest, archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
+    if (manifest) return { ...receipt, ...manifest, ...(gitCheck ? { gitCheck } : {}), archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
       ...(sandboxAvailableBytes !== undefined ? { sandboxAvailableBytes } : {}) };
   }
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-upload-"));
@@ -1184,6 +1265,7 @@ async function captureSandboxWorkspaceArchive(input: {
     if (!transferred.isFile() || transferred.size !== receipt.byteSize) throw new Error(REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH);
     return {
       ...receipt,
+      ...(gitCheck ? { gitCheck } : {}),
       archivePath,
       cleanup: () => rm(root, { recursive: true, force: true }),
       usedReadOnlyFallback: false as const,

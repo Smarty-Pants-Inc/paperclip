@@ -52,6 +52,8 @@ export interface GetObjectInput {
 export interface HeadObjectInput extends GetObjectInput {
   /** Also report the version, and the SHA-256 that the store holds for it. */
   storeSum?: true;
+  /** Send one request and never repeat it, whatever comes back. For a check that the caller can do without. */
+  singleAttempt?: boolean;
 }
 
 export interface DeleteObjectInput {
@@ -77,8 +79,9 @@ export interface HeadObjectResult {
   contentLength?: number;
   etag?: string;
   lastModified?: Date;
-  /** Only on request, and only if the store reports them. The sum is as S3 writes it: base64, and `-<parts>` behind the sum of the parts' sums. */
+  /** The object version the store would serve now, when it reports one. */
   versionId?: string;
+  /** Only on request, and only if the store reports it: as S3 writes it, base64, and `-<parts>` behind the sum of the parts' sums. */
   storeSha256?: string;
 }
 
@@ -149,7 +152,7 @@ export interface StorageService {
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
-  headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "versionId" | "storeSum">): Promise<HeadObjectResult>;
+  headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "versionId" | "storeSum" | "singleAttempt">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
   presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;

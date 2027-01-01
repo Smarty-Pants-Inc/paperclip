@@ -38,6 +38,7 @@ describe("runner API against real HTTP routes", () => {
   beforeEach(() => {
     vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", undefined);
     vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS", undefined);
+    vi.stubEnv("PAPERCLIP_RUNNER_API_CAPTURE_EVICTION", "on");
   });
   afterEach(() => vi.unstubAllEnvs());
   beforeAll(async () => {
@@ -713,12 +714,12 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
   it.each([
     ["POST /api/companies/{companyId}/exports", 1],
     ["POST /api/companies/{companyId}/export", 2500],
-  ])("keeps authorized company export credentials private and replayable for %s", async (operationId, repeats) => {
+  ])("keeps an authorized company export private and replayable, and an agent's key out of it, for %s", async (operationId, repeats) => {
     const fixture = await server.fixture();
     await server.db.update(agents).set({ role: "ceo" }).where(eq(agents.id, fixture.agentId));
-    const credential = "disposable-export-credential-".repeat(repeats);
+    const credential = "disposable-export-credential", instructions = "disposable-export-text-".repeat(repeats);
     const [httpAgent] = await server.db.insert(agents).values({
-      companyId: fixture.companyId, name: "Exported HTTP fixture", adapterType: "http",
+      companyId: fixture.companyId, name: "Exported HTTP fixture", adapterType: "http", capabilities: instructions,
       adapterConfig: { url: "https://fixture.invalid", headers: { Authorization: credential } },
     }).returning();
     const call = { tool: "call_api", callId: "private-export", arguments: {
@@ -726,14 +727,17 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     } };
     const result = await fixture.authority.execute(call) as any;
     expect(result).toMatchObject({ ok: true, status: 200 });
-    expect(JSON.stringify(result.data)).toContain(credential);
+    expect(JSON.stringify(result.data)).toContain(instructions);
+    // What the agent's page hides stays out for everybody, and the package says what has to be entered again.
+    expect(JSON.stringify(result.data)).not.toContain(credential);
+    expect(JSON.stringify(result.data)).toContain("adapterConfig.headers.Authorization is not in this package because its value is hidden.");
     expect(result).not.toHaveProperty("artifact");
     expect(await fixture.authority.execute(call)).toEqual(result);
     const snapshot = await fixture.snapshot();
     expect(snapshot.assets.filter(asset => asset.objectKey.includes("/runner-api/"))).toEqual([]);
     expect(snapshot.activity.filter(row => row.action === "runner.api_called")).toHaveLength(1);
     const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
-    expect(JSON.stringify(run.resultJson)).not.toContain(credential);
+    expect(JSON.stringify(run.resultJson)).not.toContain(instructions);
     expect(Object.values((run.resultJson as any).apiToolReceipts)[0]).toHaveProperty("encryptedResult");
   });
 
