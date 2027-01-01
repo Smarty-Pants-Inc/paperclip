@@ -1709,6 +1709,132 @@
    "since": "2026-12-24",
    "by": "6ece0c0fceda4636c1924178d1818d9773417cd8: a task given back to its agent goes on in the same conversation",
    "twin": "server/src/__tests__/settings-change-keeps-conversation.fork.integration.test.ts > a change of settings starts the process anew, never the conversation (fork) > a task given back to its agent goes on in the same conversation, and the agent reads what was written meanwhile"
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.board-perf.test.tsx > ProjectDetail board and repository query performance > fires zero displayStatus board queries when toggling List <-> Board for projects under 500 tasks",
+   "file": "ui/src/pages/ProjectDetail.board-perf.test.tsx",
+   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times",
+   "at": "expect(api.listAllIssues).toHaveBeenCalledTimes(1);",
+   "twin": "ui/src/pages/ProjectDetail.board-perf.fork.integration.test.tsx > ProjectDetail board and repository query performance > fires zero displayStatus board queries when toggling List <-> Board for projects under 500 tasks",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.board-perf.test.tsx > ProjectDetail board and repository query performance > fires zero displayStatus queries on cold load when Board view is pre-selected in localStorage",
+   "file": "ui/src/pages/ProjectDetail.board-perf.test.tsx",
+   "error": "AssertionError: expected \"vi.fn()\" to not be called at all, but actually been called # times",
+   "at": "expect(api.listCompactIssues).not.toHaveBeenCalled();",
+   "twin": "ui/src/pages/ProjectDetail.board-perf.fork.integration.test.tsx > ProjectDetail board and repository query performance > fires zero displayStatus queries on cold load when Board view is pre-selected in localStorage",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.board-perf.test.tsx > ProjectDetail board and repository query performance > falls back to per-column board queries when a project has 500 or more loaded tasks",
+   "file": "ui/src/pages/ProjectDetail.board-perf.test.tsx",
+   "error": "AssertionError: expected # to be greater than 0",
+   "at": "expect(displayStatusCalls.length).toBeGreaterThan(0);",
+   "twin": "ui/src/pages/ProjectDetail.board-perf.fork.integration.test.tsx > ProjectDetail board and repository query performance > falls back to per-column board queries when a project has 500 or more loaded tasks",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.performance.test.tsx > ProjectDetail waterfall elimination and content readiness > renders immediately from cached projects.list without PageSkeleton and starts project issues fetch in Wave 1",
+   "file": "ui/src/pages/ProjectDetail.performance.test.tsx",
+   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times",
+   "at": "expect(api.listAllIssues).toHaveBeenCalledTimes(1);",
+   "twin": "ui/src/pages/ProjectDetail.performance.fork.integration.test.tsx > ProjectDetail waterfall elimination and content readiness > renders immediately from cached projects.list without PageSkeleton and starts project issues fetch in Wave 1",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.performance.test.tsx > ProjectDetail waterfall elimination and content readiness > does not seed a slug placeholder when multiple cached projects share the route slug, while still seeding an exact UUID match",
+   "file": "ui/src/pages/ProjectDetail.performance.test.tsx",
+   "error": "AssertionError: expected \"vi.fn()\" to be called with arguments: [ 'company-1', …(2) ]",
+   "at": "expect(api.listAllIssues).toHaveBeenCalledWith(",
+   "twin": "ui/src/pages/ProjectDetail.performance.fork.integration.test.tsx > ProjectDetail waterfall elimination and content readiness > does not seed a slug placeholder when multiple cached projects share the route slug, while still seeding an exact UUID match",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.performance.test.tsx > ProjectDetail waterfall elimination and content readiness > avoids duplicate issues?projectId and execution-workspaces?projectId fetches on the Tasks tab while keeping Workspaces tab visibility accurate",
+   "file": "ui/src/pages/ProjectDetail.performance.test.tsx",
+   "error": "AssertionError: expected 'Platform CoreTasksWorkspacesConfigura…' to contain 'Single fetch task'",
+   "at": "expect(container.textContent).toContain(\"Single fetch task\");",
+   "twin": "ui/src/pages/ProjectDetail.performance.fork.integration.test.tsx > ProjectDetail waterfall elimination and content readiness > avoids duplicate issues?projectId and execution-workspaces?projectId fetches on the Tasks tab while keeping Workspaces tab visibility accurate",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.performance.test.tsx > ProjectDetail waterfall elimination and content readiness > discovers Workspaces tab for a workspace-less project independently of showAgentCreatedTasks=false",
+   "file": "ui/src/pages/ProjectDetail.performance.test.tsx",
+   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times",
+   "at": "expect(api.listAllIssues).toHaveBeenCalledTimes(1);",
+   "twin": "ui/src/pages/ProjectDetail.performance.fork.integration.test.tsx > ProjectDetail waterfall elimination and content readiness > discovers Workspaces tab for a workspace-less project independently of showAgentCreatedTasks=false",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.performance.test.tsx > ProjectDetail waterfall elimination and content readiness > starts projectIssuesQuery in parallel on a cold UUID route before projectsApi.get resolves",
+   "file": "ui/src/pages/ProjectDetail.performance.test.tsx",
+   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times",
+   "at": "expect(api.listAllIssues).toHaveBeenCalledTimes(1);",
+   "twin": "ui/src/pages/ProjectDetail.performance.fork.integration.test.tsx > ProjectDetail waterfall elimination and content readiness > starts projectIssuesQuery in parallel on a cold UUID route before projectsApi.get resolves",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.performance.test.tsx > ProjectDetail waterfall elimination and content readiness > skips the duplicate unfiltered issues probe on a workspace-less project when it has zero execution workspaces",
+   "file": "ui/src/pages/ProjectDetail.performance.test.tsx",
+   "error": "AssertionError: expected 'Platform CoreTasksConfigurationBudget…' to contain 'Plain project task'",
+   "at": "expect(container.textContent).toContain(\"Plain project task\");",
+   "twin": "ui/src/pages/ProjectDetail.performance.fork.integration.test.tsx > ProjectDetail waterfall elimination and content readiness > skips the duplicate unfiltered issues probe on a workspace-less project when it has zero execution workspaces",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.workspaces-cache.test.tsx > ProjectDetail Tasks <-> Workspaces bounded issue cache reuse > reuses the bounded project issues cache across Tasks <-> Workspaces when showAgentCreatedTasks=true with zero unbounded list calls",
+   "file": "ui/src/pages/ProjectDetail.workspaces-cache.test.tsx",
+   "error": "AssertionError: expected 'Platform CoreTasksWorkspacesConfigura…' to contain 'Agent secondary task'",
+   "at": "expect(container.textContent).toContain(\"Agent secondary task\");",
+   "twin": "ui/src/pages/ProjectDetail.workspaces-cache.fork.integration.test.tsx > ProjectDetail Tasks <-> Workspaces bounded issue cache reuse > reuses the bounded project issues cache across Tasks <-> Workspaces when showAgentCreatedTasks=true with zero unbounded list calls",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.workspaces-cache.test.tsx > ProjectDetail Tasks <-> Workspaces bounded issue cache reuse > uses bounded listAll (never unbounded list) on Workspaces when showAgentCreatedTasks=false and avoids refetches when bouncing between tabs",
+   "file": "ui/src/pages/ProjectDetail.workspaces-cache.test.tsx",
+   "error": "AssertionError: expected 'Platform CoreTasksWorkspacesConfigura…' to contain 'Human task'",
+   "at": "expect(container.textContent).toContain(\"Human task\");",
+   "twin": "ui/src/pages/ProjectDetail.workspaces-cache.fork.integration.test.tsx > ProjectDetail Tasks <-> Workspaces bounded issue cache reuse > uses bounded listAll (never unbounded list) on Workspaces when showAgentCreatedTasks=false and avoids refetches when bouncing between tabs",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.workspaces-perf.test.tsx > ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding > reuses the 30s execution-workspaces and project-issues cache across tab switches, disables refetchOnWindowFocus, and forwards AbortSignal",
+   "file": "ui/src/pages/ProjectDetail.workspaces-perf.test.tsx",
+   "error": "AssertionError: expected \"vi.fn()\" to be called 2 times, but got 1 times",
+   "at": "expect(api.listAllIssues).toHaveBeenCalledTimes(2);",
+   "twin": "ui/src/pages/ProjectDetail.workspaces-perf.fork.integration.test.tsx > ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding > reuses the 30s execution-workspaces and project-issues cache across tab switches, disables refetchOnWindowFocus, and forwards AbortSignal",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.workspaces-perf.test.tsx > ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding > ignores a stale index-query error when warm full Tasks issues are available on return to Workspaces",
+   "file": "ui/src/pages/ProjectDetail.workspaces-perf.test.tsx",
+   "error": "AssertionError: expected \"vi.fn()\" to be called 2 times, but got 1 times",
+   "at": "expect(api.listAllIssues).toHaveBeenCalledTimes(2);",
+   "twin": "ui/src/pages/ProjectDetail.workspaces-perf.fork.integration.test.tsx > ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding > ignores a stale index-query error when warm full Tasks issues are available on return to Workspaces",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
+  },
+  {
+   "title": "@paperclipai/ui src/pages/ProjectDetail.workspaces-perf.test.tsx > ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding > refetches projection index on Workspaces when project issues are invalidated after warming from Tasks",
+   "file": "ui/src/pages/ProjectDetail.workspaces-perf.test.tsx",
+   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times",
+   "at": "expect(api.listAllIssues).toHaveBeenCalledTimes(1);",
+   "twin": "ui/src/pages/ProjectDetail.workspaces-perf.fork.integration.test.tsx > ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding > refetches projection index on Workspaces when project issues are invalidated after warming from Tasks",
+   "since": "2026-12-31",
+   "why": "#4129: a project's Tasks tab is drawn from its first page of tasks, over the compact list; the fake server of upstream's test has no compact list."
   }
  ],
  "jobs": [],
