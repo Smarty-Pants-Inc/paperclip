@@ -101,7 +101,7 @@ import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
 import { answersNotBrought, answersOnTheWay } from "../answers-not-brought.fork.js";
 import { carryHeldInput } from "../steered-wake-release.js";
-import { carryFallenAnswer } from "../fresh-continuation-retry-fold.js";
+import { carryFallenAnswer, fallenTurnBefore } from "../fresh-continuation-retry-fold.js";
 import { EXTERNAL_CHAT_QUESTION_RESPONSE_KEY } from "../native-runtime/external-chat-question-response.js";
 import {
   materializeExternalChatQuestionResponseInput,
@@ -1044,7 +1044,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           ];
           // Ours: what the asking turn held on an answered card goes into the turn that brings the answer, and on into the retry of that turn.
           // A retry that starts a new session keeps the card and drops the carried list: it names the run it retries.
-          const fallen = context.source === "native_status_decision" ? parseObject(context.nativeStatusRetry).sourceRunId : interactionId ? context.retryOfRunId : null;
+          const fallen = context.source === "native_status_decision" ? parseObject(context.nativeStatusRetry).sourceRunId : interactionId ? context.retryOfRunId
+            : await fallenTurnBefore(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id });
           if (typeof fallen === "string") {
             const carried = await carryFallenAnswer(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id, sourceRunId: fallen });
             if (carried) context.carriedQuestionCommentIds = carried;

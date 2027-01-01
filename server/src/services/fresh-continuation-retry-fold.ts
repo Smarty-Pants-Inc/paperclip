@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { freshAfterUnfinishedRun } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -54,11 +54,12 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   // A person's Retry of a cancelled run still owes the run's own request.
   const systemCut = Boolean(input.unstopped) && source.status === "cancelled";
   // A card's answer run owes the message its card took up (its source) and what it carried, though it presents neither as new input.
-  // So does the status retry that took them over from it, which answers no card itself.
-  const answered = typeof source.context.interactionId === "string" || source.context.nativeStatusRetry ? [
+  // So does the status retry that took them over from it, which answers no card itself, and any turn that took over carried messages.
+  const answered = [
     ...queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }),
-    ...(typeof source.context.sourceCommentId === "string" ? [source.context.sourceCommentId] : []),
-  ] : [];
+    ...((typeof source.context.interactionId === "string" || source.context.nativeStatusRetry) && typeof source.context.sourceCommentId === "string"
+      ? [source.context.sourceCommentId] : []),
+  ];
   const ids = systemCut ? new Set(acknowledged) : new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? []),
     ...acknowledged, ...answered,
@@ -84,6 +85,24 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     for (const id of queuedCommentIdsFromWakePayload(wake.payload)) parked.add(id);
   }
   return owed.filter(id => !parked.has(id));
+}
+
+/**
+ * The turn right before this one, if it fell while it carried messages. A person who writes before the automatic retry starts takes the
+ * retry's place, so this turn has to take those messages over.
+ */
+export async function fallenTurnBefore(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string }) {
+  const [before] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
+    stopped: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId'], false)`,
+    carried: sql<boolean>`coalesce(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' <> '[]'::jsonb, false)`,
+  }).from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId), eq(issues.id, input.issueId),
+    eq(issues.conversationAgentId, heartbeatRuns.agentId))).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), ne(heartbeatRuns.id, input.runId),
+    or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
+    // A retry that was taken over never started.
+    isNotNull(heartbeatRuns.startedAt),
+  )).orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.id)).limit(1);
+  return before?.status === "failed" && before.carried && !before.stopped ? before.id : null;
 }
 
 /**

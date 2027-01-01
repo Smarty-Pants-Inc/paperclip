@@ -536,7 +536,10 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     ["the answer comes after it and the model is overloaded", { turns: 3, falls: [OVERLOADED], newSession: true, late: true }],
     ["the answer comes after it and the Runner is lost", { turns: 3, falls: [LOST], newSession: true, late: true }],
     ["the answer comes after it and the answer's turn stops at the Runner's receipt limit", { turns: 3, falls: [FULL], newSession: true, late: true }],
-  ] as Array<[string, { turns: number; falls?: Array<Fell["events"]>; unattachable?: number; cancels?: "the server" | "the person"; newSession?: true; late?: true }]>)(
+    ["the answer comes after it, both messages are very long and the model is overloaded", { turns: 3, falls: [OVERLOADED], newSession: true, late: true, long: true }],
+    ["the person writes before the fallen answer's turn is tried again", { turns: 3, falls: [failedTurn()], writes: true }],
+  ] as Array<[string, { turns: number; falls?: Array<Fell["events"]>; unattachable?: number; cancels?: "the server" | "the person"; newSession?: true; late?: true;
+    long?: true; writes?: true }]>)(
     "the person answers while the asking turn runs, and then %s: each message gets one reply, with the answer", async (_name, plan) => {
     let asking = "";
     const f = await chat();
@@ -560,9 +563,15 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       if (fall) throw new Fell(fall);
       await turn.final("Beans north, peas south, all in blue.");
     };
-    const first = await f.send("Where do the beans go?");
+    // Very long: together they are more than a new session's history has room for.
+    const filler = plan.long ? ` ${"豆".repeat(3_900)}` : "";
+    const first = await f.send(`Where do the beans go?${filler}`);
     await asked.promise;
-    const second = await f.sendInto("And the peas?");
+    const second = await f.sendInto(`And the peas?${filler}`);
+    if (plan.writes) {
+      await waitForCondition("the answer's turn to fall", async () => turns.length === 2 && heartbeat.getTaskDrainStatus().quiescent, 60_000);
+      await f.send("And when do I water?");
+    }
     if (plan.late) {
       await f.ended();
       await f.answer(asking);

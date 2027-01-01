@@ -298,6 +298,10 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(openingBodies).toEqual(beforeAnswer ? [] : [revisedBeforeStart ? "ALPHA revised" : "ALPHA"]);
     expect(presented.filter(id => id === alphaId)).toHaveLength(beforeAnswer ? 0 : 1);
     expect(await queued()).toHaveLength(0);
+    // An answer's turn with no reply to show leaves ALPHA open. A refusal or a "Stopped." line is its reply.
+    if (["no reply", "failed", "refused", "stopped"].includes(reply)) {
+      expect(await unansweredHandedInputs(db, companyId, issueId, [alphaId])).toEqual(["no reply", "failed"].includes(reply) ? [alphaId] : []);
+    }
   }, 60_000);
 
   it.each(["both", "opening only", "before reset", "anonymous", "both before edit"])("a typed close survives when earlier question replies addressed %s", async paid => {
