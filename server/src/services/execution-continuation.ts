@@ -80,6 +80,8 @@ function compactOversizedRecoveryOutcome(entry: RecoveryOutcomeEntry): RecoveryO
 function selectBoundedRecoveryOutcomes(
   reconciliations: Array<{ id: string; evidence: Record<string, unknown> }>,
   priorityRunIds: Set<string>,
+  /** Fork: the decision that the wake is about. */
+  wakeActionId?: string | null,
 ): RecoveryOutcomeEntry[] {
   const entries: RecoveryOutcomeEntry[] = reconciliations
     .filter((row) => row.evidence.executionReconciliation)
@@ -87,39 +89,36 @@ function selectBoundedRecoveryOutcomes(
       recoveryActionId: row.id,
       decision: row.evidence.executionReconciliation,
     }));
-  if (entries.length === 0) return [];
-
-  const priorityIndices: number[] = [];
-  const otherIndices: number[] = [];
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const runId = string(object(entries[index]!.decision).runId);
-    if (runId && priorityRunIds.has(runId)) {
-      priorityIndices.push(index);
-    } else {
-      otherIndices.push(index);
+  /** The first of these that fit together. One that is too large alone comes without its evidence. */
+  const take = (indices: number[]) => {
+    const taken = new Map<number, RecoveryOutcomeEntry>();
+    let totalBytes = 2;
+    for (const index of indices) {
+      if (taken.size >= MAX_CONTINUATION_RECOVERY_OUTCOMES) break;
+      let candidate = entries[index]!;
+      let candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+      if (candidateBytes + 2 > MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES) {
+        candidate = compactOversizedRecoveryOutcome(candidate);
+        candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+      }
+      const separatorBytes = taken.size > 0 ? 1 : 0;
+      if (totalBytes + separatorBytes + candidateBytes <= MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES) {
+        taken.set(index, candidate);
+        totalBytes += separatorBytes + candidateBytes;
+      }
     }
-  }
-
-  const selected = new Map<number, RecoveryOutcomeEntry>();
-  let totalBytes = 2;
-  for (const index of [...priorityIndices, ...otherIndices]) {
-    if (selected.size >= MAX_CONTINUATION_RECOVERY_OUTCOMES) break;
-    let candidate = entries[index]!;
-    let candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
-    if (candidateBytes + 2 > MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES) {
-      candidate = compactOversizedRecoveryOutcome(candidate);
-      candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
-    }
-    const separatorBytes = selected.size > 0 ? 1 : 0;
-    if (totalBytes + separatorBytes + candidateBytes <= MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES) {
-      selected.set(index, candidate);
-      totalBytes += separatorBytes + candidateBytes;
-    }
-  }
-
-  return [...selected.entries()]
-    .sort(([a], [b]) => a - b)
-    .map(([, entry]) => entry);
+    return taken;
+  };
+  // Fork: the newest decisions are the same whatever the wake is about. An older one of its own stands beside them, never
+  // in the place of one: that one would be missing here, and the next wake would bring it too late. The wake's own come
+  // last, the one it names at the end: a prompt with too little room leaves out the first ones (boundNewestFirst).
+  const newestFirst = entries.map((_entry, index) => index).reverse();
+  const newest = take(newestFirst);
+  const isNamed = (index: number) => entries[index]!.recoveryActionId === wakeActionId;
+  const own = newestFirst.filter((index) => !newest.has(index)
+    && (isNamed(index) || priorityRunIds.has(string(object(entries[index]!.decision).runId) ?? "")));
+  const beside = take([...own.filter(isNamed), ...own.filter((index) => !isNamed(index))]);
+  return [...[...newest].sort(([a], [b]) => a - b), ...[...beside].reverse()].map(([, entry]) => entry);
 }
 
 const savedRecordOperations = new Set([
@@ -1150,7 +1149,7 @@ export async function buildExecutionContinuation(input: {
     ...(interruptedRunId ? { interruptedRunId } : {}),
     ...(resumeDelta ? { resumeDelta } : {}),
     ...(answeredBy ? { answeredBy } : {}),
-    recoveryOutcomes: selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds),
+    recoveryOutcomes: selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds, string(input.context.recoveryActionId)),
     version: 1,
     companyId,
     issueId,

@@ -146,7 +146,7 @@ describe("the opening of a kept native session's next turn", () => {
 
   // Paths that need the full framing for a reason keep it.
   it.each([
-    ["an agent-instructions update", { agentInstructionsUpdate: "Your instructions changed." }],
+    ["a refused change of the agent's own files", { agentFilesNotice: "Your change was put back." }],
     ["a recovery wake", { recovery: { cause: "process_lost", attemptCount: 1 } }],
   ])("keeps the full framing for %s", async (_label, extraWake) => {
     const issue = await task();
