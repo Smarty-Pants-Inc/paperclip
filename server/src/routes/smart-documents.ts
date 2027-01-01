@@ -7,6 +7,7 @@ import { newSmartOnTaskSchema, putSmartFileSchema, type OpenSmart, type SmartRef
 import { z } from "zod";
 import { HttpError } from "../errors.js";
 import { validate } from "../middleware/validate.js";
+import { signInWasUnread } from "../services/membership-read-cache.js";
 import { accessService, instanceSettingsService, issueService, logActivity } from "../services/index.js";
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { makeSmart } from "../smarts/make.js";
@@ -47,7 +48,8 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
 
   /** The switch is on, and a person asks. Else it is answered here. */
   async function open(req: Request, res: Response): Promise<boolean> {
-    if (req.actor.type === "none") return refuse(res, "signed-out"), false;
+    // If the sign-in couldn't be read, that's no answer about this person, neither a yes nor a no: they may be asked about again.
+    if (req.actor.type === "none") return refuse(res, signInWasUnread() ? "failed" : "signed-out"), false;
     if (req.actor.type !== "board" || !req.actor.userId) return refuse(res, "people-only"), false;
     assertNotSupportSession(req.actor);
     const on = people && (await settings.getExperimental()).enableSmarts;
