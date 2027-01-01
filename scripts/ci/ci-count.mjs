@@ -27,6 +27,10 @@ import { fileURLToPath } from 'node:url';
 
 const exec = promisify(execFile);
 const SELF = /^Count of own reds/;
+const JOURNEYS = /(?:^| \/ )fork journeys \(own server\)(?: \/ e2e native)?$/;
+const JOURNEY_CONFIGS = JSON.parse(readFileSync(new URL('../../tests/e2e/native-configs.json', import.meta.url), 'utf8'))
+  .configs.filter(entry => entry.journeys).map(entry => entry.config);
+const ENDED = /^ci-count: (.+) ended with (\d+)$/gm;
 const strip = (text) => text.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z ?/gm, '');
 /** One spelling for a title: single spaces, no line numbers, no durations. */
 export const plain = (title) => title.replace(/\s+/g, ' ').replace(/:\d+:\d+(?= ›)/, '').replace(/ \((?:retry #\d+|[\d.]+m?s)\)/g, '').trim();
@@ -152,7 +156,7 @@ export function redParts(log) {
   const parts = [];
   for (const step of strip(log).split(/^(?=##\[group\]Run )/m)) {
     const name = (/^##\[group\]Run (.*)/.exec(step)?.[1] ?? 'set-up').slice(0, 80);
-    const ends = [...step.matchAll(/^ci-count: (.+) ended with (\d+)$/gm)];
+    const ends = [...step.matchAll(ENDED)];
     const starts = [...step.matchAll(/^\S+ --- (.+) \([\d.]+s, exit=(\d+)\) ---$/gm)];
     let from = 0;
     for (const mark of ends) {
@@ -204,9 +208,20 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
   const verdict = { own: [], unread: [], standing: 0, changed: [], chance: [], byDesign: [], notRun: [], titles: 0 };
   const seen = new Map();
   const ran = new Set();
+  // The workflow supplies its gate. By hand, count a full run unless count-start skipped the suite itself.
+  const full = process.env.FULL_CI !== 'false' && !jobs.some(job => job.name === 'suite' && job.conclusion === 'skipped');
+  if (full && !jobs.some(job => JOURNEYS.test(job.name))) verdict.unread.push('fork journeys (own server): missing job');
   for (const job of jobs) {
     // Without a log that was asked for there's no evidence, in a green job neither.
     if (job.logError) { verdict.unread.push(`${job.name}: no log (${job.logError})`); continue; }
+    if (full && JOURNEYS.test(job.name)) {
+      if (job.conclusion === 'skipped') verdict.unread.push(`${job.name}: skipped`);
+      // A known red only accounts for its own exit. A killed script may never reach the remaining configs.
+      if (job.conclusion === 'success' || job.conclusion === 'failure') {
+        const finished = new Set([...strip(job.log ?? '').matchAll(ENDED)].map(mark => mark[1]));
+        for (const config of JOURNEY_CONFIGS) if (!finished.has(config)) verdict.notRun.push(config);
+      }
+    }
     if (job.log) for (const file of filesRun(job.log, dirs)) ran.add(file);
     if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
     if (job.conclusion !== 'failure') { verdict.unread.push(`${job.name}: ${job.conclusion ?? 'not finished'}`); continue; }
@@ -303,11 +318,12 @@ async function main() {
   const dirs = Object.fromEntries(packages.map((path) => [JSON.parse(readFileSync(join(values.root, path), 'utf8')).name, path.replace(/\/?package\.json$/, '')]).filter(([name]) => name));
   const { repo, run } = values;
   const listed = (await gh([`repos/${repo}/actions/runs/${run}/jobs?per_page=100`, '--paginate', '--jq', '.jobs[]|{id,name,conclusion}|@json']))
-    .trim().split('\n').map((line) => JSON.parse(line)).filter((job) => !SELF.test(job.name));
+    .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((job) => !SELF.test(job.name));
   const files = values.pr ? (await gh([`repos/${repo}/pulls/${values.pr}/files?per_page=100`, '--paginate', '--jq', '.[]|select(.status!="removed")|.filename'])).trim().split('\n') : [];
   const ownTests = files.filter(holdsTests);
-  // Green logs are needed only to see that the change's own tests ran and that a twin is green.
-  const wanted = listed.filter((job) => job.conclusion === 'failure' || ((ownTests.length || known.byDesign?.length) && job.conclusion === 'success'));
+  // The journeys log must account for every marked config, even on a green job.
+  const wanted = listed.filter((job) => job.conclusion === 'failure' ||
+    (job.conclusion === 'success' && (JOURNEYS.test(job.name) || ownTests.length || known.byDesign?.length)));
   for (let index = 0; index < wanted.length; index += 6) {
     await Promise.all(wanted.slice(index, index + 6).map(async (job) => {
       job.log = await jobLog(`repos/${repo}/actions/jobs/${job.id}/logs`).catch((error) => { job.logError = String(error.stderr || error.message).trim().slice(0, 120); return ''; });
@@ -315,7 +331,8 @@ async function main() {
   }
   if (values.learn) {
     const learned = judge({ jobs: listed, known: { ...known, standing: [], intermittent: [], byDesign: [], unhandled: [] }, dirs });
-    if (learned.unread.length) throw new Error(`Not a whole run: ${learned.unread.join('; ')}`);
+    const incomplete = [...learned.unread, ...learned.notRun];
+    if (incomplete.length) throw new Error(`Not a whole run: ${incomplete.join('; ')}`);
     const standing = learned.own.filter((entry) => entry.file !== undefined).map(({ title, error }) => ({ title, error }))
       .sort((one, two) => (one.title < two.title ? -1 : 1));
     writeFileSync(values.learn, `${JSON.stringify({ ...known, line: values.base || known.line, run: Number(run), standing,
