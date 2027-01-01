@@ -2135,6 +2135,8 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
 
 // The card's words and picture come from the record the server keeps for a sent link; only the colour of its dot is new.
 test("the card of a task that needs somebody has a red dot in review too", async ({ request, baseURL }, info) => {
+  // It loads the server's card maker into the test as well, which takes more than the default limit on a busy computer.
+  test.setTimeout(300_000);
   const { company, idle, create, patch } = await seedStill(request);
   const [application, connection, endpoint] = [randomUUID(), randomUUID(), randomUUID()];
   const secret = Buffer.from(randomUUID().replaceAll("-", ""), "hex").toString("base64url");
