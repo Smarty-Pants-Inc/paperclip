@@ -296,6 +296,34 @@ for (const [name, arrive] of Object.entries(sameOnBothSides)) {
   });
 }
 
+// A port and a squash of it are the same file. Only the port's history shows that it's upstream's.
+for (const [name, resolved, verdict] of [
+  ["the join changes nothing", "adapted", "PASS upstream-changed"],
+  ["the join writes a third version", "adapted\nours\n", "REFUSE unit-shaped"],
+]) {
+  for (const from of ["port", "squash"]) {
+    test(`an adapted upstream test joined with a squash of it, from the ${from}: ${name}`, (t) => {
+      const { upstream, fork, judge } = repositories(t);
+      upstream.commit("add", { "new.test.ts": "upstream's" });
+      fork.git("branch", "squash");
+      fork.git("checkout", "-q", "-b", "port");
+      fork.git("fetch", "-q", upstream.cwd, "master");
+      fork.git("merge", "-q", "--no-ff", "-m", "upstream", "FETCH_HEAD");
+      fork.commit("adapt", { "new.test.ts": "adapted" });
+      fork.git("checkout", "-q", "squash");
+      fork.git("merge", "-q", "--squash", "port");
+      fork.commit("squash", {});
+      assert.equal(judge(...upstreamHead).lines[0], "REFUSE unit-shaped\tnew.test.ts");
+      fork.git("checkout", "-q", from);
+      fork.git("merge", "-q", "--no-ff", "--no-commit", from === "port" ? "squash" : "port");
+      fork.commit("join", { "new.test.ts": resolved });
+      const run = judge(...upstreamHead);
+      assert.equal(run.status, verdict.startsWith("PASS") ? 0 : 1, run.stderr);
+      assert.equal(run.lines[0], `${verdict}\tnew.test.ts`);
+    });
+  }
+}
+
 test("an old branch can't bring back the fork's own deleted test because upstream has another of that name", (t) => {
   const { upstream, fork, judge } = repositories(t);
   upstream.commit("add", { "same.test.ts": "upstream's" });

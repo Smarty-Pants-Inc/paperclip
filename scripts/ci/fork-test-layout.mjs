@@ -104,7 +104,7 @@ function history() {
   const paths = new Set([...modified, ...candidates]);
   if (!paths.size) return { changed, own: [] };
   // An addition can reach upstream before the merge base. Only case counts stop at the base.
-  const range = ["rev-list", "--parents", candidates.length ? head : `${mergeBase}..${head}`];
+  const range = ["rev-list", "--topo-order", "--parents", candidates.length ? head : `${mergeBase}..${head}`];
   if (candidates.length) range.push("--boundary");
   if (upstreamRef) range.push("--not", upstreamRef);
   const beforeBase = new Set(candidates.length && modified.size ? git(["rev-list", mergeBase, "--not", upstreamRef]).trim().split("\n") : []);
@@ -133,41 +133,44 @@ function history() {
     if (edges.size === 1 && !beforeBase.has(commit) && modified.has(path)) touched.push(change);
   }
 
+  // Where each commit's version of a new file comes from: "upstream", "fork" (our own, not a copy) or neither.
   // Only what the pull request itself takes over from upstream counts. A file that the base had and dropped again
   // doesn't come back, with cases of our own in it, because an old branch still has it.
-  const fresh = new Set(candidates.length && upstream.size
-    ? git(["rev-list", "--stdin"], [...upstream, "--not", mergeBase, ""].join("\n")).trim().split("\n") : []);
-  const begun = new Set(); // new files with a side that is a test of our own, not upstream's or a copy
-  const tip = graph.keys().next().value;
+  const fresh = candidates.length && upstream.size
+    ? git(["rev-list", "--stdin"], [...upstream, "--not", mergeBase, ""].join("\n")).trim().split("\n").filter((commit) => upstream.has(commit)) : [];
+  const [tip] = graph.keys();
+  for (const path of candidates) {
+    const from = new Map(fresh.map((commit) => [commit, "upstream"]));
+    for (const [commit, edges] of [...graph].reverse()) { // parents first
+      const parents = [...edges].map(([parent, diff]) => ({ from: from.get(parent), change: diff.get(path) }));
+      const same = parents.filter(({ change }) => !change);
+      const edited = parents.filter(({ change }) => change?.status === "M");
+      // The commit took this very version over: one parent that has it from upstream is enough.
+      if (same.length) from.set(commit, ["upstream", "fork"].find((origin) => same.some((parent) => parent.from === origin)));
+      // It changed the file, or a merge made one of two: a parent with a test of our own spoils it.
+      else if (edited.length) from.set(commit, ["fork", "upstream"].find((origin) => edited.some((parent) => parent.from === origin)));
+      // It added the file, or put it in the place of a link or a folder.
+      else if (!fromUpstream.get(path).has(parents[0].change.state)) from.set(commit, "fork");
+    }
+    if (from.get(tip) === "upstream") changed.add(path);
+  }
+
+  // Count the cases of existing files only in commits whose change is still there at the head.
   const kept = new Set();
-  for (const path of new Set([...candidates, ...touched.map((change) => change.path)])) {
-    const existing = modified.has(path);
+  for (const path of new Set(touched.map((change) => change.path))) {
     const seen = new Set([tip]);
     for (const commit of seen) {
       const edges = graph.get(commit);
-      if (!existing && fresh.has(commit) && upstream.has(commit)) changed.add(path);
-      if (!edges || (existing && beforeBase.has(commit))) continue;
-      // Like git log -- <path>, follow an identical parent alone: the other side was dropped. When several are
-      // identical, any of them can hold a new file's way to upstream; a case is counted on the first only.
-      const same = [...edges].filter(([, diff]) => !diff.has(path)).map(([parent]) => parent);
-      if (same.length) {
-        for (const parent of existing ? same.slice(0, 1) : same) seen.add(parent);
-        continue;
-      }
-      // Follow both sides of a resolution. For a new file, stop at an addition or type
-      // change: a replacement counts only if upstream introduced it.
-      let continued = existing;
-      for (const [parent, diff] of edges) {
-        const change = diff.get(path);
-        if (existing) kept.add(change);
-        if (!existing && change.status !== "M") continue;
-        continued = true;
+      if (!edges || beforeBase.has(commit)) continue;
+      // Like git log -- <path>, follow an identical parent alone: the other side was dropped. Else follow both.
+      const same = [...edges].find(([, diff]) => !diff.has(path));
+      if (same) seen.add(same[0]);
+      else for (const [parent, diff] of edges) {
+        kept.add(diff.get(path));
         seen.add(parent);
       }
-      if (!continued && !fromUpstream.get(path).has([...edges.values()][0].get(path).state)) begun.add(path);
     }
   }
-  for (const path of begun) changed.delete(path);
   return { changed, own: touched.filter((change) => kept.has(change)) };
 }
 const { changed, own } = history();
