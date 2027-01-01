@@ -23,26 +23,64 @@ const red = `  1) ${title}
 ` + ended(configs[0], 1);
 
 // Only GitHub stands in. The count reads a real checkout, fetches the jobs and their logs, and writes its verdict.
-function run(jobs, env = {}) {
+const base = 'a'.repeat(40), head = 'b'.repeat(40);
+const gate = (files = []) => ({ name: 'Full-suite plan', conclusion: 'success',
+  log: 'ci-count: browser plan ' + JSON.stringify({ base, head, shards: 'skip', journeys: files.length ? 'changed' : 'skip', files }) + '\n' });
+
+function run(jobs, env = {}, files) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-count-'));
   const out = join(dir, 'result.json');
   const known = join(dir, 'known.json');
   writeFileSync(known, JSON.stringify({ standing: [{ title, error: 'Error: pin not visible' }] }));
   writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
 const jobs = JSON.parse(process.env.JOBS);
+const files = JSON.parse(process.env.FILES || '[]');
+const base = '${base}', head = '${head}';
 const path = process.argv.find(arg => arg.startsWith('repos/'));
 if (path.includes('/jobs?')) jobs.forEach(({ name, conclusion }, id) => console.log(JSON.stringify({ id, name, conclusion })));
 else if (path.endsWith('/logs')) process.stdout.write(jobs[path.split('/').at(-2)].log);
-else if (path.endsWith('/runs/42')) console.log('abcd1234');
+else if (path.includes('/files?')) files.forEach(file => console.log(file));
+else if (path.endsWith('/pulls/1')) console.log(JSON.stringify({ head: { sha: head }, labels: process.env.FULL ? [{name:'full-ci'}] : [] }));
+else if (path.endsWith('/runs/42') && process.argv.includes('.head_sha')) console.log(head);
+else if (path.endsWith('/runs/42')) console.log(JSON.stringify({ event: process.env.EVENT || 'pull_request', path: '.github/workflows/count-start.yml',
+  pull_requests: [{ number: 1, base: { sha: base, ref: 'future-line' }, head: { sha: head } }] }));
+else if (path.includes('/compare/')) console.log(head);
 else throw new Error(path);
 `, { mode: 0o755 });
-  const stdout = execFileSync(process.execPath, [count, '--run', '42', '--repo', 'example/project', '--base', 'abcd1234', '--known', known, '--out', out], {
-    encoding: 'utf8', env: { PATH: dir + delimiter + process.env.PATH, JOBS: JSON.stringify(jobs), ...env },
+  const stdout = execFileSync(process.execPath, [count, '--run', '42', '--repo', 'example/project', '--base', 'abcd1234', '--known', known, '--out', out,
+    ...(files ? ['--pr', '1', '--line', 'future-line'] : [])], {
+    encoding: 'utf8', env: { PATH: dir + delimiter + process.env.PATH, JOBS: JSON.stringify(jobs), FILES: JSON.stringify(files), HEAD_SHA: head, ...env },
   });
   const result = JSON.parse(readFileSync(out, 'utf8'));
   assert.ok(stdout.includes(result.line));
   return result;
 }
+
+test('only the matching base plan can excuse a skipped browser job', () => {
+  const skip = { name: job, conclusion: 'skipped' };
+  const shard = { name: 'suite / e2e shard', conclusion: 'skipped' };
+  assert.equal(run([gate(), skip, shard], {}, ['ui/src/App.tsx']).state, 'success');
+  assert.equal(run([shard, { name: native, conclusion: 'success', log: green }]).state, 'pending');
+  for (const plan of [undefined, { ...gate(), log: '' }, { ...gate(), conclusion: 'cancelled' },
+    { ...gate(), log: gate().log.replace(base, head) }]) {
+    assert.equal(run([plan, skip].filter(Boolean), {}, []).state, 'pending');
+  }
+  for (const env of [{ FULL: '1' }, { EVENT: 'workflow_dispatch' }]) assert.equal(run([gate(), skip], env, []).state, 'pending');
+  assert.equal(run([gate(), skip]).state, 'pending');
+  assert.equal(run([gate(), { ...skip, conclusion: 'cancelled' }], {}, []).state, 'pending');
+  assert.equal(run([gate(), skip], {}, ['.github/workflows/fix-line-ci.yml']).state, 'pending');
+});
+
+test('a selected browser file and its changed config each need their own evidence', () => {
+  const file = 'tests/e2e/pinned-navigation.journey.ts', config = 'tests/e2e/' + configs[0];
+  const files = [file, config];
+  const result = log => run([gate(files), { name: 'suite / ' + native, conclusion: 'success', log }], {}, files);
+  const passed = '  ✓  1 [chromium] › ' + file + ':10:1 › a pin survives a reload\n';
+  assert.equal(result(passed + ended(configs[0])).state, 'success');
+  assert.deepEqual(result(ended(configs[0])).notRun, [file]);
+  assert.deepEqual(result(passed).notRun, [config]);
+  assert.notEqual(run([gate(), { name: job, conclusion: 'skipped' }], {}, files).state, 'success');
+});
 
 test('a skipped own-server job is not a result', () => {
   assert.equal(run([{ name: job, conclusion: 'skipped' }]).state, 'pending');
@@ -87,7 +125,7 @@ test('a green called suite can skip test selection', () => {
 
 test('even a green job needs a result for each distinct config', () => {
   const log = green.replace(configs[1], configs[0]);
-  assert.notEqual(run([{ name: native, conclusion: 'success', log }]).state, 'success');
+  assert.equal(run([{ name: native, conclusion: 'success', log }]).state, 'pending');
 });
 
 test('no journeys are required when the full suite was not due', () => {
