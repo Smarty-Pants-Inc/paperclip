@@ -338,8 +338,6 @@ describeEmbeddedPostgres("heartbeat teardown terminalizes the run before releasi
         leaseReleaseStatusForRunStatus(status),
         expect.any(Function),
         status === "succeeded" ? "keep_running" : "stop_and_retain",
-        undefined,
-        { waitsForServer: expect.any(Function) },
       );
     },
   );

@@ -141,7 +141,7 @@ describe("automatic retained workspace recovery", () => {
 
     it.each([10_000, 60_000])("4: still saves if the deadline passes %i ms into the hold, even after missed checks", async remaining => {
       const f = await turn({ marked: true, recovery: { ...retry, state: "awaiting_evidence", deadlineAt: Date.now() + remaining } });
-      await f.wait();
+      await f.recover();
       vi.setSystemTime(f.now + WARM_CLOSE_HOLD_MS);
       await f.save(3);
       expect((await f.state()).deadlineAt).toBe(f.initial.deadlineAt);
