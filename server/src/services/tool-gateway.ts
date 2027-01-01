@@ -13274,10 +13274,10 @@ export function createToolGatewayService(
         .update(toolInvocations)
         .set({
           status: "failed",
-          idempotencyKey: null,
           errorCode: reasonCode,
           errorMessage: message,
           ...(input.expectedInvocationStatus === "awaiting_approval" ? undispatchedFileReview() : withMcpFileAction(input.fileAction)),
+          idempotencyKey: null,
           completedAt: now,
           updatedAt: now,
         })
