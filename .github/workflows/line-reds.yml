@@ -124,7 +124,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # What is red again, on each landing between the two full runs.
+  # What is red again, twice on each landing between the two full runs, on the older run's commit and on this one.
   alone:
     name: alone ${{ matrix.machine.id }}
     needs: narrow
@@ -135,7 +135,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 10
       matrix:
         machine: ${{ fromJSON(needs.narrow.outputs.machines) }}
     steps: *alone
