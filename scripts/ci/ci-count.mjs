@@ -200,7 +200,7 @@ function runRoot(line) {
 }
 
 /** Test files of which at least one test ran in this log. A file whose tests were all skipped is not among them. */
-export function filesRun(log, dirs = {}) {
+export function filesRun(log, dirs = {}, complete = new Map()) {
   const ran = new Set();
   let root = '';
   let step = '';
@@ -212,8 +212,16 @@ export function filesRun(log, dirs = {}) {
       if (/^##\[endgroup\]/.test(line)) step = 'output';
     }
     root = runRoot(line) ?? root;
-    const vitest = /^\s*[✓❯✘×]\s+(?:(\S+)\s+)?(\S+\.(?:test|spec)\.\w+) \(\d+ tests?(?: \|[^)]*)?\)/.exec(line);
-    if (vitest) ran.add(placed(vitest[1], vitest[2], root, dirs));
+    const vitest = /^\s*([✓❯✘×↓])\s+(?:(\S+)\s+)?(\S+\.(?:test|spec)\.\w+) \((\d+) tests?( \|[^)]*)?\)/.exec(line);
+    if (vitest) {
+      const [, mark, project, path, count, partial] = vitest;
+      const file = placed(project, path, root, dirs);
+      if (mark !== '↓' && Number(count) > 0) ran.add(file);
+      // Vitest normally prints only the file total. A skipped/todo case
+      // could be the very counterpart we need, even under a green check.
+      const allPassed = mark === '✓' && Number(count) > 0 && !partial;
+      complete.set(file, allPassed && complete.get(file) !== false);
+    }
     const browser = /^\s*[✓✘]\s+\d+ \[[^\]]+\] › (\S+?):\d+:\d+ › /.exec(line);
     if (browser) ran.add(browser[1]);
     // Node doesn't say which file a result belongs to: only a step that names exactly one file proves that it ran.
@@ -285,6 +293,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
   const verdict = { own: [], unread: [], standing: 0, changed: [], chance: [], byDesign: [], notRun: [], titles: 0 };
   const seen = new Map();
   const ran = new Set();
+  const complete = new Map();
   // The workflow supplies its gate. By hand, count a full run unless count-start skipped the suite itself.
   const full = process.env.FULL_CI !== 'false' && !jobs.some(job => job.name === 'suite' && job.conclusion === 'skipped');
   if (full && !jobs.some(job => JOURNEYS.test(job.name))) verdict.unread.push('fork journeys (own server): missing job');
@@ -299,7 +308,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
         for (const config of JOURNEY_CONFIGS) if (!finished.has(config)) verdict.notRun.push(config);
       }
     }
-    if (job.log) for (const file of filesRun(job.log, dirs)) ran.add(file);
+    if (job.log && job.conclusion !== 'skipped') for (const file of filesRun(job.log, dirs, complete)) ran.add(file);
     if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
     if (job.conclusion !== 'failure') { verdict.unread.push(`${job.name}: ${job.conclusion ?? 'not finished'}`); continue; }
     if (known.summaryJobs?.includes(job.name) || known.summaryJobs?.includes(job.name.replace(/^suite \/ /, ''))) continue;
@@ -333,10 +342,10 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
   }
   verdict.titles = seen.size;
   const didRun = (file) => ran.has(file) || [...seen.values()].some((failure) => failure.file === file);
-  /** "path/of/file > group > title": the file ran, and no failing title carries the twin's. A green title is not printed by itself. */
   const twinGreen = (twin) => {
     const [file, ...title] = twin.split(' > ');
-    return didRun(file) && ![...seen.values()].some((failure) => failure.file === file && failure.title.includes(plain(title.at(-1) ?? '')));
+    return Boolean(title.at(-1)?.trim()) && complete.get(file) === true &&
+      ![...seen.values()].some(failure => failure.file === file);
   };
   for (const failure of seen.values()) {
     if (tracked.has(failure.title)) failure.tracking = tracked.get(failure.title);

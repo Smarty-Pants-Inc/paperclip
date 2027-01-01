@@ -26,13 +26,13 @@ const red = `  1) ${title}
 ` + ended(configs[0], 1);
 
 // Only GitHub stands in. The count reads a real checkout, fetches the jobs and their logs, and writes its verdict.
-function run(jobs, env = {}, baseline = red) {
+function run(jobs, env = {}, baseline = red, twin) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-count-'));
   const out = join(dir, 'result.json');
   const known = join(dir, 'known.json');
   const standing = readFailures(baseline).flatMap(failure =>
     failure.errors.map(shown => ({ title: failure.title, file: failure.file, ...shown })));
-  writeFileSync(known, JSON.stringify({ standing }));
+  writeFileSync(known, JSON.stringify(twin ? { byDesign: standing.map(row => ({ ...row, twin })) } : { standing }));
   writeFileSync(join(dir, 'gh'), `#!/usr/bin/env node
 const jobs = JSON.parse(process.env.JOBS);
 const path = process.argv.find(arg => arg.startsWith('repos/'));
@@ -114,6 +114,28 @@ test('an unrelated commit check has no runner labels or steps, but a real failed
   assert.equal(run([suite, { ...check, steps: [1] }]).state, 'failure');
   assert.equal(run([suite, { ...check, labels: ['linux'] }]).state, 'failure');
   assert.equal(run([{ ...check, name: native, conclusion: 'skipped' }]).state, 'pending');
+});
+
+test('a skipped counterpart cannot clear a by-design failure in a full or partial file', () => {
+  const file = 'src/companion.fork.integration.test.ts';
+  const countWith = log => run([
+    { name: native, conclusion: 'failure', log: red + configs.slice(1).map(name => ended(name)).join('') },
+    { name: 'counterpart', conclusion: 'success', log },
+  ], {}, red, file + ' > pin remains visible');
+  const complete = ' ✓ ' + file + ' (2 tests) 12ms';
+  assert.equal(countWith(complete).byDesign.length, 1);
+  for (const summary of [
+    ' ✓ ' + file + ' (2 tests | 1 skipped) 12ms',
+    ' ↓ ' + file + ' (2 tests | 2 skipped)',
+    ' ✓ ' + file + ' (0 tests)',
+    ' ✓ ' + file + ' (2 tests | 1 todo)',
+    '',
+  ]) {
+    const result = countWith(summary);
+    assert.equal(result.state, 'failure', summary);
+    assert.equal(result.byDesign.length, 0);
+    assert.equal(result.own.length, 1);
+  }
 });
 
 test('a skipped own-server job is not a result', () => {
