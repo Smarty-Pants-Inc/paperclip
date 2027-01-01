@@ -15,7 +15,7 @@ export const DRAFT_DEBOUNCE_MS = 800;
 
 // Chat drafts and uncertain submissions belong to this browser tab. Sharing a
 // submission fence across tabs prevents intentional concurrent conversation turns.
-function draftStorage(draftKey: string): Storage {
+export function draftStorage(draftKey: string): Storage {
   return draftKey.startsWith("paperclip:agent-chat-draft:") ? sessionStorage : localStorage;
 }
 
@@ -49,6 +49,11 @@ const draftReadOwners = new Map<string, string | null>();
 
 function storedDataOwner(draftKey: string): string | null {
   try { return draftStorage(draftKey).getItem(BROWSER_DATA_OWNER_KEY); } catch { return null; }
+}
+
+/** The stored text alone. `loadDraft` also puts messages into it that a Stop has given back. */
+export function storedDraft(draftKey: string): string {
+  try { return draftStorage(draftKey).getItem(draftKey) ?? ""; } catch { return ""; }
 }
 
 /** True when this tab last read `draftKey` for an account that no longer owns this browser's data. */
@@ -563,7 +568,7 @@ export interface ComposerDraftAttachment {
 
 const MAX_DRAFT_ATTACHMENTS = 20;
 
-function draftAttachments(value: unknown): ComposerDraftAttachment[] {
+export function draftAttachments(value: unknown): ComposerDraftAttachment[] {
   if (!Array.isArray(value) || value.length > MAX_DRAFT_ATTACHMENTS) return [];
   const seen = new Set<string>();
   const result: ComposerDraftAttachment[] = [];
