@@ -161,6 +161,18 @@ describe("an ended native writer whose save was not recorded still gets a system
       .toEqual([RETIREMENT_FAILURE]);
   }
 
+  // The setup compares the environment's settings and notes the result; the fixture carries that note. A start that failed
+  // before it was handed to a Runner did no work on the files, so its folder goes on to the next start at once.
+  it.each([["was never handed to a Runner", "legacy", { proven: true }],
+    ["was handed to a Runner", "native", { proven: false, reason: "workspace_operation_recorded" }]] as const)(
+  "a start that failed and %s: the note about changed settings alone (%s)", async (_shape, runtimeMode, expected) => {
+    const f = await resumedWriter({ claim: "spent", endedAgoMs: 60_000 });
+    await db.update(heartbeatRuns).set({ status: "failed", runtimeMode, finishedAt: f.finishedAt }).where(eq(heartbeatRuns.id, f.runId));
+    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
+    expect(await proveRemoteWorkspaceUnchanged(db, { workspace: workspace!, authority: readRemoteWorkspaceAuthority(workspace!.metadata)!,
+      callerOwnsWriter: true, isSavedRepository: () => true })).toMatchObject(expected);
+  });
+
   it.each(TERMINAL_RECORDS)("a writer the failure path left without a save gets it from the durable preservation work (run %s)", async (_shape, record) => {
     // An hour after the failure, past the workspace-busy cutoff.
     const f = await resumedWriter({ endedAgoMs: WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS + 60_000, claim: "spent" });
