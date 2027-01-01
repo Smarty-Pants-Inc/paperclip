@@ -12,7 +12,7 @@ on:
   push:
     branches: [future-line]
   pull_request:
-    types: [opened, reopened, ready_for_review, labeled, synchronize]
+    types: [opened, ready_for_review, labeled, synchronize]
     branches: [future-line]
 
 permissions:
@@ -39,7 +39,7 @@ jobs:
       (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository &&
       ((github.event.pull_request.draft && github.event.sender.login == 'mergify[bot]' &&
       startsWith(github.head_ref, 'mergify/merge-queue/') &&
-      (github.event.action == 'opened' || github.event.action == 'reopened' || github.event.action == 'synchronize')) ||
+      (github.event.action == 'opened' || github.event.action == 'synchronize')) ||
       (github.event.action == 'labeled' && github.event.label.name == 'count-again') ||
       (!github.event.pull_request.draft && (github.event.action == 'ready_for_review' ||
       (github.event.action == 'synchronize' && github.event.sender.login == 'mergify[bot]'))))))
@@ -316,6 +316,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          QUEUE_DRAFT: ${{ github.event.pull_request.draft && startsWith(github.head_ref, 'mergify/merge-queue/') }}
         run: |
           set -euo pipefail
           file=tests/fast-flows/known-reds.json
@@ -337,6 +338,11 @@ jobs:
             git show "$base:$file" > "$RUNNER_TEMP/known.json"
           fi
           if ! jq -es 'length == 2 and (.[1] - .[0] == [])' "$RUNNER_TEMP/known.json" "$RUNNER_TEMP/proposed.json"; then
+            # Queue commits have no review status. Additions must land outside the queue.
+            if [[ "$QUEUE_DRAFT" == true ]]; then
+              echo 'New known failure: land this entry by hand.' | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
             [[ "$(git diff --no-renames --name-only "$base" HEAD)" == "$file" ]] || {
               echo 'Add known reds in a separate change to the list alone.'; exit 1;
             }
