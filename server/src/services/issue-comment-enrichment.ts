@@ -1,3 +1,4 @@
+import { isJournaledRunLogStore, isPieceStore, recordedFloor } from "./run-log-journal-stores.js";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   activityLog,
@@ -168,13 +169,14 @@ export async function readIssueCommentRunLogText(
     logStore: string | null;
     logRef: string | null;
     logBytes: number | null;
+    lastOutputBytes?: number | null;
   },
   db?: Db,
 ) {
   if (!isRunLogStoreType(run.logStore) || !run.logRef) return "";
   // A timed-out finalization leaves size unknown even when earlier entries
   // exist. Read those logs within the same byte budget as a known-size log.
-  if (run.logBytes !== null && (!Number.isFinite(run.logBytes) || run.logBytes <= 0)) return "";
+  if (!isPieceStore(run.logStore) && run.logBytes !== null && (!Number.isFinite(run.logBytes) || run.logBytes <= 0)) return "";
 
   const logRef = run.logRef;
   const storeType = run.logStore;
@@ -186,7 +188,7 @@ export async function readIssueCommentRunLogText(
   let readTimer: NodeJS.Timeout | undefined;
 
   const readChunks = async () => {
-    if (db && storeType === "s3_segments") {
+    if (db && isJournaledRunLogStore(storeType)) {
       await recoverSettledNativeRunLog(db, store, logRef, undefined, controller.signal)
         .catch(() => { controller.signal.throwIfAborted(); });
     }
@@ -202,7 +204,7 @@ export async function readIssueCommentRunLogText(
           offset,
           limitBytes: Math.min(ISSUE_COMMENT_RUN_LOG_DERIVATION_CHUNK_BYTES, remainingBytes),
           signal: controller.signal,
-          recordedBytes: run.logBytes ?? undefined,
+          recordedBytes: recordedFloor(run),
         },
       );
       controller.signal.throwIfAborted();
@@ -443,6 +445,7 @@ async function loadAttributionOwnRunRows(db: Db, companyId: string, ownRunIds: s
       logStore: heartbeatRuns.logStore,
       logRef: heartbeatRuns.logRef,
       logBytes: heartbeatRuns.logBytes,
+      lastOutputBytes: heartbeatRuns.lastOutputBytes,
     })
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, ownRunIds)));
@@ -571,6 +574,7 @@ async function resolveCompanyAttribution<
       logStore: heartbeatRuns.logStore,
       logRef: heartbeatRuns.logRef,
       logBytes: heartbeatRuns.logBytes,
+      lastOutputBytes: heartbeatRuns.lastOutputBytes,
     })
     .from(heartbeatRuns)
     .innerJoin(

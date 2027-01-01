@@ -21,10 +21,16 @@ The same config-file S3 fields and `PAPERCLIP_STORAGE_S3_*` overrides select the
 bucket, endpoint, region, prefix, and path style used by product files. Credentials
 use the same AWS SDK chain. Local-disk instances keep `local_file` logs and traces.
 
+`PAPERCLIP_RUN_LOG_PIECES=true` opts in to writing new run logs as numbered
+pieces, one object for each batch. It is off by default. Configure and mark the
+[run log stores](#run-logs-as-numbered-pieces) before turning it on.
+
 The instance's existing S3 prefix is preserved. The folders underneath it are:
 
 ```text
 <existing-prefix>/run-logs/segments-v1/<company>/<agent>/<run>/
+<existing-prefix>/run-logs/logs-v2/store.json                     operator's mark
+<existing-prefix>/run-logs/pieces-v2/<company>/<run>/n-0000000001  numbered pieces only
 <existing-prefix>/provider-traces/segments-v1/<company>/<run>/<trace>/<channel>/
 <existing-prefix>/<company>/...    existing product files
 ```
@@ -131,6 +137,102 @@ On-demand native repair closes its verified committed range with an exact byte
 count and leaves an unavailable full-file SHA-256 null. It does not make a log
 page request re-download the entire archive to compute that optional digest.
 
+## Run logs as numbered pieces
+
+A log in this form has `log_store` = `s3_logs_v2:<name>`. The form is described in
+`server/src/services/run-log-pieces.ts`. Batching, limits, reads
+and repair from event rows use the same code as `s3_segments`. The two forms
+share the process limits above: 64 MiB pending and up to 8 MiB or 32 calls
+waiting for admission. Neither gets a second allowance.
+
+| | `s3_segments` | Numbered pieces |
+| --- | --- | --- |
+| Writes for each batch | about 3: segment, index node, head | 1 |
+| Writes to open and close a log | 2 | 2 |
+| What keeps a second writer out | ETag `If-Match` on the head | `If-None-Match: *` on the next number |
+| Overwritten objects | the head, with every batch | none |
+
+- **The setting decides only for logs that are opened from then on.** A log keeps
+  the form it was opened in, also when another server takes it over or adds to it,
+  whatever the setting says there. No existing log is converted.
+- **Do not enable this setting while any server that does not understand this
+  form is running or could return**, including a rollback. An older deletion
+  job can clear rows before it encounters an unknown form.
+- **One store holds the entire log.** `PAPERCLIP_RUN_LOG_STORES` is a JSON
+  array of entries with `name`, `address`, `region`, `bucket` and `digits`.
+  Names are unique and match `^[a-z0-9][a-z0-9-]{0,30}$`. Assign each of
+  `0123456789abcdef` exactly once. The first digit of the run ID selects
+  the entry. Use the URL origin as the address. Without the table, `main`
+  has all digits and the existing region, bucket and endpoint, or
+  `https://s3.<region>.amazonaws.com` if no endpoint is set. The prefix,
+  credentials and path style are unchanged. Other logs do not move.
+- **Before use**, put this mark in each store at `run-logs/logs-v2/store.json`
+  below the configured prefix, substituting the exact values for that store:
+  `{"form":"paperclip.run-log-store.v1","name":"main","address":"https://s3.us-east-1.amazonaws.com","bucket":"example","digits":"0123456789abcdef"}`.
+  The server checks the mark before even testing conditional writes. It caches
+  success only. A bad table, a different recorded name or a missing or mismatched
+  mark stops the operation. Do not move a digit of an existing log to another store.
+  Servers need list, read and conditional write access.
+- **No server deletes a log in this form.** The objects may lie under a bucket rule
+  that refuses every delete. The one test object, `conditional-probe-v2`, lies outside
+  both folders and stays. A content deletion that meets a run with such a log
+  stops before clearing its first row. The job stays open and names the run.
+- **A takeover lists every page** before it claims a number. A gap fails with
+  `run_log_piece_missing`. It never fills the gap with a claim. If storage is
+  unavailable for the list, the start waits as it does for other storage requests.
+- **A reader can show a prefix.** The greater of the last output progress
+  and the recorded size is a lower bound. Even a matching close can have
+  later pieces. Only a `final` at or beyond the bound ends discovery without
+  a probe. A concurrent write may still arrive after the snapshot.
+- **A missing number can temporarily look like the end of an open log.** When the
+  next piece is absent, readers check the list at most once per minute per log
+  and process, including initial discovery. The first such read after the minute
+  checks again and reports a gap. Only the count or a proven gap is kept for the
+  minute. If the list call itself fails, the readers waiting for it get that
+  error and the next read asks the store again. No background job runs. Cached immutable pieces
+  can still serve their original bytes. If the store loses an entire suffix and
+  there is no recorded size or remembered later number, the list cannot prove
+  the loss. It may stay invisible until comparison with the event rows.
+- **A whole read checks the chain from number one through the snapshot's last
+  piece**, including claims, closes and empty logs. A range starting at zero
+  starts with piece one. Otherwise it starts with the piece containing the byte
+  immediately before the range. It checks every link inside that interval through
+  the last requested byte, including trailing claims and closes if the range
+  reaches the end. This covers links across successive pages. It checks each
+  fetched piece's own length and checksum, but not links across index jumps or
+  outside that interval. A bad link reports `run_log_piece_chain_broken`.
+- **Each write carries its SHA-256** (`x-amz-checksum-sha256`), and the store refuses
+  other bytes.
+
+To recover the bytes without the database, list `pieces-v2/<company>/<run>/`
+under `run-logs` in the selected store. Piece 1 is a claim with the owner.
+The first line is JSON. Its last field, `headSha256`, covers the exact bytes
+up to the first hex digit, including the opening quote and any unknown fields.
+Check `previous` against the whole preceding object. Check `sha256` against the
+bytes after the newline. Join those bytes in number order.
+
+A fresh writer checks the lease and lists every page. It verifies the last
+piece and link, checks the byte floor and checks for a final marker. It
+rechecks ownership before claiming. Each claim has a fresh writer ID.
+Only identical bytes at a taken name count as a successful retransmission.
+The start binds its store and clears the seal once under the controller and
+run locks. It sends no lines if that fails, or if it cannot ask for its
+ownership again under those locks. A failed batch stops the writer;
+the run can end with the log open. Storage outages can delay a start for
+five minutes and a repair for two. Ordinary writes have a short deadline.
+
+A close permits late events. A read at the end of a native log can reopen
+a stale seal. A repair checks the source prefix, adds missing events, closes
+and records the size and digest together. If the previous writer did not
+close, lines without event rows can be lost. The claim and later pieces carry
+`mayHaveLostLines: true`. The log response includes it, and a
+`run_log.possible_loss` event records it once per run.
+
+A later release can write a `final` piece with `logSha256` over all log bytes,
+or `logs-v2/<company>/<run>.closed.json`. This release writes neither. Either
+prevents further claims, even with late events. Repair can restore a missing
+or smaller seal without writing a piece. Keep all the objects.
+
 ## Durability boundary
 
 Committed log receipts and captured object prefixes survive web disk loss.
@@ -149,6 +251,11 @@ cannot append the same source record again. This is a canonical native export;
 generic stdout, stderr, and raw provider traces are not reconstructed from event
 rows. The control ACK and sparse checkpoint formats remain unchanged.
 
+A start in any form asks again whether the run is still its own, in the transaction
+that names the log in the run's row. If the row refuses, the start leaves the log open
+and writes no line. If a local or segment log cannot be named because the write fails,
+the failed run ends its log as usual.
+
 The end of a native run compares the log's last event with the run's newest exportable
 row before it closes the log, and writes missing events first. This final comparison
 and replay have a 30-second timeout. The run can wait longer, for earlier recovery or
@@ -165,13 +272,16 @@ head confirms it, the log may already be closed. The third step reads the log ba
 its digest. If only that fails, the log is closed. A failure in the second or third
 step adds no event to the run. A failure in any of the three gives a process warning.
 After every failure described here, the end of the run records no size and no digest.
+Two cases differ. A log on the local disk cannot be left open, so it is closed with
+its size, also after a start that was refused. A run in legacy mode closes its log
+when its row could not be written. A native run's log stays open there.
 The next eligible read tries to complete the log from the rows. If it succeeds, it
 records the size, but no digest.
 
 An event can still commit while the log closes, or after it. An earlier release could
 also close a log that lacked everything since a controller change. So a read that
 reaches the end of a closed native log compares the source cursor in the log's head
-with the run's newest exportable row. Only a closed head at the recorded size with
+with the run's newest exportable row. For segment logs, only a closed head at the recorded size with
 an earlier cursor can reopen the log. A missing or mismatched head leaves the size
 and digest intact. The transaction that clears them records the old seal and the
 comparison in a lifecycle event. Recovery adds missing events at the end and

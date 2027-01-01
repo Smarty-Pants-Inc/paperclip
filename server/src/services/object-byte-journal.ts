@@ -65,8 +65,8 @@ export class ObjectJournalConflictError extends Error {
     super("The output journal is owned by another writer");
   }
 }
-export class ObjectJournalSourcePrefixProofUnavailableError extends Error {
-  constructor(readonly writer: ObjectJournalWriter) {
+export class ObjectJournalSourcePrefixProofUnavailableError<Writer = ObjectJournalWriter> extends Error {
+  constructor(readonly writer: Writer) {
     super("The committed log prefix has no available source proof");
   }
 }
@@ -93,7 +93,7 @@ function isRetryable(error: unknown) {
     ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE"].includes(e?.code ?? "")
   );
 }
-async function retryObjectOperation<T>(operation: () => Promise<T>, signal?: AbortSignal) {
+export async function retryObjectOperation<T>(operation: () => Promise<T>, signal?: AbortSignal) {
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
     try {
@@ -104,7 +104,7 @@ async function retryObjectOperation<T>(operation: () => Promise<T>, signal?: Abo
     }
   }
 }
-function isMissing(error: unknown) {
+export function isMissingObject(error: unknown) {
   const e = error as { name?: string; status?: number; $metadata?: { httpStatusCode?: number } };
   return (
     e?.name === "NoSuchKey" ||
@@ -308,7 +308,7 @@ function grantWaitingIO() {
     next();
   }
 }
-async function objectIO<T>(
+export async function objectIO<T>(
   operation: () => Promise<T>,
   priority: ObjectJournalIOPriority = "background",
   signal?: AbortSignal,
@@ -354,7 +354,7 @@ const readCache = new Map<string, Buffer>();
 let readCacheBytes = 0;
 const providerScopes = new WeakMap<StorageProvider, number>();
 let nextProviderScope = 0;
-function providerCacheScope(provider: StorageProvider) {
+export function providerCacheScope(provider: StorageProvider) {
   let scope = providerScopes.get(provider);
   if (scope === undefined) providerScopes.set(provider, (scope = nextProviderScope++));
   return `${scope}:`;
@@ -369,7 +369,7 @@ interface SharedObjectRead {
   waiters: number;
 }
 const readsInFlight = new Map<string, SharedObjectRead>();
-function cachedObject(key: string) {
+export function cachedObject(key: string) {
   const bytes = readCache.get(key);
   if (bytes) {
     readCache.delete(key);
@@ -391,7 +391,7 @@ function ownedBytes(bytes: Buffer) {
   bytes.copy(owned);
   return owned;
 }
-function cacheObject(key: string, bytes: Buffer) {
+export function cacheObject(key: string, bytes: Buffer) {
   if (bytes.length > READ_CACHE_MAX_OBJECT_BYTES || readCache.has(key)) return;
   readCache.set(key, ownedBytes(bytes));
   readCacheBytes += readCacheEntryCost(key, bytes);
@@ -416,8 +416,8 @@ export function clearObjectJournalReadCache() {
 // One range read fetches its objects with bounded overlap. The shared objectIO
 // limiter still caps the process; this keeps one tail read from taking all of
 // its slots or filling the interactive wait queue.
-const READ_RANGE_CONCURRENCY = 8;
-function concurrencyLimit(max: number) {
+export const READ_RANGE_CONCURRENCY = 8;
+export function concurrencyLimit(max: number) {
   let active = 0;
   const waiting: Array<() => void> = [];
   return async <T>(operation: () => Promise<T>): Promise<T> => {
@@ -434,7 +434,7 @@ function concurrencyLimit(max: number) {
 }
 
 // Wait for a shared operation, but stop waiting when this caller's signal aborts.
-function untilAborted<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function untilAborted<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return operation;
   signal.throwIfAborted();
   return new Promise<T>((resolve, reject) => {
@@ -451,6 +451,43 @@ function untilAborted<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T
       },
     );
   });
+}
+
+/** One whole object of at most `limit` bytes. Goes through the shared limiter, storage outages and retries. */
+export async function readObjectBytes(
+  provider: StorageProvider, key: string, limit: number, priority: ObjectJournalIOPriority = "background", signal?: AbortSignal,
+) {
+  return objectIO(async () => {
+    signal?.throwIfAborted();
+    const caller = signal;
+    return sendThroughStorageOutage(() => retryObjectOperation(async () => {
+      // Each attempt has its own deadline. One deadline shared by every
+      // attempt made a single hung GET final: once it expired, nothing
+      // could send the read again.
+      const deadline = AbortSignal.timeout(15_000);
+      const read = caller ? AbortSignal.any([caller, deadline]) : deadline;
+      try {
+        const result = await provider.getObject({ objectKey: key, signal: read });
+        const chunks: Buffer[] = [];
+        let size = 0;
+        try {
+          for await (const chunk of result.stream) {
+            const bytes = Buffer.from(chunk);
+            size += bytes.length;
+            if (size > limit) throw new Error("object_journal_object_too_large");
+            chunks.push(bytes);
+          }
+        } finally {
+          result.stream.destroy();
+        }
+        read.throwIfAborted();
+        return { bytes: Buffer.concat(chunks), etag: result.etag };
+      } catch (error) {
+        if (deadline.aborted && !caller?.aborted && error && typeof error === "object") expiredReads.add(error);
+        throw error;
+      }
+    }, caller), caller);
+  }, priority, signal);
 }
 
 export interface ObjectByteJournalOptions {
@@ -484,39 +521,8 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     input: Parameters<NonNullable<StorageProvider["putObjectConditional"]>>[0],
   ) => objectIO(() => provider.putObjectConditional!(input), "background", input.signal);
 
-  async function getBytes(key: string, limit: number, signal?: AbortSignal) {
-    return objectIO(async () => {
-      signal?.throwIfAborted();
-      const caller = signal;
-      return sendThroughStorageOutage(() => retryObjectOperation(async () => {
-        // Each attempt has its own deadline. One deadline shared by every
-        // attempt made a single hung GET final: once it expired, nothing
-        // could send the read again.
-        const deadline = AbortSignal.timeout(15_000);
-        const read = caller ? AbortSignal.any([caller, deadline]) : deadline;
-        try {
-          const result = await provider.getObject({ objectKey: key, signal: read });
-          const chunks: Buffer[] = [];
-          let size = 0;
-          try {
-            for await (const chunk of result.stream) {
-              const bytes = Buffer.from(chunk);
-              size += bytes.length;
-              if (size > limit) throw new Error("object_journal_object_too_large");
-              chunks.push(bytes);
-            }
-          } finally {
-            result.stream.destroy();
-          }
-          read.throwIfAborted();
-          return { bytes: Buffer.concat(chunks), etag: result.etag };
-        } catch (error) {
-          if (deadline.aborted && !caller?.aborted && error && typeof error === "object") expiredReads.add(error);
-          throw error;
-        }
-      }, caller), caller);
-    }, readPriority, signal);
-  }
+  const getBytes = (key: string, limit: number, signal?: AbortSignal) =>
+    readObjectBytes(provider, key, limit, readPriority, signal);
   async function fetchHead(signal?: AbortSignal): Promise<ObjectJournalWriter | null> {
     const fetchToken = closedHeadCache.beginFetch(headKey);
     try {
@@ -524,7 +530,7 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
       try {
         result = await getBytes(headKey, 64 * 1024, signal);
       } catch (error) {
-        if (isMissing(error)) {
+        if (isMissingObject(error)) {
           closedHeadCache.delete(headKey);
           return null;
         }
@@ -578,7 +584,7 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     const proof = sourcePrefixProof(snapshot);
     let stored: Awaited<ReturnType<typeof getBytes>>;
     try { stored = await getBytes(proof.key, 4096, signal); }
-    catch (error) { if (isMissing(error)) return false; throw error; }
+    catch (error) { if (isMissingObject(error)) return false; throw error; }
     if (!stored.bytes.equals(proof.bytes)) throw new ObjectJournalSourcePrefixProofInvalidError();
     return true;
   }

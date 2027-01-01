@@ -313,6 +313,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         ContentLength: input.contentLength,
         IfMatch: input.ifMatch,
         IfNoneMatch: input.ifNoneMatch,
+        ...(input.storeSha256 ? { ChecksumSHA256: Buffer.from(input.storeSha256, "hex").toString("base64") } : {}),
       }), { abortSignal: input.signal }), input.signal);
       const output = Buffer.isBuffer(input.body) ? await sendThroughStorageOutage(send, input.signal) : await send();
       if (!output.ETag) throw new Error("Object storage did not return a publication ETag");

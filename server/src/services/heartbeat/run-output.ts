@@ -1,6 +1,9 @@
+import { RunLogRefusedError, type WriterAuthority } from "./run-log-authority.js";
+import { RunLogPieceError } from "../run-log-pieces.js";
+import { isJournaledRunLogStore, isPieceStore, matchesLogStore, knownBytes } from "../run-log-journal-stores.js";
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
@@ -45,13 +48,13 @@ export interface HeartbeatRunOutputInput {
   run: Run;
   runId: string;
   issueId: string | null;
-  runLogStore: Pick<RunLogStore, "begin" | "append" | "enqueue" | "flush"> & Partial<Pick<RunLogStore, "read" | "recordVerifiedSourcePrefix">>;
+  runLogStore: Pick<RunLogStore, "begin" | "append" | "enqueue" | "flush"> & Partial<Pick<RunLogStore, "read" | "recordVerifiedSourcePrefix" | "finalize">>;
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "chunk" | "redact">;
   secretKeys: Set<string>;
   appendRunEvent: ReturnType<typeof createHeartbeatLifecycle>["appendRunEvent"];
   appendRunEventBatch?: ReturnType<typeof createHeartbeatLifecycle>["appendRunEventBatch"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
-  assertWriterAuthority?: () => Promise<void>;
+  assertWriterAuthority?: WriterAuthority;
   runtimeLogSecretValues?: readonly string[];
   deferNativeLogRecovery?: boolean;
   signal?: AbortSignal;
@@ -63,9 +66,13 @@ export interface HeartbeatRunOutputInput {
  * or mirrored to object storage; output sequence and final size are recorded
  * after that. A row with none of them has no durable log prefix to restore.
  */
-const HEARTBEAT_RUN_OUTPUT_PROGRESS_UPDATE_SQL = new PgDialect().sqlToQuery(
-  sql`update ${heartbeatRuns} set "last_output_at" = ${sql.placeholder("lastOutputAt")}, "last_output_seq" = ${sql.placeholder("lastOutputSeq")}, "last_output_stream" = ${sql.placeholder("lastOutputStream")}, "last_output_bytes" = ${sql.placeholder("lastOutputBytes")}, "updated_at" = ${sql.placeholder("updatedAt")} where ${heartbeatRuns.id} = ${sql.placeholder("id")}`,
+type Placeholder = ReturnType<typeof sql.placeholder>;
+const largerBytes = (bytes: number | Placeholder) => sql`greatest(${heartbeatRuns.lastOutputBytes}, ${bytes}::bigint)`;
+const progressUpdateSql = (bytes: SQL | Placeholder) => new PgDialect().sqlToQuery(
+  sql`update ${heartbeatRuns} set "last_output_at" = ${sql.placeholder("lastOutputAt")}, "last_output_seq" = ${sql.placeholder("lastOutputSeq")}, "last_output_stream" = ${sql.placeholder("lastOutputStream")}, "last_output_bytes" = ${bytes}, "updated_at" = ${sql.placeholder("updatedAt")} where ${heartbeatRuns.id} = ${sql.placeholder("id")}`,
 ).sql;
+const HEARTBEAT_RUN_OUTPUT_PROGRESS_UPDATE_SQL = progressUpdateSql(sql.placeholder("lastOutputBytes"));
+const PIECES_PROGRESS_UPDATE_SQL = progressUpdateSql(largerBytes(sql.placeholder("lastOutputBytes")));
 
 export async function updateHeartbeatRunOutputProgress(
   tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
@@ -76,6 +83,8 @@ export async function updateHeartbeatRunOutputProgress(
     lastOutputStream: "stdout" | "stderr";
     lastOutputBytes: number;
     updatedAt: Date;
+    /** Numbered pieces: a late write must not lower the size that the row already knows. */
+    keepLargerBytes?: boolean;
   },
 ): Promise<void> {
   const raw = tx as unknown as {
@@ -87,7 +96,7 @@ export async function updateHeartbeatRunOutputProgress(
   const client = raw.$client ?? raw.session?.client;
   if (client && typeof client.unsafe === "function") {
     await client.unsafe(
-      HEARTBEAT_RUN_OUTPUT_PROGRESS_UPDATE_SQL,
+      input.keepLargerBytes ? PIECES_PROGRESS_UPDATE_SQL : HEARTBEAT_RUN_OUTPUT_PROGRESS_UPDATE_SQL,
       [
         input.lastOutputAt.toISOString(),
         input.lastOutputSeq,
@@ -105,7 +114,7 @@ export async function updateHeartbeatRunOutputProgress(
       lastOutputAt: input.lastOutputAt,
       lastOutputSeq: input.lastOutputSeq,
       lastOutputStream: input.lastOutputStream,
-      lastOutputBytes: input.lastOutputBytes,
+      lastOutputBytes: input.keepLargerBytes ? largerBytes(input.lastOutputBytes) : input.lastOutputBytes,
       updatedAt: input.updatedAt,
     })
     .where(eq(heartbeatRuns.id, input.runId));
@@ -136,6 +145,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     getCurrentUserRedactionOptions,
   } = input;
   let handle: RunLogHandle | null = null;
+  // Not read from the handle: the last progress write can come after closeDeferredAttempt() has let it go.
+  let writesPieces = false;
   let stdoutExcerpt = "";
   let stderrExcerpt = "";
   let excerptedCursor = 0;
@@ -155,7 +166,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   let recordingFailureReported = false;
   let deferredLogRecovery: Promise<void> | null = null;
   // Until begin() has opened the export, only a log without native events is known to be whole.
-  let completeNativeLog = async () => handle?.store !== "s3_segments" || run.runtimeMode !== "native";
+  let completeNativeLog = async () => !isJournaledRunLogStore(handle?.store) || run.runtimeMode !== "native";
   const flushOutputProgress = async (opts?: { force?: boolean }) => {
     if (progressWrite) {
       await progressWrite;
@@ -179,6 +190,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         lastOutputStream: pendingOutputProgress.stream,
         lastOutputBytes: pendingOutputProgress.bytes,
         updatedAt: new Date(),
+        keepLargerBytes: writesPieces,
       });
     })
       .then(() => {
@@ -223,23 +235,58 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           newRun: isNewRunLog(run),
           assertWriterAuthority: input.assertWriterAuthority,
           previousStore,
+          recordedBytes: run.logBytes ?? undefined,
+          issueId: run.issueId,
+          sessionId: run.nativeSessionId ?? run.sessionIdBefore,
           signal: input.signal,
           publishAdmittedBytesPastAbort: true,
         }), input.signal));
+        const pieces = isPieceStore(writer.store);
+        writesPieces = pieces;
         // Record handle immediately so failRun() can finalize/close the writer even if
-        // the subsequent heartbeat_runs update fails.
-        handle = writer;
+        // the subsequent heartbeat_runs update fails. Numbered pieces wait until the row names them.
+        if (!pieces) handle = writer;
         outputSeq = writer.initialSequence ?? outputSeq;
         persistedLogBytes = writer.initialBytes ?? persistedLogBytes;
-        await db
+        const save = (client: Db, onlyIf?: SQL) => client
           .update(heartbeatRuns)
           .set({
             logStore: writer.store,
+            ...(pieces && { lastOutputBytes: sql`coalesce(nullif(${knownBytes}, 0), ${heartbeatRuns.lastOutputBytes})` }),
             logRef: writer.logRef,
-            ...(writer.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
+            ...(isJournaledRunLogStore(writer.store) ? { logBytes: null, logSha256: null } : {}),
             updatedAt: new Date(),
           })
-          .where(eq(heartbeatRuns.id, runId));
+          .where(onlyIf ? and(eq(heartbeatRuns.id, runId), onlyIf) : eq(heartbeatRuns.id, runId));
+        // Every server passes this question. Without it, a numbered log is refused below.
+        const askInsideWrite = input.assertWriterAuthority?.insideWrite;
+        if (!askInsideWrite && !pieces) {
+          await save(db);
+          return writer;
+        }
+        // Never retry this transaction: the commit itself may have succeeded.
+        try {
+          if (!askInsideWrite) throw new RunLogRefusedError();
+          await db.transaction(async tx => {
+            await askInsideWrite(tx as unknown as Db, row => {
+              if (row.logStore && !matchesLogStore(writer.store, row.logStore)) throw new RunLogRefusedError();
+              if (writer.firstClaim && row.logStore) throw new RunLogPieceError("run_log_piece_already_bound");
+              if (isJournaledRunLogStore(writer.store) && Math.max(row.logBytes ?? 0, row.lastOutputBytes ?? 0) > persistedLogBytes)
+                throw pieces ? new RunLogPieceError("run_log_piece_missing") : new RunLogRefusedError("run_log_missing_bytes");
+            });
+            // The question above has found and locked this row, so only the deletion of its content can keep the write from it.
+            if (!(await save(tx as unknown as Db, runLogContentNotDeletedSql).returning({ id: heartbeatRuns.id })).length)
+              throw new RunLogRefusedError("run_log_content_deleted");
+          });
+        } catch (error) {
+          // A write that failed is no refusal: the failed run closes its log. Numbered pieces stay open either way.
+          if (!pieces && !(error instanceof RunLogRefusedError)) throw error;
+          handle = null;
+          await runLogStore.finalize?.(writer, { leaveOpen: true });
+          if (writer.firstClaim && error instanceof RunLogPieceError && error.code === "run_log_piece_already_bound")
+            return writer.firstClaim();
+          throw error;
+        }
         return writer;
       })(),
       getCurrentUserRedactionOptions(),
@@ -345,7 +392,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       else void recorded.catch(reportRecordingFailure);
     };
     const onLog = (stream: "stdout" | "stderr", chunk: string) => {
-      const external = handle?.store === "s3_segments";
+      const external = isJournaledRunLogStore(handle?.store);
       const redacted = identityRedactor.chunk(stream, chunk);
       const recorded = appendIdentityRedactedLog(stream, redacted, !external);
       return external ? recorded.catch(async (err: unknown) => {
@@ -413,7 +460,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       return opening;
     };
     completeNativeLog = async () => {
-      if (writer.store !== "s3_segments" || (run.runtimeMode !== "native" && !nativeExporter)) return true;
+      if (!isJournaledRunLogStore(writer.store) || (run.runtimeMode !== "native" && !nativeExporter)) return true;
       let timer: NodeJS.Timeout | undefined;
       // Compares the log's last event with the run's newest exportable row, and writes what is missing. The close that follows
       // waits for admitted bytes itself, and leaves the log open when a write failed.
@@ -444,7 +491,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         clearTimeout(timer);
       }
     };
-    if (handle.store === "s3_segments" && run.runtimeMode === "native") {
+    if (isJournaledRunLogStore(handle.store) && run.runtimeMode === "native") {
       const recovering = getNativeExporter().then(exporter => exporter.recover());
       if (input.deferNativeLogRecovery) deferredLogRecovery = recovering.catch(reportRecordingFailure);
       else await recovering;
@@ -452,7 +499,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     // Output begins before runtime selection persists native mode. Keep the
     // source-aware callback available without querying native sources for
     // ordinary legacy output.
-    const onPersistedNativeLog = handle.store === "s3_segments"
+    const onPersistedNativeLog = isJournaledRunLogStore(handle.store)
       ? (cursor: number, chunk: string) =>
           getNativeExporter().then((exporter) => exporter.record(cursor, chunk)).catch(reportRecordingFailure)
       : undefined;

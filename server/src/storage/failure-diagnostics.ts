@@ -8,6 +8,7 @@ export type StorageFailureOperation =
   | "read_object_body"
   | "head_object"
   | "delete_object"
+  | "list_objects"
   | "create_multipart_upload"
   | "upload_part"
   | "complete_multipart_upload";

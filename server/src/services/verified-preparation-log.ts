@@ -1,3 +1,4 @@
+import { isJournaledRunLogStore, isPieceStore } from "./run-log-journal-stores.js";
 import { createHash } from "node:crypto";
 import { isUuidLike } from "@paperclipai/shared";
 import { getRunLogStore } from "./run-log-store.js";
@@ -33,7 +34,8 @@ function isMentionedSkillsNotice(chunk: string, context: Record<string, unknown>
 }
 
 export async function hasVerifiedPreparationLog(run: PreparationLog): Promise<boolean> {
-  if (run.logStore !== "s3_segments" || run.logRef !== `${run.companyId}/${run.agentId}/${run.id}`
+  const { logStore } = run;
+  if (!isJournaledRunLogStore(logStore) || run.logRef !== `${run.companyId}/${run.agentId}/${run.id}`
     || !Number.isSafeInteger(run.logBytes) || run.logBytes! <= 0 || run.logBytes! > MAX_BYTES
     || !run.logSha256 || !/^[a-f0-9]{64}$/.test(run.logSha256) || run.logCompressed
     || !Number.isSafeInteger(run.lastOutputSeq) || run.lastOutputSeq < 1 || run.lastOutputSeq > MAX_RECORDS
@@ -42,8 +44,9 @@ export async function hasVerifiedPreparationLog(run: PreparationLog): Promise<bo
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const read = getRunLogStore().read({ store: "s3_segments", logRef: run.logRef },
-      { offset: 0, limitBytes: MAX_BYTES + 1, signal: controller.signal });
+    const read = getRunLogStore().read({ store: logStore, logRef: run.logRef },
+      { offset: 0, limitBytes: MAX_BYTES + 1, signal: controller.signal,
+        ...(isPieceStore(logStore) && { recordedBytes: run.logBytes! }) });
     const result = await Promise.race([read, new Promise<null>(resolve => {
       timer = setTimeout(() => { controller.abort(); resolve(null); }, READ_TIMEOUT_MS);
       timer.unref();

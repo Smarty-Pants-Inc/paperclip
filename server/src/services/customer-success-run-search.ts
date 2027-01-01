@@ -16,7 +16,8 @@ import {
   createRunSecretRedactionRegistry,
   redactRegisteredSecretValues,
 } from "./run-secret-redaction.js";
-import { getRunLogStore, isRunLogStoreType, type RunLogStore } from "./run-log-store.js";
+import { recordedFloor } from "./run-log-journal-stores.js";
+import { getRunLogStore, isRunLogStoreType, type RunLogStore, type RunLogStoreType } from "./run-log-store.js";
 import { listRunPlatformDiagnostics } from "./run-platform-diagnostics.js";
 
 const DEFAULT_SEARCH_RUN_LIMIT = 100;
@@ -199,7 +200,7 @@ async function readWithDeadline<T>(
 
 async function scanRunLogForPatterns(
   logStore: RunLogStore,
-  store: "local_file" | "s3_segments" | "s3_archive",
+  store: RunLogStoreType,
   logRef: string,
   patterns: readonly string[],
   caseSensitive: boolean,
@@ -388,6 +389,7 @@ export async function searchCustomerSuccessRuns(
     logStore: string | null;
     logRef: string | null;
     logBytes: number | null;
+    lastOutputBytes: number | null;
     createdAt: Date;
   };
 
@@ -439,6 +441,7 @@ export async function searchCustomerSuccessRuns(
           logStore: schema.heartbeatRuns.logStore,
           logRef: schema.heartbeatRuns.logRef,
           logBytes: schema.heartbeatRuns.logBytes,
+          lastOutputBytes: schema.heartbeatRuns.lastOutputBytes,
           createdAt: schema.heartbeatRuns.createdAt,
         })
         .from(schema.heartbeatRuns)
@@ -732,7 +735,7 @@ export async function searchCustomerSuccessRuns(
       // Fail closed: never use an identity fallback when includeExcerpts is true.
       includeExcerpts ? (redactorsByRun.get(run.id) ?? null) : null,
       logBudget,
-      run.logBytes ?? undefined,
+      recordedFloor(run),
     );
     if (scanned.truncated) truncated = true;
     for (const [patternIdx, excerpt] of scanned.matched) {

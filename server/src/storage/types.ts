@@ -16,7 +16,7 @@ export interface PutObjectInput {
    */
   sourceFile?: string;
   /**
-   * Hex SHA-256 of `sourceFile`, to be sent along: a store that can refuses
+   * Hex SHA-256 of `sourceFile`, or of the body of a conditional write, to be sent along: a store that can refuses
    * other bytes and keeps the sum with the version it makes. Others ignore it.
    */
   storeSha256?: string;

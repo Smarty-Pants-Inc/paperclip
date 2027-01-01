@@ -1,3 +1,4 @@
+import { isJournaledRunLogStore, recordedFloor } from "./run-log-journal-stores.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { sessionUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 import { readFile, readdir } from "node:fs/promises";
@@ -336,10 +337,11 @@ async function readFullRunLog(db: Db, run: {
   logStore: string | null;
   logRef: string | null;
   logBytes: number | null;
+  lastOutputBytes: number | null;
 }) {
   if (!isRunLogStoreType(run.logStore) || !run.logRef) return null;
   const store = getRunLogStore();
-  if (run.logStore === "s3_segments") await recoverSettledNativeRunLog(db, store, run.logRef).catch(() => undefined);
+  if (isJournaledRunLogStore(run.logStore)) await recoverSettledNativeRunLog(db, store, run.logRef).catch(() => undefined);
   let offset = 0;
   let combined = "";
 
@@ -347,7 +349,7 @@ async function readFullRunLog(db: Db, run: {
     const result = await store.read({ store: run.logStore, logRef: run.logRef }, {
       offset,
       limitBytes: 512_000,
-      recordedBytes: run.logBytes ?? undefined,
+      recordedBytes: recordedFloor(run),
     }).catch((error) => {
       if (isObjectJournalBusyError(error)) throw error;
       return null;
@@ -1531,6 +1533,7 @@ async function buildFeedbackTraceBundleFromRow(
         logStore: heartbeatRuns.logStore,
         logRef: heartbeatRuns.logRef,
         logBytes: heartbeatRuns.logBytes,
+        lastOutputBytes: heartbeatRuns.lastOutputBytes,
         logSha256: heartbeatRuns.logSha256,
         agentName: agents.name,
         agentRole: agents.role,

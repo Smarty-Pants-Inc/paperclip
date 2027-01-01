@@ -2,25 +2,71 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { StorageProvider } from "../storage/types.js";
 import type { RunLogStore, RunLogHandle, RunLogBeginInput } from "./run-log-store.js";
+import { isPieceStore, type JournaledRunLogStoreType } from "./run-log-journal-stores.js";
 import { createObjectByteJournal, ObjectJournalConflictError, ObjectJournalSourcePrefixProofUnavailableError, acquireObjectJournalUpload, trackObjectJournalWriter,
-  type ObjectJournalIOPriority, type ObjectJournalWriter } from "./object-byte-journal.js";
+  type ObjectJournalIOPriority } from "./object-byte-journal.js";
+import { createRunLogPieces, type RunLogPiecesOptions } from "./run-log-pieces.js";
 import { MAX_RUN_LOG_RECORD_BYTES } from "./run-log-record-limits.js";
 import { notFound } from "../errors.js";
 
 const MAX_SEGMENT_BYTES = 1024 * 1024;
 const MAX_PENDING_BYTES = MAX_RUN_LOG_RECORD_BYTES;
 const MAX_READ_BYTES = 4 * MAX_SEGMENT_BYTES;
+
+// Segments and numbered pieces can be live at once. Charge both forms to the same
+// process budget, including calls waiting for admission and asynchronous span publication.
+let totalPendingBytes = 0;
+let admissionBytes = 0;
+let admissions = 0;
+const capacityWaiters = new Set<() => void>();
+const flushPending = new Map<RunLogHandle, () => void>();
+function capacityChanged() {
+  for (const wake of capacityWaiters) wake();
+  capacityWaiters.clear();
+}
+
 const ALIGN_WINDOW_BYTES = 32_000;
 // Most records are short, so the first alignment window rides along with the
 // body read. Longer records continue with ALIGN_WINDOW_BYTES windows.
 const ALIGN_FIRST_LOOKBACK_BYTES = 4096;
-export interface ObjectRunLogStoreOptions {
-  provider: StorageProvider;
-  keyPrefix: string;
+interface BatchingOptions {
   flushMs?: number;
   segmentBytes?: number;
 
   assertWriterAuthority: (input: RunLogBeginInput) => Promise<void>;
+}
+export interface ObjectRunLogStoreOptions extends BatchingOptions {
+  provider: StorageProvider;
+  keyPrefix: string;
+}
+
+interface JournalHead {
+  generation: number;
+  end: number;
+  sequence: number;
+  sourceCursor: number;
+  closed: boolean;
+  deleted: boolean;
+  firstClaim?: () => Promise<never>;
+  mayHaveLostLines?: boolean;
+}
+/** One run's log as the object store holds it. `object-byte-journal.ts` and `run-log-pieces.ts` are the two forms. */
+interface RunLogJournal<Head extends JournalHead, Writer extends { head: Head }> {
+  head(signal?: AbortSignal, recordedEnd?: number): Promise<Writer | null>;
+  claim(input: { assertAuthority: () => Promise<void>; newRun?: boolean; signal?: AbortSignal }): Promise<Writer>;
+  append(writer: Writer, bytes: Buffer, signal?: AbortSignal, sequence?: number, sourceCursor?: number): Promise<Writer>;
+  close(writer: Writer, signal?: AbortSignal): Promise<Writer>;
+  readRange(snapshot: Head, start: number, limit: number, signal?: AbortSignal): Promise<Buffer>;
+  isFinalized?(signal?: AbortSignal): Promise<false | { bytes: number; sha256?: string }>;
+  hasVerifiedSourcePrefix(snapshot: Head, signal?: AbortSignal): Promise<boolean>;
+  recordVerifiedSourcePrefix(writer: Writer, sourceCursor: number, signal?: AbortSignal, onHeadPublished?: (writer: Writer) => void): Promise<Writer>;
+  remove(signal?: AbortSignal): Promise<void>;
+}
+interface JournalForm<Head extends JournalHead, Writer extends { head: Head }> {
+  store: JournaledRunLogStoreType;
+  /** The stores this form can read. */
+  reads: readonly RunLogHandle["store"][];
+  journal(logRef: string, readPriority?: ObjectJournalIOPriority, opened?: RunLogBeginInput): RunLogJournal<Head, Writer>;
 }
 interface PendingAppend {
   bytes: Buffer;
@@ -29,9 +75,10 @@ interface PendingAppend {
   resolve: (bytes: number) => void;
   reject: (error: unknown) => void;
 }
-interface WriterState {
-  journal: ReturnType<typeof createObjectByteJournal>;
-  writer: ObjectJournalWriter;
+interface WriterState<Head extends JournalHead, Writer extends { head: Head }> {
+  journal: RunLogJournal<Head, Writer>;
+  writer: Writer;
+  claimed?: Head;
   pending: PendingAppend[];
   pendingBytes: number;
   timer?: NodeJS.Timeout;
@@ -47,7 +94,37 @@ interface WriterState {
   admittedSourceCursor: number;
 }
 
+const LOG_REF = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/;
+
 export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunLogStore {
+  return createJournalRunLogStore(options, {
+    store: "s3_segments",
+    reads: ["s3_segments", "s3_archive"],
+    journal: (logRef, readPriority) => createObjectByteJournal({
+      provider: options.provider,
+      prefix: `${options.keyPrefix}/segments-v1/${logRef}`,
+      readPriority,
+    }),
+  });
+}
+
+/** Run logs as numbered pieces. The reference in the run's row names the agent as before; the objects' names do not. */
+export function createPieceRunLogStore(options: BatchingOptions & RunLogPiecesOptions): RunLogStore {
+  return createJournalRunLogStore(options, {
+    store: options.store,
+    reads: [options.store],
+    journal: (logRef, readPriority, opened) => {
+      const [companyId, agentId, runId] = logRef.split("/") as [string, string, string];
+      return createRunLogPieces({ ...options, companyId, runId, readPriority, check: opened?.assertWriterAuthority, settled: opened?.settled, recordedBytes: opened?.recordedBytes,
+        owner: { agentId, issueId: opened?.issueId ?? null, sessionId: opened?.sessionId ?? null } });
+    },
+  });
+}
+
+function createJournalRunLogStore<Head extends JournalHead, Writer extends { head: Head }>(
+  options: BatchingOptions, form: JournalForm<Head, Writer>,
+): RunLogStore {
+  type State = WriterState<Head, Writer>;
   const flushMs = options.flushMs ?? 1000;
   const segmentBytes = options.segmentBytes ?? MAX_SEGMENT_BYTES;
   // Per handle: the execution that owns it opts in (RunLogBeginInput.publishAdmittedBytesPastAbort); a repair keeps upstream's cancellation.
@@ -61,25 +138,12 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     segmentBytes > MAX_SEGMENT_BYTES
   )
     throw new Error("Invalid object log batching limits");
-  const writers = new Map<RunLogHandle, WriterState>();
-  let totalPendingBytes = 0;
-  let admissionBytes = 0;
-  let admissions = 0;
-  const capacityWaiters = new Set<() => void>();
-  const capacityChanged = () => {
-    for (const wake of capacityWaiters) wake();
-    capacityWaiters.clear();
-  };
-  function journal(logRef: string, readPriority?: ObjectJournalIOPriority) {
-    if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(logRef))
-      throw new Error("Invalid object log reference");
-    return createObjectByteJournal({
-      provider: options.provider,
-      prefix: `${options.keyPrefix}/segments-v1/${logRef}`,
-      readPriority,
-    });
+  const writers = new Map<RunLogHandle, State>();
+  function journal(logRef: string, readPriority?: ObjectJournalIOPriority, opened?: RunLogBeginInput) {
+    if (!LOG_REF.test(logRef)) throw new Error("Invalid object log reference");
+    return form.journal(logRef, readPriority, opened);
   }
-  function schedule(state: WriterState) {
+  function schedule(state: State) {
     if (state.closed || state.failure || state.timer || state.flushing || !state.pending.length)
       return;
     state.timer = setTimeout(() => {
@@ -98,7 +162,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
    * cannot be recorded (a hung head read, a refused proof write) costs the proof for the rest of this handle, never the
    * committed batch, the bytes queued behind it or later output.
    */
-  async function recordProofAfterCommit(state: WriterState) {
+  async function recordProofAfterCommit(state: State) {
     const signal = publicationSignal(state);
     try {
       state.writer = await state.journal.recordVerifiedSourcePrefix(state.writer, state.writer.head.sourceCursor, signal);
@@ -109,7 +173,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       state.coverageEligible = false;
     }
   }
-  async function flush(state: WriterState): Promise<void> {
+  async function flush(state: State): Promise<void> {
     if (state.timer) {
       clearTimeout(state.timer);
       state.timer = undefined;
@@ -168,7 +232,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     try { return await admission; }
     finally { state.admitting.delete(admission); }
   }
-  async function admit(state: WriterState, handle: RunLogHandle, event: Parameters<RunLogStore["append"]>[1]) {
+  async function admit(state: State, handle: RunLogHandle, event: Parameters<RunLogStore["append"]>[1]) {
     state.signal?.throwIfAborted();
     if (state.failure) throw state.failure;
     const bytes = Buffer.from(
@@ -196,8 +260,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           admissions++;
           admissionBytes += bytes.length;
         }
-        for (const writer of writers.values())
-          if (writer.pending.length) void flush(writer).catch(() => undefined);
+        for (const request of flushPending.values()) request();
         await new Promise<void>((resolve, reject) => {
           const wake = () => {
             state.signal?.removeEventListener("abort", abort);
@@ -244,15 +307,16 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
   return {
     async begin(input) {
       const logRef = `${input.companyId}/${input.agentId}/${input.runId}`;
-      const store = journal(logRef);
+      const store = journal(logRef, undefined, input);
       const writer = await store.claim({
         assertAuthority: () => options.assertWriterAuthority(input),
-        newRun: input.newRun,
+        newRun: isPieceStore(form.store) && input.previousStore ? false : input.newRun,
         signal: input.signal,
       });
       const sourcePrefixVerified = writer.head.generation > 1 && await store.hasVerifiedSourcePrefix(writer.head, input.signal);
       const handle: RunLogHandle = {
-        store: "s3_segments",
+        store: form.store,
+        ...(isPieceStore(form.store) && { firstClaim: writer.head.firstClaim, mayHaveLostLines: writer.head.mayHaveLostLines }),
         logRef,
         attemptId: randomUUID(),
         initialBytes: writer.head.end,
@@ -260,9 +324,10 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         initialSourceCursor: writer.head.sourceCursor,
         initialSourcePrefixVerified: sourcePrefixVerified,
       };
-      writers.set(handle, {
+      const state: State = {
         journal: store,
         writer,
+        claimed: isPieceStore(form.store) ? writer.head : undefined,
         pending: [],
         pendingBytes: 0,
         closed: false,
@@ -273,6 +338,10 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         sourcePrefixVerified,
         coverageEligible: true,
         admittedSourceCursor: writer.head.sourceCursor,
+      };
+      writers.set(handle, state);
+      flushPending.set(handle, () => {
+        if (state.pending.length) void flush(state).catch(() => undefined);
       });
       return handle;
     },
@@ -340,6 +409,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         await flush(state);
         if (finalizeOptions?.leaveOpen) return { bytes: null, sha256: null, compressed: false };
         state.writer = await state.journal.close(state.writer, publicationSignal(state));
+        if (isPieceStore(handle.store)) handle.finalSourceCursor = state.writer.head.sourceCursor;
         if (finalizeOptions?.computeDigest === false)
           return { bytes: state.writer.head.end, sha256: null, compressed: false };
         const hash = createHash("sha256");
@@ -355,19 +425,26 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         );
         return { bytes: null, sha256: null, compressed: false };
       } finally {
+        flushPending.delete(handle);
         writers.delete(handle);
         state.releaseUploadDemand();
       }
+    },
+    async isFinalized(handle, signal) {
+      return journal(handle.logRef, "interactive").isFinalized?.(signal) ?? false;
     },
     async closedSourceCursor(handle, bytes, signal) {
       const head = (await journal(handle.logRef, "interactive").head(signal, bytes))?.head;
       return head?.closed && !head.deleted && head.end === bytes ? head.sourceCursor : null;
     },
     async read(handle, opts = {}) {
-      if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
-      const store = journal(handle.logRef, opts.priority ?? "interactive"),
-        snapshot = await store.head(opts.signal, opts.recordedBytes) ?? writers.get(handle)?.writer;
+      if (!form.reads.includes(handle.store)) throw new Error("Invalid object run log backend");
+      const store = journal(handle.logRef, opts.priority ?? "interactive");
+      // Prefix comparison is tied to this claim. Concurrent diagnostics can advance the live tail.
+      const claimed = opts.priority === "background" && isPieceStore(form.store) ? writers.get(handle)?.claimed : undefined;
+      const snapshot = claimed ? { head: claimed } : await store.head(opts.signal, opts.recordedBytes) ?? writers.get(handle)?.writer;
       if (!snapshot || snapshot.head.deleted) throw notFound("Run log not found");
+      const loss = snapshot.head.mayHaveLostLines ? { mayHaveLostLines: true } : {};
       const offset = Math.max(0, opts.offset ?? 0),
         limit = opts.limitBytes ?? 256_000;
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_READ_BYTES)
@@ -403,7 +480,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       const nextOffset =
         offset + bytes.length < snapshot.head.end ? offset + bytes.length : undefined;
       if (!opts.alignStartToRecord || offset === 0 || bytes.length === 0)
-        return { content: bytes.toString("utf8"), nextOffset };
+        return { ...loss, content: bytes.toString("utf8"), nextOffset };
       const parts = [bytes];
       let before = offset;
       if (lookback > 0) {
@@ -425,12 +502,12 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           throw new Error("Object log record exceeds read alignment limit");
       }
       return {
-        content: Buffer.concat(parts).toString("utf8"),
+        ...loss, content: Buffer.concat(parts).toString("utf8"),
         nextOffset: nextOffset ?? offset + bytes.length,
       };
     },
     async remove(handle, signal) {
-      if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
+      if (!form.reads.includes(handle.store)) throw new Error("Invalid object run log backend");
       await journal(handle.logRef, "background").remove(signal);
     },
     async flushInflightMirrors() {

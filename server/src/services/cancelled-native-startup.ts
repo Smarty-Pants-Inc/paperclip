@@ -1,3 +1,4 @@
+import { isJournaledRunLogStore } from "./run-log-journal-stores.js";
 import { isRetainedWorkspaceWorkerStopProof } from "./native-runtime/native-workspace-platform-proof.js";
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { createHash } from "node:crypto";
@@ -94,7 +95,7 @@ async function hasSettledFailedPreparationEvidence(db: Db, run: Run, historicalR
     lastOutputStream: heartbeatRuns.lastOutputStream, lastOutputBytes: heartbeatRuns.lastOutputBytes,
     usageJson: heartbeatRuns.usageJson, exitCode: heartbeatRuns.exitCode, signal: heartbeatRuns.signal,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
-  const emptyLog = source && source.logStore === "s3_segments"
+  const emptyLog = source && isJournaledRunLogStore(source.logStore)
     && source.logRef === `${run.companyId}/${source.agentId}/${run.id}`
     && source.logBytes === 0 && source.logSha256 === EMPTY_LOG_SHA256
     && [source.stdoutExcerpt, source.stderrExcerpt].every(value => value === null || value === "");
