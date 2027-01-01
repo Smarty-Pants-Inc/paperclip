@@ -8,6 +8,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, beforeAll, expect, vi } from "vitest";
 import { agentWakeupRequests, heartbeatRunEvents, issues, nativeRunFinalizations, personStopReceipts } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { heldWrites } from "../../__tests__/helpers/held-writes.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -76,9 +77,16 @@ describeEmbeddedPostgres("a turn that its provider cuts off beside a person's St
   const queue = () => t.db.select({ reason: agentWakeupRequests.reason, status: agentWakeupRequests.status })
     .from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId));
 
+  /** How the newest run stands. One that finds the box still being put away by the run before it comes again a minute later; the test doesn't wait
+   * for that minute. */
+  const newest = async () => {
+    await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 300_000));
+    return (await t.drain()).at(-1)?.status;
+  };
+
   // Our own guard ends a turn whose conversation could not be saved in time. That run ends as cancelled too.
   for (const [where, by] of [["this server", "provider"], ["another server", "provider"], ["this server", "guard"], ["another server", "guard"]] as const) {
-    boxIt.each([...by === "provider" ? ["as the first turn is reserved" as const] : [], "before the cut", "before acceptance", "before release"] as const)(`stays stopped: Stop %s (${where}${by === "guard" ? ", our own guard cuts" : ""})`, async when => {
+    boxIt.each([...by === "provider" ? ["as the first turn is reserved" as const] : [], "before the cut", "before acceptance", "as it is released"] as const)(`stays stopped: Stop %s (${where}${by === "guard" ? ", our own guard cuts" : ""})`, async when => {
       const { runId, events, finished, other, pressed: early, stop } = await begin(where === "another server", when === "as the first turn is reserved");
       const first = async () => (await t.runs())[0]!;
       if (early) {
@@ -91,54 +99,63 @@ describeEmbeddedPostgres("a turn that its provider cuts off beside a person's St
         await expect.poll(async () => (await first()).resultJson?.personStop, wait).toMatchObject({ userId: t.owner });
         await t.cutTurn(by);
         expect([200, 202]).toContain(await pressed);
-      } else {
+      } else if (when === "before acceptance") {
         // Keep only the next writer waiting. Stop is a separate HTTP request and commits before the lock opens.
         await t.db.transaction(async tx => {
-          if (when === "before acceptance") {
-            // The event writer also takes the coordinator lock. Queue behind it, ahead of
-            // acceptance, so the cut is visible and Stop can still find an empty result.
-            const [owner] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
-            let locked: Promise<unknown>;
-            await t.db.execute(sql.raw(`create or replace function wait_on_cut() returns trigger language plpgsql as $$
-              begin perform pg_advisory_xact_lock(78441); return new; end $$;
-              create or replace trigger wait_on_cut after insert on heartbeat_run_events for each row
-              when (new.event_type in ('turn.interrupted', 'turn.cancelled') and new.payload->'prpEvent'->>'turnId' is not null) execute function wait_on_cut()`));
-            await t.db.transaction(async gate => {
-              await gate.execute(sql`select pg_advisory_xact_lock(78441)`);
-              await t.cutTurn(by);
-              await expect.poll(async () => (await gate.execute(sql`select 1 from pg_locks where locktype = 'advisory'
-                and objid = 78441 and not granted`)).length, wait).toBeGreaterThan(0);
-              let acquired = false;
-              locked = tx.execute(sql`select run_id from native_run_finalizations where run_id = ${runId} for update`).then(() => { acquired = true; });
-              await expect.poll(async () => acquired || (await gate.execute(sql`select 1 where cardinality(pg_blocking_pids(${owner!.pid})) > 0`)).length > 0, wait).toBe(true);
-            });
-            await locked!;
-            await expect.poll(() => events("turn.interrupted", "turn.cancelled"), wait).toBeGreaterThan(0);
-            expect((await first()).status).toBe("running");
-            expect((await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!.resultId).toBeNull();
-          } else {
-            await tx.execute(sql`select id from agent_wakeup_requests where run_id = ${runId} for update`);
+          // The event writer also takes the coordinator lock. Queue behind it, ahead of
+          // acceptance, so the cut is visible and Stop can still find an empty result.
+          const [owner] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+          let locked: Promise<unknown>;
+          await t.db.execute(sql.raw(`create or replace function wait_on_cut() returns trigger language plpgsql as $$
+            begin perform pg_advisory_xact_lock(78441); return new; end $$;
+            create or replace trigger wait_on_cut after insert on heartbeat_run_events for each row
+            when (new.event_type in ('turn.interrupted', 'turn.cancelled') and new.payload->'prpEvent'->>'turnId' is not null) execute function wait_on_cut()`));
+          await t.db.transaction(async gate => {
+            await gate.execute(sql`select pg_advisory_xact_lock(78441)`);
             await t.cutTurn(by);
-            await expect.poll(async () => (await first()).status, wait).toBe("cancelled");
-            expect((await tx.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.executionRunId).toBe(runId);
-          }
+            await expect.poll(async () => (await gate.execute(sql`select 1 from pg_locks where locktype = 'advisory'
+              and objid = 78441 and not granted`)).length, wait).toBeGreaterThan(0);
+            let acquired = false;
+            locked = tx.execute(sql`select run_id from native_run_finalizations where run_id = ${runId} for update`).then(() => { acquired = true; });
+            await expect.poll(async () => acquired || (await gate.execute(sql`select 1 where cardinality(pg_blocking_pids(${owner!.pid})) > 0`)).length > 0, wait).toBe(true);
+          });
+          await locked!;
+          await expect.poll(() => events("turn.interrupted", "turn.cancelled"), wait).toBeGreaterThan(0);
+          expect((await first()).status).toBe("running");
+          expect((await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!.resultId).toBeNull();
           expect(await stop()).toBe(200);
         });
+      } else {
+        // The run has ended, and its release has read it and lets go of the task. It looks for a Stop only after that. Waiting here
+        // holds no row that the end of the run still needs.
+        let pressed!: Promise<number>;
+        await heldWrites(t.db, "before update on issues for each row when (old.execution_run_id is not null and new.execution_run_id is null)", async waits => {
+          await t.cutTurn(by);
+          await waits();
+          expect((await first()).status).toBe("cancelled");
+          expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.executionRunId).toBe(runId);
+          pressed = stop();
+          await expect.poll(async () => (await t.db.select().from(personStopReceipts).where(eq(personStopReceipts.runId, runId))).length, wait).toBe(1);
+        });
+        expect(await pressed).toBe(200);
       }
       await finished;
       await t.heartbeat.drainActiveRunExecutions();
-      expect((await first()).resultJson?.cancellation).toMatchObject({ source: "unknown" });
+      // A Stop that reached the turn before the cut may already be written down as the cause.
+      const { source } = (await first()).resultJson!.cancellation as { source: string };
+      expect(when === "before the cut" ? ["unknown", "operator"] : ["unknown"]).toContain(source);
       expect(await queue()).toEqual([{ reason: "issue_commented", status: "cancelled" }]);
       expect(await t.runs()).toHaveLength(1);
-      if (when === "before acceptance" || when === "before release") {
+      if (when === "before acceptance" || when === "as it is released") {
         expect(await t.db.select().from(personStopReceipts).where(eq(personStopReceipts.runId, runId))).toHaveLength(1);
       }
       if (by === "guard") {
-        // Such a cut leaves the task with the board. The server's own regular work then looks at the run again and lets the task go.
+        // Such a cut leaves the task with the board, unless the Stop is the cause. The server's own regular work then looks at the run again and
+        // lets the task go.
         const looks = nativeStatusReassessmentWork(t.db);
         for (const entry of await looks.load({ companyId: t.companyId, issueId: t.issueId })) await looks.check(entry);
         await settleCommittedResultNativeTerminalHolds(t.db, new Date());
-        expect((await t.holds()).map(hold => hold.status)).toEqual(["resolved"]);
+        expect({ source, holds: (await t.holds()).map(hold => hold.status) }).toEqual({ source, holds: source === "unknown" ? ["resolved"] : [] });
       }
       // Two later passes over this task must neither run it nor leave work queued.
       for (let pass = 0; pass < 2; pass++) {
@@ -149,19 +166,121 @@ describeEmbeddedPostgres("a turn that its provider cuts off beside a person's St
           .toMatchObject({ verdict: { kind: "ok", clause: "waiting", reason: "user_stop" } });
         expect(await queue()).toHaveLength(1);
       }
-      if (when === "before release") {
+      // With the Stop as the cause it was an ordinary Stop, and this test has nothing of its own to say about what follows.
+      if (source === "operator") return;
+      if (when === "as it is released") {
         await post(`issues/${t.issueId}/retry`, { observedRunId: runId, idempotencyKey: randomUUID() });
       } else {
         await t.say("And April.", {}, other?.wakeup);
       }
-      await expect.poll(async () => (await t.drain()).map(run => run.status), wait).toEqual(["cancelled", "succeeded"]);
+      await expect.poll(newest, wait).toBe("succeeded");
       const turns = await t.turns();
       expect(turns.map(({ thread, before }) => ({ thread, before }))).toEqual([
         { thread: turns[0]!.thread, before: 0 }, { thread: turns[0]!.thread, before: 1 },
       ]);
-      if (when !== "before release") expect(await t.heard("And April.")).toBe(1);
+      if (when !== "as it is released") expect(await t.heard("And April.")).toBe(1);
     }, 300_000);
   }
+
+  // The server has looked for a Stop already, and writes its own restart of the work. The Stop that comes now takes that back.
+  const moments = {
+    "as the restart is written": "before insert on agent_wakeup_requests for each row when (new.reason = 'issue_continuation_needed')",
+    "as a server takes the restart": "before update on heartbeat_runs for each row when (old.status = 'queued' and new.status = 'running' and new.retry_of_run_id is not null)",
+    "as the restart waits in line": null,
+    "as the restart is at work": null,
+  };
+  for (const where of ["this server", "another server"] as const) for (const [when, next] of [
+    ["as the restart is written", "message"], ["as the restart is written", "Retry"], ["as the restart is written", "message at once"],
+    ...where === "this server" ? [["as the restart waits in line", "message"], ["as the restart waits in line", "Retry"]] as const : [],
+    ["as a server takes the restart", "message"], ["as the restart is at work", "message"],
+  ] as const) boxIt(`takes the restart back: Stop ${when}, then a ${next} (${where})`, async () => {
+    const { runId, finished, other, stop } = await begin(where === "another server"), held = moments[when];
+    const begun = when === "as the restart is at work" ? 2 : 1;
+    let pressed!: Promise<number>, said: Promise<unknown> | undefined;
+    if (held) await heldWrites(t.db, held, async waits => {
+      await t.cutTurn();
+      await waits();
+      if (when === "as the restart is written") expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.executionRunId).toBe(runId);
+      pressed = stop();
+      await expect.poll(async () => (await t.db.select().from(personStopReceipts).where(eq(personStopReceipts.runId, runId))).length, wait).toBe(1);
+      if (next === "message at once") {
+        const waiting = async () => (await t.db.execute(sql`select 1 from pg_stat_activity where wait_event_type = 'Lock'`)).length, before = await waiting();
+        said = t.say("And April.", {}, other?.wakeup);
+        await expect.poll(waiting, wait).toBeGreaterThan(before);
+      }
+    });
+    else if (when === "as the restart is at work") {
+      await t.endlessTurns(true);
+      await t.answersStop();
+      await t.cutTurn();
+      await expect.poll(async () => (await t.turns()).length, wait).toBe(begun);
+      await t.endlessTurns(false);
+      pressed = stop();
+    } else {
+      t.heartbeat.startTaskDrain();
+      try {
+        await t.cutTurn();
+        await finished;
+        expect(await queue()).toContainEqual({ reason: "issue_continuation_needed", status: "queued" });
+        await (pressed = stop());
+        expect(await queue()).not.toContainEqual(expect.objectContaining({ status: "queued" }));
+      } finally { t.heartbeat.stopTaskDrain(); }
+    }
+    // At another server the interrupt of a turn can still be on its way: 202.
+    expect(when === "as the restart is at work" ? [200, 202] : [200]).toContain(await pressed);
+    await finished;
+    await said;
+    await t.drain();
+    if (!said) {
+      for (let pass = 0; pass < 2; pass++) {
+        await t.db.execute(sql`update heartbeat_runs set created_at = created_at - interval '11 minutes', started_at = started_at - interval '11 minutes',
+          finished_at = finished_at - interval '11 minutes', updated_at = updated_at - interval '11 minutes' where agent_id = ${t.agentId}`);
+        await t.db.execute(sql`update issues set created_at = created_at - interval '11 minutes', updated_at = updated_at - interval '11 minutes' where id = ${t.issueId}`);
+        expect(await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId }))
+          .toMatchObject({ verdict: { kind: "ok", clause: "waiting", reason: "user_stop" } });
+        await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      }
+      await t.drain();
+      expect(await t.turns()).toHaveLength(begun);
+      if (next === "Retry") await post(`issues/${t.issueId}/retry`, { observedRunId: runId, idempotencyKey: randomUUID() });
+      else await t.say("And April.", {}, other?.wakeup);
+    }
+    await expect.poll(newest, wait).toBe("succeeded");
+    await expect.poll(async () => (await t.turns()).length, wait).toBe(begun + 1);
+    const turns = await t.turns();
+    expect(turns.map(({ thread, before }) => ({ thread, before }))).toEqual(turns.map((_, before) => ({ thread: turns[0]!.thread, before })));
+    if (next !== "Retry") expect(await t.heard("And April.")).toBe(1);
+  }, 300_000);
+
+  // A message joins a restart that waits. The Stop gives back what was written before it, and leaves the turn to what was written after.
+  boxIt.each(["before the press", "after the press", "after the press, and waits for a turn of its own"] as const)("keeps to the order of Stop and message: written %s", async when => {
+    const { runId, finished, stop } = await begin(false);
+    let said!: Awaited<ReturnType<typeof t.say>>;
+    const joins: typeof t.heartbeat.wakeup = (agentId, wake) => t.heartbeat.wakeup(agentId, { ...wake, allowRunCoalescing: when.endsWith("own") ? false : undefined });
+    t.heartbeat.startTaskDrain();
+    try {
+      await t.cutTurn();
+      await finished;
+      if (when === "before the press") {
+        said = await t.say("And April.", {}, joins);
+        expect(await stop()).toBe(200);
+      } else {
+        let pressed!: Promise<number>;
+        await heldWrites(t.db, "before insert on person_stop_receipts for each row", async waits => {
+          pressed = stop();
+          await waits();
+          await t.say("And April.", {}, joins);
+        });
+        expect(await pressed).toBe(200);
+      }
+      expect(await t.db.select().from(personStopReceipts).where(eq(personStopReceipts.runId, runId))).toHaveLength(1);
+    } finally { t.heartbeat.stopTaskDrain(); }
+    await t.drain();
+    const taken = (await t.runs())[1]!;
+    if (when === "before the press") expect(taken).toMatchObject({ status: "cancelled", startedAt: null, resultJson: { personStop: { returned: [said.id.toLowerCase()] } } });
+    expect(await t.heard("And April.")).toBe(when === "before the press" ? 0 : 1);
+    expect(await t.turns()).toHaveLength(when === "before the press" ? 1 : 2);
+  }, 300_000);
 
   boxIt("resumes a task Pause even though it left a Stop mark", async () => {
     const { finished } = await begin(false);

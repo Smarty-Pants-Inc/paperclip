@@ -159,10 +159,12 @@ export async function settleOvertakenPersonStop(tx: Tx, companyId: string, runId
 }
 
 /** Fork: the run ended as cancelled while the person's Stop was still on its way. Nothing is left to stop, but the receipt says that a person
- * pressed Stop here, so the server doesn't take the work up again by itself. */
+ * pressed Stop here, so the server doesn't take the work up again by itself. Says whether the run had ended so. */
 export async function keepReceiptOfLateStop(db: Pick<Db, "execute">, run: { companyId: string; id: string }) {
-  await db.execute(sql`insert into person_stop_receipts (run_id) select ended.id from heartbeat_runs ended
-    where ended.id = ${run.id} and ended.company_id = ${run.companyId} and ended.status = 'cancelled' on conflict do nothing`);
+  const ended = await db.execute(sql`with ended as (select id from heartbeat_runs where id = ${run.id} and company_id = ${run.companyId}
+      and status = 'cancelled'), kept as (insert into person_stop_receipts (run_id) select id from ended on conflict do nothing)
+    select id from ended`);
+  return ended.length > 0;
 }
 
 export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt: string; userId: string | null; requestId: string | null }) {

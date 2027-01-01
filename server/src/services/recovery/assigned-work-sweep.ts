@@ -1173,6 +1173,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       issueStateGuard: {
         companyId: issue.companyId, statuses: [claimed.restoredTo ?? issue.status], assigneeAgentId: issue.assigneeAgentId!,
         ...(facts.latestRun?.workspaceWait ? { withoutSuccessorOfRunId: facts.latestRun.id } : {}),
+        // Fork: and a person may press Stop after this pass has looked for one.
+        ...(facts.latestRun?.status === "cancelled" ? { unlessStoppedRunId: facts.latestRun.id } : {}),
       },
       requestedByActorType: "system", requestedByActorId: null,
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",

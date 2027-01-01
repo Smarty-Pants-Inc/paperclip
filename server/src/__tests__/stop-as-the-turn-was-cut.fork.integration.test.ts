@@ -8,9 +8,9 @@ import { expect, it, vi } from "vitest";
 import { agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRunEvents, heartbeatRuns, personStopReceipts } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
-import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
+import { heldWrites } from "./helpers/held-writes.fork.js";
 
 describeAttentionEmbeddedPostgres("a Stop that met the end of a turn which its provider cut off", () => {
   const h = createAttentionServiceHarness();
@@ -28,14 +28,24 @@ describeAttentionEmbeddedPostgres("a Stop that met the end of a turn which its p
     return request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({});
   }
 
-  async function liveRun() {
+  async function liveRun(kind = "pi_rpc") {
     const { companyId, workerId } = await h.seedCompany("FAIL");
     const issueId = await h.insertIssue({ companyId, identifier: "FAIL-1", title: "Live turn", status: "in_progress", assigneeAgentId: workerId });
     const runId = randomUUID();
     await h.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId, invocationSource: "automation",
       status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date(),
-      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } }, contextSnapshot: { issueId } });
-    return { companyId, workerId, runId };
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind } } }, contextSnapshot: { issueId } });
+    return { companyId, workerId, runId, issueId };
+  }
+
+  /** What the server writes when it releases a run that was cut off: its own restart of the work, which waits for its place. */
+  async function restart(tx: Pick<typeof h.db, "insert">, { companyId, workerId, runId, issueId }: Awaited<ReturnType<typeof liveRun>>) {
+    const wakeupRequestId = randomUUID(), id = randomUUID();
+    await tx.insert(agentWakeupRequests).values({ id: wakeupRequestId, companyId, agentId: workerId, source: "automation", triggerDetail: "system",
+      reason: "issue_continuation_needed", payload: { issueId, retryOfRunId: runId }, status: "queued", requestedByActorType: "system", runId: id });
+    await tx.insert(heartbeatRuns).values({ id, companyId, agentId: workerId, invocationSource: "automation", triggerDetail: "system", status: "queued",
+      wakeupRequestId, retryOfRunId: runId, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_continuation_needed" } });
+    return id;
   }
 
   it.each([false, true])("records Stop if cancellation commits between the route read and admission (cross-process: %s)", async cross => {
@@ -55,6 +65,29 @@ describeAttentionEmbeddedPostgres("a Stop that met the end of a turn which its p
       expect(await pressed).toBe(200);
       expect(await h.db.select().from(personStopReceipts).where(eq(personStopReceipts.runId, runId))).toHaveLength(1);
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([["pi_rpc", false], ["pi_rpc", true], ["codex", false], ["codex", true]] as const)(
+    "takes back a restart that was written between the route read and admission (%s, cross-process: %s)", async (kind, cross) => {
+    const live = await liveRun(kind), { companyId, runId } = live;
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", cross ? "true" : undefined);
+    const heartbeat = heartbeatService(h.db);
+    heartbeat.startTaskDrain();
+    try {
+      let pressed!: Promise<number>, next!: string;
+      await h.db.transaction(async tx => {
+        await tx.update(heartbeatRuns).set({ status: "cancelled", resultJson: cut(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+        pressed = stop(companyId, runId).then(response => response.status);
+        await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
+          where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`)).length,
+          { timeout: 20_000 }).toBeGreaterThan(0);
+        next = await restart(tx, live);
+      });
+      expect(await pressed).toBe(200);
+      expect(await h.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, next))).toEqual([{ status: "cancelled" }]);
+      expect(await h.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+        .toEqual([{ status: "cancelled" }]);
+    } finally { heartbeat.stopTaskDrain(); vi.unstubAllEnvs(); }
   });
 
   it("gives back a pending claim even if the receipt write fails", async () => {
@@ -84,8 +117,9 @@ describeAttentionEmbeddedPostgres("a Stop that met the end of a turn which its p
     expect(await pass("cancelled", { ...cut(), ...pause })).toMatchObject({ verdict: { kind: "violation" }, woken: 1 });
   });
 
-  /** What the pass does with a task whose last run ended like this, three minutes and more ago. */
-  async function pass(status: string, result: Record<string, unknown>, receipt = false, press = false) {
+  /** What the pass does with a task whose last run ended like this, three minutes and more ago. `press`: a person presses Stop before it, or
+   * while it has found the task without work already and is about to wake the agent. */
+  async function pass(status: string, result: Record<string, unknown>, receipt = false, press: boolean | "meanwhile" = false) {
     const prefix = `P${++count}`, { companyId, workerId } = await h.seedCompany(prefix);
     const owner = randomUUID();
     await h.db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -97,15 +131,27 @@ describeAttentionEmbeddedPostgres("a Stop that met the end of a turn which its p
       errorCode: status === "cancelled" ? "cancelled" : null, startedAt: new Date(ended.getTime() - 60_000), finishedAt: ended, createdAt: new Date(ended.getTime() - 60_000),
       contextSnapshot: { issueId, taskId: issueId }, resultJson: result });
     if (receipt) await h.db.insert(personStopReceipts).values({ runId });
-    if (press) {
+    if (press === true) {
       const answer = await stop(companyId, runId);
       expect(answer.status, answer.body?.error).toBe(200);
     }
-    closeProcessRunAdmission();
-    const checked = await heartbeatService(h.db).checkAssignedWorkInvariant({ companyId, issueId }).finally(() => resetProcessRunAdmissionForTests());
+    const heartbeat = heartbeatService(h.db), check = () => heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
+    let checked!: ReturnType<typeof check>, pressed: Promise<number> | undefined;
+    heartbeat.startTaskDrain();
+    try {
+      if (press !== "meanwhile") checked = check();
+      else await heldWrites(h.db, "before insert on activity_log for each row when (new.action = 'issue.continued_automatically')", async waits => {
+        checked = check();
+        await waits();
+        pressed = stop(companyId, runId).then(response => response.status);
+        await expect.poll(async () => (await h.db.select().from(personStopReceipts).where(eq(personStopReceipts.runId, runId))).length, { timeout: 20_000 }).toBe(1);
+      });
+      await checked;
+      if (pressed) expect(await pressed).toBe(200);
+    } finally { heartbeat.stopTaskDrain(); }
     const wakes = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
     expect((await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.status).toBe(status);
-    return { verdict: checked?.verdict, woken: wakes.length };
+    return { verdict: (await checked)?.verdict, woken: wakes.filter(wake => wake.status !== "cancelled").length };
   }
 
   it.each([
@@ -120,6 +166,10 @@ describeAttentionEmbeddedPostgres("a Stop that met the end of a turn which its p
 
   it("leaves the work stopped: the Stop reached the server just after the run had ended", async () => {
     expect(await pass("cancelled", cut(), false, true)).toEqual({ verdict: { kind: "ok", clause: "waiting", reason: "user_stop" }, woken: 0 });
+  });
+
+  it("leaves the work stopped: the Stop came when the pass had found the task without work already", async () => {
+    expect(await pass("cancelled", cut(), false, "meanwhile")).toMatchObject({ woken: 0 });
   });
 
   it.each([
