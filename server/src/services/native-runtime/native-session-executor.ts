@@ -61,7 +61,7 @@ import { savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
-import { SESSION_PUT_ASIDE_KEY, conversationsGoBack, opensSameSandboxSave, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { SESSION_PUT_ASIDE_KEY, conversationsGoBack, opensSameSandboxSave, opensTheSaveInstead, readLastSavedTurnPin, runsPassedOver } from "./last-saved-turn-pin.fork.js";
 import { clearSaveUploads, noteSaveUpload, nothingLeftInSandbox, personStoppedRun, COPY_SUM, whileRunIsOwn, removeSaveUploads, SAVE_INTO_PLACE, SAVE_UPLOAD_TRIES, saveUploadsThatFell, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { recordRunnerLaunch, startsSince } from "./undelivered-attachment.fork.js";
@@ -12100,8 +12100,11 @@ async function refreshFinishedPerTurnRunnerdProjection(
       const sourceProof = await inspectFinishedPerTurnRunnerdOwner({ ...input, db: tx as unknown as Db, root: sourceRoot, identity: sourceIdentity });
       if (!sourceProof.finished) return refuse(`source_${sourceProof.refused}`);
       // Fork: a run made earlier can have been claimed later, after it waited. Only one that has ended has a place
-      // before another; a late event of it changes nothing.
-      if (reference.runId !== sourceRunId && (!oldProof.run.finishedAt || !await startedAfter(tx as unknown as Db, {
+      // before another; a late event of it changes nothing. Nor is the source newer when this run goes back to it on purpose: the turn
+      // that the folder names is in no save, and its sandbox is gone. Its journal is put aside below, not deleted.
+      const back = await readLastSavedTurnPin(tx as unknown as Db, input.execution.binding);
+      const goesBack = back?.savedRunId === sourceRunId && runsPassedOver(back).includes(reference.runId);
+      if (reference.runId !== sourceRunId && !goesBack && (!oldProof.run.finishedAt || !await startedAfter(tx as unknown as Db, {
         companyId: input.execution.binding.companyId, runId: reference.runId, otherRunId: sourceRunId }))) return refuse("source_not_newer");
       for (const run of [oldProof.run, sourceProof.run]) {
         let previous: NativeExecutionInput;
