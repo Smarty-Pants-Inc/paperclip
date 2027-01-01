@@ -2,6 +2,7 @@ import { randomUUID, createHash, generateKeyPairSync } from "node:crypto";
 import { inspect } from "node:util";
 import { eq, sql } from "drizzle-orm";
 import {
+  closeRunEventsDb,
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -45,9 +46,11 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
     client: S3Client,
     bucketCreated = false;
   beforeAll(async () => {
-    db = createDb(url!, { maxConnections: 1, idleTimeoutSeconds: 0 });
+    // Fork setup (ruling C): event writes use a separate pool; every connection needs this schema.
+    const database = new URL(url!);
+    database.searchParams.set("search_path", schema);
+    db = createDb(database.href, { maxConnections: 1, idleTimeoutSeconds: 0 });
     await db.execute(sql.raw(`create schema ${schema}`));
-    await db.execute(sql.raw(`set search_path=${schema}`));
     await createNativeRunLogTestTables(db);
     client = new S3Client({ endpoint, region: "us-east-1", forcePathStyle: true });
     await client.send(new CreateBucketCommand({ Bucket: bucket }));
@@ -70,6 +73,7 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
       client.destroy();
     }
     if (db) {
+      await closeRunEventsDb(db, 5); // Fork setup (ruling C): the separate pool goes before the schema.
       await db.execute(sql.raw(`drop schema ${schema} cascade`));
       await db.$client.end();
     }

@@ -521,6 +521,13 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const parent = await seedParentAgent(companyId, "claude_local", {
       CLAUDE_CODE_OAUTH_TOKEN: { ...FIXED_CLAUDE_OAUTH_BINDING },
     });
+    await db.insert(companySecretBindings).values({
+      companyId,
+      secretId: childSecret.id,
+      targetType: "agent",
+      targetId: parent.id,
+      configPath: "adapterConfig.env.ANTHROPIC_API_KEY",
+    });
 
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "Claude Child With Own Key",
@@ -1178,6 +1185,13 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const childSecret = await createCompanySecret(companyId, "child-gemini-key");
     const parent = await seedParentAgent(companyId, "opencode_local", {
       GOOGLE_GENERATIVE_AI_API_KEY: secretRef(parentSecret.id),
+    });
+    await db.insert(companySecretBindings).values({
+      companyId,
+      secretId: childSecret.id,
+      targetType: "agent",
+      targetId: parent.id,
+      configPath: "adapterConfig.env.GEMINI_API_KEY",
     });
 
     const res = await hire(agentActor(companyId, parent.id), companyId, {

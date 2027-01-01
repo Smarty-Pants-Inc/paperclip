@@ -184,7 +184,8 @@ export async function startServer(extraEnv: Record<string, string> = {}) {
     };
     await api("enable the native runner", "PATCH", "/instance/settings/experimental", { enableNativeRunner: true });
     const providerLog = () => existsSync(path.join(providerDir, "provider.log")) ? readFileSync(path.join(providerDir, "provider.log"), "utf8") : "";
-    const signal = (name: NodeJS.Signals) => { process.kill(-child.pid!, name); };
+    // To the server alone: the process group also holds its helper, and a server without that can exit before a start goes on.
+    const signal = (name: NodeJS.Signals) => { process.kill(child.pid!, name); };
     return { api, db: db!, base, work, agentDir, providerDir, providerLog, signal, exitedWithin, stop };
   } catch (error) {
     await stop();

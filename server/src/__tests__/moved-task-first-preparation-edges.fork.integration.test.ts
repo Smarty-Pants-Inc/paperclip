@@ -313,11 +313,13 @@ describe("a moved task's run that its server hands over while it starts, on the 
       // The start waits with the task's row in hand. The task it reads from its checkout is in the new project.
       await sql`insert into moved_task_test.moves (issue_id, at_write, project_id) values (${issueId}, 'checkout', ${c.after.id})`;
       expect(seen.filter(event => event.run === runId && "leaseLive" in event).at(-1), "the start holds its lease").toMatchObject({ leaseLive: true });
+      // A run has no live lease before its start takes one either. Only what comes after this is the handover.
+      const held = seen.length;
       on.signal("SIGTERM");
-      await until("the shutdown to hand the run over", async () => seen.some(event => event.run === runId && event.leaseLive === false), 60_000, 20);
+      await until("the shutdown to hand the run over", async () => seen.slice(held).some(event => event.run === runId && event.leaseLive === false), 60_000, 20);
     });
     expect(await on.exitedWithin(90_000), "the server joined the start and exited").toBe(true);
-    const own = seen.filter(event => event.run === runId), handover = own.findIndex(event => event.leaseLive === false);
+    const own = seen.filter(event => event.run === runId), handover = own.findIndex((event, index) => event.leaseLive === false && own[index - 1]?.leaseLive === true);
     process.stdout.write(`OBS ${JSON.stringify({ events: own.map(event => event.checkedOutIn ? "checked out in " + (event.checkedOutIn === c.after.id ? "new" : "old") : (event.project === c.before.id ? "old" : "new") + (event.leaseLive ? " live" : " expired")) })}\n`);
     // The start went on after the handover and read its task in the new project. It wrote no project on the run.
     expect(own.findIndex(event => event.checkedOutIn === c.after.id)).toBeGreaterThan(handover);

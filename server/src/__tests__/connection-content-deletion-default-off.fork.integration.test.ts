@@ -690,6 +690,8 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       instanceRemoved = false;
       await server.stop();
       server = await startServerProcess(database.connectionString, home, serverEnv());
+      // A server answers its first request only after the work of its start. That wait belongs to this restart, not to the next case.
+      expect((await server.api("GET", "/health")).status).toBe(200);
     }
   }, 300_000);
 
