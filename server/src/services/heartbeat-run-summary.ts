@@ -68,7 +68,7 @@ function splitProposedPlanBlock(value: string): { plan: string | null; rest: str
 
 /**
  * Marker the runner appends when it cuts provider text to a run-log display
- * preview. Text ending with it is an incomplete copy, never a final reply.
+ * preview. An explicitly untruncated answer can end in the same characters.
  */
 export const RUN_EVENT_TEXT_BOUND_MARKER = "…[truncated]";
 
@@ -80,10 +80,10 @@ export function isBoundedRunEventText(value: unknown): boolean {
  * The posted reply leaves a proposal to its Plan document. A stored message
  * preview can be cut inside the block; its cut-off remainder is hidden too.
  */
-function withoutProposedPlanBlock(value: string): string {
+function withoutProposedPlanBlock(value: string, bounded: boolean): string {
   const { plan, rest, unclosedStart } = splitProposedPlanBlock(value);
   if (plan !== null) return rest;
-  if (!isBoundedRunEventText(value) || unclosedStart === null) return value;
+  if (!bounded || unclosedStart === null) return value;
   return value.slice(0, unclosedStart).trim();
 }
 
@@ -216,7 +216,7 @@ export interface CompletedFinalAgentMessageCandidate {
   replyKey?: string;
   /** In-memory proof from the persisted native event, not inferred from prose. */
   stopMarker?: { turnId: string; sourceEventId: string; replyKey: string };
-  /** The run log kept only a display preview of this message. */
+  /** True for a preview; false when the runner confirms the marker is literal. */
   bounded?: boolean;
 }
 
@@ -344,8 +344,10 @@ export function readCompletedAssistantMessageCandidate(input: {
   const itemId = typeof prpEvent.itemId === "string" ? prpEvent.itemId
     : typeof payload.itemId === "string" ? payload.itemId : null;
   const proposed = itemId !== null && input.proposedItemIds?.has(itemId) === true;
+  const marked = isBoundedRunEventText(payload.text);
+  const bounded = marked && !(payload.channel === "final" && payload.truncated === false);
   const text = readCommentText(
-    typeof payload.text === "string" && proposed ? withoutProposedPlanBlock(payload.text) : payload.text,
+    typeof payload.text === "string" && proposed ? withoutProposedPlanBlock(payload.text, bounded) : payload.text,
   );
   if (!text) return null;
   const sourceEventId = readCommentText(prpEvent.sourceEventId);
@@ -371,7 +373,7 @@ export function readCompletedAssistantMessageCandidate(input: {
     channel: payload.channel,
     ...(replyKey ? { replyKey } : {}),
     ...(stopMarker ? { stopMarker } : {}),
-    ...(isBoundedRunEventText(payload.text) ? { bounded: true } : {}),
+    ...(marked ? { bounded } : {}),
   };
 }
 
@@ -608,7 +610,7 @@ function chooseHeartbeatRunResponse(input: {
   // outranks a complete source; it is posted only when no complete text exists.
   const boundedFinalAgentText =
     rawFinalAgentText &&
-    (input.finalAgentMessage?.bounded === true || isBoundedRunEventText(rawFinalAgentText))
+    (input.finalAgentMessage?.bounded ?? isBoundedRunEventText(rawFinalAgentText))
       ? rawFinalAgentText
       : null;
   const finalAgentText = boundedFinalAgentText ? null : rawFinalAgentText;

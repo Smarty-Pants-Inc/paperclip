@@ -46,6 +46,7 @@ function isTruncatedAssistantSnapshot(
   payload: Record<string, unknown>,
   completedText: string | null,
 ): boolean {
+  if (payload.channel === "final" && payload.truncated === false) return false;
   return payload.truncated === true
     || (completedText !== null && completedText.endsWith("…[truncated]"));
 }

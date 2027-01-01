@@ -94,6 +94,12 @@ const progressText = z.string().trim().min(1).max(12000).refine(
   (value) => utf8Encoder.encode(value).byteLength <= 12000,
   "Progress text must not exceed 12000 UTF-8 bytes.",
 );
+// The wire limit includes JSON quotes and escaping, not just the decoded text.
+const maxAnswerBytes = 224 * 1024;
+const finishAnswer = z.string({ error: "finish answer must be nonblank text" })
+  .refine(text => text.trim().length > 0, "finish answer must be nonblank text")
+  .refine(text => utf8Encoder.encode(JSON.stringify(text)).byteLength <= maxAnswerBytes,
+    `finish answer exceeds ${maxAnswerBytes} UTF-8 bytes as a quoted JSON string`);
 const envelope = { version: z.literal(MUSE_PROTOCOL_VERSION) };
 const operation = { ...envelope, assignmentId: id, requestId: id };
 export const museCommandSchema = z.discriminatedUnion("command", [
@@ -105,7 +111,7 @@ export const museCommandSchema = z.discriminatedUnion("command", [
   z.object({ ...operation, command: z.literal("accept") }).strict(),
   z.object({ ...operation, command: z.literal("tool"), name: boundedId, arguments: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ...operation, command: z.literal("progress"), text: progressText }).strict(),
-  z.object({ ...operation, command: z.literal("finish"), result: z.record(z.string(), z.unknown()) }).strict(),
+  z.object({ ...operation, command: z.literal("finish"), result: z.record(z.string(), z.unknown()), answer: finishAnswer.optional() }).strict(),
   z.object({ ...operation, command: z.literal("renew"), expiresAtUnixMs: z.number().int().positive() }).strict(),
   z.object({ ...operation, command: z.literal("request_user_input"), nativeRequestId, questionSet: nativeQuestionSet }).strict(),
   z.object({ ...operation, command: z.literal("consume_input"), nativeRequestId, inputDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/), continuationReceiptId: id, continuationPersisted: z.literal(true) }).strict(),

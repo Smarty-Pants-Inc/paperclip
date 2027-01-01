@@ -19,7 +19,7 @@ import { getStorageService } from "../../storage/index.js";
 import { agents, companies, heartbeatRuns, issues, issueAttachments, issueComments, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
   mcpEventSubscriptions, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
   dotRunnerOperations as operations, dotMailboxItems as mailbox, grokBotRoutines, type Db } from "@paperclipai/db";
-import { CAPABILITY_SEMANTIC_TOOL_CATALOG, externalOperationDigest, type DotBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
+import { CAPABILITY_SEMANTIC_TOOL_CATALOG, digestPaperclipSemanticContent, type DotBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
 import type { PublicMcpToolExtension } from "../../services/public-mcp/dot-runner.js";
 import { withAgentMcpSpan } from "../../services/public-mcp/agent-mcp-timing.js";
@@ -777,7 +777,9 @@ function createBroker(db: Db) {
           eq(assignments.bindingId, b.id), eq(assignments.bindingGeneration, b.generation))).for("update");
         if (!a || a.status !== "fenced") throw fail("Acknowledge only a fenced assignment from this binding.");
         const command = { action: "control_ack", assignmentId };
-        const digest = externalOperationDigest("tool", command);
+        // A local fence acknowledgement contains only a constant and a UUID.
+        // Keep its original receipt format; it is never a Runner operation.
+        const digest = digestPaperclipSemanticContent({ action: "tool", input: command });
         const [old] = await tx.select().from(operations).where(and(eq(operations.assignmentId, a.id), eq(operations.requestId, requestId)));
         if (old) { if (old.digest !== digest) throw fail("requestId was reused with different arguments."); return old.outcome; }
         const [acknowledged] = await tx.select().from(operations).where(and(eq(operations.assignmentId, a.id), sql`${operations.command}->>'action' = 'control_ack'`));

@@ -932,6 +932,7 @@ export interface WakeupOptions {
     bindingId: string;
     bindingGeneration: number;
     requestDigest: string;
+    legacyRequestDigest: string;
   };
   source?: "timer" | "assignment" | "on_demand" | "automation";
   triggerDetail?: "manual" | "ping" | "callback" | "system";

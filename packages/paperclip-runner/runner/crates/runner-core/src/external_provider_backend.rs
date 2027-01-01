@@ -17,6 +17,7 @@ use crate::durable::{
 use crate::provider_bridge::{
     semantic_value_digest, AuthorizedToolSet, ProviderBridgeError, ProviderToolBridge, ToolResult,
 };
+use crate::question_response::is_ecmascript_whitespace;
 
 pub const DOT_PROVIDER_STATE_FILE: &str = "dot-provider-state.json";
 const SCHEMA: &str = "paperclip.runner.dot-provider-state.v1";
@@ -84,6 +85,9 @@ pub type DotCommandExecutor = ExternalCommandExecutor;
 const MAX_STATE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_OPERATIONS: usize = 4096;
 const MAX_EVENTS: usize = 8192;
+/// UTF-8 bytes of the JSON string, including quotes and escapes. Leave 32 KiB
+/// for the report and envelope within the 256 KiB operation budget.
+const MAX_ANSWER_BYTES: usize = 224 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -360,10 +364,41 @@ impl State {
             }
             _ => return Err(invalid("Dot action is unsupported")),
         };
+        let answer = match (self.codec()?, op.action.as_str()) {
+            (ExternalProviderCodec::Muse, "finish") => op.input.get("answer"),
+            _ => None,
+        };
         if op.input.as_object().is_none_or(|input| {
-            input.len() != allowed.len() || allowed.iter().any(|key| !input.contains_key(*key))
+            input.len() != allowed.len() + usize::from(answer.is_some())
+                || allowed.iter().any(|key| !input.contains_key(*key))
         }) {
             return Err(invalid("Dot action input must match its closed contract"));
+        }
+        // The server ignores blank messages. Refuse one before saving a receipt
+        // so the helper can retry instead of showing the report in its place.
+        if let Some(answer) = answer {
+            if answer
+                .as_str()
+                .is_none_or(|text| text.trim_matches(is_ecmascript_whitespace).is_empty())
+            {
+                return Err(invalid("finish answer must be nonblank text"));
+            }
+            if serde_json::to_vec(answer)
+                .map_err(|_| invalid("invalid finish answer"))?
+                .len()
+                > MAX_ANSWER_BYTES
+            {
+                return Err(invalid(format!(
+                    "finish answer exceeds {MAX_ANSWER_BYTES} UTF-8 bytes as a quoted JSON string"
+                )));
+            }
+        }
+        if serde_json::to_vec(&op.input)
+            .map_err(|_| invalid("invalid operation input"))?
+            .len()
+            > 256 * 1024
+        {
+            return Err(invalid("operation input exceeds 262144 UTF-8 JSON bytes"));
         }
         if !bounded_id(&op.request_id)
             || op.binding_id != self.descriptor.binding_id
@@ -373,11 +408,6 @@ impl State {
             || op.turn_id != self.turn_id
             || op.assignment_revision != self.assignment_revision
             || op.digest != semantic_value_digest(&json!({"action":op.action,"input":op.input}))
-            || !op.input.is_object()
-            || serde_json::to_vec(&op.input)
-                .map_err(|_| invalid("invalid Dot input"))?
-                .len()
-                > 256 * 1024
         {
             return Err(invalid("Dot operation authority or digest mismatch"));
         }
@@ -422,8 +452,10 @@ impl State {
             "commentary"
         };
         // Core selects the final chat reply by kind and channel. Emit one
-        // canonical item for new Grok messages, preserving prior event receipts.
-        let payload = if self.codec()? == ExternalProviderCodec::Grok {
+        // canonical item for every final reply, so a long one is kept whole, and
+        // for new Grok messages, preserving prior event receipts. Muse and Dot
+        // progress stays nested: a progress channel can reach connected chats.
+        let payload = if final_answer || self.codec()? == ExternalProviderCodec::Grok {
             json!({
                 "provider": self.descriptor.kind, "itemId": id, "kind": "agentMessage",
                 "status": "completed", "channel": if final_answer { "final" } else { "progress" },
@@ -807,7 +839,25 @@ impl ExternalCommandExecutor {
                     .settle_turn("completed")
                     .map_err(|e| invalid(e.to_string()))?;
                 state.push("run.result.proposed", result.clone())?;
-                state.push_agent_message(&id, &result["summary"], true)?;
+                if let Some(answer) = op.input.get("answer") {
+                    // The explicit answer may end in a literal preview marker.
+                    // Frame overflow still overrides this flag.
+                    state.push(
+                        "item.completed",
+                        json!({
+                            "provider": state.descriptor.kind,
+                            "itemId": id,
+                            "kind": "agentMessage",
+                            "status": "completed",
+                            "channel": "final",
+                            "providerPhase": "final_answer",
+                            "text": answer,
+                            "truncated": false
+                        }),
+                    )?;
+                } else {
+                    state.push_agent_message(&id, &result["summary"], true)?;
+                }
                 state.push("turn.completed", json!({"provider":state.descriptor.kind,"providerTurnId":state.turn_id,"status":"completed"}))?;
                 state.push("run.terminal", json!({"schema":"paperclip.prp.terminal.v1","turnTerminalState":"completed","runTerminalState":"succeeded","reportedWorkDisposition":result["reportedWorkDisposition"]}))?;
                 json!({"status":"completed"})
@@ -999,7 +1049,8 @@ impl ExternalCommandExecutor {
                 let assignment = json!({"binding":s.binding(),"text":text,
                     "instructions":s.descriptor.instructions,"acceptByUnixMs":s.descriptor.accept_by_unix_ms,
                     "expiresAtUnixMs":s.descriptor.expires_at_unix_ms,"completionContract":s.completion_contract,
-                    "tools":s.tools.authorized_tools().collect::<Vec<_>>()});
+                    "tools":s.tools.authorized_tools().collect::<Vec<_>>(),
+                    "runnerAnswerMaxBytes":MAX_ANSWER_BYTES});
                 validate_external_assignment_payload(&assignment, self.config.max_frame_bytes)?;
                 s.tools.prepare_turn().map_err(|e| invalid(e.to_string()))?;
                 s.lifecycle = "offered".to_owned();

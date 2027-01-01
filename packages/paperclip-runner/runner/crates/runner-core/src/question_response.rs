@@ -361,7 +361,7 @@ fn parse_javascript_number(value: &str) -> Option<f64> {
     value.parse::<f64>().ok()
 }
 
-fn is_ecmascript_whitespace(character: char) -> bool {
+pub(crate) fn is_ecmascript_whitespace(character: char) -> bool {
     matches!(
         character,
         '\u{0009}'

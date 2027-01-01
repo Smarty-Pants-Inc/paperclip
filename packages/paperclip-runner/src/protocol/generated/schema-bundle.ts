@@ -1053,7 +1053,8 @@ export const commandV3Schema = {
                 "properties": {
                   "result": {
                     "type": "object"
-                  }
+                  },
+                  "answer": {}
                 },
                 "required": [
                   "result"
@@ -6559,6 +6560,10 @@ export const eventV3Schema = {
                       "type": "object"
                     },
                     "maxItems": 512
+                  },
+                  "runnerAnswerMaxBytes": {
+                    "type": "integer",
+                    "minimum": 1
                   }
                 },
                 "additionalProperties": false,
