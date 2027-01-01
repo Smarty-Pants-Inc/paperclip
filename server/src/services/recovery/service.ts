@@ -6679,6 +6679,18 @@ export function recoveryService(
           continue;
         }
 
+        // The dependency gate cancelled the queued start: the task waits for its dependencies, its start did not fail.
+        // A person's Stop since that start was asked for, or a hold that a person owns, leaves the task to the steps below.
+        if (latestRun.errorCode === "issue_dependencies_blocked" && activeRecoveryAction?.ownerType !== "user") {
+          const ofTask = sql`company_id = ${issue.companyId} and context_snapshot ->> 'issueId' = ${issue.id}`;
+          const ended = await db.select(issueRunColumns).from(heartbeatRuns).where(sql`${ofTask} and finished_at >= (
+            select max(created_at) from heartbeat_runs where ${ofTask} and scheduled_retry_attempt = 0)`);
+          if (!ended.some(run => isOperatorCancelledRun(run, agentId) || personStopOutcome(run.resultJson)) &&
+            await dependencyWakeStillDue(issue, opts?.onDeferredDeadline)) {
+            result.skipped += 1;
+            continue;
+          }
+        }
         if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
           if (assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
             result.skipped += 1;
