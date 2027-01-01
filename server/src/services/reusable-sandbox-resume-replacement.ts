@@ -404,7 +404,7 @@ async function askForOnlyCopy<Back extends object>(db: Db, input: { lease: Envir
     noteRunWaitsForComputer(runId, state === "not_responding");
     if (run) await appendHeartbeatRunEvent(db, { companyId: lease.companyId, agentId: run.agentId, runId, eventType: "native.runner_connection", stream: "system",
       level: state === "back" ? "info" : "warn", message: state === "back" ? "The agent’s computer is back. Your agent is continuing where it left off."
-        : `The agent’s computer isn’t responding. Waiting up to ${onlyCopyWait.ms / 60_000} minutes for it to come back, then your agent continues on a new one.`,
+        : `Your messages are saved. Waiting up to ${onlyCopyWait.ms / 60_000} minutes for the agent’s computer, then your agent continues by itself on a new one.`,
       payload: state === "back" ? { state } : { state, waitMinutes: onlyCopyWait.ms / 60_000, thenElsewhere: true } });
   };
   const end = since + onlyCopyWait.ms;
