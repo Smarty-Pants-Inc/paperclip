@@ -45,6 +45,8 @@ export type FirstTurnQueuedInputReceipt = {
   runId: string;
   wakeupRequestIds: string[];
   commentIds: string[];
+  /** Revisions already in the opening, not additions to replay on restart. */
+  openingCommentRevisions?: Record<string, string>;
   /** Card answers are typed receipts, not editable issue comments. Optional for v1 readers. */
   interactionIds?: string[];
   answers?: SealedAnswer[];
@@ -80,6 +82,8 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
     runId: run.id,
     wakeupRequestIds: stringIds(receipt.wakeupRequestIds),
     commentIds: stringIds(receipt.commentIds),
+    ...(receipt.openingCommentRevisions
+      ? { openingCommentRevisions: record(receipt.openingCommentRevisions) as Record<string, string> } : {}),
     interactionIds: stringIds(receipt.interactionIds),
     ...(Array.isArray(receipt.answers) ? { answers: receipt.answers as SealedAnswer[] } : {}),
     ...(Array.isArray(receipt.wholeCommentIds) ? { wholeCommentIds: stringIds(receipt.wholeCommentIds) } : {}),
@@ -412,6 +416,7 @@ export async function claimFirstTurnQueuedInputInTransaction(
       runtimeMode: heartbeatRuns.runtimeMode, responsibleUserId: heartbeatRuns.responsibleUserId,
       contextSnapshot: heartbeatRuns.contextSnapshot,
       resultJson: heartbeatRuns.resultJson,
+      delivered: sql<Record<string, string> | null>`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages'`,
       otherQuotaAuthor: quotaInputHasOtherAuthor(binding.companyId, binding.issueId, heartbeatRuns.responsibleUserId),
     }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
@@ -466,6 +471,9 @@ export async function claimFirstTurnQueuedInputInTransaction(
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)
         .some(id => selected.some(message => message.id === id))).map(wake => wake.id),
       commentIds: [...new Set([...opening, ...selected.map(message => message.id)])],
+      // The input builder recorded the exact messages it rendered. A later context merge
+      // cannot turn a queued message into one that the opening already carried.
+      openingCommentRevisions: Object.fromEntries(Object.entries(run.delivered ?? {}).filter(([id]) => ownInput.has(id))),
       wholeCommentIds: firstTurnWholeMessageIds(selected),
       claimedAt: new Date().toISOString(),
     };

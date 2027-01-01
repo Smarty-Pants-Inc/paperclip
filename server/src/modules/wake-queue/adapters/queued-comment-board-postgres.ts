@@ -41,6 +41,7 @@ import {
   deferredWakeIsChatRequest,
   firstTurnClaimedCommentIds,
   firstTurnQueuedCommentIds,
+  readFirstTurnQueuedInputReceipt,
   firstTurnWakeColumns,
   firstTurnWakeContextFields,
   firstTurnWakePayloadFields,
@@ -506,6 +507,7 @@ export async function findAutomaticSteeringHead(
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
+  const opening = readFirstTurnQueuedInputReceipt(activeRun)?.openingCommentRevisions;
   // A chat's saved card answer closes the live turn at its next idle and runs as the next turn. Another agent's message is not steered into the turn that is to close: the reply publisher attributes only
   // a person's messages, so it waits for the next turn with the answer.
   const answerWaits = wakes.some(wake => isInteractionWake(wake) && chatAnswerGoesAsNextTurn(issue, wake));
@@ -568,6 +570,7 @@ export async function findAutomaticSteeringHead(
     const exempt = parked || wakeCarriesExplicitSteer(wake.payload, activeRun.id);
     for (const comment of ordered) {
       // Skip only this message, after checking the wake's reset, pause and interrupt barriers.
+      if (opening?.[comment.id] === comment.updatedAt.toISOString()) continue;
       if (files?.has(comment.id) || heldForOwnRun.has(comment.id)) continue;
       if (answerWaits && comment.authorAgentId) continue;
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
