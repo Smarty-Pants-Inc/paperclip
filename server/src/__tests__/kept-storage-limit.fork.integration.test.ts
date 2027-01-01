@@ -298,14 +298,38 @@ describe("what is kept while connection content deletion is off, and its limit, 
     expect((await report()).keptBytes - before.keptBytes).toBe(30);
   }, 120_000);
 
-  it("removes an attachment that is a saved response, and keeps it stored and counted", async () => {
+  const withdrawals = (companyId: string, issueId: string) => db.execute(sql`
+    select 1 as withdrawn from task_content_withdrawals where company_id = ${companyId} and issue_id = ${issueId}`);
+
+  it("does not record a withdrawal when the limit refuses an attachment removal", async () => {
+    const { companyId } = await company();
+    const issueId = await task(companyId);
+    const response = await attachment(companyId, issueId, "saved_response", LIMIT + 1);
+    expect(await withdrawals(companyId, issueId)).toHaveLength(0);
+
+    const taskRefused = await server.api("DELETE", `/issues/${issueId}`);
+    expect(taskRefused.status, JSON.stringify(taskRefused.body)).toBe(409);
+    expect(taskRefused.body).toMatchObject({ code: "kept_storage_limit_reached" });
+    expect(await withdrawals(companyId, issueId)).toHaveLength(0);
+
+    const refused = await server.api("DELETE", `/attachments/${response.attachmentId}`);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+    expect(refused.body).toMatchObject({ code: "kept_storage_limit_reached" });
+    expect(await db.select().from(issueAttachments).where(eq(issueAttachments.id, response.attachmentId))).toHaveLength(1);
+    expect(await exists(response.objectKey)).toBe(true);
+    expect(await withdrawals(companyId, issueId)).toHaveLength(0);
+  });
+
+  it("removes a saved response attachment, records the withdrawal, and keeps it stored and counted", async () => {
     const before = await countBefore();
     const { companyId } = await company();
     const issueId = await task(companyId);
     const response = await attachment(companyId, issueId, "saved_response", 20);
 
+    expect(await withdrawals(companyId, issueId)).toHaveLength(0);
     const removed = await server.api("DELETE", `/attachments/${response.attachmentId}`);
     expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect(await withdrawals(companyId, issueId)).toHaveLength(1);
     expect(await exists(response.objectKey)).toBe(true);
     expect(await keptQueued(companyId)).toEqual([{ kind: "saved_response", objectKey: response.objectKey, byteSize: 20 }]);
     expect((await report()).keptBytes - before.keptBytes).toBe(20);
@@ -377,6 +401,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
         expect(read.body.limitUsedBytes).toBe(before.limitUsedBytes + 64);
         expect(JSON.stringify(read.body)).not.toContain(gone);
       });
+      expect(await withdrawals(companyId, issueId)).toHaveLength(0);
     } finally {
       await db.update(companies).set({ deletionReservations: null }).where(eq(companies.id, companyId));
       await db.delete(storedObjectDeletions).where(eq(storedObjectDeletions.companyId, gone));
