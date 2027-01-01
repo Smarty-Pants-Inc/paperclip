@@ -121,6 +121,7 @@ export interface InstanceExperimentalSettings {
   /** Enable experimental Grok Bot agents; requires MCP and the managed/native Runner. */
   enableGrokBot: boolean;
   enableMuse: boolean;
+  enableOwnComputer?: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */
   enableMcpAggregators: boolean;
   /** Show experimental memory connection setup. Existing connections remain usable. */
@@ -275,7 +276,7 @@ export interface InstanceExperimentalSettings {
  * (activation cutoffs, lookback hours) are excluded by construction.
  */
 export type ManagedExperimentalFeatureKey = {
-  [K in keyof InstanceExperimentalSettings]-?: InstanceExperimentalSettings[K] extends boolean
+  [K in keyof InstanceExperimentalSettings]-?: Exclude<InstanceExperimentalSettings[K], undefined> extends boolean
     ? K
     : never;
 }[keyof InstanceExperimentalSettings];

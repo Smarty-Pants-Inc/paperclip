@@ -208,6 +208,7 @@ import { questionResponseDeliveryValues } from "./question-response-delivery.js"
 import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "./held-answer-reads.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { assertMayCloseOwnComputerQuestion, ownComputerPerson, ownComputerPersonColumn } from "../modules/external-agents/index.js";
 import {
   cancelPendingIssueInteractionChatPublications,
   enqueueIssueInteractionChatPublications,
@@ -5708,14 +5709,28 @@ export function issueThreadInteractionService(
       const usedDeprecatedResolverPolicyAlias =
         data.resolverPolicy === "board_or_agents" ||
         data.resolverPolicy === "board_only";
-      const governance = await db
+      const company = await db
         .select({
           interactionResolverGovernance:
             companies.interactionResolverGovernance,
+          ...(actor.agentId ? { computerOwnerId: ownComputerPersonColumn(issue.companyId, actor.agentId) } : {}),
         })
         .from(companies)
         .where(eq(companies.id, issue.companyId))
-        .then((rows) => rows[0]?.interactionResolverGovernance ?? {});
+        .then((rows) => rows[0]);
+      const governance = company?.interactionResolverGovernance ?? {};
+      // A question from a person's own computer is that person's, like a chat question. A required review keeps the
+      // reviewer whom the task's policy names.
+      const computerOwnerId = defaultAddresseeUserId || qualityItems.length ? null : company?.computerOwnerId;
+      if (computerOwnerId) {
+        if (data.addresseeAgentId || (data.addresseeUserId && data.addresseeUserId !== computerOwnerId)) {
+          throw unprocessable("Questions from a person's own computer must address that person; omit the addressee", {
+            code: "interaction_own_computer_addressee_mismatch",
+          });
+        }
+        defaultAddresseeUserId = computerOwnerId;
+        data.addresseeUserId = computerOwnerId;
+      }
       const policy = resolveInteractionPolicy({
         kind: data.kind,
         requested: data.resolverPolicy,
@@ -7173,7 +7188,16 @@ export function issueThreadInteractionService(
           ),
         );
 
+      // A teammate's comment is no answer to a question from a person's own computer, so it stays open for that person.
+      const computerOwners = new Map<string, string | null>();
+      for (const { createdByAgentId } of rows) {
+        if (createdByAgentId && !computerOwners.has(createdByAgentId)) {
+          computerOwners.set(createdByAgentId, await ownComputerPerson(db, issue.companyId, createdByAgentId));
+        }
+      }
       const superseded = rows.filter((row) => {
+        const computerOwnerId = row.createdByAgentId ? computerOwners.get(row.createdByAgentId) : null;
+        if (computerOwnerId && computerOwnerId !== comment.authorUserId) return false;
         if (row.kind === "ask_user_questions" && scope?.conversationAgentId && scope.conversationUserId) return false;
         if (!isUserCommentSupersedableKind(row.kind)) return false;
         const interaction = interactionForCommentSupersession(row);
@@ -7744,6 +7768,7 @@ export function issueThreadInteractionService(
       ) {
         throw interactionNotFoundError();
       }
+      await assertMayCloseOwnComputerQuestion(db, current, actor);
       if (current.status !== "pending") throw interactionTerminalError(current);
 
       const reason = data.reason?.trim() || null;
@@ -7862,6 +7887,11 @@ export function issueThreadInteractionService(
         throw interactionNotFoundError();
       }
       assertInteractionResolutionAllowed(current, actor);
+      // Cards that were already open when this agent moved might have no addressee.
+      const owner = await ownComputerPerson(db, issue.companyId, current.createdByAgentId);
+      if (owner && (actor.userId !== owner || actor.agentId || actor.systemId)) {
+        throw forbidden("Only this computer's owner can answer its questions.", { code: "own_computer_owner_only" });
+      }
       if (current.kind !== "ask_user_questions") {
         throw unprocessable(
           "Only ask_user_questions interactions can be answered",
@@ -8109,6 +8139,7 @@ export function issueThreadInteractionService(
       ) {
         throw interactionNotFoundError();
       }
+      await assertMayCloseOwnComputerQuestion(db, current, actor);
       if (current.status !== "pending") throw interactionTerminalError(current);
 
       const reason = data.reason?.trim() || null;
@@ -8208,6 +8239,7 @@ export function issueThreadInteractionService(
           "Only ask_user_questions and request_decision_view interactions can be cancelled",
         );
       }
+      await assertMayCloseOwnComputerQuestion(db, current, actor);
       if (current.status !== "pending") {
         throw interactionTerminalError(current);
       }

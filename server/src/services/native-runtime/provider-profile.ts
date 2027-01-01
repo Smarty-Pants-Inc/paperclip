@@ -247,8 +247,10 @@ export function validatePaperclipRunnerDotConfig(config: Record<string, unknown>
 /** Closed personal runtime configuration; model and workspace grants are excluded. */
 export function validatePaperclipRunnerMuseConfig(config: Record<string, unknown>, requireBinding = true): string | null {
   const bindingId = optionalString(config.museBindingId);
+  // A person's own computer has no such setting: its owner's yes to paid extra usage is saved with the connection.
+  const unacknowledged = config.provider !== "own_computer" && config.allowUnmeteredProvider !== true;
   if ((requireBinding && !bindingId) || (bindingId && !/^[0-9a-f-]{36}$/i.test(bindingId))
-      || config.allowUnmeteredProvider !== true || (config.lifecycleMode && config.lifecycleMode !== "per_turn")
+      || unacknowledged || (config.lifecycleMode && config.lifecycleMode !== "per_turn")
       || optionalString(config.model) || config.dotWorkspaceAccess === true || config.dotAttachmentAccess === true) {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_muse_config_invalid", "Muse requires a paired personal-agent binding, per-turn lifecycle and unavailable-usage acknowledgement.");
   }
@@ -554,7 +556,8 @@ export function resolvePaperclipRunnerProviderProfile(
   } = {},
 ): PaperclipRunnerProviderProfile {
   const config = asRecord(adapterConfig);
-  const candidate = config.provider ?? "codex";
+  // A person's own computer is served by the Muse worker protocol, so its runs use that profile.
+  const candidate = config.provider === "own_computer" ? "muse" : config.provider ?? "codex";
   if (!isPaperclipRunnerProvider(candidate)) {
     throw new PaperclipRunnerProviderProfileError(
       "paperclip_runner_provider_unsupported",

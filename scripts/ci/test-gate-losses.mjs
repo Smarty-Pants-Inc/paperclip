@@ -1,18 +1,20 @@
 // Compare the full line on both trees. A PR's short list is not a loss:
 // those tests still run on push. Run from the tested merge, with dependencies
 // installed, passing its first parent (the target branch) as the base.
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, globSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { promisify } from "node:util";
 
 const head = process.cwd();
 const { parse } = createRequire(join(head, "package.json"))("yaml");
 const base = process.argv[2];
 const scope = process.argv[3] ?? "--all";
+const only = process.argv[4]; // The folder whose list this process prints: the two lists are made side by side.
 if (!["--all", "--core", "--browser"].includes(scope)) throw new Error("Unknown inventory scope");
-if (scope === "--core") {
+if (scope === "--core" && !only) {
   console.log("Node and Vitest only: browser files not checked here. See the browser report in the journeys job; if skipped, browser files not checked.");
 }
 if (!/^[a-f0-9]{40}$/.test(base ?? "")) throw new Error("Expected a base commit SHA");
@@ -138,6 +140,12 @@ function inventory(cwd) {
   return files;
 }
 
+if (only) {
+  const files = JSON.stringify([...inventory(only)]);
+  await new Promise(done => process.stdout.write(files, done));
+  process.exit(0);
+}
+
 // Look for the subject of an unlisted test in its path or case titles, not
 // incidental imports, permission fields or credentials in shared setup.
 const sensitive = [
@@ -217,8 +225,11 @@ try {
     const protectedFiles = new Set([...guards, ...pendingReview, ...always]);
     const declared = retirements(head);
     const renamed = moves();
-    const previous = inventory(before);
-    const current = inventory(head);
+    const list = async folder => {
+      const { stdout } = await promisify(execFile)(process.execPath, [process.argv[1], base, scope, folder], { cwd: head, maxBuffer: 64 << 20 });
+      return new Set(JSON.parse(stdout));
+    };
+    const [previous, current] = await Promise.all([list(before), list(head)]);
     const lost = [...previous].filter(file => !current.has(file) && !current.has(renamed.get(file))).sort();
     console.log(`Line test files: base ${previous.size}, change ${current.size}, no longer selected ${lost.length}`);
     const guardsLost = lost.filter(file => protectedFiles.has(file) || protects(file, read(before, file)));
