@@ -29,6 +29,81 @@ async function gateUploads(page: Page) {
 for (const phone of [false, true]) test.describe(phone ? "phone" : "desktop", () => {
   test.use({ viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 880 }, isMobile: phone, hasTouch: phone });
 
+  for (const outcome of ["upload last", "pause check last", "paused"]) {
+    test(`first picture creates the chat: ${outcome}`, async ({ page, request }) => {
+      const f = await setup(request);
+      const releaseUpload = await gateUploads(page);
+      // The upload itself must create the conversation. Let Send arrive before
+      // its ID, and control the two real network requests independently.
+      let createChat!: () => void;
+      let checkPause!: () => void;
+      const creation = new Promise<void>(resolve => { createChat = resolve; });
+      const pause = new Promise<void>(resolve => { checkPause = resolve; });
+      await page.route(`**${f.chatPath}`, async route => {
+        if (route.request().method() === "POST") await creation;
+        await route.continue();
+      });
+      await page.route("**/issues/*/tree-control/state", async route => {
+        await pause;
+        await route.continue();
+      });
+      const sent: string[][] = [];
+      page.on("request", req => {
+        if (req.method() === "POST" && req.url().endsWith("/comments")) sent.push(req.postDataJSON().attachmentIds);
+      });
+      try {
+        await page.goto(f.route);
+        const dock = page.getByTestId("task-chat-composer-dock").last();
+        const editor = dock.getByRole("textbox", { name: "editable markdown" });
+        await expect(editor).toBeEditable();
+        await dock.locator('input[type="file"]').setInputFiles(picture("first.png"));
+        const text = "My first picture";
+        await editor.fill(text);
+        const send = dock.getByTestId("task-chat-composer-send");
+        if (phone) await send.tap();
+        else await send.click();
+        await expect(dock.getByText(waiting, { exact: true })).toBeVisible();
+        createChat();
+        await expect(dock).toHaveAttribute("inert", "");
+        const chat = await json(await request.get(f.chatPath));
+        if (outcome !== "upload last") {
+          await releaseUpload("first.png");
+          await expect(dock.getByText("Uploading first.png…")).toHaveCount(0);
+          expect(sent).toHaveLength(0);
+          if (outcome === "paused") {
+            await json(await request.post(`/api/issues/${chat.id}/tree-holds`, { data: { mode: "pause" } }));
+          }
+          checkPause();
+        } else {
+          checkPause();
+          await expect(dock).not.toHaveAttribute("inert", "");
+          expect(sent).toHaveLength(0);
+          await releaseUpload("first.png");
+        }
+        const comments = () => request.get(`/api/issues/${chat.id}/comments`).then(json)
+          .then(items => items.filter((item: { authorAgentId: string | null; body: string }) =>
+            !item.authorAgentId && item.body.startsWith(text)));
+        if (outcome === "paused") {
+          await expect(dock.getByTestId("paused-composer-takeover")).toBeVisible();
+          await expect(dock.getByText(waiting, { exact: true })).toHaveCount(0);
+          expect(await comments()).toHaveLength(0);
+          expect(sent).toHaveLength(0);
+          return;
+        }
+        await expect.poll(comments).toHaveLength(1);
+        const [comment] = await comments();
+        const files = await json(await request.get(`/api/issues/${chat.id}/attachments`));
+        expect(files).toEqual([expect.objectContaining({ originalFilename: "first.png", issueCommentId: comment.id })]);
+        expect(sent).toEqual([[files[0].id]]);
+        await expect(dock.getByText(waiting, { exact: true })).toHaveCount(0);
+      } finally {
+        createChat();
+        checkPause();
+        await f.restore();
+      }
+    });
+  }
+
   for (const scenario of ["Enter twice", "Send two", "failure", "edit", "add", "remove", "switch chat", "stop", "model", "new chat", "new task", "new chat failure", "new task failure"]) {
     test(`upload: ${scenario}`, async ({ page, request }) => {
       const f = await setup(request, { agentCount: 2 });

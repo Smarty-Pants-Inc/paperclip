@@ -7,10 +7,12 @@ import base from "./playwright.config";
 // The Fork journeys workflow runs them on pull requests and in the merge queue; Fix-line CI runs them
 // inside every e2e shard. The fork-parallel project runs with --shard=i/n; the fork-serial project
 // runs alone on one worker, because its specs change instance-wide state.
-const SERIAL = ["for-you-blocked-zero-count.fork.journey.ts", "admin-sets-primary.fork.journey.ts", "seen-card.fork.journey.ts", "send-during-upload.fork.journey.ts"];
+const SERIAL = ["for-you-blocked-zero-count.fork.journey.ts", "admin-sets-primary.fork.journey.ts", "seen-card.fork.journey.ts"];
 const workers = Number.parseInt(process.env.PAPERCLIP_E2E_WORKERS ?? "", 10)
   || Math.max(1, Math.min(4, Math.floor(os.availableParallelism() / 2)));
 const chromium = base.projects?.[0] ?? {};
+// The dashboard upload cases change the instance-wide Responsibilities flag.
+SERIAL.push("send-during-upload.fork.journey.ts");
 // Each invocation in one job gets its own report and results folders: Playwright's HTML reporter
 // empties its folder when a run finishes, and every run empties its outputDir when it starts.
 const RUN = (process.env.FORK_JOURNEYS_RUN ?? "all").replace(/[^a-z0-9-]/gi, "");
