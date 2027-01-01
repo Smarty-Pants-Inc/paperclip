@@ -1,3 +1,4 @@
+import { Transform } from "node:stream";
 import { createHash } from "node:crypto";
 import { createConnection, createServer, type Socket } from "node:net";
 
@@ -67,7 +68,8 @@ export function createPostgresProtocolObserver(onQuery: (query: ObservedQuery) =
   };
 }
 
-export async function startMaintenancePostgresProxy(databaseUrl: string, captureQueryTimes = false) {
+export async function startMaintenancePostgresProxy(databaseUrl: string, captureQueryTimes = false,
+  beforeQuery?: (query: ObservedQuery) => Promise<void> | void) {
   const upstream = new URL(databaseUrl), queries: ObservedQuery[] = [], errors: Error[] = [];
   const frames = { Query: 0, Parse: 0, Bind: 0, Execute: 0, Sync: 0, Terminate: 0 };
   const transport = { connectionsOpened: 0, connectionsClosed: 0, frontendBytes: 0, backendBytes: 0 };
@@ -76,7 +78,14 @@ export async function startMaintenancePostgresProxy(databaseUrl: string, capture
     transport.connectionsOpened++;
     client.once("close", () => { transport.connectionsClosed++; });
     const target = createConnection({ host: upstream.hostname, port: Number(upstream.port) || 5432 });
-    const observer = createPostgresProtocolObserver(query => queries.push(captureQueryTimes ? { ...query, at: Date.now() } : query), type => {
+    const waits: Promise<void>[] = [];
+    const observer = createPostgresProtocolObserver(query => {
+      queries.push(captureQueryTimes ? { ...query, at: Date.now() } : query);
+      const wait = beforeQuery?.(query);
+      if (!wait) return;
+      wait.catch(() => undefined); // read below, perhaps only after an earlier chunk
+      waits.push(wait);
+    }, type => {
       if (type === "Q") frames.Query++; else if (type === "P") frames.Parse++; else if (type === "B") frames.Bind++;
       else if (type === "E") frames.Execute++; else if (type === "S") frames.Sync++; else if (type === "X") frames.Terminate++;
     });
@@ -88,7 +97,16 @@ export async function startMaintenancePostgresProxy(databaseUrl: string, capture
     }
     client.on("data", chunk => { transport.frontendBytes += chunk.length; try { observer.frontend(chunk); } catch (error) { errors.push(error as Error); client.destroy(); target.destroy(); } });
     target.on("data", chunk => { transport.backendBytes += chunk.length; try { observer.backend(chunk); } catch (error) { errors.push(error as Error); client.destroy(); target.destroy(); } });
-    client.pipe(target); target.pipe(client);
+    // Tests can delay a request before it reaches Postgres, without holding
+    // any row lock or changing the request or its reply. If the wait rejects,
+    // the request never arrives and its connection breaks.
+    if (beforeQuery) client.pipe(new Transform({
+      transform(chunk, _encoding, done) {
+        Promise.all(waits.splice(0)).then(() => done(null, chunk), () => { client.destroy(); target.destroy(); });
+      },
+    })).pipe(target);
+    else client.pipe(target);
+    target.pipe(client);
     client.on("end", () => target.end()); target.on("end", () => client.end());
   });
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
