@@ -30,7 +30,6 @@ import { activeNativeMonitorRun, monitorHeldByAnotherTask } from "./issue-monito
 import { pendingHeldReview } from "../held-github-review.js";
 import { laterStatusHoldsReviewRequests } from "../superseded-review-stop.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
-import { listUnresolvedBlockerSummaries } from "./dependency-blockers.js";
 import {
   isProcessRunAdmissionClosed,
   isReattachPhaseActive as isProcessReattachPhaseActive,
