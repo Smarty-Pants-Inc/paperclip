@@ -436,6 +436,9 @@ jobs:
       - name: Test the count of own reds
         run: node "$CI_NODE_TEST" ./scripts/ci/ci-count.integration.test.mjs
 
+      - name: Test the search for the landing behind a red
+        run: node "$CI_NODE_TEST" ./scripts/ci/line-reds.integration.test.mjs
+
       - name: Test standalone package build concurrency
         run: node "$CI_NODE_TEST" ./scripts/__tests__/build-standalone-concurrency.test.mjs
 
