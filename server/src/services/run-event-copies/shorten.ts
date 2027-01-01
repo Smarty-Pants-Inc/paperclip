@@ -40,8 +40,8 @@ export async function shortenOptions(args: string[]) {
     if (!Array.isArray(rows)) throw new RunEventCopyError("invalid_archive_check");
     for (const row of rows) {
       if (row?.companyId !== companyId || typeof row.runId !== "string" || !uuid.test(row.runId) || typeof row.contentSha256 !== "string" ||
-          !/^[a-f0-9]{64}$/.test(row.contentSha256) || checks.has(row.runId)) throw new RunEventCopyError("invalid_archive_check");
-      checks.set(row.runId, row.contentSha256);
+          !/^[a-f0-9]{64}$/.test(row.contentSha256) || checks.has(row.runId.toLowerCase())) throw new RunEventCopyError("invalid_archive_check");
+      checks.set(row.runId.toLowerCase(), row.contentSha256);
     }
   }
   if (values.apply && !checks.size && !ids.length) throw new RunEventCopyError("archive_check_required");
@@ -114,23 +114,39 @@ function classify({ companyId, days, maxBytes }: Options, storeId: string, restr
 
 // Bound correlated work to a page of the oldest plausible candidates. A
 // manifest restricts previews and writes identically, including an empty list.
-async function* candidates(db: Db, storeId: string, options: Options) {
-  if (options.ids.length) {
-    const rows = await db.execute<Candidate>(sql`${classify(options, storeId, sql`r.id=any(${sql.param(options.ids)}::uuid[])`, true)}
-      order by r.finished_at,r.id`);
-    yield* rows;
+async function* candidates(db: Db, storeId: string, options: Options, names: string[]) {
+  let remaining = options.limit;
+  if (names.length || options.hasManifest) {
+    // Order only IDs first: retain the unfiltered names for reporting,
+    // without loading wrapped keys for a whole manifest at once.
+    const ordered = await db.execute<{ id: string }>(sql`select id from heartbeat_runs
+      where company_id=${options.companyId} and id=any(${sql.param(names)}::uuid[]) order by finished_at,id`);
+    for (let start = 0; start < ordered.length; start += 64) {
+      const ids = ordered.slice(start, start + 64).map(row => row.id);
+      if (!remaining) {
+        for (const runId of ids) yield { runId, reason: "limit_reached" } as const;
+        continue;
+      }
+      const rows = await db.execute<Candidate>(sql`${classify(options, storeId, sql`r.id=any(${sql.param(ids)}::uuid[])`, true)}
+        order by r.finished_at,r.id`);
+      for (const row of rows) {
+        if (!remaining) yield { runId: row.runId, reason: "limit_reached" } as const;
+        else {
+          if (!row.reason) remaining--;
+          yield row;
+        }
+      }
+    }
     return;
   }
-  const listed = options.hasManifest ? sql`and n.run_id=any(${sql.param([...options.checks.keys()])}::uuid[])` : sql.empty();
   let after = sql.empty();
-  let remaining = options.limit;
   while (remaining > 0) {
     const page = await db.execute<{ id: string; finished: string }>(sql`
       select r.id, r.finished_at::text as finished from heartbeat_run_event_copies n join heartbeat_runs r on r.id=n.run_id
       where n.company_id=${options.companyId} and ${runEventCopyCountsSql("n", "r")} and n.store_id=${storeId}
         and n.content_bytes between 1 and ${options.maxBytes} and r.finished_at<=now()-${options.days * 24}*interval '1 hour'
         and not exists (select from heartbeat_run_event_shortenings s where s.run_id=r.id)
-        ${listed} ${after} order by r.finished_at,r.id limit 64`);
+        ${after} order by r.finished_at,r.id limit 64`);
     if (!page.length) return;
     const ids = page.map(r => r.id);
     const rows = await db.execute<Candidate>(sql`${classify(options, storeId, sql`r.id=any(${sql.param(ids)}::uuid[])`)}
@@ -270,20 +286,21 @@ async function shortenOne(db: Db, store: CopyStore, run: Candidate, options: Opt
 }
 
 export async function shortenRuns(db: Db, store: CopyStore, options: Options) {
-  const missing = new Set(options.ids);
+  const names = options.ids.length ? options.ids : [...options.checks.keys()];
+  const missing = new Set(names);
   const results: Array<{ runId: string; outcome: string; reason?: string }> = [];
   let reason: string | undefined;
   function refuse(runId: string, code: string) {
     reason ??= code;
     results.push({ runId, outcome: "refused", reason: code });
   }
-  for await (const run of candidates(db, store.id, options)) {
+  for await (const run of candidates(db, store.id, options, names)) {
     missing.delete(run.runId);
-    if (run.reason) { refuse(run.runId, run.reason); continue; }
+    if (run.reason !== null) { refuse(run.runId, run.reason); continue; }
     try {
       const result = await shortenOne(db, store, run, options);
       if (result.reason) refuse(run.runId, result.reason);
-      else if (result.outcome === "unchanged" && options.ids.length) refuse(run.runId, "nothing_to_shorten");
+      else if (result.outcome === "unchanged" && names.length) refuse(run.runId, "nothing_to_shorten");
       else results.push({ runId: run.runId, ...result });
     } catch (error) {
       // Report only controlled codes; driver and object errors can hold content.

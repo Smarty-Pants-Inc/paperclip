@@ -8,7 +8,7 @@ import { createGunzip, createGzip } from "node:zlib";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
-import { sealEvents } from "./sealed.js";
+import type { sealEvents } from "./sealed.js";
 import { readRunEventLines, RunEventCopyError, writeRunEventLines,
   runEventColumns, runEventRowSql, type RunEventCopyColumn, type RunEventCopyRun, type Tx } from "./lines.js";
 import type { Download } from "./store.js";
@@ -64,8 +64,8 @@ async function* fileBytes(file: FileHandle, byteSize: number, position: number, 
 /** Sum the actual gzip bytes as well as the logical line stream. Exact
  * comparison therefore covers framing, trailer, and even trailing garbage.
  * No healthy GET has to expand hundreds of MiB again in the JS process. */
-export async function encode(tx: Tx, run: RunEventCopyRun, name: string, sink: Writable, signal: AbortSignal) {
-  const { cipher, wrappedKey, header } = sealEvents(run, name);
+export async function encode(tx: Tx, run: RunEventCopyRun, seal: ReturnType<typeof sealEvents>, sink: Writable, signal: AbortSignal) {
+  const { cipher, wrappedKey, header } = seal;
   const zip = createGzip();
   const hash = createHash("sha256");
   zip.on("data", bytes => hash.update(bytes));

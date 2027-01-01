@@ -22,16 +22,20 @@ export function startOpen(key: Buffer, aad: Buffer, header: Buffer) {
   return decipher;
 }
 
-// The checkpoint writer requires an existing master key. Event copies use
-// the normal writer. Rewrapping changes only this outer encrypted material.
-export function wrapFileKey(key: Buffer, binding: Buffer, mode: "read" | "write") {
+// Event commands supply the exact read-only cipher they verified at
+// startup. Checkpoint callers keep their existing provider modes.
+export type FileCipher = Pick<ReturnType<typeof createLocalEncryptedCipher>, "encryptBytes" | "decryptBytes">;
+
+export function wrapFileKey(key: Buffer, binding: Buffer, master: "read" | "write" | FileCipher) {
+  const cipher = typeof master === "string" ? createLocalEncryptedCipher(master) : master;
   const plain = Buffer.concat([binding, key]);
-  try { return createLocalEncryptedCipher(mode).encryptBytes(plain); }
+  try { return cipher.encryptBytes(plain); }
   finally { plain.fill(0); }
 }
 
-export function unwrapFileKey(wrapped: Record<string, unknown>, binding: Buffer) {
-  const plain = createLocalEncryptedCipher("read").decryptBytes(wrapped);
+export function unwrapFileKey(wrapped: Record<string, unknown>, binding: Buffer,
+  cipher: FileCipher = createLocalEncryptedCipher("read")) {
+  const plain = cipher.decryptBytes(wrapped);
   try {
     if (plain.length !== 64 || !plain.subarray(0, 32).equals(binding)) return null;
     return Buffer.from(plain.subarray(32));
