@@ -110,7 +110,8 @@ describe("a plugin and the private projects of its company, on the running serve
       routines: [
         { routineKey: "own", title: "The plugin's own routine", status: "paused" },
         ...["first", "second"].map((routineKey) => ({ routineKey, title: `The ${routineKey} routine in the plugin's own project`,
-          status: "paused", projectRef: { resourceKind: "project", resourceKey: "own" } })),
+          status: "paused", projectRef: { resourceKind: "project", resourceKey: "own" },
+          triggers: [{ kind: "schedule", cronExpression: "0 9 * * *", timezone: "UTC" }] })),
       ],
     })}`);
     const sdk = new URL("../../node_modules/@paperclipai/plugin-sdk/dist/index.js", import.meta.url);
@@ -235,7 +236,12 @@ describe("a plugin and the private projects of its company, on the running serve
     const own = (await plugin("projects.managed.reconcile", "own", companyId)).result;
     expect(own.project).toMatchObject({ id: own.projectId, name: "The plugin's own project" });
     expect((await plugin("projects.managed.get", "own", companyId)).result.projectId).toBe(own.projectId);
-    expect((await plugin("routines.managed.reconcile", "first", companyId)).result).toMatchObject({ status: "created", routine: { projectId: own.projectId } });
+    const first = (await plugin("routines.managed.reconcile", "first", companyId)).result;
+    expect(first).toMatchObject({ status: "created", routine: { projectId: own.projectId } });
+    const schedules = async () => (await api("GET", `/routines/${first.routineId}`)).body.triggers;
+    const [schedule, ...more] = await schedules();
+    expect([schedule.cronExpression, more]).toEqual(["0 9 * * *", []]);
+    expect((await api("DELETE", `/routine-triggers/${schedule.id}`)).status).toBeLessThan(300);
     const closed = await api("PATCH", `/projects/${own.projectId}`, { visibility: "private", name: "Renamed by its owner" });
     expect(closed.status, JSON.stringify(closed.body)).toBe(200);
     for (const call of ["get", "reconcile", "reset"]) {
@@ -246,8 +252,15 @@ describe("a plugin and the private projects of its company, on the running serve
       .filter((routine: { projectId: string }) => routine.projectId === own.projectId).map((routine: { title: string }) => routine.title);
     const missingRefs = [{ resourceKind: "project", resourceKey: "own" }];
     expect((await plugin("routines.managed.reconcile", "second", companyId)).result).toMatchObject({ status: "missing_refs", routine: null, missingRefs });
-    expect((await plugin("routines.managed.reset", "first", companyId)).result).toMatchObject({ status: "missing_refs", missingRefs });
+    for (const call of ["reconcile", "reset"]) {
+      expect((await plugin(`routines.managed.${call}`, "first", companyId)).result, call).toMatchObject({ status: "missing_refs", routineId: first.routineId, missingRefs });
+      expect(await schedules(), `${call} brought the removed schedule back`).toEqual([]);
+    }
     expect(await routines()).toEqual(["The first routine in the plugin's own project"]);
+    // Once a person moves it into an open project, reconcile looks after it as before.
+    expect((await api("PATCH", `/routines/${first.routineId}`, { projectId: id.open })).status).toBe(200);
+    expect((await plugin("routines.managed.reconcile", "first", companyId)).result).toMatchObject({ status: "resolved", routine: { projectId: id.open } });
+    expect(await schedules()).toHaveLength(1);
     expect((await api("GET", `/projects/${own.projectId}`)).body.name).toBe("Renamed by its owner");
     const names = (await api("GET", `/companies/${companyId}/projects?includeArchived=true`)).body.map((project: { name: string }) => project.name);
     expect(names).not.toContain("The plugin's own project");
