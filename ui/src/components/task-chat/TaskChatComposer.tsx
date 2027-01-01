@@ -189,6 +189,7 @@ interface TaskChatComposerProps {
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
+  onReleaseStoppedMessages?: (commentIds: readonly string[]) => Promise<void>;
   resubmittedCommentIds?: ReadonlySet<string>;
   onStop?: () => Promise<void>;
   confirmedStoppedRunIds?: ReadonlySet<string>;
@@ -405,6 +406,7 @@ export function TaskChatComposer({
   confirmedSubmissionIds,
   onRetainedSubmissionChange,
   onRestoreReady,
+  onReleaseStoppedMessages,
   resubmittedCommentIds,
   onStop,
   deliveryRun,
@@ -1843,7 +1845,7 @@ export function TaskChatComposer({
         plainText={!creation}
         onChange={(value) => {
           if (!value && bodyRef.current && draftKey && !queuedEdit && !submittingRef.current && !uncertainSubmission)
-            discardStoppedCommentDrafts(draftKey);
+            void onReleaseStoppedMessages?.(discardStoppedCommentDrafts(draftKey));
           changeBody(value);
         }}
         placeholder={

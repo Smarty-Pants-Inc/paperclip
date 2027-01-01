@@ -147,8 +147,8 @@ function saveIncludedComments(draftKey: string, body: string, ids = includedComm
   draftStorage(draftKey).setItem(includedKey(draftKey), JSON.stringify(typed ? { body, ids, typed } : { body, ids }));
 }
 
-/** Only an explicit discard or a confirmed send can release these IDs. */
-export function discardStoppedCommentDrafts(draftKey: string, ids = includedComments.get(draftKey) ?? []) {
+/** Only an explicit discard or a confirmed send can release these IDs. Returns them. */
+export function discardStoppedCommentDrafts(draftKey: string, ids = includedComments.get(draftKey) ?? []): readonly string[] {
   for (const id of ids) {
     try { localStorage.removeItem(stoppedKey(draftKey, id)); } catch { /* Retain on failure. */ }
   }
@@ -158,6 +158,7 @@ export function discardStoppedCommentDrafts(draftKey: string, ids = includedComm
     if (remaining.length) localStorage.setItem(stoppedOrderKey(draftKey), JSON.stringify(remaining));
     else localStorage.removeItem(stoppedOrderKey(draftKey));
   } catch { /* The receipt copies are independent of their order hint. */ }
+  return ids;
 }
 
 export function retireResubmittedDrafts(draftKey: string, body: string, resent: ReadonlySet<string>): string | null {
@@ -183,7 +184,7 @@ export function retireResubmittedDrafts(draftKey: string, body: string, resent: 
   }
 }
 
-/** Only this positive receipt permits a returned comment to leave the server. */
+/** Only this positive receipt says that the box has a returned comment, so that the thread may leave it out. */
 export function restoreStoppedCommentDrafts(
   draftKey: string,
   body: string,

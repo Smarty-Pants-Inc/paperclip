@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TranscriptEntry } from "@/adapters/types";
+import { heartbeatsApi } from "@/api/heartbeats";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { TaskChatThread } from "./TaskChatThread";
@@ -274,7 +275,15 @@ describe("TaskChatThread message that no input box took back", () => {
     expect(page([stopped], { currentUserId: "colleague" })).not.toContain(line);
   });
 
-  it.each([["the box took it", [], { onRestoreStoppedMessages: async () => true }], ["a later start carries it", [run("next", 5, { wakeCommentIds: ["April"] })], {}],
+  it("says nothing on the screen that pressed Stop, whose box took it, and says it on another one", async () => {
+    const takes = { onRestoreStoppedMessages: async () => true };
+    expect(page([stopped], takes)).toContain(line);
+    vi.stubGlobal("fetch", async () => new Response("null", { headers: { "content-type": "application/json" } }));
+    await heartbeatsApi.cancel("stopped").finally(() => vi.unstubAllGlobals());
+    expect(page([stopped], takes)).not.toContain(line);
+  });
+
+  it.each([["a later start carries it", [run("next", 5, { wakeCommentIds: ["April"] })], {}],
     ["she pressed Retry", [run("next", 5, { retriedBy: { kind: "person" } })], {}]] as const)("says nothing when %s", (_name, later, props) => {
     expect(page([stopped, ...later], props)).not.toContain(line);
   });

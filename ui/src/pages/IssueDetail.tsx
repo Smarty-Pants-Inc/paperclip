@@ -1567,6 +1567,7 @@ type IssueDetailChatTabProps = {
   onPauseWorkRun?: (runId: string, feedback?: "composer", options?: { confirmScope?: boolean }) => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
   onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[], availableComments?: readonly IssueDetailComment[]) => Promise<boolean>;
+  onReleaseStoppedMessages?: (commentIds: readonly string[]) => Promise<void>;
   restoredStoppedCommentIds: ReadonlySet<string>;
   onRestoreReady?: () => void;
   onStopStartingResponse?: () => Promise<void>;
@@ -1729,6 +1730,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onPauseWorkRun,
   onStopResponse,
   onRestoreStoppedMessages,
+  onReleaseStoppedMessages,
   restoredStoppedCommentIds,
   onRestoreReady,
   onStopStartingResponse,
@@ -3401,6 +3403,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }}
             composerRef={composerRef}
             onRestoreStoppedMessages={restoreVisibleStoppedMessages}
+            onReleaseStoppedMessages={onReleaseStoppedMessages}
             composerAccessory={<><WorkspaceRetryControl />{composerAccessory}</>}
             threadHeader={
               !classicTaskInterfaceEnabled &&
@@ -6368,13 +6371,19 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
   const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
   const chatDraftKey = conversationAgent && issue ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : null;
+  const composerDraftKey = chatDraftKey ?? `paperclip:issue-comment-draft:${issue?.id}`;
+  // The box sends or cleared what a Stop had given back: now the message leaves the task, on every screen.
+  const releaseStoppedMessages = useCallback(async (commentIds: readonly string[]) => {
+    await Promise.all(commentIds.map(id => issuesApi.deleteComment(issueId!, id).then(upsertCommentInCache).catch(() => undefined)));
+  }, [issueId, upsertCommentInCache]);
   const addComment = useAccountBoundMutation({
     mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery, bodyFormat }: {
       body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; chatDelivery?: ChatSendDelivery;
       bodyFormat?: "plain";
     }, { assertCurrentAccount }) => {
-      const draft = chatDraftKey && clientRequestId ? loadDraftSubmission(chatDraftKey) : null;
-      const resubmitted = draft && draft.attemptId === clientRequestId ? draft.stoppedCommentIds : undefined;
+      const draft = clientRequestId ? loadDraftSubmission(composerDraftKey) : null;
+      const returned = draft && draft.attemptId === clientRequestId ? draft.stoppedCommentIds : undefined;
+      const resubmitted = chatDraftKey ? returned : undefined;
       if (issue?.conversationAgentId) clearLegacyChatMessageRequests(`${issue.companyId}:${currentUserId}:${issue.conversationAgentId}`);
       const writableIssueId = await resolveWritableIssueId();
       pendingCommentIssueIdRef.current = writableIssueId;
@@ -6398,6 +6407,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
+      // Before the send, so that the turn it starts doesn't hear the stopped message beside the new one.
+      if (returned?.length) await releaseStoppedMessages(returned);
       // Only a person's pick is posted; with none, the server applies the agent's own default.
       const explicitDelivery = postedChatDelivery(chatDelivery);
       // The composer sends the person's exact text; the server must not decode a
@@ -7148,9 +7159,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
-  // Transfer the whole batch before deleting anything. Only the composer's
-  // durable per-comment receipts authorize deletion; text equality and an old
-  // in-memory acknowledgment are not custody of this message.
+  // Transfer the whole batch or nothing. Only the composer's durable
+  // per-comment receipts say that the box has a message; text equality and an
+  // old in-memory acknowledgment are not custody of it.
   const restoreStoppedMessages = useCallback(async (commentIds: readonly string[], orderedIds: readonly string[], availableComments: readonly IssueDetailComment[] = []) => {
     const byId = new Map([...availableComments, ...threadComments].map(comment => [comment.id, comment]));
     const ids = [...new Set(commentIds)];
@@ -7162,13 +7173,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     if (comments.length !== ids.length || !comments.length) return false;
     const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments, orderedIds) ?? []);
     acknowledgeRestoredComments(comments.filter(comment => restoredIds.has(comment.id)));
-    // Hide accepted IDs in the same paint as the box. Re-read custody on each
-    // deletion attempt: the UI fence alone is never a durable receipt.
-    const deleted = await Promise.all(comments.map(comment => restoredIds.has(comment.id)
-      ? issuesApi.deleteComment(issueId!, comment.id).then(upsertCommentInCache).then(() => true).catch(() => false)
-      : false));
-    return deleted.every(Boolean);
-  }, [threadComments, issueId, issue?.id, currentUserId, upsertCommentInCache, acknowledgeRestoredComments]);
+    // Accepted IDs are hidden in the same paint as the box. The server keeps the message: it's the only copy that
+    // another device of this person can show, until this box sends or clears the text (releaseStoppedMessages).
+    return comments.every(comment => restoredIds.has(comment.id));
+  }, [threadComments, issueId, issue?.id, currentUserId, acknowledgeRestoredComments]);
   const deleteComment = useMutation({
     mutationFn: async ({ commentId }: { commentId: string }) =>
       issuesApi.deleteComment(issueId!, commentId),
@@ -10577,7 +10585,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   currentUserId={currentUserId}
                   userLabelMap={userLabelMap}
                   userProfileMap={userProfileMap}
-                  draftKey={chatDraftKey ?? `paperclip:issue-comment-draft:${issue.id}`}
+                  draftKey={composerDraftKey}
                   reassignOptions={commentReassignOptions}
                   currentAssigneeValue={actualAssigneeValue}
                   suggestedAssigneeValue={suggestedAssigneeValue}
@@ -10626,6 +10634,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                       .then(() => undefined)
                   }
                   onRestoreStoppedMessages={restoreStoppedMessages}
+                  onReleaseStoppedMessages={releaseStoppedMessages}
                   restoredStoppedCommentIds={restoredStoppedCommentIds}
                   onRestoreReady={retryCancelledReturns}
                   onStopResponse={canManageTreeControl

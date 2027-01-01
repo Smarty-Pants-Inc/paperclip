@@ -2863,6 +2863,7 @@ function invalidateActivityQueries(
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
           action === "issue.comment_added" ||
+          action === "issue.comment_deleted" ||
           isBoardCommentAction ||
           action === "issue.conversation_session_started" ||
           refreshVisibleIssueComments
