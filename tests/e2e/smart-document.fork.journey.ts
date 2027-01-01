@@ -906,6 +906,87 @@ test("without a connection nothing is restored, and the page says so; what is ty
   for (const tab of [ada, ben]) await expect.poll(() => written(tab), "with a connection it comes back").toEqual(["One."]);
 });
 
+test("a connection that breaks around Restore brings nothing back later: before anybody noticed, and just as it is saved", async ({ world, smart, open }) => {
+  const ada = await open(world.ada);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type("One.");
+  await saved(ada);
+  await madeAWhileAgo(world, smart);
+  await ada.keyboard.type(" Two.");
+  await saved(ada);
+  const look = async () => {
+    await openHistory(ada);
+    await versionsOf(ada).last().click();
+    await expect(ada.locator(".smarts .past")).not.toContainText("Two.");
+  };
+  const comesBack = async (arrives: (() => void)[]) => {
+    await ada.cut(true);
+    await expect(ada.getByTestId("smart-save")).toHaveAttribute("data-state", "offline");
+    for (const arrive of arrives) arrive(); // the line is gone, so this reaches nobody
+    await ada.context().setOffline(false);
+    await ada.cut(false);
+    await saved(ada);
+    const ben = await open(world.ben);
+    await openSmart(ben, smart);
+    for (const tab of [ada, ben]) expect(await written(tab)).toEqual(["One. Two."]);
+    await ben.close();
+  };
+
+  // The network is dead, and the page still takes its connection for open.
+  await look();
+  const dead = [ada.hold("push"), ada.hold("ping")];
+  await ada.context().setOffline(true);
+  await ada.getByTestId("smart-restore").click();
+  await expect(ada.getByTestId("smart-restore")).toBeDisabled();
+  await expect(ada.locator(".smarts .toast")).toContainText("nothing was restored");
+  expect(await written(ada)).toEqual(["One. Two."]);
+  await comesBack(dead);
+
+  // The service has just answered, and then the line breaks with the older version on it.
+  await look();
+  const push = ada.hold("push");
+  ada.sent.length = 0;
+  await ada.getByTestId("smart-restore").click();
+  await expect.poll(() => ada.sent.includes("push")).toBe(true);
+  expect(await written(ada), "nobody sees it before it is saved").toEqual(["One. Two."]);
+  await ada.context().setOffline(true);
+  await ada.cut(true);
+  await expect(ada.locator(".smarts .toast")).toContainText("isn’t certain");
+  await comesBack([push]);
+
+  await look();
+  await ada.getByTestId("smart-restore").click();
+  await expect.poll(() => written(ada), "with a connection it comes back").toEqual(["One."]);
+  await ada.keyboard.press("Escape");
+  await lines(ada).last().click();
+  await ada.keyboard.press("ControlOrMeta+z");
+  await expect.poll(() => written(ada), "and can be undone").toEqual(["One. Two."]);
+  await saved(ada);
+});
+
+test("a NUL character out of an odd paste, in the text that an older version replaced, keeps nothing from agents and no lock from closing", async ({ world, smart, open }) => {
+  const ada = await open(world.ada);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type("One.");
+  await saved(ada);
+  await madeAWhileAgo(world, smart);
+  await ada.keyboard.insertText(" Two\u0000.");
+  await saved(ada);
+  await openHistory(ada);
+  await versionsOf(ada).last().click();
+  await ada.getByTestId("smart-restore").click();
+  await expect.poll(() => written(ada)).toEqual(["One."]);
+  await ada.locator(".smarts .panel").getByRole("button", { name: "Close" }).click();
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type(" Clean.");
+  await saved(ada);
+  await lock(world, smart, true);
+  const { body } = await ask(world.api, world.origin, "GET", `issues/${smart.task.id}/documents/${smart.key}`);
+  expect(body.trim()).toBe("One. Clean.");
+});
+
 test("with the switch off, documents open as before and nothing of the editor is loaded", async ({ world, smart, open }) => {
   await ask(world.api, world.origin, "PUT", `issues/${smart.task.id}/documents/notes`, { title: "Notes", format: "markdown", body: "# Notes\n\nAn ordinary document." });
   const ada = await open(world.ada);

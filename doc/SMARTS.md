@@ -123,8 +123,10 @@ closely are one version there. Whoever may write can bring one back.
   has it already, no version is made, and an approval that waits for it stays.
 - **Each comment goes back to its words,** if they are there once. If not, it stays in the
   list with its quote, and finds them again when they come back.
-- **Without a connection nothing is restored,** and the page says so. A restore that
-  waited would come later, over what somebody has written meanwhile.
+- **It is saved before the page shows it,** and only if the service has just answered. An
+  open connection isn't enough: a dead network may not have been noticed yet. Otherwise
+  nothing is restored, and the page says so. A restore that waited would come later, over
+  what somebody has written meanwhile.
 - **An old version is put together from the nearest whole copy before it:** a finished
   version of a person, or the stored copy. An agent's own version holds only its change,
   so it is no place to begin.

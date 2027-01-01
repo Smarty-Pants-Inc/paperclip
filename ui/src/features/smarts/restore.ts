@@ -4,7 +4,7 @@
 // either, and a large page doesn't grow by its whole content.
 import { Y } from "smarts-editor";
 
-const { AbstractType, applyUpdate, Array: YArray, Doc, encodeStateAsUpdate, encodeStateVector, Map: YMap, Text: YText } = Y;
+const { AbstractType, applyUpdate, Array: YArray, Doc, encodeStateAsUpdate, Map: YMap, Text: YText } = Y;
 type YArray<T> = Y.Array<T>;
 type YMap<T> = Y.Map<T>;
 type YText = Y.Text;
@@ -71,11 +71,13 @@ function parts(doc: Doc) {
   return { blocks, page, note, ids: new Set(within(note)) };
 }
 
-/** The one edit that makes `now` say what `old` says. It is worked out on a copy. */
-export function backTo(old: Doc, now: Doc): Uint8Array {
+/** The one edit that makes `now` say what `old` says; null if it says that already. It is worked out on a copy. */
+export function backTo(old: Doc, now: Doc): Uint8Array | null {
   const next = new Doc();
   applyUpdate(next, encodeStateAsUpdate(now));
   const was = parts(old), is = parts(next);
+  let edit: Uint8Array | null = null;
+  next.on("update", (made: Uint8Array) => (edit = made));
   next.transact(() => {
     for (const id of is.ids) if (!was.ids.has(id)) is.blocks.delete(id);
     for (const id of was.ids) {
@@ -86,5 +88,5 @@ export function backTo(old: Doc, now: Doc): Uint8Array {
     list(is.note.get('sys:children') as YArray<unknown>, was.note.get('sys:children') as YArray<unknown>);
     text(is.page.get('prop:title') as YText, was.page.get('prop:title') as YText);
   });
-  return encodeStateAsUpdate(next, encodeStateVector(now));
+  return edit;
 }

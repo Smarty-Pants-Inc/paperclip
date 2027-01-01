@@ -154,6 +154,13 @@ export class Connection {
     }, HEARTBEAT_MS);
   }
 
+  /** Whether the service answers now. An open connection says little: a dead network may not have been noticed yet. */
+  async answers(): Promise<boolean> {
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const patience = new Promise<false>(resolve => { late = setTimeout(() => resolve(false), HEARTBEAT_TIMEOUT_MS); });
+    return Promise.race([this.request({ t: "ping" }).then(() => true, () => false), patience]).finally(() => clearTimeout(late));
+  }
+
   /** Treats the connection as gone now; a dead network may never say so. */
   drop(reason: string) {
     const ws = this.ws;

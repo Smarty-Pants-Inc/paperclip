@@ -71,6 +71,7 @@ export class Shell {
   private readonly scrolled$ = signal(false);
   private readonly versions$ = signal<Version[] | null>(null);
   private readonly old$ = signal<{ version: Version; store: Store; editor: EditorElement } | null>(null);
+  private readonly restoring$ = signal(false);
   private readonly note$ = signal("");
   private readonly offs: (() => void)[] = [];
   private readonly gone = new AbortController();
@@ -136,12 +137,16 @@ export class Shell {
     }
   }
   private async restore(old: { store: Store }) {
+    if (this.restoring$.peek()) return; // twice would be there twice
+    this.restoring$.value = true;
     try {
       if (!(await this.page!.restore(old.store, () => this.old$.peek() === old))) return;
       this.old$.value = null;
       this.say("Restored. The version before it is still in the history.");
     } catch (err) {
       this.say((err as Error).message, 6_000);
+    } finally {
+      this.restoring$.value = false;
     }
   }
   say(text: string, ms = 3_500) {
@@ -233,7 +238,7 @@ export class Shell {
         ${old ? html`<div class="oldbar" role="status">
           <span><b>${ago(old.version.to)}</b> ${old.version.people.map(nameOf).join(", ")}</span>
           <button class="quiet" @click=${() => this.look(null)}>Back to now</button>
-          ${may.write ? html`<button class="primary" data-testid="smart-restore" @click=${() => this.restore(old)}>Restore</button>` : nothing}
+          ${may.write ? html`<button class="primary" data-testid="smart-restore" ?disabled=${this.restoring$.value} @click=${() => this.restore(old)}>Restore</button>` : nothing}
         </div>` : nothing}
         <div class="stage"><div class="live" ?hidden=${!!old}></div><div class="past" ?hidden=${!old}></div></div>
         ${this.panel$.value ? this.panel() : nothing}

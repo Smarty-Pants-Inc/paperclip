@@ -79,6 +79,9 @@ export class DocumentClosed extends Error {
   }
 }
 
+/** A page can hold a NUL character, out of an odd paste for example. PostgreSQL takes it in no text and would refuse the whole version. */
+const withoutNul = (text: string) => text.replaceAll("\0", "");
+
 /** What a base holds, where the database doesn't say. */
 type Holds = { sv: Buffer; deletes: Buffer };
 
@@ -535,8 +538,8 @@ export class SmartStore {
 
   /** Whether Paperclip's newest version says just this. */
   async isSaved(documentId: string, { title, body }: { title: string; body: string }): Promise<boolean> {
-    const { rows } = await this.pool.query<{ title: string | null }>("select title from documents where id = $1 and latest_body = $2", [documentId, body.replaceAll("\0", "")]); // the database takes no NUL
-    return rows.some((d) => (d.title ?? "") === title.slice(0, TITLE_MAX));
+    const { rows } = await this.pool.query<{ title: string | null }>("select title from documents where id = $1 and latest_body = $2", [documentId, withoutNul(body)]);
+    return rows.some((d) => (d.title ?? "") === withoutNul(title).slice(0, TITLE_MAX));
   }
 
   /** The address of each picture that agents can open too: the task's attachment that holds it. */
@@ -556,7 +559,7 @@ export class SmartStore {
         `insert into smart_versions (document_id, upto_seq, title, body, state, by_user_id)
          select $1, $2, $3, $4, $5, (select actor_user_id from smart_updates where document_id = $1 and part = $6 and seq <= $2 and actor_user_id is not null order by seq desc limit 1)
          on conflict (document_id, upto_seq) where by_agent_id is null do nothing`,
-        [documentId, text.seq, text.title, text.body, Buffer.from(text.state.buffer, text.state.byteOffset, text.state.byteLength), docId],
+        [documentId, text.seq, withoutNul(text.title), withoutNul(text.body), Buffer.from(text.state.buffer, text.state.byteOffset, text.state.byteLength), docId],
       );
       await client.query("update smart_documents set finished_seq = greatest(finished_seq, $2) where document_id = $1", [documentId, text.seq]);
       await client.query("commit");

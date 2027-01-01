@@ -470,6 +470,39 @@ describe("somebody brings an older version back", () => {
     expect((await texts(key)).map(([body]) => body)).toEqual(["Second\n", "First\n", "Second\n", "First\n", ""]);
   }, 60_000);
 
+  it("with a NUL character in what it replaced, in what came back, or in both: every version is made, and the page can be locked", async () => {
+    for (const [old, replaced] of [["old", "n\0ew"], ["o\0ld", "new"], ["o\0ld", "n\0ew"]]) {
+      const { id, key } = await newSmart("Odd paste, and back");
+      const a = await ada.open(id);
+      const one = await line(a, old);
+      const says = (text: string) => { const t = words(a, one); t.delete(0, t.length); t.insert(0, text); };
+      await a.request(a.edit(() => { says(replaced); prop(a, "page", "prop:title").insert(3, "\0"); }));
+      await bringsBack(a, () => { says(old); prop(a, "page", "prop:title").delete(3, 1); });
+      await a.request(a.edit(() => says("clean after restore")));
+      expect((await ben.ask("POST", `/api/issues/${task}/documents/${key}/lock`)).status).toBe(200);
+      expect((await texts(key)).map(([body]) => body)).toEqual(["clean after restore\n", `${replaced.replace("\0", "")}\n`, ""]);
+    }
+  }, 60_000);
+
+  it("to what is saved, which has a NUL character on the page: no new version is made", async () => {
+    const { id, key } = await newSmart("Odd paste, saved");
+    const a = await ada.open(id);
+    const one = await line(a, "Old\0 words");
+    await line(a, "", { flavour: "affine:image", "prop:sourceId": "none", "prop:caption": "A\0 dot" });
+    await line(a, "", { flavour: "affine:latex", "prop:latex": "a\0 + b" });
+    await a.request(a.edit(() => prop(a, "page", "prop:title").insert(3, "\0")));
+    await go(a);
+    await lookedAt(id);
+    const { body } = await agentReads(key);
+    for (const part of ["Old words", "A dot", "a + b"]) expect(body).toContain(part);
+    const b = await ada.open(id);
+    await b.request(b.edit(() => words(b, one).insert(0, "New ")));
+    await bringsBack(b, () => words(b, one).delete(0, 4));
+    await go(b);
+    await lookedAt(id);
+    expect((await revisions(key)).length).toBe(2);
+  }, 60_000);
+
   it("right before it is locked: both are there when it is", async () => {
     const { id, key } = await newSmart("Back, then locked");
     const a = await ada.open(id);
@@ -779,6 +812,17 @@ describe("a finished version", () => {
     await line(a, "", { flavour: "affine:image", "prop:sourceId": "hash", "prop:caption": "A dot" });
     await go(a);
     await reads(key, `# Goals\n\nSell \\*all\\* of it\n\n- [x] Call Mira\n- [ ] Book a room\n\n\`\`\`js\nconst a = 1;\n\`\`\`\n\n![A dot](/api/attachments/${attachment}/content)\n`);
+  });
+
+  it("leaves out a NUL character, which the database takes in no text: agents read the rest, and the page can be locked", async () => {
+    const { id, key } = await newSmart("Odd paste");
+    const a = await ada.open(id);
+    await line(a, "Pasted\0 from somewhere");
+    await a.request(a.edit(() => prop(a, "page", "prop:title").insert(3, "\0")));
+    await line(a, "and written on");
+    expect((await ben.ask("POST", `/api/issues/${task}/documents/${key}/lock`)).status).toBe(200);
+    const read = await agentReads(key);
+    expect([read.title, read.body]).toEqual(["Odd paste", "Pasted from somewhere\n\nand written on\n"]);
   });
 
   it("of a page too large to be read whole is the same text", async () => {

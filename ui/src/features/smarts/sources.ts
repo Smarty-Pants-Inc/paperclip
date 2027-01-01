@@ -36,8 +36,6 @@ export class LiveDocs implements DocSource {
    * carries every deletion of the document, and would otherwise be saved as an edit by whoever only opened it.
    */
   private readonly given = new Map<string, Uint8Array>();
-  /** What the next edit of a document is called in the history. */
-  readonly called = new Map<string, string>();
 
   constructor(private readonly conn: Connection) {}
 
@@ -52,9 +50,9 @@ export class LiveDocs implements DocSource {
     return { data, state: res.sv === null ? Y.encodeStateVectorFromUpdate(data) : fromBase64(res.sv) };
   }
 
-  private edit(docId: string, data: Uint8Array) {
-    const called = this.called.get(docId);
-    return { t: "push", doc: docId, op: `${called ? `${called}:` : ""}${this.session}:${++this.count}`, data: toBase64(data) };
+  /** `called`: what the history knows it by. */
+  private edit(docId: string, data: Uint8Array, called = "") {
+    return { t: "push", doc: docId, op: `${called}${this.session}:${++this.count}`, data: toBase64(data) };
   }
 
   async push(docId: string, data: Uint8Array) {
@@ -71,7 +69,6 @@ export class LiveDocs implements DocSource {
       for (;;) {
         try {
           await this.conn.request(msg);
-          this.called.delete(docId);
           return;
         } catch (err) {
           // No room just now, or no right to write: the edit stays here, counted as not saved, and goes again when that changes.
@@ -81,6 +78,25 @@ export class LiveDocs implements DocSource {
           await this.conn.untilWritable();
         }
       }
+    } finally {
+      this.conn.unsaved$.value -= 1;
+    }
+  }
+
+  /**
+   * Has an older version's edit saved, before anybody sees it here. Rejects, in words for the person, if it isn't saved or
+   * that isn't certain. It is never kept and sent again: it would come later, over what somebody has written meanwhile.
+   */
+  async restore(docId: string, data: Uint8Array) {
+    const full = this.conn.full$.peek();
+    this.conn.unsaved$.value += 1;
+    try {
+      await this.conn.request(this.edit(docId, data, "restore:"));
+    } catch (err) {
+      if (!(err instanceof Refused) || err.code === "store unavailable") throw new Error("The connection broke at that moment, so it isn’t certain whether that version came back. You’ll see it here once you’re back online.");
+      this.conn.full$.value = full; // nothing of this page waits to be saved because of it
+      throw new Error(err.code === "no-room" ? "Too many documents are open just now, so nothing was restored. Try again in a minute."
+        : err.code === "too-large" ? "With that version this document would be too large, so nothing was restored." : err.say ?? "Nothing was restored. Try again.");
     } finally {
       this.conn.unsaved$.value -= 1;
     }

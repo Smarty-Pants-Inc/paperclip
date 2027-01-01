@@ -242,31 +242,29 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
 
     /**
      * Puts an old version back as one new edit, so nothing written since is lost from the history. What this page has typed
-     * is saved first. `still`: whether the person still wants it by then. It never waits for a lost connection: it would
-     * come back later, over what they have written meanwhile.
+     * is saved first. `still`: whether the person still wants it by then. It is saved before it is shown, and only on a line
+     * that answers: one that waited for the connection would come back later, over what somebody has written meanwhile.
      */
     const restore = async (old: Store, still: () => boolean) => {
+      const offline = new Error("There’s no connection just now, so nothing was restored. Try again once you’re back online.");
       let off = () => {};
       await Promise.race([ws.docSync.waitForSynced(), new Promise<never>((_, refuse) => {
-        const offline = () => refuse(new Error("There’s no connection just now, so nothing was restored. Try again once you’re back online."));
-        if (conn.isOpen) off = conn.onClose(offline);
-        else offline();
+        if (conn.isOpen) off = conn.onClose(() => refuse(offline));
+        else refuse(offline);
       })]).finally(() => off());
+      if (!(await conn.answers())) throw offline;
       if (!still()) return false;
       const { write, why } = conn.may$.peek();
       if (!write) throw new Error(why?.say ?? "You can’t change this document just now.");
-      // From here to the end in one turn, so that nobody's edit falls in between, and it is all sent as one.
       const now = store.spaceDoc;
       const edit = backTo(old.spaceDoc, now);
+      if (!edit) return true; // the page says that already
+      await source.restore(PAGE, edit);
+      if (closed) return false;
       store.captureSync();
       // Applied as edits from elsewhere are, which is how the editor follows changes it didn't make; under this page's name, so that Undo takes it back.
-      let changed = false;
-      now.once("update", () => (changed = true));
       comments.keptThrough(() => Y.applyUpdate(now, edit, now.clientID));
       store.captureSync();
-      if (!changed) return true; // the page says that already; the next edit is an ordinary one
-      words.keep(now.guid, edit);
-      source.called.set(PAGE, "restore");
       return true;
     };
 
