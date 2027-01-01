@@ -29,13 +29,13 @@ function line() {
   return { root, shas };
 }
 
-const failure = (title, error, source) => `\n FAIL  ${title}\nAssertionError: ${error}\n ❯ ${title.split(' > ')[0]}:5:3\n      5|   ${source}\n       |   ^\n`;
+const failure = (title, error, source, { line = 5, got = 'x' } = {}) => `\n FAIL  ${title}\nAssertionError: ${error}\n\n- Expected\n+ Received\n\n- wanted\n+ ${got}\n\n ❯ ${title.split(' > ')[0]}:${line}:3\n      ${line}|   ${source}\n       |   ^\n`;
 const stamp = (text) => text.split('\n').map((row) => `2027-01-01T00:00:00.0000000Z ${row}`).join('\n');
 /** A lane of the full run: it names the package before the file. */
-const lane = (reds) => stamp(` RUN  v5.0.3 /home/runner/work/project/project\n \u2713 @example/pkg src/other.test.ts (3 tests) 5ms\n${['known', 'broken', 'chance'].map((name) => ` \u276f @example/pkg src/${name}.test.ts (2 tests | 1 failed) 5ms`).join('\n')}\n${reds.map(([name, error, source]) => failure(`@example/pkg src/${name}.test.ts > works`, error, source)).join('')}\n##[error]Process completed with exit code 1.`);
+const lane = (reds) => stamp(` RUN  v5.0.3 /home/runner/work/project/project\n \u2713 @example/pkg src/other.test.ts (3 tests) 5ms\n${['known', 'broken', 'chance'].map((name) => ` \u276f @example/pkg src/${name}.test.ts (2 tests | 1 failed) 5ms`).join('\n')}\n${reds.map(([name, error, source, more]) => failure(`@example/pkg src/${name}.test.ts > works`, error, source, more)).join('')}\n##[error]Process completed with exit code 1.`);
 /** The same file alone, as selected-vitest.py prints it. */
-const alone = (files) => files.map(([name, error, source]) => stamp([`Running node /home/runner/work/project/project/source/scripts/ci/run-selected-vitest.mjs --reporter=verbose /home/runner/work/project/project/source/pkg/src/${name}.test.ts`,
-  ' RUN  v5.0.3 /home/runner/work/project/project/source/pkg', error ? failure(`src/${name}.test.ts > works`, error, source) : ` \u2713 src/${name}.test.ts > works 12ms`].join('\n').split('\n').map((row) => `| ${row}`).join('\n'))).join('\n');
+const alone = (files) => files.map(([name, error, source, more]) => stamp([`Running node /home/runner/work/project/project/source/scripts/ci/run-selected-vitest.mjs --reporter=verbose /home/runner/work/project/project/source/pkg/src/${name}.test.ts`,
+  ' RUN  v5.0.3 /home/runner/work/project/project/source/pkg', error ? failure(`src/${name}.test.ts > works`, error, source, more) : ` \u2713 src/${name}.test.ts > works 12ms`].join('\n').split('\n').map((row) => `| ${row}`).join('\n'))).join('\n');
 
 /** Only GitHub stands in: `gh` answers from a table, and keeps what is posted. */
 function github(answers) {
@@ -143,6 +143,31 @@ test('what has no clear landing accuses nobody, and the step is red', () => {
     ['pkg/src/chance.test.ts', 'it comes and goes between the landings'],
     ['pkg/src/known.test.ts', 'red before, too, and its error reads differently from run to run'],
   ]);
+});
+
+test('an old red that only moved down, or shows other values each time, accuses nobody', () => {
+  const { root, shas } = line();
+  const moved = [...OLD, { line: 9 }];
+  const varies = (got) => [...CHANCE, { got }];
+  const hub = github({
+    [runs]: { workflow_runs: [run(2, shas[3], 1), run(1, shas[0], 5)] },
+    'actions/runs/2': run(2, shas[3], 1),
+    'actions/runs/2/jobs': { jobs: [job(20, 'server (1/2)')] },
+    'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
+    'actions/jobs/20/logs': lane([moved, varies('two')]),
+    'actions/jobs/10/logs': lane([OLD, varies('one')]),
+    'actions/runs/9/jobs': { jobs: [job(90, 'again 0', 'success'), ...[0, 1, 2].map((id) => job(91 + id, `alone ${id}`, 'success'))] },
+    'actions/jobs/90/logs': alone([varies('three')]),
+    ...Object.fromEntries([1, 2, 3].map((id) => [`actions/jobs/${90 + id}/logs`, alone([varies(`on ${id}`)])])),
+    'actions/artifacts?name=line-reds': { artifacts: [] },
+  });
+  const compared = step(root, hub, 'compare', '--run', '2');
+  assert.equal(compared.status, 0, compared.stderr);
+  assert.ok(!compared.read('state.json').reds.some((red) => red.file.includes('known')));
+  assert.equal(step(root, hub, 'narrow', '--watch', '9').status, 0);
+  const told = step(root, hub, 'tell', '--watch', '9');
+  assert.equal(told.status, 0, told.stdout + told.stderr);
+  assert.deepEqual(hub.posted(), []);
 });
 
 test('a line whose full runs are all cut off is red after six hours', () => {

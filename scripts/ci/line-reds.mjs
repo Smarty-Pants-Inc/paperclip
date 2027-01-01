@@ -64,8 +64,17 @@ async function eachOf(list, work, width = 5) {
   await Promise.all(Array.from({ length: width }, async () => { while (rest.length) await work(rest.shift()); }));
 }
 
-/** One case, one error, one failing line. A long message is cut off in the log, in the middle of an id too: such an id says nothing. */
-const keyOf = (name, { error, at }) => failureKey({ title: name, error: (error ?? '').replace(/\b[0-9a-f]{8}-[0-9a-f-]{3,}/g, '#'), at });
+/**
+ * One case, one error, one failing line: `loose`. `strict` also holds the count's digest of the values under the error.
+ * The line counts by its text, not by its number: a landing that adds lines above an old red didn't break it. A long message is
+ * cut off in the log, in the middle of an id too: such an id says nothing.
+ */
+function keysOf(name, { error, at }) {
+  const text = (error ?? '').replace(/\b[0-9a-f]{8}-[0-9a-f-]{3,}/g, '#');
+  const line = (at ?? '').replace(/^\d+(?:: |$)|:\d+$/g, '');
+  return { strict: failureKey({ title: name, error: text, at: line }), loose: failureKey({ title: name, error: text.replace(/ \| (?:detail|diff) [0-9a-f]{20}.*$/, ''), at: line }) };
+}
+const only = (list) => [...new Set(list.filter(Boolean))];
 
 /** The case without the package's name in front: a full run prints it, a run of single files doesn't. */
 function nameOf({ title, file }) {
@@ -82,7 +91,11 @@ const isJob = (job) => job.conclusion === 'skipped' || Boolean(job.labels?.lengt
 async function readRun(id, known, dirs) {
   const jobs = (await pages(`${api}/actions/runs/${id}/jobs`, 'jobs')).filter((job) => isJob(job) && !COUNT_JOB.test(job.name));
   const run = { reds: new Map(), names: new Set(), ran: new Set(), unread: [], jobs: jobs.length };
-  const add = (key, red) => { run.reds.set(key ?? `no error ${red.name}`, { ...red, key }); run.names.add(red.name); };
+  const add = (name, red) => {
+    const keys = keysOf(name, red);
+    run.reds.set(keys.strict ?? `no error ${name}`, { ...red, name, ...keys });
+    run.names.add(name);
+  };
   await eachOf(jobs.filter((job) => job.conclusion !== 'skipped'), async (job) => {
     if (!['success', 'failure'].includes(job.conclusion)) run.unread.push(`${job.name}: ${job.conclusion ?? 'not finished'}`);
     let log;
@@ -91,15 +104,15 @@ async function readRun(id, known, dirs) {
     if (job.conclusion === 'success' || known.summaryJobs?.includes(job.name)) return;
     for (const failure of readFailures(log, dirs)) {
       const name = nameOf(failure);
-      for (const shown of failure.errors) add(keyOf(name, shown), { name, title: failure.title, file: failure.file, ...shown, job: job.name });
+      for (const shown of failure.errors) add(name, { title: failure.title, file: failure.file, ...shown, job: job.name });
     }
-    for (const error of outsideErrors(log)) add(keyOf('outside any test', { error }), { name: `outside any test: ${errorShape(error)}`, title: '', file: '', error, at: '', job: job.name });
+    for (const error of outsideErrors(log)) add(`outside any test: ${errorShape(error)}`, { title: '', file: '', error, at: '', job: job.name });
     for (const part of redParts(log)) {
       if (readFailures(part.text, dirs).length || outsideErrors(part.text).length) continue;
       const error = jobErrors(part.text).find((line) => !/^Process completed with exit code/.test(line)) ?? part.text.split('\n').find((line) => /^\s*\w*Error\b/.test(line))?.trim() ?? 'red without a test title';
       // A case can move to another shard from run to run; a job without a title is named without its shard.
       const name = `job ${job.name.replace(/ \(\d+\/\d+\)/, '')}: ${part.name}`;
-      add(keyOf(name, { error }), { name, title: '', file: '', error: error.slice(0, 300), at: '', job: job.name });
+      add(name, { title: '', file: '', error: error.slice(0, 300), at: '', job: job.name });
     }
   });
   return run;
@@ -155,13 +168,20 @@ async function compare() {
   const then = await readRun(before.id, known, dirs);
   const now = await readRun(run.id, known, dirs);
   if (!now.ran.size) throw new Error(`Run ${run.id} is ${run.conclusion}, but no log shows a test that ran`);
-  const designed = new Set((known.byDesign ?? []).map((row) => keyOf(nameOf({ title: plain(row.title), file: row.file }), row)));
+  const designed = new Set((known.byDesign ?? []).map((row) => keysOf(nameOf({ title: plain(row.title), file: row.file }), row).loose));
+  const redBefore = new Set([...then.reds.values()].map((red) => red.loose).filter(Boolean));
   state.run = { id: run.id, sha: run.head_sha, files: now.ran.size, reds: now.names.size, unread: now.unread };
   state.before = { id: before.id, sha: before.sha, files: then.ran.size, reds: then.names.size, unread: then.unread };
-  state.gone = [...then.reds.keys()].filter((key) => !now.reds.has(key)).length;
+  const still = new Set([...now.reds.values()].map((red) => red.loose));
+  state.gone = [...redBefore].filter((key) => !still.has(key)).length;
   state.landings = landings(before.sha, run.head_sha);
-  state.reds = [...now.reds].filter(([, red]) => !red.key || (!then.reds.has(red.key) && !designed.has(red.key)))
-    .map(([, red]) => ({ ...red, wasRed: then.names.has(red.name), ranBefore: !canRepeat(red) || then.ran.has(red.file), repeat: canRepeat(red) }));
+  const listed = new Set();
+  state.reds = [...now.reds.values()].filter((red) => !red.strict || (!then.reds.has(red.strict) && !designed.has(red.loose)))
+    // The same failure as before, only with other values under it: new only if those values come again when it's repeated.
+    .map((red) => ({ ...red, sameFailure: red.loose ? redBefore.has(red.loose) : then.names.has(red.name) }))
+    .map((red) => ({ ...red, by: red.sameFailure ? 'strict' : 'loose', key: red.sameFailure ? red.strict : red.loose }))
+    .filter((red) => !red.key || (!listed.has(red.key) && listed.add(red.key)))
+    .map((red) => ({ ...red, wasRed: then.names.has(red.name), ranBefore: !canRepeat(red) || then.ran.has(red.file), repeat: canRepeat(red) }));
   const files = [...new Set(state.reds.filter((red) => red.repeat).map((red) => red.file))].sort();
   for (const red of state.reds) if (files.indexOf(red.file) >= MOST_FILES) red.repeat = false;
   output(state, 'again', machines(run.head_sha, files.slice(0, MOST_FILES)));
@@ -179,7 +199,7 @@ function readAlone(log, dirs, into) {
     if (!file) continue;
     for (const failure of readFailures(chunk, dirs)) for (const shown of failure.errors) {
       const name = nameOf({ ...failure, file });
-      into.red.set(name, [...(into.red.get(name) ?? []), { ...shown, key: keyOf(name, shown) }]);
+      into.red.set(name, [...(into.red.get(name) ?? []), { ...shown, ...keysOf(name, shown) }]);
     }
     for (const [, title] of chunk.matchAll(/^\S+ +✓ (?:\S+ )?\S+\.test\.\w+ > (.*)$/gm)) into.green.add(`${file} > ${plain(title.replace(/(?: \d+ms| \((?:retry|repeat) x\d+\))+$/, ''))}`);
   }
@@ -191,7 +211,8 @@ async function results(state, kind) {
   const dirs = packageDirs();
   const jobs = values.watch ? (await pages(`${api}/actions/runs/${values.watch}/jobs`, 'jobs')).flatMap((job) => {
     const id = new RegExp(`^${kind} (\\d+)$`).exec(job.name)?.[1];
-    return id === undefined ? [] : [{ id: job.id, sha: state[kind][Number(id)].sha }];
+    const machine = id === undefined ? null : state[kind][Number(id)];
+    return machine ? [{ id: job.id, sha: machine.sha }] : [];
   }) : values.log.map((pair) => ({ sha: git('rev-parse', pair.split('=')[0]), id: pair.split('=')[1] }));
   await eachOf(jobs, async ({ id, sha }) => {
     if (!found.has(sha)) found.set(sha, { red: new Map(), green: new Set() });
@@ -209,7 +230,7 @@ async function narrow() {
     const shown = again?.red.get(red.name);
     red.again = shown ? 'red' : again?.green.has(red.name) ? 'green' : 'no result';
     // Alone a case can fail with another error than in the full run; the landings are searched for the one it shows alone.
-    if (shown) red.alone = [...new Set(shown.map((error) => error.key).filter(Boolean))];
+    if (shown) red.alone = only(shown.map((error) => error[red.by]));
   }
   const files = [...new Set(state.reds.filter((red) => red.again === 'red').map((red) => red.file))];
   const between = (state.landings ?? []).slice(0, -1);
@@ -226,7 +247,7 @@ export function findLanding(red, commits, seen, landed) {
   const at = commits.map((sha) => {
     const result = seen.get(sha);
     const shown = result?.red.get(red.name);
-    if (shown) return shown.some((error) => red.alone.includes(error.key)) ? 'red' : 'other error';
+    if (shown) return shown.some((error) => red.alone.includes(error[red.by])) ? 'red' : 'other error';
     if (result?.green.has(red.name)) return 'green';
     return filesAt(sha, [red.file]).has(red.file) ? 'no result' : 'not there yet';
   });
@@ -279,10 +300,11 @@ async function chanceSoFar() {
 
 async function tell() {
   const state = JSON.parse(readFileSync(values.state, 'utf8'));
-  const report = { age: state.age, run: state.run, before: state.before, landings: state.landings, told: [], open: [], chance: [] };
+  const report = { age: state.age, run: state.run, before: state.before, landings: state.landings, told: [], open: [], chance: [], varies: [] };
   if (state.run) {
     const seen = await results(state, 'alone');
-    const open = (red, why) => report.open.push({ ...red, why });
+    // The same failure as before with other values, and no landing to name: nothing new that somebody has to look at.
+    const open = (red, why) => (red.sameFailure ? report.varies : report.open).push({ ...red, why });
     const owners = new Map();
     for (const red of state.reds) {
       if (!red.repeat) open(red, 'not repeated: it can\'t run alone here');
@@ -297,10 +319,10 @@ async function tell() {
     }
     const known = JSON.parse(readFileSync(values.known, 'utf8'));
     // The key is made anew from each row: the rule can have changed since a report was written.
-    const history = [...await chanceSoFar(), ...(known.intermittent ?? [])].map((row) => ({ key: keyOf(nameOf({ title: plain(row.title), file: row.file }), row), runs: row.runs ?? [] }));
+    const history = [...await chanceSoFar(), ...(known.intermittent ?? [])].map((row) => ({ key: keysOf(nameOf({ title: plain(row.title), file: row.file }), row).loose, runs: row.runs ?? [] }));
     report.chance = report.chance.map((red) => {
-      const runs = [...new Set([state.run.id, ...history.filter((row) => red.key && row.key === red.key).flatMap((row) => row.runs)])].sort((one, two) => one - two);
-      return { key: red.key, name: red.name, title: red.title, file: red.file, error: red.error, at: red.at, runs, count: runs.length };
+      const runs = [...new Set([state.run.id, ...history.filter((row) => red.loose && row.key === red.loose).flatMap((row) => row.runs)])].sort((one, two) => one - two);
+      return { name: red.name, title: red.title, file: red.file, error: red.error, at: red.at, runs, count: runs.length };
     });
     for (const { landing, reds } of owners.values()) {
       const pull = await pullOf(landing);
@@ -322,6 +344,7 @@ async function tell() {
     ...list('Since a landing', report.told.flatMap(({ pull, landing, link, reds }) => [`- ${link ? `[#${pull}](${link})` : `#${pull}`}, ${short(landing.sha)}${link ? ', told there' : ', not told (dry run)'}`, ...reds.map((red) => `  - ${shownCase(red).replace(/\n/g, '\n  ')}\n    - ${red.row.join(', ')}`)])),
     ...list('New, and no landing found', report.open.map((red) => `- ${shownCase(red)}\n  - ${red.why}${red.row ? `: ${red.row.join(', ')}` : ''}${red.ranBefore ? '' : '; the file didn\'t run in the older run'}`)),
     ...list('Red by chance: green when run again on the same commit', report.chance.map((red) => `- ${shownCase(red)}\n  - red by chance in ${red.count} full run${red.count === 1 ? '' : 's'}: ${red.runs.join(', ')}`)),
+    ...list('The same failure as before, with other values under it', report.varies.map((red) => `- ${red.name}\n  - ${red.why}`)),
     ...list('Jobs without a whole result', [...(state.run?.unread ?? []).map((row) => `- ${row}`), ...(state.before?.unread ?? []).map((row) => `- in the older run: ${row}`)])].join('\n');
   console.log(text);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
