@@ -1,5 +1,5 @@
 # Merge queue for the fix-line and future-line branches. Its checks are commit statuses posted for each PR head.
-# The future-line rules also take a build's own branch (build-19, build-19b) and channels, on the same conditions.
+# The future-line rules also take a build's own branch (build-19, build-19b), channels and daily, on the same conditions.
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 #
 # Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
@@ -54,7 +54,7 @@ queue_rules:
     checks_timeout: 30 min
     merge_method: merge
     queue_conditions:
-      - base ~= ^(future-line|channels|build-[0-9]+[a-z]?)$
+      - base ~= ^(future-line|channels|daily|build-[0-9]+[a-z]?)$
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -239,7 +239,7 @@ queue_rules:
     checks_timeout: 30 min
     merge_method: merge
     queue_conditions:
-      - base ~= ^(future-line|channels|build-[0-9]+[a-z]?)$
+      - base ~= ^(future-line|channels|daily|build-[0-9]+[a-z]?)$
       # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
       # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
       - *passed_review
