@@ -204,25 +204,6 @@ function retirements(cwd) {
   return existsSync(join(cwd, file)) ? JSON.parse(read(cwd, file)) : {};
 }
 
-// A list of files can only get shorter when a file goes or moves, or when something changes that chooses them. Most
-// pull requests do neither, and then there's nothing to compare. A browser test is found by loading its file, so
-// there any change below tests/e2e counts.
-function nothingToLose() {
-  const changes = run(head, "git", "diff", "--name-status", "-z", "--no-renames", base, "--").split("\0");
-  for (let i = 0; i < changes.length - 1; i += 2) {
-    const [status, file] = [changes[i], changes[i + 1]];
-    if (status !== "A" && status !== "M") return false;
-    if (/^(?:\.github|scripts)\/|(?:^|\/)(?:package|tsconfig[^/]*)\.json$|(?:^|\/)[^/]*config[^/]*\.\w+$|(?:^|\/)scripts\/|^tests\/[^/]*$|\.ya?ml$|^\.[^/]+$/.test(file)) return false;
-    if (scope !== "--core" && file.startsWith("tests/e2e/")) return false;
-    if (status === "A" && !/\.(?:tsx?|mjs|md|sql|css|svg|png)$/.test(file)) return false;
-  }
-  return changes.length > 1;
-}
-if (nothingToLose()) {
-  console.log("No file was deleted or moved, and nothing that chooses tests has changed: no test can be lost.");
-  process.exit(0);
-}
-
 const scratch = mkdtempSync(join(tmpdir(), "test-gate-"));
 const before = join(scratch, "base");
 try {
