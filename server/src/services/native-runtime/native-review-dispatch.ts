@@ -49,7 +49,11 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
       contextSnapshot: context, agentNameKey: input.agentNameKey, claimedAt: input.claimedAt,
       // Server lock after the review's reads and before its issue write, the order of an
       // ordinary claim. A refusal throws and unwinds the whole claim.
-      beforeIssueWrite: async claimTx => input.takesPlace?.(await assertServerRunSlotFree(claimTx, run, agentSlot?.checkModels)),
+      // It is asked in any case: inside an optional call it would be skipped when nobody wants to know the place.
+      beforeIssueWrite: async claimTx => {
+        const place = await assertServerRunSlotFree(claimTx, run, agentSlot?.checkModels);
+        input.takesPlace?.(place);
+      },
     });
     if (!locked) return null;
     await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
