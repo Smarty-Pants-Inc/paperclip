@@ -505,6 +505,69 @@ require("node:module").syncBuiltinESMExports();
     await exec(process.execPath, [helper, "capture", restored, `${archive}.again`]);
   }, 120_000);
 
+  /** A clone that was fetched only in part, with a sparse index, a commit of its own and a file outside the chosen folders. */
+  async function sparseClone(root: string, ...how: string[]) {
+    const source = path.join(directory, randomUUID());
+    await fs.mkdir(source); await repository(source);
+    for (const file of ["kept/a", "left/b", "left/deep/c"]) { await fs.mkdir(path.dirname(path.join(source, file)), { recursive: true }); await fs.writeFile(path.join(source, file), file); }
+    await git(source, "add", "."); await git(source, "commit", "--quiet", "-m", "Folders"); await git(source, "config", "uploadpack.allowFilter", "true");
+    await git(directory, "clone", "--quiet", "--sparse", ...how, `file://${source}`, root);
+    await git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "kept");
+    await fs.writeFile(path.join(root, "kept/own"), "own work"); await git(root, "add", "kept/own"); await git(root, "commit", "--quiet", "-m", "Own work");
+    // A filtered clone fetches the old content of this file before the source is out of reach. No `git status` runs here that
+    // could write the index: one that lists the file costs Git no folder list any more.
+    await git(root, "show", "HEAD:left/b"); await fs.mkdir(path.join(root, "left")); await fs.writeFile(path.join(root, "left/b"), "left/b");
+    await git(root, "remote", "set-url", "origin", "https://github.com/example/example.git");
+  }
+
+  it("save a clone that was fetched only in part, although Git gives its packs a new time at every look", async () => {
+    const first = await nextRun(), ways = { shallow: "--depth=1", filtered: "--filter=blob:none" };
+    const answers = async (root: string) => Promise.all([["status", "--porcelain=v2"], ["ls-files", "--stage"], ["ls-files", "--stage", "--sparse"],
+      ["show-ref", "--dereference"], ["log", "--format=%H"]].map(command => git(root, "--no-optional-locks", ...command)));
+    const before: Record<string, string[]> = {};
+    for (const [name, how] of Object.entries(ways)) {
+      const root = path.join(first.root, name);
+      await sparseClone(root, how);
+      const folder = path.join(root, ".git/objects/pack"), packs = (await fs.readdir(folder)).filter(file => file.endsWith(".pack")).map(file => path.join(folder, file));
+      for (const pack of packs) await fs.utimes(pack, 1_000_000_000, 1_000_000_000);
+      before[name] = await answers(root);
+      expect(Math.max(...await Promise.all(packs.map(async pack => (await fs.stat(pack)).mtimeMs))), name).toBeGreaterThan(1_000_000_000_000);
+    }
+    await first.save();
+    const second = await nextRun(first.workspaceId);
+    for (const name of Object.keys(ways)) expect(await answers(path.join(second.root, name)), name).toEqual(before[name]);
+    await fs.writeFile(path.join(second.root, "notes.txt"), "more\n");
+    await second.save({ boundary: "again" });
+  }, 120_000);
+
+  it("don't hide a change that somebody makes to the objects of such a clone during the save", async () => {
+    const root = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`), realGit = (await exec("which", ["git"])).stdout.trim();
+    await sparseClone(root, "--depth=1");
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    // The capture asks for the status three times: before the copy, after it, and once the archive is written.
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+case "$*" in *"-C $ROOT status "*) echo asked >> "$STATE/asked"; [ "$(wc -l < "$STATE/asked")" != "$AT" ] || sh -c "$CHANGE" >/dev/null || exit 99 ;; esac
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+    const object = loosePath(root, await git(root, "rev-parse", "HEAD:kept/own")), good = await fs.readFile(object);
+    const capture = async (at: number, change: string) => {
+      const state = await fs.mkdtemp(path.join(directory, "state-")), archive = path.join(state, "archive.pcws");
+      return exec(process.execPath, [helper, "capture", root, archive], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: state,
+        ROOT: root, STATE: state, AT: String(at), CHANGE: change, OBJECT: object } }).then(() => "saved", (error: { stderr: string }) => error.stderr);
+    };
+    const touched = "touch -d 2001-01-01 \"$OBJECT\"", added = `echo $AT | "${realGit}" -C "$ROOT" hash-object -w --stdin`;
+    // Other bytes in the same file, with the same size and the old time.
+    const overwritten = `cp -p "$OBJECT" "$STATE/old"; chmod u+w "$OBJECT"; printf '\\377' | dd of="$OBJECT" bs=1 seek=${good.length - 1} conv=notrunc 2>/dev/null; chmod u-w "$OBJECT"; touch -r "$STATE/old" "$OBJECT"`;
+    for (const [at, check] of [[2, "git_copy"], [3, "git_recheck"]] as const) {
+      const refused = `remote_workspace_archive_changed: check=${check} key=signature`;
+      expect(await capture(at, touched), check).toBe("saved");
+      expect(await capture(at, added), check).toBe(refused);
+      expect(await capture(at, overwritten), check).toBe(refused);
+      expect((await fs.readFile(object)).equals(good)).toBe(false);
+      await fs.chmod(object, 0o600); await fs.writeFile(object, good); await fs.chmod(object, 0o444);
+    }
+  }, 120_000);
+
   it("name the damaged repository, although the capture was reading another one when they failed", async () => {
     const root = path.join(directory, randomUUID()), scratch = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`);
     const first = path.join(root, "first"), second = path.join(root, "second"), failed = path.join(directory, randomUUID());
