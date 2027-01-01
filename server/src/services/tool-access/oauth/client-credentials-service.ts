@@ -501,7 +501,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       const config = { ...baseConfig, oauth: { ...asRecord(asRecord(baseConfig).oauth), credentialRevision: revision } };
       const [row] = await tx.update(toolConnections)
         .set({ ...resolved, config, transportConfig: config, credentialDestinations: await destinationsAfterDiscovery(tx, locked, config), updatedAt: now() })
-        .where(eq(toolConnections.id, locked.id))
+        .where(and(eq(toolConnections.id, locked.id), eq(toolConnections.companyId, locked.companyId)))
         .returning();
       return row!;
     }));
@@ -815,7 +815,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
           [CLIENT_PRIVATE_KEY_NEXT_PATH]: null, [CLIENT_SECRET_PATH]: null, [CLIENT_PRIVATE_KEY_PATH]: keyRef,
         }),
         updatedAt: now(),
-      }).where(eq(toolConnections.id, locked.id)).returning();
+      }).where(and(eq(toolConnections.id, locked.id), eq(toolConnections.companyId, locked.companyId))).returning();
       return row!;
     }));
     await syncGrantAndBindings(updated);

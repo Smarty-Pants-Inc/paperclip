@@ -330,7 +330,8 @@ export async function backfillLegacyToolOAuthTokens(db: Db): Promise<ToolOAuthLe
   for (const row of rows) {
     // Read again under the lock: another server may have changed the connection since.
     const migrated = await db.transaction(async (tx) => {
-      const [connection] = await tx.select().from(toolConnections).where(eq(toolConnections.id, row.id)).for("update");
+      const [connection] = await tx.select().from(toolConnections)
+        .where(and(eq(toolConnections.id, row.id), eq(toolConnections.companyId, row.companyId))).for("update");
       if (!connection) return null;
       const tokens = uniqueLegacyTokens(connection);
       const shouldSanitize = hasRawOauthTokenKeys(connection.config) || hasRawOauthTokenKeys(connection.transportConfig);

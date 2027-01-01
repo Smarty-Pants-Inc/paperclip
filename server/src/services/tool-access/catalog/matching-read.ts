@@ -88,10 +88,10 @@ export function createMatchingReads(db: Db, { getConnectionRow, readVaultGrant, 
   // snapshot holds both from before it or both from after it. The transaction
   // only reads these rows and is over before a secret is resolved, a token
   // refreshed or a server asked anything.
-  async function readTogether(connectionId: string, actor: ActorInfo | undefined) {
+  async function readTogether(connectionId: string, actor: ActorInfo | undefined, companyId?: string) {
     return db.transaction(async (tx) => {
       const client = tx as unknown as Db;
-      const connection = await getConnectionRow(connectionId, undefined, client);
+      const connection = await getConnectionRow(connectionId, companyId, client);
       const select = async (caller: ActorInfo | undefined): Promise<Selection> => {
         try {
           return { grant: await readVaultGrant(connection, caller, client) };
@@ -116,7 +116,7 @@ export function createMatchingReads(db: Db, { getConnectionRow, readVaultGrant, 
     // Taken now: a check saves the protocol it negotiated on its own copy of the row.
     const state = stateOf(stored);
     const assertCurrent = async () => {
-      if (!isDeepStrictEqual(stateOf(await readTogether(stored.connection.id, actor)), state)) throw new ConnectionEditedDuringCheck();
+      if (!isDeepStrictEqual(stateOf(await readTogether(stored.connection.id, actor, stored.connection.companyId)), state)) throw new ConnectionEditedDuringCheck();
     };
     return {
       connection: stored.connection,

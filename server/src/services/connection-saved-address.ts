@@ -1,7 +1,7 @@
 // Fork: the address of some connections is itself a saved value, beside the key that goes there.
 import { createHash } from "node:crypto";
 import { and, eq, inArray, or, sql, type AnyColumn } from "drizzle-orm";
-import { companySecretVersions, connectionGrants, toolConnections, type Db } from "@paperclipai/db";
+import { companySecrets, companySecretVersions, connectionGrants, toolConnections, type Db } from "@paperclipai/db";
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { CREDENTIAL_DESTINATION_CHANGED } from "./connection-credential-destination.js";
@@ -23,9 +23,11 @@ function keyStays() {
 }
 
 /** The fingerprint of the value each secret has now. */
-async function currentValues(db: Reader, secretIds: string[]): Promise<Map<string, string>> {
+async function currentValues(db: Reader, companyId: string, secretIds: string[]): Promise<Map<string, string>> {
   const rows = secretIds.length === 0 ? [] : await db.select({ id: companySecretVersions.secretId, value: companySecretVersions.valueSha256 })
-    .from(companySecretVersions).where(and(inArray(companySecretVersions.secretId, [...new Set(secretIds)]), eq(companySecretVersions.status, "current")));
+    .from(companySecretVersions)
+    .innerJoin(companySecrets, and(eq(companySecrets.id, companySecretVersions.secretId), eq(companySecrets.companyId, companyId)))
+    .where(and(inArray(companySecretVersions.secretId, [...new Set(secretIds)]), eq(companySecretVersions.status, "current")));
   return new Map(rows.map((row) => [row.id, row.value]));
 }
 
@@ -59,18 +61,18 @@ async function assertPairStays(db: Reader, companyId: string, paths: (typeof SAV
     });
   }).filter((saved) => saved !== address);
   if (savedWith.length === 0) return;
-  const values = await currentValues(db, [address, ...savedWith]);
+  const values = await currentValues(db, companyId, [address, ...savedWith]);
   if (savedWith.some((saved) => !values.has(address) || values.get(saved) !== values.get(address))) throw keyStays();
 }
 
 /** The same for a write that replaces values: a new address needs the key with it. */
-export async function assertNewAddressComesWithKey(db: Reader, current: Refs, entered: ReadonlyMap<string, string>): Promise<void> {
+export async function assertNewAddressComesWithKey(db: Reader, companyId: string, current: Refs, entered: ReadonlyMap<string, string>): Promise<void> {
   for (const paths of SAVED_ADDRESSES) {
     const next = entered.get(paths.address);
     if (next === undefined || entered.has(paths.key)) continue;
     const saved = current.find((ref) => ref.configPath === paths.address);
     if (!saved || !current.some((ref) => ref.configPath === paths.key)) continue;
     const value = createHash("sha256").update(next).digest("hex");
-    if ((await currentValues(db, [saved.secretId])).get(saved.secretId) !== value) throw keyStays();
+    if ((await currentValues(db, companyId, [saved.secretId])).get(saved.secretId) !== value) throw keyStays();
   }
 }

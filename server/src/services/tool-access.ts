@@ -4498,7 +4498,7 @@ export function toolAccessService(
       // only. Refuse before writing anything when a ref it keeps is not a
       // company secret of this company.
       if (!grantIdentity) await assertDefaultOrganizationGrantKeeps(tx, current, lockedFields.map((field) => field.configPath));
-      await assertNewAddressComesWithKey(tx,
+      await assertNewAddressComesWithKey(tx, companyId,
         personalGrant?.credentialSecretRefs ?? agentGrant?.credentialSecretRefs ?? current.credentialSecretRefs,
         new Map(lockedFields.map((field) => [field.configPath, input.credentialValues[field.configPath]!.trim()])));
       const replaced = new Map<string, ToolCredentialSecretRef>();
@@ -4587,7 +4587,7 @@ export function toolAccessService(
           await tx
             .update(connectionGrants)
             .set(grantValues)
-            .where(eq(connectionGrants.id, personalGrant.id));
+            .where(and(eq(connectionGrants.id, personalGrant.id), eq(connectionGrants.companyId, companyId)));
         } else {
           await tx.insert(connectionGrants).values({
             companyId: connection.companyId,

@@ -361,7 +361,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         await tx
           .update(connectionGrants)
           .set({ ...grantValues, ...authorizer })
-          .where(eq(connectionGrants.id, existingCredentialGrant.id));
+          .where(and(eq(connectionGrants.id, existingCredentialGrant.id), eq(connectionGrants.companyId, connection.companyId)));
       } else {
         await tx.insert(connectionGrants).values({
           companyId: connection.companyId,
@@ -406,7 +406,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
               : ownRefs),
           updatedAt: now(),
         })
-        .where(eq(toolConnections.id, connection.id))
+        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
         .returning();
       if (!updatedConnection)
         throw new Error("OAuth connection was not found");

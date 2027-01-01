@@ -335,7 +335,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           await tx
             .update(connectionGrants)
             .set(grantValues)
-            .where(eq(connectionGrants.id, existingUserGrant.id));
+            .where(and(eq(connectionGrants.id, existingUserGrant.id), eq(connectionGrants.companyId, connection.companyId)));
         } else {
           await tx.insert(connectionGrants).values({
             companyId: connection.companyId,
@@ -405,7 +405,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
                 : current.credentialSecretRefs,
             updatedAt: new Date(),
           })
-          .where(eq(toolConnections.id, connection.id))
+          .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
           .returning();
         if (!updatedConnection)
           throw new Error("OAuth connection was not found");
@@ -656,7 +656,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           credentialRefs: withAccessTokenHeader(current.credentialRefs, accessRef),
           updatedAt: new Date(),
         })
-        .where(eq(toolConnections.id, connection.id))
+        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
         .returning();
       if (!updatedConnection)
         throw new Error("OAuth connection was not found");

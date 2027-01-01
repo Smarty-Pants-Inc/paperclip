@@ -302,7 +302,7 @@ async function finalizeOAuthAccess(
                 revokedByUserId: null,
                 updatedAt: nowAt,
               })
-              .where(eq(connectionGrants.id, existingOrganizationGrant.id));
+              .where(and(eq(connectionGrants.id, existingOrganizationGrant.id), eq(connectionGrants.companyId, companyId)));
           } else {
             const [createdOrganizationGrant] = await tx
               .insert(connectionGrants)
@@ -346,7 +346,7 @@ async function finalizeOAuthAccess(
               revokedByUserId: actorUserId,
               updatedAt: nowAt,
             })
-            .where(eq(connectionGrants.id, personalGrant.id));
+            .where(and(eq(connectionGrants.id, personalGrant.id), eq(connectionGrants.companyId, companyId)));
           await notifyToolConnectionHealth(tx, connection);
           [connection] = await tx
             .update(toolConnections)
