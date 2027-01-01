@@ -54,7 +54,7 @@ import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js
 import { followRefusalRelay, REFUSAL_RECHECK_MS, refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
-import { PERSON_STOP_KEYS, personStopHolds, personStopOutcome } from "../person-stop-result.js";
+import { PERSON_STOP_KEYS, personStopHolds, personStopOutcome, tasksWithWaitingPersonRequest } from "../person-stop-result.js";
 import { companyDefersStranding } from "./pause-hold-guard.js";
 import { readRunCancellation, runStopPresentationJson } from "../run-cancellation.js";
 import { hasRequestedStopMark } from "../explicit-native-continuation.js";
@@ -643,6 +643,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const childCounts = counts(childRows.map(row => ({ issueId: row.parentId, count: row.count })));
     const onboardingIds = new Set(issueFlags.filter(row => row.awaitingFirstInput).map(row => row.id));
     const latestByIssue = new Map(rowsOf<RunRow>(latestRuns).map(row => [row.issueId, row]));
+    // Fork: the turns that a person stopped and that fell after it, their computer lost. A person's request that still waits there has no other
+    // way on than this sweep: the release leaves it where it is while the task is blocked.
+    const fellAfterStop = new Set([...latestByIssue.values()].filter(row => ["failed", "timed_out", "interrupted"].includes(row.status)
+      && personStopHolds(row.resultJson)).map(row => row.issueId));
+    for (const issueId of await tasksWithWaitingPersonRequest(database, companyId, [...fellAfterStop])) fellAfterStop.delete(issueId);
     const olderChecks = await checksOlderThanCut(database, companyId, issueRows.flatMap(issue => {
       const run = latestByIssue.get(issue.id);
       return run?.status === "cancelled" && run.runtimeMode === "native" && issue.monitorNextCheckAt && issue.monitorNextCheckAt > at ? [run.id] : [];
@@ -748,8 +753,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))
             // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
             || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed")
-            // Fork: and one of a run that fell after it, its computer lost.
-            || (["failed", "timed_out", "interrupted"].includes(latest.status) && personStopHolds(latest.resultJson)))),
+            || fellAfterStop.has(issue.id))),
         } : null,
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),

@@ -15,13 +15,24 @@ export function personStopOutcome(result: unknown): "confirmed" | "pending" | nu
 }
 
 /** Fork: whether a person's own confirmed Stop ended this turn, whatever word the run ended with: one whose computer is lost after the Stop
- * ends as failed. Not the Stop of a Pause, nor a press that came after the answer or whose interrupt was never confirmed. */
+ * ends as failed. A computer that is already gone confirms no interrupt, so only a press that found no turn is left out, as the server's own
+ * rule has it (`holdsStop` in native-person-stop-delivery.ts). Nor the Stop of a Pause, nor a press that came after the answer. */
 export function personStopHolds(result: unknown): boolean {
   if (personStopOutcome(result) !== "confirmed") return false;
   const marks = result as Record<string, unknown> & { personStop: { afterResult?: unknown; interrupt?: { state?: unknown } } };
   if (marks.pauseTurnStop || marks.treeHoldTurnStop || marks.pauseStop) return false;
   const { afterResult, interrupt } = marks.personStop;
-  return afterResult !== true && (!interrupt || interrupt.state === "acknowledged");
+  return afterResult !== true && interrupt?.state !== "no_turn";
+}
+
+/** Fork: the tasks among these where a person's request is saved and waits. It ends a Stop's hold on the task: a person wants it to go on. */
+export async function tasksWithWaitingPersonRequest(db: Pick<Db, "selectDistinct">, companyId: string, issueIds: string[]): Promise<Set<string>> {
+  if (!issueIds.length) return new Set();
+  const issueId = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
+  const rows = await db.selectDistinct({ issueId }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    eq(agentWakeupRequests.requestedByActorType, "user"), inArray(issueId, issueIds)));
+  return new Set(rows.map(row => row.issueId));
 }
 
 /** What `personStopHolds` reads, for a reader that doesn't take the whole result. */
