@@ -1,9 +1,9 @@
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { controllerInstances, environmentLeases, type Db } from "@paperclipai/db";
+import { controllerInstances, environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
-import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
+import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { logger } from "../middleware/logger.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
@@ -95,12 +95,33 @@ function warmExpiryDueAtSql() {
  */
 export function warmSandboxExpiryCandidateCondition() {
   return and(
+    warmLeaseCondition(),
+    warmMetadataCondition(),
+    sql`not exists (select 1 from heartbeat_runs other where other.company_id = ${environmentLeases.companyId}
+      and other.id <> ${environmentLeases.heartbeatRunId} and other.status = 'running'
+      and ${environmentLeases.issueId} is not null
+      and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId}))`,
+  );
+}
+
+function warmLeaseCondition() {
+  return and(
     sql`${environmentLeases.status} = 'retained'`,
     eq(environmentLeases.leasePolicy, "reuse_by_environment"),
-    sql`coalesce(${environmentLeases.metadata}->>'driver', '') <> 'plugin'`,
     sql`${environmentLeases.heartbeatRunId} is not null`,
     sql`${environmentLeases.provider} is not null and ${environmentLeases.provider} <> 'local'`,
     sql`${environmentLeases.providerLeaseId} is not null`,
+    sql`not exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
+      and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`,
+    sql`not exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
+      and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
+      and other.status in ('active', 'retained', 'pending_cleanup'))`,
+  );
+}
+
+function warmMetadataCondition() {
+  return and(
+    sql`coalesce(${environmentLeases.metadata}->>'driver', '') <> 'plugin'`,
     sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ?| array['nativeWorkspaceExportResume',
       'sandboxStopAndRetain', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup',
       'portableTaskSuccessor', 'reusableLeaseSuccessor',
@@ -110,22 +131,30 @@ export function warmSandboxExpiryCandidateCondition() {
       = 'harness_backup_restored_elsewhere'`,
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
     sql`coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}', '') <> 'pending'`,
-    sql`not exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
-      and run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))`,
-    sql`not exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
-      and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
-      and other.status in ('active', 'retained', 'pending_cleanup'))`,
-    sql`not exists (select 1 from heartbeat_runs other where other.company_id = ${environmentLeases.companyId}
-      and other.id <> ${environmentLeases.heartbeatRunId} and other.status = 'running'
-      and ${environmentLeases.issueId} is not null
-      and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId}))`,
   );
 }
 
 /** When the next retained warm sandbox's window ends, or null when none waits. */
 export async function nextWarmSandboxStopAt(db: Db): Promise<number | null> {
+  // For the whole fleet, give the anti-join one equality key per task binding.
+  // The point check above uses the equivalent OR. Null bindings never match;
+  // equal bindings need no deduplication under NOT EXISTS.
+  const noSuccessor = sql`not exists (
+    select 1 from (
+      select id, company_id, unnest(array[issue_id, native_issue_id]) as task_id
+      from heartbeat_runs where status = 'running'
+    ) other where other.company_id = ${environmentLeases.companyId}
+      and other.id <> ${environmentLeases.heartbeatRunId} and other.task_id = ${environmentLeases.issueId})`;
+
+  // Join before the poorly estimated JSON filters. The empty path returns the
+  // entire JSON value unpacked; OFFSET 0 keeps PostgreSQL from inlining that
+  // read into each guard and each term of the deadline.
+  const leases = db.select({
+    lastUsedAt: environmentLeases.lastUsedAt,
+    metadata: sql`${environmentLeases.metadata} #> '{}'`.as("metadata"),
+  }).from(environmentLeases).where(sql`${and(warmLeaseCondition(), noSuccessor)} offset 0`).as("environment_leases");
   const [row] = await db.select({ next: sql<string | null>`min(${warmExpiryDueAtSql()})` })
-    .from(environmentLeases).where(warmSandboxExpiryCandidateCondition());
+    .from(leases).where(warmMetadataCondition());
   return row?.next == null ? null : Number(row.next);
 }
 
@@ -245,14 +274,31 @@ async function writeWarmExpiryRecheck(db: Db, lease: typeof environmentLeases.$i
  * The lease's run executed on a live peer controller, which holds its warm session in
  * its own memory, and the lease has no backup stamp from after that run started.
  */
-async function peerOwesWarmClose(db: Db, lease: typeof environmentLeases.$inferSelect): Promise<boolean> {
+async function peerOwesWarmClose(db: Db, lease: typeof environmentLeases.$inferSelect,
+  options: { closing?: boolean } = {}): Promise<boolean> {
   const owner = readEnvironmentLeaseController(lease.metadata);
   if (!owner || owner.bootId === currentControllerBootId()) return false;
   const [peer] = await db.select({ bootId: controllerInstances.bootId }).from(controllerInstances)
     .where(and(eq(controllerInstances.bootId, owner.bootId), sql`${controllerInstances.leaseExpiresAt} > now()`)).limit(1);
   if (!peer) return false;
   const { warmSessionBackupOwed } = await import("./environment-runtime.js");
-  return warmSessionBackupOwed(db, lease);
+  return warmSessionBackupOwed(db, lease, options);
+}
+
+/**
+ * Fork: until when this server leaves a finished run's sandbox alone, because the run's own server is up and can still be
+ * closing the session it holds in memory; or null. An empty registry here is no proof that nothing is left to do, and neither
+ * is a save: that server stops the sandbox itself, right after its close. The hold is the release's own: from its mark, or
+ * from the end of the run while the release has not written one. A Stop ends it.
+ */
+export async function peerWarmCloseHoldEnds(db: Db, lease: typeof environmentLeases.$inferSelect, now = Date.now()): Promise<number | null> {
+  if (lease.status !== "active" || !lease.heartbeatRunId) return null;
+  const [run] = await db.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
+  if (!run || run.status === "cancelled") return null;
+  const since = readWarmCloseOwed(lease)?.since ?? run.finishedAt;
+  const ends = since ? new Date(since).getTime() + WARM_CLOSE_HOLD_MS : 0;
+  return ends > now && await peerOwesWarmClose(db, lease, { closing: true }) ? ends : null;
 }
 
 export async function stopWarmSandboxesPastWindowWhenDue(db: Db, now = new Date()): Promise<{ stopping: number }> {

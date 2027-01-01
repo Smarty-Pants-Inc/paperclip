@@ -53,6 +53,8 @@ export interface ExecutionContinuationEnvelope {
   resumeDelta?: {
     baseRunId: string;
     messages: ExecutionContinuationEnvelope["messages"];
+    /** Acknowledged by the retained task turn; history, not instructions to repeat. */
+    readByEarlierTurnIds?: string[];
   };
   recoveryOutcomes?: Array<{ recoveryActionId: string; decision: unknown }>;
   completedWork: string | null;

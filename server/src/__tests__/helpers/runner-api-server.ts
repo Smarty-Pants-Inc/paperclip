@@ -1,7 +1,7 @@
 // Fork: optionally serve the signed-in live socket on the same test app.
 import { setupLiveEventsWebSocketServer } from "../../realtime/live-events-ws.js";
 import { hashPassword } from "better-auth/crypto";
-import { createBetterAuthInstance, createBetterAuthHandler, resolveBetterAuthSession, resolveBetterAuthSessionFromHeaders } from "../../auth/better-auth.js";
+import { createBetterAuthInstance, createBetterAuthHandler, PAPERCLIP_VERIFIED_CLIENT_IP_HEADER, resolveBetterAuthSession, resolveBetterAuthSessionFromHeaders } from "../../auth/better-auth.js";
 import type { Config } from "../../config.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -79,7 +79,9 @@ export async function startRunnerApiTestServer(options: {
       await db.insert(authAccounts).values({ id: randomUUID(), issuer: "local:credential", accountId: userId,
         providerId: "credential", userId, password: await hashPassword(password), createdAt: new Date(), updatedAt: new Date() });
       const response = await auth.handler(new Request(`${origin}/api/auth/sign-in/email`, {
-        method: "POST", headers: { "Content-Type": "application/json", origin }, body: JSON.stringify({ email: user.email, password }),
+        method: "POST", headers: { "Content-Type": "application/json", origin,
+          // Each person signs in from an address of their own, or a file with many people meets the sign-in's rate limit.
+          [PAPERCLIP_VERIFIED_CLIENT_IP_HEADER]: `10.0.${humanCookies.size >> 8}.${humanCookies.size & 255}` }, body: JSON.stringify({ email: user.email, password }),
       }));
       if (!response.ok) throw new Error(`Fixture sign-in failed (${response.status})`);
       const cookie = response.headers.getSetCookie().map(cookie => cookie.split(";")[0]).join("; ");

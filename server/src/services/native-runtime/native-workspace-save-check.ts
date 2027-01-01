@@ -6,11 +6,16 @@ import { logger } from "../../middleware/logger.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
 
-// Real checks take well under a second. A check cut at this time-out, or by a
-// stop of the run, lets the finish go on as when the check cannot run: the
-// save after the turn stays the authority.
+// The check's quick questions take well under a second in most workspaces; whether an
+// object is missing takes one `git rev-list --objects` per repository, seconds for a
+// large history, and stops when the check's own budget (5 s less) is used up. A check
+// cut at this time-out, or by a stop of the run, lets the finish go on as when the
+// check cannot run: the save after the turn stays the authority.
 const SAVE_CHECK_TIMEOUT_MS = 15_000;
 export const WORKSPACE_SAVE_CHECK_EVENT_TYPE = "workspace.save_check";
+// Whether an object is missing is read from the source, not from the save's copy, and an agent may be unable to
+// restore it. So this refusal is handed back at most this often in a run: it can never keep a turn from finishing.
+const MISSING_OBJECT_REASON = "git_object_missing", MISSING_OBJECT_HAND_BACKS = 3;
 
 type SaveCheckOutcome = { outcome: "passed" | "refused" | "skipped" | "timed_out"; reason: string | null };
 
@@ -19,10 +24,11 @@ type SaveCheckOutcome = { outcome: "passed" | "refused" | "skipped" | "timed_out
  * state the save refuses then holds the task for a person. Throws the refusal
  * back to the agent while it can still repair it. A blocker report is checked
  * too, but hears a refusal only once per run: after the repair, or after that
- * one hand-back, it goes through and hands the task to its owner unchanged.
+ * one hand-back, it goes through and hands the task to its owner unchanged. Any
+ * other finish hears a missing Git object at most three times per run.
  * Every finish leaves one run event: its outcome (a skip and why included), the
- * refusal's reason code, and its duration. The event never holds file contents,
- * the environment, or a path.
+ * refusal's reason code, or that not every repository was asked for missing objects,
+ * and its duration. The event never holds file contents, the environment, or a path.
  */
 export async function finishWorkspaceSaveCheck(input: {
   db: Db; binding: { companyId: string; agentId: string; executionWorkspaceId?: string | null }; runId: string;
@@ -38,7 +44,8 @@ export async function finishWorkspaceSaveCheck(input: {
       eventType: WORKSPACE_SAVE_CHECK_EVENT_TYPE, stream: "system", level: outcome === "refused" || outcome === "timed_out" ? "warn" : "info",
       message: `workspace save check: ${outcome}${reason ? ` (${reason})` : ""} in ${durationMs} ms`,
       payload: { schema: "paperclip.workspace-save-check.v1", outcome, reason, durationMs, startedAt: new Date(startedAt).toISOString(),
-        ...(blocked ? { disposition: "blocked", handedBack, ...(handedBackReason ? { handedBackReason } : {}) } : {}) },
+        ...(blocked ? { disposition: "blocked" } : {}),
+        ...(blocked || reason === MISSING_OBJECT_REASON ? { handedBack, ...(handedBackReason ? { handedBackReason } : {}) } : {}) },
     }).then(() => true, () => false); // The record cannot change the finish.
   };
   const workspaceId = input.binding.executionWorkspaceId, leaseId = input.remoteTarget?.leaseId;
@@ -57,28 +64,30 @@ export async function finishWorkspaceSaveCheck(input: {
     await record(outcome, reason);
     return;
   }
-  if (!blocked) {
+  if (!blocked && reason !== MISSING_OBJECT_REASON) {
     await record(outcome, reason);
     throw new Error(refusal);
   }
-  // A blocked report hears the refusal once per run. Its record is the mark, so a hand-back that could not be
+  // A blocked report hears the refusal once per run, any other a missing object three times. Its record is the mark, so a hand-back that could not be
   // recorded is not made, nor one whose mark cannot be read (unknown): the report goes through, and the save after the
   // turn holds the task as before. An unreadable mark is logged and recorded as such; `reason` keeps the refusal's code.
-  const handedBack = await blockedRefusalHandedBack(input.db, input.binding.companyId, input.runId).catch((error: unknown) => {
-    logger.warn({ runId: input.runId, ...errorKind(error) }, "workspace save check: the blocked refusal's hand-back mark is unreadable");
+  const handedBack = await refusalHandBacks(input.db, input.binding.companyId, input.runId, blocked).catch((error: unknown) => {
+    logger.warn({ runId: input.runId, ...errorKind(error) }, "workspace save check: the refusal's hand-back mark is unreadable");
     return null;
   });
-  const handBack = handedBack === false;
+  const handBack = handedBack !== null && handedBack < (blocked ? 1 : MISSING_OBJECT_HAND_BACKS);
   if (await record(outcome, reason, handBack, handedBack === null ? "check_unreadable" : undefined) && handBack) throw new Error(refusal);
 }
 
-async function blockedRefusalHandedBack(db: Db, companyId: string, runId: string): Promise<boolean> {
-  const [row] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+/** How often this run heard a refusal: on a blocked report any one, on another finish a missing object. */
+async function refusalHandBacks(db: Db, companyId: string, runId: string, blocked: boolean): Promise<number> {
+  const rows = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
     eq(heartbeatRunEvents.eventType, WORKSPACE_SAVE_CHECK_EVENT_TYPE),
-    sql`${heartbeatRunEvents.payload}->>'disposition' = 'blocked'`,
-    sql`${heartbeatRunEvents.payload}->'handedBack' = 'true'::jsonb`)).limit(1);
-  return Boolean(row);
+    blocked ? sql`${heartbeatRunEvents.payload}->>'disposition' = 'blocked'`
+      : sql`${heartbeatRunEvents.payload}->>'disposition' is null and ${heartbeatRunEvents.payload}->>'reason' = ${MISSING_OBJECT_REASON}`,
+    sql`${heartbeatRunEvents.payload}->'handedBack' = 'true'::jsonb`)).limit(blocked ? 1 : MISSING_OBJECT_HAND_BACKS);
+  return rows.length;
 }
 
 /** An error's SQLSTATE code (from it or a cause) and its class: never its message, query, parameters or a path. */
@@ -144,6 +153,7 @@ export async function nativeWorkspaceSaveCheck(input: {
     if (result.exitCode !== 0) return { outcome: "skipped", reason: "check_failed" };
     const stdout = result.stdout.trim();
     if (stdout === JSON.stringify({ ok: true })) return { outcome: "passed", reason: null };
+    if (stdout === JSON.stringify({ ok: true, everyRepositoryAsked: false })) return { outcome: "passed", reason: "not_every_repository_asked" };
     return readRemoteWorkspaceSaveCheck(stdout)
       ?? (remoteWorkspaceSaveCheckTimedOut(stdout) ? { outcome: "timed_out", reason: "check_budget" } : { outcome: "skipped", reason: "check_unreadable" });
   } catch {
@@ -192,19 +202,15 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
           : ` If you no longer need this linked worktree, git -C ${repo} worktree remove --force . removes it instead.`);
       break;
     case "unsupported_git_setting":
-      repair = setting?.[2] === "promisor_remote_url_not_portable"
-        ? `In ${where}, the partial-clone remote has a fetch or push URL that a restored copy cannot use. Give it a portable https or ssh URL; for a no-push guard use git -C ${repo} remote set-url --push <remote> https://no-push.invalid/<name>.git.`
-        : setting?.[2] === "promisor_remote_without_url"
-          ? `In ${where}, a filtered fetch by URL recorded a partial-clone remote with no url setting. If you fetched from an https or ssh URL, name it: git -C ${repo} config remote.<URL>.url <URL>. A local path or file:// URL is not carried; fetch from a portable URL instead.`
-          : file?.[2] === "alternate_object_store"
-            ? `In ${where}, the object store borrows objects from another store. Run git -C ${repo} repack -a -d, then remove the file ${file[1]} in the repository's Git directory; ${gitPath(file[1]!)}.`
-            : file && !file[1]!.includes("(")
-              ? `In ${where}, the entry ${file[1]} in the repository's Git directory is not a regular file. Remove it; ${gitPath(file[1]!)}.`
-              : file
-                ? `In ${where}, an entry under objects/ in the repository's Git directory is not a regular file; its name is hidden here. Remove it; ${gitPath("objects")}.`
-                : setting && !/\(/u.test(setting[1]!)
-                  ? `In ${where}, the setting ${setting[1]} has a value the save does not carry. Correct it, or remove it with git -C ${repo} config --unset-all ${setting[1]}.`
-                  : `In ${where}, a setting has a value the save does not carry; its remote or branch name is hidden here. Find it with git -C ${repo} config --local --list, then correct or remove it.`;
+      repair = file?.[2] === "alternate_object_store"
+        ? `In ${where}, the object store borrows objects from another store. Run git -C ${repo} repack -a -d, then remove the file ${file[1]} in the repository's Git directory; ${gitPath(file[1]!)}.`
+        : file && !file[1]!.includes("(")
+          ? `In ${where}, the entry ${file[1]} in the repository's Git directory is not a regular file. Remove it; ${gitPath(file[1]!)}.`
+          : file
+            ? `In ${where}, an entry under objects/ in the repository's Git directory is not a regular file; its name is hidden here. Remove it; ${gitPath("objects")}.`
+            : setting && !/\(/u.test(setting[1]!)
+              ? `In ${where}, the setting ${setting[1]} has a value the save does not carry. Correct it, or remove it with git -C ${repo} config --unset-all ${setting[1]}.`
+              : `In ${where}, a setting has a value the save does not carry; its remote or branch name is hidden here. Find it with git -C ${repo} config --local --list, then correct or remove it.`;
       repair += root ? keepRoot : " A repository you do not need can be removed instead.";
       break;
     case "credential_in_git_remote":
@@ -213,6 +219,12 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
     case "invalid_git_repository":
       repair = `${where[0]!.toUpperCase()}${where.slice(1)} is damaged, for example a removed worktree's .git file. Run git worktree prune in its main repository and remove the stale .git entry`
         + (root ? `.${keepRoot}` : ", or remove the directory.");
+      break;
+    case "git_object_missing":
+      // Never offer to remove the .git or the directory here: the repository's commits are real, and removing it loses them.
+      repair = `Git reports an object missing from ${where}; run git -C ${repo} fsck --connectivity-only --no-dangling to list what is missing. `
+        + "Do not remove the repository's .git or its directory: that would lose its commits. "
+        + "Restore the missing object only from a trusted copy of this repository, for example its remote, if you can.";
       break;
     case "unsafe_git_link":
       repair = `${repoPath ? `In ${where}, the .git entry or a file in the repository's Git directory` : "A .git entry, or a file inside one,"} is a symbolic link. Replace it with the real directory or file${root ? `.${keepRoot}` : ", or remove the repository."}`;

@@ -22,6 +22,7 @@ import { readRemoteRunnerRecoveryError, RemoteRunnerRecoveryError } from "../nat
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { requestInterruptedNativeTurnRetry } from "./restart-interrupted-turn.js";
 import { buildPaperclipWakePayload } from "./run-preparation.js";
+import { holdAgentStarts } from "../../__tests__/helpers/hold-agent-starts.fork.js";
 
 let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -124,6 +125,7 @@ it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attemp
       metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } });
     // Occupy the only execution slot on other work so the actual winner stays queued for inspection.
     await db.insert(heartbeatRuns).values({ ...scope, status: "running", startedAt: earlier });
+    await holdAgentStarts(db, agentId);
     const events = new Map([["turn started", "turn.started"], ["tool started", "tool.execution.started"], ["tool progressed", "tool.execution.progressed"]]);
     const eventType = events.get(scenario);
     if (eventType) await db.insert(heartbeatRunEvents).values({ ...scope, runId: source, eventType, seq: 1 });

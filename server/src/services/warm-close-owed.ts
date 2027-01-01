@@ -11,7 +11,15 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/run-terminal-status
 export const WARM_CLOSE_OWED_KEY = "warmCloseOwed";
 /** How long a release keeps a sandbox running for a busy or failing warm close, from the mark, before it stops and keeps it. */
 export const WARM_CLOSE_HOLD_MS = 5 * 60_000;
-export type WarmCloseOwed = { leaseId: string; since: string; failedCloses: number; borrowedCloseBootId?: string };
+/** While another run's session is the one to close, a held release looks this often whether that happened. */
+export const BORROWED_CLOSE_RECHECK_MS = 30_000;
+export type WarmCloseOwed = {
+  leaseId: string; since: string; failedCloses: number;
+  borrowedCloseBootId?: string;
+  /** Older holds know only the boot. They cannot accept an empty-registry answer. */
+  borrowedCloseRunId?: string;
+  ownerAbsentAt?: string;
+};
 
 /** The close this lease owes, when its marker names this lease. */
 export function readWarmCloseOwed(lease: { id: string; metadata: Record<string, unknown> | null }): WarmCloseOwed | null {
@@ -21,7 +29,23 @@ export function readWarmCloseOwed(lease: { id: string; metadata: Record<string, 
   if (record.leaseId !== lease.id || typeof record.since !== "string" || !Number.isFinite(Date.parse(record.since))) return null;
   return { leaseId: lease.id, since: record.since,
     ...(typeof record.borrowedCloseBootId === "string" && record.borrowedCloseBootId ? { borrowedCloseBootId: record.borrowedCloseBootId } : {}),
+    ...(typeof record.borrowedCloseRunId === "string" ? { borrowedCloseRunId: record.borrowedCloseRunId } : {}),
+    ...(typeof record.ownerAbsentAt === "string" && Number.isFinite(Date.parse(record.ownerAbsentAt))
+      && Date.parse(record.ownerAbsentAt) >= Date.parse(record.since) ? { ownerAbsentAt: record.ownerAbsentAt } : {}),
     failedCloses: typeof record.failedCloses === "number" ? record.failedCloses : 0 };
+}
+
+/**
+ * When a deferred release looks at its lease again. A wait for another run's session is not a failed release: it does not
+ * lengthen the backoff. No retry skips past the end of the hold, so the sandbox stops then and not at a later backoff step.
+ */
+export function heldReleaseRetry(lease: { id: string; metadata: Record<string, unknown> | null }, previousAttempts: number,
+  retryAt: (attempts: number) => string, now = Date.now()): { attempts: number; retryAt: string } {
+  const owed = readWarmCloseOwed(lease), holdEnds = owed ? Date.parse(owed.since) + WARM_CLOSE_HOLD_MS : 0;
+  const borrowed = holdEnds > now && Boolean(owed?.borrowedCloseBootId);
+  const attempts = borrowed ? Math.max(1, previousAttempts) : previousAttempts + 1, next = retryAt(attempts);
+  if (holdEnds <= now) return { attempts, retryAt: next };
+  return { attempts, retryAt: new Date(Math.min(Date.parse(next), holdEnds, borrowed ? now + BORROWED_CLOSE_RECHECK_MS : holdEnds)).toISOString() };
 }
 
 /**

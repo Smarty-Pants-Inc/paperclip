@@ -10,6 +10,7 @@ import { remoteTerminationReceipt } from "../../services/remote-execution-termin
 import { createSystemRecovery } from "../../services/system-recovery-state.js";
 import { createChatChannelHarness } from "./harness.js";
 import { type TestDb, describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.js";
+import { holdAgentStarts } from "../helpers/hold-agent-starts.fork.js";
 
 type Source = "linked person" | "unlinked sender" | "person in an agent's wake" | "linked person in an agent's wake";
 const SOURCES: Source[] = ["linked person", "unlinked sender", "person in an agent's wake", "linked person in an agent's wake"];
@@ -35,6 +36,7 @@ describeEmbeddedPostgres("a message that a refused run carried after a Stop", ()
     await db.update(agents).set({ adapterType: "paperclip_runner", status: "running",
       runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
     await db.insert(heartbeatRuns).values({ id: capacityRunId, companyId, agentId, status: "running", contextSnapshot: { issueId: randomUUID() } });
+    await holdAgentStarts(db, agentId);
     runningProcesses.set(capacityRunId, { child: {} as never, graceSec: 0, processGroupId: null });
     onTestFinished(() => { runningProcesses.delete(capacityRunId); });
     await db.update(issues).set({ status: "in_progress", executionRunId: null }).where(eq(issues.id, issueId));

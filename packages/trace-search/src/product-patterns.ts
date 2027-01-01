@@ -30,7 +30,7 @@ import { createHash } from "node:crypto";
  * is not refused here.
  */
 export const MIRRORED_PRODUCT_SOURCES: ReadonlyArray<readonly [string, string]> = Object.freeze([
-  ["server/src/redaction.ts", "70e73704f2feee2db7837cc401d8f2afb6be119d8a8c3fc99d95b520a0872d72"],
+  ["server/src/redaction.ts", "1571893d81dcdb0f7da74f031d09ba235ee3ca55abad97d691c46235bd68dbed"],
   ["packages/adapter-utils/src/command-redaction.ts", "15e137e4bb0e934e710ede9be9cd58dabf1e5b66ea57cf3c81e8b7c8ce4402cb"],
   ["server/src/middleware/invitation-token-redaction.ts", "df3c95d253f4e2c1f437cdf151e609e7ff8b350528cecfdd7db64b6c01602aec"],
 ] as const);

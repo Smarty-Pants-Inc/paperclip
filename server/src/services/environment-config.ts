@@ -349,6 +349,7 @@ async function resolveConfigSecretRefsForRuntime(input: {
   }
   if (targets.length === 0) return { ...input.config };
 
+  const group = { environmentId: input.context.consumerId, refs: targets };
   const resolvedValues = await Promise.all(
     targets.map(({ path, secretId }) =>
       input.readOnlyInspection
@@ -366,7 +367,7 @@ async function resolveConfigSecretRefsForRuntime(input: {
             issueId: input.context.issueId ?? null,
             heartbeatRunId: input.context.heartbeatRunId ?? null,
             configPath: path,
-          }),
+          }, group),
     ),
   );
 
@@ -624,6 +625,8 @@ export function normalizeEnvironmentConfigForProbe(input: {
 export async function normalizeEnvironmentConfigForPersistence(input: {
   db: Db;
   operation?: "create" | "update";
+  /** The config is new, not an edit of a saved one, so unset values take the provider's defaults. */
+  applyProviderDefaults?: boolean;
   companyId: string;
   environmentName: string;
   driver: EnvironmentDriver;
@@ -644,7 +647,6 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
         issues: parsed.error.issues,
       });
     }
-    const secrets = secretService(input.db);
     const { privateKey, ...stored } = parsed.data;
     if (stored.tailscaleConnectionId) {
       const binding = await tailscaleConnectionService(input.db).environmentBinding(input.companyId, stored.tailscaleConnectionId, stored.tailscaleDeviceId!);
@@ -663,12 +665,7 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
         value: privateKey,
         actor: input.actor,
       });
-      if (
-        stored.privateKeySecretRef &&
-        stored.privateKeySecretRef.secretId !== nextPrivateKeySecretRef.secretId
-      ) {
-        await secrets.remove(stored.privateKeySecretRef.secretId);
-      }
+      // Fork: a key that this one replaces goes once the save has worked (environment-own-key.fork.ts), never here.
     }
     return {
       ...stored,
@@ -699,6 +696,10 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
       workerManager: input.pluginWorkerManager,
       provider: parsed.data.provider,
       config: stripSandboxProviderEnvelope(parsed.data),
+      // Parsing supplies false for an omitted value. Only a new config may replace that fallback.
+      ...(input.applyProviderDefaults && input.config?.reuseLease === undefined
+        ? { applyReuseLeaseDefault: true }
+        : {}),
     });
     return await persistConfigSecretRefs({
       db: input.db,
@@ -755,7 +756,7 @@ export async function resolveEnvironmentDriverConfigForRuntime(
     applyCustomImageTemplate?: boolean;
     readOnlyCustomImageTemplate?: boolean;
     readOnlyInspection?: boolean;
-    /** A resolved sandbox carrying secret inputs cannot be reused as a later grant. */
+    /** Called when the sandbox settings name a secret, before it is read. */
     onSandboxSecretInput?: () => void;
     onResolvedCustomImageTemplate?: (identity: { id: string; capturedAt: string | null; templateKind: string; bindingField: string }) => void;
   },

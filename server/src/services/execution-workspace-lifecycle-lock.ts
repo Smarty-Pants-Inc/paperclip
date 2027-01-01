@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+import { limitTransaction } from "./transaction-limits.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -16,10 +17,15 @@ export async function acquireExecutionWorkspaceLifecycleLock(
   );
 }
 
+/** For a sweep over many workspaces: how long to wait for one that somebody else is working on, and how long this
+ * process may stop inside the transaction before PostgreSQL ends it. */
+export type LifecycleLockBounds = { waitMs: number; idleMs: number };
+
 export async function withExecutionWorkspaceLifecycleLock<T>(
   db: Db,
   workspaceId: string,
   work: (tx: Transaction) => Promise<T>,
+  bounds?: LifecycleLockBounds,
 ): Promise<T> {
   const [source] = await db.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
     providerType: executionWorkspaces.providerType, sourceIssueId: executionWorkspaces.sourceIssueId, cwd: executionWorkspaces.cwd, providerRef: executionWorkspaces.providerRef }).from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
@@ -33,6 +39,8 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
   ].filter((id): id is string => Boolean(id)))].sort();
   const workWithLifecycle = () => withDedicatedDbConnection(db, (connection) =>
     connection.transaction(async (tx) => {
+      // First, so that the keepalive below holds the idle limit off for as long as this process runs.
+      if (bounds) await limitTransaction(tx, { lockMs: bounds.waitMs, idleMs: bounds.idleMs });
       const rows = await tx.execute(
         sql`select pg_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${workspaceId}`}, 0)),
           (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`,
@@ -55,7 +63,8 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
     }),
   );
   return (projectIds.length || issueIds.length) && source
-    ? withWorkspaceSourceLocks(db, { companyId: source.companyId, projectIds, issueIds }, workWithLifecycle)
+    ? withWorkspaceSourceLocks(db, { companyId: source.companyId, projectIds, issueIds }, workWithLifecycle, false,
+      bounds && { waitMs: bounds.waitMs })
     : workWithLifecycle();
 }
 

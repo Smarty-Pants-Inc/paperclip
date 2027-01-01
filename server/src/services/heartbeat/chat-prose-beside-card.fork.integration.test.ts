@@ -155,9 +155,10 @@ describe.skipIf(!support.supported)("live completion of a chat with its own card
     expect(settled.notices[0]).toContain("Waiting for you:");
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  it("leaves the response with the card by default", async () => {
-    const settled = await liveRun(undefined);
-    expect(settled.posted).toEqual([]);
-    expect(settled.decision).toMatchObject({ chosenSource: "none", commentAction: "none" });
+  // An agent goes on after its question, so what it writes then is its reply.
+  it.each([undefined, "0"])("posts the answer written after the card also without the setting (%j)", async setting => {
+    const settled = await liveRun(setting);
+    expect(settled.posted, JSON.stringify(settled.decision)).toEqual([answer]);
+    expect(settled.decision).toMatchObject({ chosenSource: "final_agent_message", commentAction: "create" });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });

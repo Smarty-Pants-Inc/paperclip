@@ -60,6 +60,7 @@ if (!embeddedPostgresSupport.supported) {
 }
 
 import { createIssueQueuedCommentsHarness, type QueuedCommentsDb } from "./helpers/issue-queued-comments-harness.js";
+import { holdAgentStarts } from "./helpers/hold-agent-starts.fork.js";
 
 describeEmbeddedPostgres("issue queued-comment steering routes", () => {
   const h = createIssueQueuedCommentsHarness("paperclip-queued-comments-steering-");
@@ -106,6 +107,7 @@ describeEmbeddedPostgres("issue queued-comment steering routes", () => {
         .where(eq(agents.id, seeded.agentId));
       await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
         status: "running", contextSnapshot: { issueId: randomUUID() } });
+      await holdAgentStarts(db, seeded.agentId);
       const client = app(seeded.companyId);
       const queue = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`).expect(200);
       expect(queue.body).toMatchObject({ protocol: "paperclip_runner_v1", steeringDisposition: "temporarily_unavailable" });
@@ -382,6 +384,7 @@ describeEmbeddedPostgres("issue queued-comment steering routes", () => {
     await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
       status: "running", contextSnapshot: { issueId: randomUUID() },
     });
+    await holdAgentStarts(db, seeded.agentId);
     const client = app(seeded.companyId, "other-operator");
     const queue = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`).expect(200);
     expect(queue.body.targetRunId).toBeNull();
@@ -426,6 +429,7 @@ describeEmbeddedPostgres("issue queued-comment steering routes", () => {
     await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
       status: "running", contextSnapshot: { issueId: randomUUID() },
     });
+    await holdAgentStarts(db, seeded.agentId);
     const successorAgentId = owner === "same" ? seeded.agentId : randomUUID();
     if (owner === "other") await db.insert(agents).values({ id: successorAgentId,
       companyId: seeded.companyId, name: "Independent agent", role: "engineer",
@@ -480,6 +484,7 @@ describeEmbeddedPostgres("issue queued-comment steering routes", () => {
     await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
       status: "running", contextSnapshot: { issueId: randomUUID() },
     });
+    await holdAgentStarts(db, seeded.agentId);
     const client = app(seeded.companyId, "other-operator");
     const queue = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`).expect(200);
     await request(client).post(`/api/issues/${seeded.issueId}/queued-comments/interrupt`).send({
@@ -529,6 +534,7 @@ describeEmbeddedPostgres("issue queued-comment steering routes", () => {
     await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
       status: "running", contextSnapshot: { issueId: randomUUID() },
     });
+    await holdAgentStarts(db, seeded.agentId);
     await heartbeatService(db).resumeQueuedRuns();
     expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId)))[0].status)
       .toBe("deferred_issue_execution");
@@ -584,6 +590,7 @@ describeEmbeddedPostgres("issue queued-comment steering routes", () => {
     await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
       status: "running", contextSnapshot: { issueId: randomUUID() },
     });
+    await holdAgentStarts(db, seeded.agentId);
     await heartbeatService(db).resumeQueuedRuns();
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId));
     expect(wake.status).toBe("queued");

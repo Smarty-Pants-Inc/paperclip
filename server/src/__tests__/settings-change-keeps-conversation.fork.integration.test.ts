@@ -2,9 +2,9 @@
 // A change of settings starts the process anew, never the conversation: one conversation, one change of each kind.
 // conversation-keep-rule.fork.integration.test.ts has the closed list of reasons that end a conversation.
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { agents, agentTaskSessions, authUsers, companyMemberships, companySecrets, companySecretVersions, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
+import { agents, agentTaskSessions, authUsers, companyMemberships, companySecrets, companySecretVersions, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, projects } from "@paperclipai/db";
 import { agentService } from "../services/agents.js";
 import { environmentService } from "../services/environments.js";
 import { buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
@@ -12,7 +12,9 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { issueService } from "../services/issues.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { settleStartupStop } from "../services/person-stop-before-turn.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { liveAppsForExecution } from "../services/native-runtime/live-assigned-mcp-tools.js";
 import { warmIdleCloseRetryTiming, warmRetirementSaveWait } from "../services/native-runtime/native-session-executor.js";
 import { writeSaveWait } from "../services/native-runtime/owner-wait-line.fork.js";
@@ -417,7 +419,42 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(events.findIndex(event => event.payload?.state === "restored")).toBeLessThan(events.findIndex(event => event.eventType === "session.resumed" || event.eventType === "turn.started"));
   }, 120_000);
 
-  it.each([true, false])("a conversation lost only when the program starts: the person reads that the last turn could not be saved, where that is so (%s)", async unsaved => {
+  const expectNewSessionLine = async (t: Seeded, runId: string, reason: string | null) => {
+    const lines = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
+      .filter(comment => comment.metadata?.sourceRunId === runId);
+    await expect.poll(async () => (await lines()).length, { timeout: 10_000 }).toBe(1);
+    await expect.poll(() => plainReason(t, runId), { timeout: 10_000 }).toBe(reason);
+  };
+
+  it("a conversation lost only when the program starts: without a failed save a new one answers immediately", async () => {
+    const t = await seed({ warm: true });
+    expectStarted(await t.run(), t.first);
+    await t.saveSettings({ idleTimeoutMs: 200_000 });
+    t.gate.losesSession = true;
+    const next = await t.message("Please go on.");
+    expectStarted(next!, t.first);
+    await expectNewSessionLine(t, next!.row.id, null);
+    expect(next!.turn!.message).not.toContain("the last turn of the one before could not be saved");
+  }, 120_000);
+
+  const interruption = async (t: Seeded) => {
+    const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    return taskInterruptionPresentation(t.db, task!);
+  };
+  // Advance only the deadline the server recorded for this opening. No new wake or Retry from the person.
+  const retryOpening = async (t: Seeded, runId: string, attempt: number) => {
+    expect(await interruption(t)).toMatchObject({
+      observedRunId: runId, state: "retry_scheduled", canRetry: false, userAction: null,
+    });
+    const due = await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(and(
+      eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.phase, "retryable_failure"), isNotNull(nativeRunFinalizations.nextAttemptAt),
+    )).returning({ attempt: nativeRunFinalizations.attempt });
+    expect(due).toEqual([{ attempt }]);
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.heartbeat.drainActiveRunExecutions();
+  };
+
+  it.each(["comes back", "stays lost"])("a conversation lost only when the program starts: the save gets through and the conversation %s", async end => {
     const t = await seed({ warm: true });
     const first = await t.run();
     expectStarted(first, t.first);
@@ -425,20 +462,51 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     warmRetirementSaveWait.delaysMs = [5, 5, 5];
     try {
       await t.saveSettings({ idleTimeoutMs: 200_000 });
-      if (unsaved) {
-        t.gate.failedSaves = 1_000;
-        expect((await t.message("One."))?.row.status).toBe("failed");
-        t.gate.failedSaves = 0;
-      }
+      t.gate.failedSaves = 1_000;
+      const waited = await t.message("Count the blue shells.");
+      expect(waited?.row).toMatchObject({ status: "failed", resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+      t.gate.failedSaves = 0;
       t.gate.losesSession = true;
+      t.gate.says = "There are seven blue shells.";
       const next = await t.message("Please go on.");
-      expect(next!.row.status, JSON.stringify([next!.row.error, next!.row.errorCode])).toBe("succeeded");
-      expect(next!.turn?.how).toBe("opened");
-      const lines = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
-        .filter(comment => (comment.metadata as { sourceRunId?: string } | null)?.sourceRunId === next!.row.id);
-      await expect.poll(async () => (await lines()).length, { timeout: 10_000 }).toBe(1);
-      expect(await plainReason(t, next!.row.id)).toBe(unsaved ? "your last turn could not be saved, so this answer comes in a new conversation" : null);
-      expect(JSON.stringify(next!.turn!.message).includes("the last turn of the one before could not be saved")).toBe(unsaved);
+      expect(first.turn!.program.closed, "the save succeeded before the opening failed").toBe(true);
+      expect(next!.row).toMatchObject({ status: "failed", errorCode: "native_session_interrupted" });
+      expect(next!.turn).toBeNull();
+
+      t.gate.losesSession = end === "stays lost";
+      await retryOpening(t, next!.row.id, 1);
+      if (end === "stays lost") {
+        await retryOpening(t, next!.row.id, 2);
+        await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60_000));
+        await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+        await t.heartbeat.resumeQueuedRuns();
+        await t.heartbeat.drainActiveRunExecutions();
+      }
+
+      const runs = await t.runs();
+      const answer = runs.at(-1)!;
+      expect(runs).toHaveLength(end === "comes back" ? 3 : 4);
+      expect(answer.status, answer.error ?? "automatic answer").toBe("succeeded");
+      expect(t.turns).toHaveLength(2);
+      const turn = t.turns[1]!;
+      expect(turn.runId).toBe(answer.id);
+      expect(turn.message).toContain("Count the blue shells.");
+      expect(turn.message).toContain("Please go on.");
+      expect(turn.message).not.toContain("the last turn of the one before could not be saved");
+      const replies = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
+        .filter(c => c.authorType === "agent" && c.createdByRunId !== first.row.id);
+      await expect.poll(replies, { timeout: 10_000 }).toMatchObject([{ createdByRunId: answer.id, body: t.gate.says }]);
+      expect(await interruption(t)).toMatchObject({ state: "resolved", canRetry: false, userAction: null });
+      if (end === "comes back") {
+        expect(answer.id).toBe(next!.row.id);
+        expect(answer.nativeSessionId).toBe(first.row.nativeSessionId);
+        expect(turn.how).toBe("recovered");
+        expect(await plainReason(t, answer.id)).toBeNull();
+      } else {
+        expect(answer.nativeSessionId).not.toBe(first.row.nativeSessionId);
+        expect(turn.how).toBe("opened");
+        await expectNewSessionLine(t, answer.id, "the saved conversation could not be continued");
+      }
     } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; t.gate.losesSession = false; }
   }, 120_000);
 

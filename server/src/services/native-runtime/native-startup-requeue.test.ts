@@ -10,6 +10,7 @@ import { heartbeatService } from "../heartbeat.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { acknowledgeNativeStartupCleanup, NATIVE_STARTUP_CLEANUP_PENDING } from "./native-startup-cleanup.js";
+import { noteConversationSource } from "./conversation-copies.fork.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON, prepareNativeStartupRequeue } from "./native-startup-requeue.js";
 
@@ -118,8 +119,14 @@ describeEmbeddedPostgres("requeue of a startup that timed out", () => {
     return lease!.metadata as Record<string, unknown>;
   }
 
-  it("queues the same wake again and keeps the task open", async () => {
+  it.each([false, true])("queues the same wake again and keeps the task open (source noted: %s)", async noted => {
     const seeded = await seed();
+    if (noted) {
+      const [source] = await db.insert(heartbeatRuns).values({ companyId, agentId, nativeIssueId: seeded.issueId, nativeSessionId: randomUUID(),
+        runtimeMode: "native", driverKind: "pi_rpc", status: "succeeded", createdAt: new Date(Date.now() - 60_000),
+        startedAt: new Date(Date.now() - 60_000), finishedAt: new Date(Date.now() - 50_000) }).returning();
+      await noteConversationSource(db, source!, seeded.runId);
+    }
     await heartbeatService(db).cancelRun(seeded.runId, NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON);
     const after = await state(seeded);
     expect(after.run).toMatchObject({ status: "cancelled", errorCode: "cancelled",
@@ -129,6 +136,8 @@ describeEmbeddedPostgres("requeue of a startup that timed out", () => {
       contextSnapshot: { wakeReason: "issue_interaction_resolved", interactionId: seeded.interactionId,
         wakeCommentIds: (after.run.contextSnapshot as Record<string, unknown>).wakeCommentIds } });
     expect(after.successors[0]!.contextSnapshot).not.toHaveProperty("forceFreshSession");
+    if (noted) expect(after.run.contextSnapshot).toHaveProperty("paperclipConversationSource");
+    expect(after.successors[0]!.contextSnapshot).not.toHaveProperty("paperclipConversationSource");
     expect(after.issue).toMatchObject({ status: "in_progress", executionRunId: after.successors[0]!.id });
     expect(after.coordinator).toMatchObject({ leaseOwner: null, failureCode: "native_retry_cancelled" });
     expect(after.recoveries).toEqual([]);

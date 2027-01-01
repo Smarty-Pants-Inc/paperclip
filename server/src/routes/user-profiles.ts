@@ -1,5 +1,6 @@
 import { withoutGoogleActivityDetailsForSupportSession } from "../services/cloud-support-session.js";
 import { issueDisplayStatusSql } from "../services/issue-display-status.js";
+import { textAsUuid } from "../database-id-filter.js";
 import { Router } from "express";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -19,9 +20,12 @@ import type {
   UserProfileWindowStats,
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
+import { withoutClosedWords } from "../services/activity-task-text.js";
 import { visibleIssueCondition } from "../services/issue-visibility.js";
+import { detailsWithoutTaskList } from "../services/activity-issue-queries.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { assertCompanyAccess } from "./authz.js";
+import { readableTasks, taskReader } from "./task-reader-gate.fork.js";
 import { actsForThePerson, dashboardActivityCondition, dashboardAuditConversationCondition, dashboardConversationCondition } from "../services/responsibility-privacy.js";
 
 type CompanyUserRow = {
@@ -335,9 +339,39 @@ export function userProfileRoutes(db: Db) {
 
     const row = await resolveCompanyUser(db, companyId, userSlug);
     if (!row) throw notFound("User not found");
+    const readable = await readableTasks(db, req); // Fork: the profile names only tasks its reader may open. The counts and costs are of all.
     const canonicalSlug = userSlugCandidates(row)[0] ?? row.principalId;
     const userId = row.userId ?? row.principalId;
 
+    const newestActivity = db
+      .select({
+        id: activityLog.id,
+        action: activityLog.action,
+        entityType: activityLog.entityType,
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+        actorType: activityLog.actorType,
+        runId: activityLog.runId,
+        createdAt: activityLog.createdAt,
+      })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.actorType, "user"),
+          eq(activityLog.actorId, userId),
+          // As the company feed: a person's own private entries (their links, say) show to them only.
+          dashboardActivityCondition(req.actor.type === "board" ? req.actor.userId : null),
+          // Fork: nor do the entries of a link thread.
+          dashboardAuditConversationCondition(req.actor.type === "board" ? req.actor.userId : null, { actsForPerson: actsForThePerson(req.actor) }),
+          // Ours: as the company feed, which asks for each entry of a task by itself (`offset 0`, see activity.ts).
+          sql`(${activityLog.entityType} <> 'issue' or exists (select 1 from ${issues} where ${issues.companyId} = ${companyId}
+            and ${issues.id} = ${textAsUuid(activityLog.entityId)} and ${visibleIssueCondition()} and ${readable} offset 0))`,
+        ),
+      )
+      .orderBy(desc(activityLog.createdAt))
+      .limit(12)
+      .as("newest_activity");
     const [stats, daily, recentIssues, recentActivity, topAgents, topProviders] = await Promise.all([
       Promise.all(
         PROFILE_WINDOWS.map((entry) =>
@@ -362,6 +396,7 @@ export function userProfileRoutes(db: Db) {
         .where(
           and(
             eq(issues.companyId, companyId),
+            readable,
             visibleIssueCondition(),
             dashboardConversationCondition(req.actor), // Fork: a link thread is listed only to its own readers.
             userIssueInvolvementSql(companyId, userId),
@@ -370,30 +405,9 @@ export function userProfileRoutes(db: Db) {
         .orderBy(desc(issues.updatedAt))
         .limit(8),
       db
-        .select({
-          id: activityLog.id,
-          action: activityLog.action,
-          entityType: activityLog.entityType,
-          entityId: activityLog.entityId,
-          details: activityLog.details,
-          actorType: activityLog.actorType,
-          runId: activityLog.runId,
-          createdAt: activityLog.createdAt,
-        })
-        .from(activityLog)
-        .where(
-          and(
-            eq(activityLog.companyId, companyId),
-            eq(activityLog.actorType, "user"),
-            eq(activityLog.actorId, userId),
-            // As the company feed: a person's own private entries (their links, say) show to them only.
-            dashboardActivityCondition(req.actor.type === "board" ? req.actor.userId : null),
-            // Fork: nor do the entries of a link thread.
-            dashboardAuditConversationCondition(req.actor.type === "board" ? req.actor.userId : null, { actsForPerson: actsForThePerson(req.actor) }),
-          ),
-        )
-        .orderBy(desc(activityLog.createdAt))
-        .limit(12),
+        .select({ ...newestActivity._.selectedFields, details: detailsWithoutTaskList(newestActivity.details) })
+        .from(newestActivity)
+        .orderBy(desc(newestActivity.createdAt)),
       db
         .select({
           agentId: costEvents.agentId,
@@ -443,7 +457,7 @@ export function userProfileRoutes(db: Db) {
       db,
       req.actor,
       companyId,
-      recentActivity,
+      await withoutClosedWords(db, taskReader(req), companyId, recentActivity),
     );
     const filteredRecentActivity = await redactUnauthorizedRecordActivityRows(
       db,

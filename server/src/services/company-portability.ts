@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
-import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, isUuidLike, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { isModelPolicyConfigured } from "./model-policy.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -66,6 +66,8 @@ import {
   ROUTINE_TRIGGER_KINDS,
   ROUTINE_TRIGGER_SIGNING_MODES,
   deriveProjectUrlKey,
+  hasNonAsciiContent,
+  normalizeProjectUrlKey,
   envConfigSchema,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
@@ -100,6 +102,7 @@ import { issueService } from "./issues.js";
 import { ownerRuleCoversTask } from "./responsibility-privacy.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { projectService } from "./projects.js";
+import { closedPlace, newPrivateRootsDisabled, operatorRefusal } from "./new-private-root.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
 import { secretService } from "./secrets.js";
@@ -111,6 +114,8 @@ import {
 } from "./catalog-provenance.js";
 import { resolvePortableExportAgentSelection } from "./company-portability-agent-selection.js";
 import { normalizePortablePath } from "./portable-path.js";
+import { redactAgentAdapterConfig, redactEventPayload } from "../redaction.js";
+import { withoutHiddenSettings } from "../lib/hidden-agent-settings.fork.js";
 import type {
   ImportIssueRow,
   ImportIssueCommentRow,
@@ -128,6 +133,8 @@ import { managedAgentProfileService } from "./managed-agent-profiles.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
 import { runWithImportRenameAuthority } from "../lib/request-attribution.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
+import type { ExportReader } from "./export-reader.fork.js";
+import { assertMayAddWorkspaces, forgetClosedProjects, projectPlanNow, projectsClosedToImporter, replaceOpenProject } from "./import-projects.fork.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
 const EXPORT_ISSUE_READ_CONCURRENCY = 2;
@@ -601,6 +608,23 @@ function isSensitiveEnvKey(key: string) {
   );
 }
 
+/** Fork: a value that holds a key, whatever its name is. */
+function isHiddenEnvValue(key: string, value: unknown) {
+  return redactEventPayload({ [key]: value })?.[key] !== value;
+}
+
+/** Fork: said by the export and by the import of its package. */
+function warnOfHiddenSettings(label: string, extension: Record<string, unknown>, warnings: string[]) {
+  for (const setting of readStringArray(extension.hiddenSettings) ?? []) {
+    warnings.push(`${label} setting ${setting} is not in this package because its value is hidden. Enter it again after the import.`);
+  }
+}
+
+/** Fork: the address of a repository without the sign-in that can stand in it. */
+function withoutSignIn(repoUrl: string | null) {
+  return repoUrl?.replace(/^(https?:\/\/)[^/\s]*@/i, "$1") ?? null;
+}
+
 function normalizePortableProjectEnv(value: unknown): AgentEnvConfig | null {
   const parsed = envConfigSchema.safeParse(value);
   return parsed.success ? parsed.data : null;
@@ -646,7 +670,7 @@ function extractPortableScopedEnvInputs(
 
     if (isPlainRecord(binding) && binding.type === "plain") {
       const defaultValue = asString(binding.value);
-      const isSensitive = isSensitiveEnvKey(key);
+      const isSensitive = isSensitiveEnvKey(key) || isHiddenEnvValue(key, binding.value);
       const portability = defaultValue && isAbsoluteCommand(defaultValue)
         ? "system_dependent"
         : "portable";
@@ -676,9 +700,9 @@ function extractPortableScopedEnvInputs(
         description: `Optional default for ${key} on ${scope.label}`,
         agentSlug: scope.agentSlug,
         projectSlug: scope.projectSlug,
-        kind: isSensitiveEnvKey(key) ? "secret" : "plain",
+        kind: isSensitiveEnvKey(key) || isHiddenEnvValue(key, binding) ? "secret" : "plain",
         requirement: "optional",
-        defaultValue: isSensitiveEnvKey(key) ? "" : binding,
+        defaultValue: isSensitiveEnvKey(key) || isHiddenEnvValue(key, binding) ? "" : binding,
         portability,
       });
     }
@@ -764,6 +788,10 @@ type ImportPlanInternal = {
   include: CompanyPortabilityInclude;
   collisionStrategy: CompanyPortabilityCollisionStrategy;
   selectedAgents: CompanyPortabilityAgentManifestEntry[];
+  /** The target's projects as the plan read them. The import goes by the same list: two projects can share a key. */
+  existingProjects: Awaited<ReturnType<ReturnType<typeof projectService>["list"]>>;
+  /** One sentence for each existing project that the import would file tasks in and that takes none. */
+  closedProjects: string[];
 };
 
 type ImportMode = "board_full" | "agent_safe";
@@ -780,6 +808,8 @@ type ImportBehaviorOptions = {
   assertCanCreateAgents?: () => Promise<void>;
   /** Runs before writes with the existing agents a replace would overwrite; throws to refuse. */
   assertMayReplaceAgents?: (companyId: string, agentIds: string[]) => Promise<void>;
+  /** Runs before writes for each imported task whose settings go to an agent the company already has; throws to refuse. */
+  assertMayChooseTaskSettings?: (companyId: string, agentId: string, settings: unknown, tx?: Db) => Promise<void>;
 };
 
 type AgentLike = {
@@ -867,7 +897,8 @@ function asBoolean(value: unknown): boolean | null {
 
 type PortableAgentPermissionGrant = CompanyPortabilityAgentManifestEntry["permissionGrants"][number];
 
-const VALID_PERMISSION_KEYS = new Set<PermissionKey>(PERMISSION_KEYS);
+// Instance-wide delegation is never portable to another company or agent.
+const VALID_PERMISSION_KEYS = new Set<PermissionKey>(PERMISSION_KEYS.filter(key => key !== "run_slots:manage"));
 
 function normalizePortablePermissionGrants(value: unknown): PortableAgentPermissionGrant[] {
   if (!Array.isArray(value)) return [];
@@ -1484,7 +1515,9 @@ async function buildPortableProjectWorkspaces(
       !asString(workspace.repoUrl) || !asString(workspace.repoRef) || !asString(workspace.defaultRef)
         ? await inferPortableWorkspaceGitMetadata(workspace)
         : { repoUrl: null, repoRef: null, defaultRef: null };
-    const repoUrl = asString(workspace.repoUrl) ?? inferredGitMetadata.repoUrl;
+    const savedRepoUrl = asString(workspace.repoUrl) ?? inferredGitMetadata.repoUrl;
+    const repoUrl = withoutSignIn(savedRepoUrl);
+    if (repoUrl !== savedRepoUrl) warnings.push(`Project ${projectSlug} workspace ${workspace.name} repoUrl was exported without the sign-in in it.`);
     if (!repoUrl) {
       warnings.push(`Project ${projectSlug} workspace ${workspace.name} was omitted from export because it does not have a portable repoUrl.`);
       continue;
@@ -1877,6 +1910,39 @@ function uniqueProjectName(baseName: string, existingProjectSlugs: Set<string>) 
     if (!existingProjectSlugs.has(candidateSlug)) return candidateName;
     idx += 1;
   }
+}
+
+/**
+ * Where importBundle will file a task that names a project, known before it saves anything: each name, and the id of the
+ * existing project behind it, or null for a project that the import makes. It takes the project plans in the order of the
+ * writes, because each write can give a project another key: a replace can rename it, and a name that is taken gets a
+ * number (resolveProjectNameForUniqueShortname). A plan's own slug goes before the key of any project.
+ */
+function plannedTaskProjects(
+  existing: Array<{ id: string; name: string; urlKey: string }>,
+  plans: CompanyPortabilityPreviewResult["plan"]["projectPlans"],
+): Map<string, string | null> {
+  const byKey = new Map<string, string | null>(existing.map((project) => [project.urlKey, project.id]));
+  const bySlug = new Map<string, string | null>();
+  const shortnames = new Map<string, string | null>(existing.map((project) => [project.id, normalizeProjectUrlKey(project.name)]));
+  plans.forEach((plan, index) => {
+    if (plan.action === "skip") return;
+    const existingId = plan.action === "update" ? plan.existingProjectId : null;
+    const row = existingId ?? `new project ${index}`;
+    const wanted = normalizeProjectUrlKey(plan.plannedName);
+    // A name with other than ASCII letters gets no number. Its key ends in a part of the project's id.
+    const plain = wanted !== null && !hasNonAsciiContent(plan.plannedName);
+    let shortname = wanted;
+    if (plain && wanted !== shortnames.get(row)) {
+      const taken = new Set([...shortnames].flatMap(([id, name]) => id === row ? [] : [name]));
+      for (let suffix = 2; taken.has(shortname); suffix += 1) shortname = `${wanted}-${suffix}`;
+    }
+    shortnames.set(row, shortname);
+    if (plain) byKey.set(shortname!, existingId);
+    else if (existingId) byKey.set(deriveProjectUrlKey(plan.plannedName, existingId), existingId);
+    bySlug.set(plan.slug, existingId);
+  });
+  return new Map([...byKey, ...bySlug]);
 }
 
 function normalizeInclude(input?: Partial<CompanyPortabilityInclude>): CompanyPortabilityInclude {
@@ -3265,6 +3331,7 @@ function buildManifestFromPackageFiles(
     });
 
     manifest.envInputs.push(...readAgentEnvInputs(extension, slug));
+    warnOfHiddenSettings(`Agent ${slug}`, extension, warnings);
 
     if (frontmatter.kind && frontmatter.kind !== "agent") {
       warnings.push(`Agent markdown ${agentPath} does not declare kind: agent in frontmatter.`);
@@ -3475,6 +3542,7 @@ function buildManifestFromPackageFiles(
       cancelledAt: readPortableIssueTimestamp(extension.cancelledAt, warnings, `Task ${slug}`, "cancelledAt"),
       metadata: isPlainRecord(extension.metadata) ? extension.metadata : null,
     });
+    warnOfHiddenSettings(`Task ${slug}`, extension, warnings);
     if (frontmatter.kind && frontmatter.kind !== "task") {
       warnings.push(`Task markdown ${taskPath} does not declare kind: task in frontmatter.`);
     }
@@ -3552,7 +3620,7 @@ export function parseGitHubSourceUrl(rawUrl: string) {
 }
 
 
-export function companyPortabilityService(db: Db, storage?: StorageService) {
+export function companyPortabilityService(db: Db, storage?: StorageService, reader?: ExportReader /* Fork: who asks for an export. */) {
   const companies = companyService(db);
   const agents = agentService(db);
   const agentsLifecycle = () => createAgentLifecycle(db);
@@ -4006,11 +4074,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     }
 
     const projectsSvc = projectService(db);
-    const issuesSvc = issueService(db);
+    const issuesSvc = reader ? reader.issues(issueService(db)) : issueService(db); // Fork: as its reader sees them.
     const routinesSvc = routineService(db);
-    const allProjectsRaw = include.projects || include.issues ? await projectsSvc.list(companyId) : [];
+    const companyProjects = include.projects || include.issues ? await projectsSvc.list(companyId) : [];
+    const allProjectsRaw = reader ? await reader.projects(companyProjects) : companyProjects;
+    if (reader && (include.projects || include.issues)) warnings.push(...await reader.warnings());
     const allProjects = allProjectsRaw.filter((project) => !project.archivedAt);
-    const allRoutinesRaw = include.issues ? await routinesSvc.list(companyId) : [];
+    const companyRoutines = include.issues ? await routinesSvc.list(companyId) : [];
+    const allRoutinesRaw = reader ? await reader.routines(companyRoutines) : companyRoutines;
     const builtInRoutineRows = allRoutinesRaw.filter((routine) =>
       managedRoutineIds.has(routine.id) || routine.originKind === "built_in_agent_bundle"
     );
@@ -4047,7 +4118,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const resolveIssueBySelector = async (selector: string) => {
       const trimmed = selector.trim();
       if (!trimmed) return null;
-      return trimmed.includes("-")
+      return trimmed.includes("-") && !isUuidLike(trimmed) // Fork: a task's id has dashes, too.
         ? issuesSvc.getByIdentifier(trimmed)
         : issuesSvc.getById(trimmed);
     };
@@ -4176,7 +4247,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       if (!storage) {
         warnings.push("Skipped company logo from export because storage is unavailable.");
       } else {
-        const logoAsset = await assetRecords.getById(company.logoAssetId);
+        const savedLogo = await assetRecords.getById(company.logoAssetId);
+        const logoAsset = reader ? await reader.file(savedLogo) : savedLogo;
         if (!logoAsset) {
           warnings.push(`Skipped company logo ${company.logoAssetId} because the asset record was not found.`);
         } else if (await isLinkThreadAsset(db, logoAsset)) {
@@ -4291,15 +4363,21 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         );
         envInputs.push(...exportedEnvInputs);
         const adapterDefaultRules = ADAPTER_DEFAULT_RULES_BY_TYPE[agent.adapterType] ?? [];
+        // Fork: what the agent's page hides stays out, for every reader. The package names it, so export and import can both say so.
+        const adapterSettings = normalizePortableConfig(agent.adapterConfig), runtimeSettings = normalizePortableConfig(agent.runtimeConfig);
+        const openAdapter = withoutHiddenSettings(adapterSettings, redactAgentAdapterConfig(adapterSettings), "adapterConfig");
+        const openRuntime = withoutHiddenSettings(runtimeSettings, redactEventPayload(runtimeSettings), "runtimeConfig");
+        const openMetadata = isPlainRecord(agent.metadata) ? withoutHiddenSettings(agent.metadata, redactEventPayload(agent.metadata), "metadata") : null;
+        const hiddenSettings = [...openAdapter.hidden, ...openRuntime.hidden, ...(openMetadata?.hidden ?? [])];
         const portableAdapterConfig = pruneDefaultLikeValue(
-          normalizePortableConfig(agent.adapterConfig),
+          openAdapter.settings,
           {
             dropFalseBooleans: true,
             defaultRules: adapterDefaultRules,
           },
         ) as Record<string, unknown>;
         const portableRuntimeConfig = pruneDefaultLikeValue(
-          normalizePortableConfig(agent.runtimeConfig),
+          openRuntime.settings,
           {
             dropFalseBooleans: true,
             defaultRules: RUNTIME_DEFAULT_RULES,
@@ -4361,7 +4439,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           permissions: portablePermissions,
           permissionGrants: portablePermissionGrants.length > 0 ? portablePermissionGrants : undefined,
           budgetMonthlyCents: (agent.budgetMonthlyCents ?? 0) > 0 ? agent.budgetMonthlyCents : undefined,
-          metadata: (agent.metadata as Record<string, unknown> | null) ?? null,
+          metadata: openMetadata?.settings ?? null,
+          hiddenSettings: hiddenSettings.length > 0 ? hiddenSettings : undefined,
         });
         if (isPlainRecord(extension) && agentEnvInputs.length > 0) {
           extension.inputs = {
@@ -4584,6 +4663,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         },
         issue.description ?? "",
       );
+      // Fork: a task's own settings for its agent, by the same rule as the agent's.
+      const { adapterConfig: taskSettings, ...taskOverrides } = (issue.assigneeAdapterOverrides ?? {}) as Record<string, unknown>;
+      const openTask = isPlainRecord(taskSettings) ? withoutHiddenSettings(taskSettings, redactAgentAdapterConfig(taskSettings), "adapterConfig") : null;
       const extension = stripEmptyValues({
         identifier: issue.identifier,
         status: issue.status,
@@ -4602,7 +4684,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         billingCode: issue.billingCode ?? null,
         projectWorkspaceKey: projectWorkspaceKey ?? undefined,
         executionWorkspaceSettings: issue.executionWorkspaceSettings ?? undefined,
-        assigneeAdapterOverrides: issue.assigneeAdapterOverrides ?? undefined,
+        assigneeAdapterOverrides: openTask ? { ...taskOverrides, adapterConfig: openTask.settings } : issue.assigneeAdapterOverrides ?? undefined,
+        hiddenSettings: openTask?.hidden.length ? openTask.hidden : undefined,
         comments: comments.length > 0
           ? comments.map((comment) => ({
               body: comment.body,
@@ -4727,7 +4810,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       warnings.push(`Skipped ${referencedEmbeddedAssetIds.length} embedded image asset${referencedEmbeddedAssetIds.length === 1 ? "" : "s"} because storage is unavailable.`);
     } else if (storage) {
       for (const assetId of referencedEmbeddedAssetIds) {
-        const asset = await assetRecords.getById(assetId);
+        const savedAsset = await assetRecords.getById(assetId);
+        const asset = reader ? await reader.file(savedAsset) : savedAsset;
         // Embedded references only pull bytes for assets owned by the
         // exporting company: a crafted URL naming another company's asset id
         // must not leak that asset's bytes into the bundle.
@@ -5072,6 +5156,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const issuePlans: CompanyPortabilityPreviewResult["plan"]["issuePlans"] = [];
     const existingProjectSlugToProject = new Map<string, { id: string; name: string }>();
     const existingProjectSlugs = new Set<string>();
+    let existingProjects: ImportPlanInternal["existingProjects"] = [];
 
     if (input.target.mode === "existing_company") {
       const existingAgents = await agents.list(input.target.companyId);
@@ -5081,12 +5166,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         existingAgentIds.add(existing.id);
         existingSlugs.add(slug);
       }
-      const existingProjects = await projects.list(input.target.companyId);
+      existingProjects = await projects.list(input.target.companyId);
       for (const existing of existingProjects) {
         if (!existingProjectSlugToProject.has(existing.urlKey)) {
           existingProjectSlugToProject.set(existing.urlKey, { id: existing.id, name: existing.name });
         }
         existingProjectSlugs.add(existing.urlKey);
+      }
+      // Fork: a project that the importer can't open is not there for him. Only its address stays taken.
+      for (const closed of await projectsClosedToImporter(db, input.target.companyId, existingProjects)) {
+        if (existingProjectSlugToProject.get(closed.urlKey)?.id === closed.id) existingProjectSlugToProject.delete(closed.urlKey);
       }
 
       const existingSkills = await companySkills.listFull(input.target.companyId);
@@ -5170,10 +5259,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       for (const manifestProject of manifest.projects) {
         const existing = existingProjectSlugToProject.get(manifestProject.slug) ?? null;
         if (!existing) {
+          // Fork: an address that is taken, though nobody is known to have it, is a closed project's. The plan says the new one, and not why.
+          const address = deriveProjectUrlKey(manifestProject.name, manifestProject.name);
+          const plannedName = existingProjectSlugToProject.has(address) ? manifestProject.name : uniqueProjectName(manifestProject.name, existingProjectSlugs);
+          if (plannedName !== manifestProject.name) existingProjectSlugs.add(deriveProjectUrlKey(plannedName, plannedName));
           projectPlans.push({
             slug: manifestProject.slug,
             action: "create",
-            plannedName: manifestProject.name,
+            plannedName,
             existingProjectId: null,
             reason: null,
           });
@@ -5258,6 +5351,20 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
     }
 
+    // A project that takes no new tasks stops the import here, before anything is saved. importIssues asks again.
+    const closedProjects: string[] = [];
+    if (newPrivateRootsDisabled() && include.issues && input.target.mode === "existing_company") {
+      const taskProjects = plannedTaskProjects(existingProjects, projectPlans);
+      const filedIn = new Set(manifest.issues.flatMap((issue) => issue.projectSlug && !issue.recurring ? [issue.projectSlug] : []));
+      for (const slug of filedIn) {
+        const projectId = taskProjects.get(slug);
+        if (!projectId || !await closedPlace(db, input.target.companyId, { projectIds: [projectId] })) continue;
+        closedProjects.push(`This import files tasks in the project "${slug}", which is archived and private, so it takes no new tasks. `
+          + "Take the project out of the archive, or give the tasks another project.");
+      }
+      errors.push(...closedProjects);
+    }
+
     const preview: CompanyPortabilityPreviewResult = {
       include,
       targetCompanyId,
@@ -5287,6 +5394,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       include,
       collisionStrategy,
       selectedAgents,
+      existingProjects,
+      closedProjects,
     };
   }
 
@@ -5353,6 +5462,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const kept: PortableAgentPermissionGrant[] = [];
       for (const grant of manifestAgent.permissionGrants ?? []) {
         if (agent.role === "ceo" && grant.permissionKey === "agents:create" && ceoHiringDenial(manifestAgent.permissions)) continue;
+        if (grant.permissionKey === "run_slots:manage") {
+          warnings.push("Dropped run_slots:manage: only an instance admin can delegate run slots to a named agent.");
+          continue;
+        }
         if (grant.permissionKey === INBOX_READ_PERMISSION) {
           warnings.push(`Dropped the inbox:read grant for agent ${manifestAgent.slug ?? "(unnamed)"}: ${INBOX_READ_DROPPED_WARNING}`);
           await logActivity(db, {
@@ -5373,6 +5486,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     };
     const mode = resolveImportMode(options);
     const plan = await buildPreview(input, options);
+    if (plan.closedProjects.length > 0) throw operatorRefusal(plan.closedProjects.join(" "));
     if (plan.preview.errors.length > 0) {
       throw unprocessable(`Import preview has errors: ${plan.preview.errors.join("; ")}`);
     }
@@ -5383,6 +5497,21 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       .flatMap((entry) => entry.action === "update" && entry.existingAgentId ? [entry.existingAgentId] : []);
     if (options?.assertMayReplaceAgents && replacedAgentIds.length > 0 && input.target.mode === "existing_company") {
       await options.assertMayReplaceAgents(input.target.companyId, replacedAgentIds);
+    }
+    if (input.target.mode === "existing_company") {
+      const withWorkspaces = new Set(plan.source.manifest.projects.flatMap((project) => project.workspaces.length > 0 ? [project.slug] : []));
+      await assertMayAddWorkspaces(db, input.target.companyId, plan.preview.plan.projectPlans.flatMap((entry) => entry.action === "update" && entry.existingProjectId && withWorkspaces.has(entry.slug) ? [entry.existingProjectId] : [])); // Fork
+    }
+    const created = new Set(plan.preview.plan.agentPlans.filter((entry) => entry.action === "create").map((entry) => entry.slug));
+    const tasksWithSettings = plan.include.issues ? plan.source.manifest.issues.filter((issue) => !issue.recurring
+      && issue.assigneeAdapterOverrides && issue.assigneeAgentSlug && !created.has(issue.assigneeAgentSlug)) : [];
+    if (options?.assertMayChooseTaskSettings && tasksWithSettings.length > 0 && input.target.mode === "existing_company") {
+      const { companyId } = input.target;
+      const existingAgentIds = new Map((await agents.list(companyId)).map((agent) => [normalizeAgentUrlKey(agent.name) ?? agent.id, agent.id]));
+      for (const issue of tasksWithSettings) {
+        const agentId = existingAgentIds.get(issue.assigneeAgentSlug!);
+        if (agentId) await options.assertMayChooseTaskSettings(companyId, agentId, sanitizeImportedIssueAssigneeAdapterOverrides(issue.assigneeAdapterOverrides));
+      }
     }
     if (
       mode === "agent_safe"
@@ -5793,10 +5922,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         preImportExistingAgentIds.add(existing.id);
         agentStatusById.set(existing.id, existing.status);
       }
+      // plannedTaskProjects foretells what these two maps say once the projects are saved. Change them together.
       const importedSlugToProjectId = new Map<string, string>();
       const importedProjectWorkspaceIdByProjectSlug = new Map<string, Map<string, string>>();
       const existingProjectSlugToId = new Map<string, string>();
-      const existingProjects = await projects.list(targetCompany.id);
+      const existingProjects = input.target.mode === "existing_company" ? plan.existingProjects : await projects.list(targetCompany.id);
       for (const existing of existingProjects) {
         existingProjectSlugToId.set(existing.urlKey, existing.id);
       }
@@ -6050,9 +6180,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
 
       if (include.projects) {
-        for (const planProject of plan.preview.plan.projectPlans) {
-          const manifestProject = sourceManifest.projects.find((project) => project.slug === planProject.slug);
+        for (const planned of plan.preview.plan.projectPlans) {
+          const manifestProject = sourceManifest.projects.find((project) => project.slug === planned.slug);
           if (!manifestProject) continue;
+          const planProject = await projectPlanNow(db, targetCompany.id, planned, manifestProject.name); // Fork: it may be closed by now.
           if (planProject.action === "skip") {
             resultProjects.push({
               slug: planProject.slug,
@@ -6096,7 +6227,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
 
           let projectId: string | null = null;
           if (planProject.action === "update" && planProject.existingProjectId) {
-            const updated = await projects.update(planProject.existingProjectId, projectPatch);
+            const updated = await replaceOpenProject(db, projects, targetCompany.id, planProject.existingProjectId, projectPatch); // Fork
             if (!updated) {
               warnings.push(`Skipped update for missing project ${planProject.existingProjectId}.`);
               resultProjects.push({
@@ -6238,6 +6369,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         const workProductRows: ImportIssueWorkProductRow[] = [];
         const attachmentRows: ImportIssueAttachmentRow[] = [];
 
+        await forgetClosedProjects(db, targetCompany.id, [importedSlugToProjectId, existingProjectSlugToId], importedProjectWorkspaceIdByProjectSlug); // Fork
         for (const manifestIssue of sourceManifest.issues) {
           const markdownRaw = readPortableTextFile(plan.source.files, manifestIssue.path);
           const parsed = markdownRaw ? parseFrontmatterMarkdown(markdownRaw) : null;
@@ -6636,7 +6768,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         // statements, turning what used to be one round-trip per row into a
         // handful per table. Empty buffers are skipped so an issues-free import
         // (e.g. routines only) issues no writes at all.
-        if (issueRows.length > 0) await issues.importIssues(targetCompany.id, issueRows, actorAgentId, actorAgentCompanyId);
+        const withSettings = issueRows.filter((row) => row.assigneeAgentId && row.assigneeAdapterOverrides);
+        const mayChoose = options?.assertMayChooseTaskSettings, companyId = targetCompany.id;
+        if (issueRows.length > 0) await issues.importIssues(targetCompany.id, issueRows, actorAgentId, actorAgentCompanyId,
+          ...(mayChoose && withSettings.length > 0 ? [async (tx: Db) => {
+            for (const row of withSettings) await mayChoose(companyId, row.assigneeAgentId!, row.assigneeAdapterOverrides, tx);
+          }] : []));
         // Imported issues are historical work, not new inbox items. Seed a
         // per-user inbox archive for the importing board user so a large import
         // (a real 1,418-task company shipped every task to the inbox) does not

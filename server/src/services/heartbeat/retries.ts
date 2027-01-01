@@ -1,16 +1,18 @@
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { isWorkspacePreparationWait } from "../pre-dispatch-execution-evidence.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { beforeCapTurn, CAP_START_RETRY_KEY, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
-import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
+import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
+import { personTaskRunIds } from "../person-task-input.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
@@ -85,6 +87,7 @@ import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
   MAX_TURN_CONTINUATION_RETRY_REASON,
   WORKSPACE_BUSY_RETRY_REASON,
+  AGENT_DIRECTORY_BUSY_RETRY_REASON,
   AI_CONNECTION_BUSY_RETRY_REASON,
   AI_CONNECTION_POOL_WAIT_RETRY_REASON,
   PROVIDER_LIMIT_WAIT_RETRY_REASON,
@@ -206,6 +209,14 @@ export function usesServerRestartLane(run: LaneRun, preparationLaneTakesRun?: bo
     resultJson: run.resultJson ?? null, controllerBootId: run.controllerBootId ?? null, controllerProcess: run.controllerProcess });
 }
 
+// Earlier versions used two-minute checks. Keep the hour-long window
+// for a direct task turn, without changing old or automatic wait budgets.
+const minuteUpdateAttempts = WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts * 2;
+function minuteUpdate(run: Parameters<typeof executionFailureRetryCount>[0]) {
+  return run.scheduledRetryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason &&
+    run.contextSnapshot?.minuteRuntimeUpdate === true;
+}
+
 export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailureRetryCount>[0]
   & Partial<Parameters<typeof isServerReplacementInterruption>[0]>, now = new Date()): boolean {
   // A restart or replacement is not a failure: only its own bound applies
@@ -216,7 +227,8 @@ export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailur
     : run.errorCode === STORAGE_UNAVAILABLE_CODE
       ? executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= STORAGE_UNAVAILABLE_RETRY.maxAttempts
       : run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
-        ? executionRetryAttemptCount(run, WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason) >= WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts
+        ? executionRetryAttemptCount(run, WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason) >=
+          (minuteUpdate(run) ? minuteUpdateAttempts : WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts)
         : executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
         || executionRetryAttemptCount(run, INTERRUPTED_PREPARATION_RETRY_REASON) >= INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS;
 }
@@ -552,6 +564,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       workspaceWait?: StrandedWorkspaceRetry;
     },
   ) {
+    // A failed-turn retry deliberately withdrawn before dispatch is not itself a transient failure.
+    if (run.status === "cancelled" && !run.startedAt && run.errorCode === "native_status_retry_superseded") {
+      return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: "The failed-turn retry was superseded." };
+    }
     if (await refuseCapRetry(db, run)) {
       return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: CAP_START_MESSAGE };
     }
@@ -578,7 +594,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
-    if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+    // Fork: a refused resume of the saved sandbox takes part when its refusal can pass (it then names its environment).
+    if (!opts?.retryReason && (run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE || run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE)
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
           // The provider named when it starts sandboxes again, so the quick
@@ -634,6 +651,17 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const retryReason = opts?.retryReason ??
       (usesServerRestartLane(run, interruptedPreparation) ? SERVER_RESTART_RETRY_REASON
         : interruptedPreparation ? INTERRUPTED_PREPARATION_RETRY_REASON : BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON);
+    // Keep faster checks (notably the 5–15 second agent directory backoff).
+    // Persist the cadence on the retry: exhaustion and restart must agree.
+    const updating = retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason;
+    const minuteCheck = updating && run.scheduledRetryReason === retryReason
+      ? minuteUpdate(run)
+      : (opts?.delayMs ?? 0) > 60_000 && (isPreparationWaitRetryReason(retryReason) ||
+        retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) &&
+        (await personTaskRunIds(db, [run.id])).has(run.id);
+    if (minuteCheck) {
+      opts = { ...opts, delayMs: 60_000, ...(updating ? { maxAttempts: minuteUpdateAttempts } : {}) };
+    }
     const wakeReason =
       opts?.wakeReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON;
     // Interrupted preparation spent no provider work: its own lane, bounded
@@ -648,6 +676,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           : serverRestartLane ? SERVER_RESTART_RETRY_MAX_ATTEMPTS : BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS),
       ),
     );
+    if (retryReason === WORKSPACE_BUSY_RETRY_REASON && (await personTaskRunIds(db, [run.id])).has(run.id)) {
+      opts = { ...opts, delayMs: 60_000 };
+    }
     const consumedAttempts = serverRestartLane
       ? serverRestartAttemptCount(run, now) : executionRetryAttemptCount(run, retryReason);
     // An exhausted undated quota wait still owns its task and exact input.
@@ -709,7 +740,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const transfer = interruptedPreparationLane ? readPredecessorRetirementFallback(run.resultJson)?.transferRetryAfterMs : undefined;
     const transientRetryNotBefore = transfer !== undefined
       ? transferRetryAt({ failedAt: run.finishedAt ?? now, runId: run.id, attempt: nextAttempt, retryAfterMs: transfer })
-      : transientRecovery?.retryNotBefore ?? null;
+      // Fork: a refused resume that waits for the provider keeps the deadline of the sandbox's last writer.
+      : retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE
+        ? readTransientRetryNotBeforeFromRun(run)
+        : transientRecovery?.retryNotBefore ?? null;
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
@@ -878,6 +912,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(parkQuota ? parseObject(quotaWait.recoveredInput) : {}),
         ...contextSnapshot,
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
+        ...(updating ? { minuteRuntimeUpdate: minuteCheck } : {}),
         retryOfRunId: run.id,
         // The normal transient backoff must not outlive a newly linked approval.
         ...(opts?.workspaceWait ? workspaceWaitContext(opts.workspaceWait) : {}),
@@ -1022,6 +1057,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          // Fork: a later message's start in this chat can come before this plan, and takes this run's message along.
+          if (issueId && await (await import("../native-runtime/unheard-chat-messages.fork.js")).laterStartHasMessage(tx as unknown as Db, run, issueId))
+            return { outcome: "not_scheduled", errorCode: "issue_execution_lock_changed", issueId, details: { issueId },
+              reason: "A later start in this chat already has this run's message, so it is not planned again." };
           if (opts?.workspaceWait && (opts.workspaceWait.issueId !== lockIssueId || !await opts.workspaceWait.stillNeeded(tx as unknown as Db))) {
             return { outcome: "not_scheduled", errorCode: "workspace_wait_changed", issueId, details: {},
               reason: "The task or its shared workspace wait changed before the retry was scheduled." };
@@ -1291,7 +1330,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           }
           const continuation = issueId && (retryReason === "transient_failure" || retryReason === SERVER_RESTART_RETRY_REASON
             || retryReason === INTERRUPTED_PREPARATION_RETRY_REASON || isPreparationWaitRetryReason(retryReason)
-            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON)
+            // Fork: a run that found the task's folder held never started. Without a next try the person's message would end with it.
+            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON
+            || (retryReason === WORKSPACE_BUSY_RETRY_REASON && isWorkspacePreparationWait(run)))
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,

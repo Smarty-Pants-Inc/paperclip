@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, agents, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
-import { acknowledgeChatCompletionReply } from "../services/chat-completion-delivery.js";
+import { agentWakeupRequests, agents, assets, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships,
+  heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
+import { acknowledgeChatCompletionReply, chatCompletionDeliveryService, recordCompletedHandoffRead } from "../services/chat-completion-delivery.js";
 import { findCommentaryBeforeOwnCard } from "../services/chat-prose-beside-card.js";
 import { issueService } from "../services/issues.js";
 import { resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
@@ -69,9 +69,9 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     return { companyId, agentId, issueId, reportRunId, deliveryId, taskId };
   }
 
-  const send = async (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, body: string) => {
+  const send = async (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, body: string, attachmentIds?: string[]) => {
     const response = await request(h.app(f.companyId, OWNER)).post(`/api/issues/${f.issueId}/comments`)
-      .send({ body, clientRequestId: randomUUID() });
+      .send({ body, clientRequestId: randomUUID(), attachmentIds });
     expect(response.status, JSON.stringify(response.body)).toBe(201);
     return response.body.id as string;
   };
@@ -81,6 +81,12 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
   type Chat = Awaited<ReturnType<typeof chatWithQueuedReport>>;
   const reportScope = (f: Chat) => and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.reportRunId));
   const chatScope = (f: Chat) => and(eq(issues.companyId, f.companyId), eq(issues.id, f.issueId));
+  // The message the server would steer into the report's live turn next.
+  const steeringHead = async (f: Chat) => {
+    const [issue] = await db.select().from(issues).where(chatScope(f));
+    const [report] = await db.select().from(heartbeatRuns).where(reportScope(f));
+    return (await findAutomaticSteeringHead(db as never, issue!, report!, false))?.commentId ?? null;
+  };
   const runsOf = (f: Chat) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
 
   it.each([["ON", "true"], ["OFF", "false"]] as const)("the report run's first turn answers the message (cross-process work %s)", async (_arm, crossProcess) => {
@@ -111,13 +117,9 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     expect([...await deliveredQueuedCommentIds(db as never, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
       commentIds: [message] })]).toEqual([message]);
     expect((await conversationOwedInputs(db as never, f.companyId, [f.issueId])).has(f.issueId)).toBe(false);
-    // A report run's one final reply answers its opening, and steered-in messages get no reply of their own in a report
-    // run (native-steered-chat-replies.ts): a later message is held from its live turn and runs on its own after it
-    // (queued-comment-board-postgres.ts waitsForCarriedOpening).
-    await send(f, "And one more thing");
-    const queue = await request(h.app(f.companyId, OWNER)).get(`/api/issues/${f.issueId}/queued-comments`);
-    expect(queue.status).toBe(200);
-    expect(queue.body.steeringDisposition).toBe("unsupported");
+    // A later message can go into the report's live turn: each answer there is saved for what it answers.
+    const later = await send(f, "And one more thing");
+    expect(await steeringHead(f)).toBe(later);
   }, 120_000);
 
   // The real release drain that follows a run's end (wake-queue releaseIssueExecution): it promotes a deferred wake, or
@@ -167,6 +169,22 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
         .toMatchObject({ commentId: expect.any(String) });
     } finally { tool.close(); }
   };
+  it.each(["failed", "timed_out"] as const)("the text of a report turn that %s settles no report", async status => {
+    const f = await chatWithQueuedReport();
+    const [task] = await db.update(issues).set({ completedAt: new Date() })
+      .where(and(eq(issues.companyId, f.companyId), eq(issues.id, f.taskId))).returning();
+    // The turn read the finished task, noted that it was checking it, and then ended badly.
+    await recordCompletedHandoffRead(db, { companyId: f.companyId, agentId: f.agentId, runId: f.reportRunId,
+      task: { id: f.taskId, status: "done", statusVersion: 1 } });
+    await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(reportScope(f));
+    await reply(f, `I am checking ${task!.identifier}.`);
+    const delivery = () => db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, f.deliveryId)).then(rows => rows[0]!);
+    expect(await delivery()).toMatchObject({ status: "queued", responseCommentId: null });
+    // The delivery's next passes try it again; they don't take the note for the report either.
+    await chatCompletionDeliveryService(db, { wakeup: async () => null }).deliver(f.deliveryId);
+    expect(await delivery()).toMatchObject({ status: "pending", responseCommentId: null });
+  }, 60_000);
+
   const supersede = async (f: Chat) => {
     const svc = issueService(db);
     await svc.update(f.taskId, { status: "todo" });
@@ -178,6 +196,29 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     .filter(run => run.id !== f.reportRunId && JSON.stringify(run.contextSnapshot ?? {}).includes(message));
   const delivered = (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, ids: string[]) => deliveredQueuedCommentIds(db as never,
     { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: ids }).then(set => [...set].sort());
+
+  it("a picture waits even when it is the only message as the chat starts its report on a finished task", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const f = await chatWithQueuedReport();
+    const [asset] = await db.insert(assets).values({ companyId: f.companyId, provider: "local_disk", objectKey: randomUUID(),
+      originalFilename: "march.png", contentType: "image/png", byteSize: 3, sha256: "0".repeat(64) }).returning();
+    const [picture] = await db.insert(issueAttachments).values({ companyId: f.companyId, issueId: f.issueId, assetId: asset!.id }).returning();
+    const message = await send(f, "What is wrong here?", [picture!.id]);
+    const queue = await request(h.app(f.companyId, OWNER)).get(`/api/issues/${f.issueId}/queued-comments`).expect(200);
+    expect(queue.body.entries.map((entry: { comment: { id: string } }) => entry.comment.id)).toEqual([message]);
+    expect(queue.body.firstTurnCommentIds ?? []).toEqual([]);
+    expect(await seal(f)).toBeNull();
+    expect(await sealed(f)).toEqual([]);
+    await accept(f);
+    await reply(f, "The task is done.");
+    await endReport(f, "succeeded");
+    expect(await delivered(f, [message])).toEqual([]);
+    expect((await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(message);
+    await releaseReportRun(f);
+    expect(await runsTaking(f, message)).toMatchObject([{ contextSnapshot: { wakeCommentIds: [message] } }]);
+    const [linked] = await db.select().from(issueAttachments).where(eq(issueAttachments.id, picture!.id));
+    expect(linked?.issueCommentId).toBe(message);
+  }, 120_000);
 
   it.each([["ON", "true"], ["OFF", "false"]] as const)("a joined message keeps its wake, undelivered, when the report run fails after its turn was accepted (cross-process work %s)", async (_arm, crossProcess) => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
@@ -227,7 +268,7 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     expect((await conversationOwedInputs(db as never, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(message);
   }, 120_000);
 
-  it.each([["ON", "true"], ["OFF", "false"]] as const)("a message sent after one joined the report run is not steered into it, and runs on its own after the report's reply (cross-process work %s)", async (_arm, crossProcess) => {
+  it.each([["ON", "true"], ["OFF", "false"]] as const)("a message sent after one joined the report run can go into its turn, and runs on its own when no reply there names it (cross-process work %s)", async (_arm, crossProcess) => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
     const f = await chatWithQueuedReport();
     const joined = await send(f, "Did the export include March?");
@@ -235,14 +276,8 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     expect(await sealed(f)).toEqual([joined]);
     await accept(f);
     const later = await send(f, "And April?");
-    // The report run's one final reply could not say which of the two it answers: the later message is held from
-    // automatic delivery into the live turn, and the chat shows it as waiting for its own turn.
-    const [issue] = await db.select().from(issues).where(chatScope(f));
-    const [report] = await db.select().from(heartbeatRuns).where(reportScope(f));
-    expect(await findAutomaticSteeringHead(db as never, issue!, report!, false)).toBeNull();
-    const queue = await request(h.app(f.companyId, OWNER)).get(`/api/issues/${f.issueId}/queued-comments`);
-    expect(queue.status).toBe(200);
-    expect(queue.body.steeringDisposition).toBe("unsupported");
+    expect(await steeringHead(f)).toBe(later);
+    // This turn never takes it: its reply answers the report and the joined message only.
     await reply(f);
     await endReport(f, "succeeded");
     await releaseReportRun(f);
@@ -251,6 +286,37 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     expect(await runsTaking(f, joined)).toEqual([]);
     expect(await runsTaking(f, later)).toHaveLength(1);
   }, 120_000);
+
+  it.each([["ON", "true"], ["OFF", "false"]] as const)("nothing sent behind a /new is steered into the report's turn (cross-process work %s)", async (_arm, crossProcess) => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
+    const f = await chatWithQueuedReport();
+    await accept(f);
+    await send(f, "/new");
+    await send(f, "Did the export include March?");
+    // The /new waits for this turn to end, and what was written after it belongs to the new session.
+    expect(await steeringHead(f)).toBeNull();
+  }, 120_000);
+
+  // Another person's message that already waits in the chat (the send route refuses one; a saved one can still be there).
+  const sendAsOther = async (f: Chat, body: string) => {
+    const id = randomUUID(), other = randomUUID();
+    await db.insert(authUsers).values({ id: other, name: "Lee", email: `${other}@paperclip.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: other, status: "active", membershipRole: "operator" });
+    await db.insert(issueComments).values({ id, companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: other, body });
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand", triggerDetail: "manual",
+      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: other,
+      idempotencyKey: `conversation-comment:${id}`, payload: { issueId: f.issueId, commentId: id, _paperclipWakeContext: {
+        issueId: f.issueId, wakeReason: "issue_commented", wakeCommentId: id, wakeCommentIds: [id] } } });
+    return id;
+  };
+
+  it("the report's turn takes nothing while another person's message waits before the chat person's", async () => {
+    const f = await chatWithQueuedReport();
+    await accept(f);
+    await sendAsOther(f, "What about the rainfall?");
+    await send(f, "Did the export include March?");
+    expect(await steeringHead(f)).toBeNull();
+  }, 60_000);
 
   it.each([["ON", "true"], ["OFF", "false"]] as const)("a message a stale report run did not take is not steered into it, and its steer is not counted delivered (cross-process work %s)", async (_arm, crossProcess) => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
@@ -261,11 +327,9 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     await seal(f);
     expect(await sealed(f) ?? []).toEqual([]);
     await accept(f);
-    // The report run's one final reply could not say whether it answers the message: the message is held from it.
-    const [issue] = await db.select().from(issues).where(chatScope(f));
-    const [report] = await db.select().from(heartbeatRuns).where(reportScope(f));
-    expect(await findAutomaticSteeringHead(db as never, issue!, report!, false)).toBeNull();
-    // A message that entered a report run's turn as a steer (as before this hold) is not delivered by the run's success.
+    // The report belongs to the earlier session: the message is not steered into it.
+    expect(await steeringHead(f)).toBeNull();
+    // And if one had entered, entering alone proves nothing: no saved reply names the message.
     await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.reportRunId, agentId: f.agentId, seq: 100,
       eventType: "item.started", stream: "system", level: "info", sourceEventId: `${f.reportRunId}:100`, protocolSchemaVersion: 1,
       payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.started", sourceKind: "runner",

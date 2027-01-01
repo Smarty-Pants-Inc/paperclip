@@ -5,7 +5,8 @@ import express from "express";
 import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { onTestFinished, afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import {
   agentRuntimeState,
   agentWakeupRequests,
@@ -773,8 +774,9 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), errorCode: "workspace_busy" })
         .where(eq(heartbeatRuns.id, seeded.runId));
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, seeded.issueId));
-      // Occupy the agent on another task so admission holds new work without
-      // invoking a provider (the staging agent was busy on ONB-2/ONB-3).
+      // A full agent no longer holds direct input. Stop at the real process gate.
+      closeProcessRunAdmission();
+      onTestFinished(resetProcessRunAdmissionForTests);
       await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
         .where(eq(agents.id, seeded.agentId));
       await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
@@ -871,8 +873,9 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
     expect(saved.status).toBe("deferred_issue_execution");
     expect(saved.payload?.queuedCommentInterrupt).toMatchObject({ actorId: "queue-owner" });
 
-    // The previous run then finishes. Occupy the agent on another task so the
-    // successor stays queued and the test never launches a provider.
+    // A full agent no longer holds direct input. Stop at the real process gate.
+    closeProcessRunAdmission();
+    onTestFinished(resetProcessRunAdmissionForTests);
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, seeded.runId));
     if (runtime === "native") await commitNativeSuccess(seeded);

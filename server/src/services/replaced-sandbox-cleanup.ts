@@ -5,6 +5,7 @@ import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PAR
 import { lockLeaseAllocation } from "./environment-lease-handoff.js";
 import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+import { backupSavedThrough } from "./native-runtime/native-backup-saved-through.fork.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { PROVIDER_TURN_EVENT_TYPES } from "./native-runtime/failed-before-provider-turn.js";
 import { reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
@@ -111,6 +112,17 @@ export async function lastRunnerStartInSandbox(db: Db, lease: Parameters<typeof 
   return null;
 }
 
+/** Whether a run can have been sent a turn in this sandbox: the lease's own run, and with earlierRuns every run that held it. */
+export async function sandboxMayHoldTurn(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1] & { heartbeatRunId: string | null },
+  earlierRuns: boolean): Promise<boolean> {
+  const { nativeRunSentNoTurn } = await import("./native-runtime/turn-never-sent.fork.js");
+  for (const run of await runsThatHeldSandbox(db, lease)) {
+    if (run.runtimeMode !== "native" || (!earlierRuns && run.id !== lease.heartbeatRunId)) continue;
+    if (!await nativeRunNeverLaunchedRunner(db, run.id, lease.companyId) && !await nativeRunSentNoTurn(db, lease.companyId, run.id)) return true;
+  }
+  return false;
+}
+
 /**
  * Whether a replaced sandbox can hold the only copy of a run's last turn. Its session counts as saved only when the
  * verified save of this very sandbox was made after the end of every run that worked in it, and after the last turn
@@ -123,7 +135,8 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   if (!reusableSandboxRetired({ metadata: lease.metadata ?? {} }) || !lease.heartbeatRunId || !lease.providerLeaseId
     || !lease.provider || lease.provider === "local") return false;
   if ((lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return false;
-  const savedAt = Date.parse(readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId)?.completedAt ?? "");
+  const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId);
+  const savedAt = stamp ? await backupSavedThrough(db, lease.companyId, stamp) : Number.NaN;
   const runs = await runsThatHeldSandbox(db, lease);
   for (const run of runs) {
     if (Number.isFinite(savedAt) && run.finishedAt && savedAt >= run.finishedAt.getTime()) continue;

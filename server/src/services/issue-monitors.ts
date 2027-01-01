@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
 import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
@@ -5,7 +6,7 @@ import { z } from "zod";
 import { forbidden, unprocessable } from "../errors.js";
 import type { accessService } from "./access.js";
 import { authorizationDeniedDetails, type AuthorizationActor } from "./authorization.js";
-import { applyIssueMonitorPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState, redactIssueMonitorExternalRef, setIssueExecutionPolicyMonitorScheduledBy } from "./issue-execution-policy.js";
+import { applyIssueMonitorPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState, redactIssueMonitorExternalRef, setIssueExecutionPolicyMonitorScheduledBy, stripMonitorFromExecutionPolicy } from "./issue-execution-policy.js";
 
 type NormalizedExecutionPolicy = ReturnType<typeof normalizeIssueExecutionPolicy>;
 
@@ -17,6 +18,12 @@ export function monitorPoliciesEqual(
     JSON.stringify(left?.monitor ?? null) ===
     JSON.stringify(right?.monitor ?? null)
   );
+}
+
+/** Fork: whether two stored policies differ in anything but the monitor. A new, moved or removed timer alone does not count. */
+export function policiesDifferBesidesMonitor(left: unknown, right: unknown) {
+  const [before, after] = [left, right].map(policy => stripMonitorFromExecutionPolicy(normalizeIssueExecutionPolicy(policy)));
+  return !isDeepStrictEqual(before, after);
 }
 
 export function applyActorMonitorScheduledBy(
@@ -107,6 +114,7 @@ export function summarizeIssueMonitor(
       policy?.monitor?.scheduledBy ??
       state?.monitor?.scheduledBy ??
       null,
+    ...(policy?.monitor?.wakeWhen ? { wakeWhen: policy.monitor.wakeWhen } : {}),
     kind: policy?.monitor?.kind ?? state?.monitor?.kind ?? null,
     serviceName:
       policy?.monitor?.serviceName ?? state?.monitor?.serviceName ?? null,
@@ -126,13 +134,22 @@ export function summarizeIssueMonitor(
 export const setTaskMonitorSchema = z.object({
   taskId: z.string().uuid().optional(),
   idempotencyKey: z.string().trim().min(1).max(240),
-  monitor: issueExecutionMonitorPolicySchema.omit({ scheduledBy: true }).extend({
+  monitor: issueExecutionMonitorPolicySchema.omit({ scheduledBy: true, wakeBooking: true }).extend({
     notes: z.string().trim().min(1).max(500),
   }).strict().refine(monitor => monitor.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME, {
     message: "This serviceName is reserved for server-owned quota recovery; use a different service name for an ordinary task check",
     path: ["serviceName"],
   }).nullable(),
 }).strict();
+
+export function validateMonitorDates(monitor: z.infer<typeof setTaskMonitorSchema>["monitor"], now = new Date()) {
+  if (monitor && Date.parse(monitor.nextCheckAt) <= now.getTime()) {
+    throw unprocessable("Monitor nextCheckAt must be in the future");
+  }
+  if (monitor?.timeoutAt && Date.parse(monitor.timeoutAt) <= Date.parse(monitor.nextCheckAt)) {
+    throw unprocessable("Monitor timeoutAt must be later than nextCheckAt");
+  }
+}
 
 /** Caller holds the issue lock; merge only monitor state, never review policy. */
 export function prepareIssueMonitorUpdate(
@@ -141,12 +158,7 @@ export function prepareIssueMonitorUpdate(
   actor: AuthorizationActor,
   now = new Date(),
 ) {
-  if (monitor && Date.parse(monitor.nextCheckAt) <= now.getTime()) {
-    throw unprocessable("Monitor nextCheckAt must be in the future");
-  }
-  if (monitor?.timeoutAt && Date.parse(monitor.timeoutAt) <= Date.parse(monitor.nextCheckAt)) {
-    throw unprocessable("Monitor timeoutAt must be later than nextCheckAt");
-  }
+  validateMonitorDates(monitor, now);
   const previousPolicy = normalizeIssueExecutionPolicy(issue.executionPolicy);
   const policy = applyActorMonitorScheduledBy(normalizeIssueExecutionPolicy({
     ...previousPolicy, monitor,
@@ -173,7 +185,8 @@ export function scheduledIssueMonitorWait(
   if (issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
       !["in_progress", "in_review"].includes(issue.status) || !issue.monitorNextCheckAt) return null;
   const monitor = normalizeIssueExecutionPolicy(issue.executionPolicy)?.monitor;
-  if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
+  if (!monitor || (monitor.wakeBooking && monitor.wakeBooking.agentId !== agentId) ||
+      monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
       Date.parse(monitor.nextCheckAt) !== issue.monitorNextCheckAt.getTime()) return null;
   return issue.monitorNextCheckAt.toISOString();
 }

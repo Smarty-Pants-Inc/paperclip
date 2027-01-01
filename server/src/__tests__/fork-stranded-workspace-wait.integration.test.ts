@@ -4,7 +4,8 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import * as schema from "@paperclipai/db/schema/index";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { onTestFinished, afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { activityLog, agents, agentWakeupRequests, approvals, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns,
   issueApprovals, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
@@ -807,6 +808,9 @@ describe("a stranded task waiting for a shared workspace", () => {
       await db.update(heartbeatRuns).set({ wakeupRequestId: wake.id, createdAt: requestedAt, startedAt: requestedAt }).where(eq(heartbeatRuns.id, f.retryId));
     }
     if (target === "new wake") {
+      // A full agent no longer holds direct input. Stop at the real process gate.
+      closeProcessRunAdmission();
+      onTestFinished(resetProcessRunAdmissionForTests);
       const [message] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "board",
         body: "Continue now", createdAt: new Date("2026-12-17T06:55:25Z") }).returning();
       await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", requestedByActorType: "user", requestedByActorId: "board",

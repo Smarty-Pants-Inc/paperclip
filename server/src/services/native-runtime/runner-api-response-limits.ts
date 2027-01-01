@@ -17,28 +17,34 @@ export class RunnerApiResponseLimitError extends Error {
 }
 
 export const RUNNER_API_CAPTURE_BUSY = "api_response_capture_busy";
-export const RUNNER_API_CAPTURE_WAIT_MS = 2_000;
+/** Fork: a read waits as long as a finished action's result does. A refused one only comes back as the next try. */
+export const RUNNER_API_CAPTURE_WAIT_MS = 30_000;
+// Keep a full burst of sixteen from one run and leave another eight places for its neighbors.
+export const RUNNER_API_RUN_CAPTURE_WAITERS = 16;
+export const RUNNER_API_COMPANY_CAPTURE_WAITERS = 24;
+const PROCESS_CAPTURE_WAITERS = 2 * RUNNER_API_COMPANY_CAPTURE_WAITERS;
 export const RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS = "2";
 /**
  * Fork: the result of a completed action waits for a slot, because the action cannot be repeated to get it. The result
  * is in memory while it waits, so these waits have bounds of their own, per server process. Bytes are of its JSON.
  */
 export const RUNNER_COMPLETED_RESULT_LIMITS = {
-  waitMs: 30_000,
-  // Two are saved at once and a slow save takes about 3 s, so the 16th still gets its slot within waitMs.
-  companyResults: 16,
-  // Twice a company's share, like the slots: the burst of one company leaves room for another.
-  processResults: 32,
+  // At three saves every 3 s, the last of 24 starts after about 24 s.
+  waitMs: RUNNER_API_CAPTURE_WAIT_MS,
+  companyResults: RUNNER_API_COMPANY_CAPTURE_WAITERS,
+  processResults: PROCESS_CAPTURE_WAITERS,
   // Twelve of the largest results of a remote tool (1 MB, carried twice). A larger one is saved if a slot is free.
   companyBytes: 24 * 1024 * 1024,
   // Twice a company's share, for the same reason.
   processBytes: 48 * 1024 * 1024,
 };
 
-const PROCESS_CAPTURE_SLOTS = 4;
-const COMPANY_CAPTURE_SLOTS = 2;
-const PROCESS_CAPTURE_WAITERS = 8;
-const COMPANY_CAPTURE_WAITERS = 2;
+// Fork: a read holds its response while it waits, so its bytes are bounded like a completed result's. It has a queue of
+// its own and never displaces a completed result.
+export const RUNNER_READ_CAPTURE_LIMITS = { ...RUNNER_COMPLETED_RESULT_LIMITS };
+// One company never takes all of them: three are left for the others.
+const PROCESS_CAPTURE_SLOTS = 6;
+export const RUNNER_API_COMPANY_CAPTURE_SLOTS = 3;
 
 function captureBusy() {
   return new RunnerApiResponseLimitError(RUNNER_API_CAPTURE_BUSY, "Large API response capture is busy. Wait for another capture to finish before retrying a read.");
@@ -47,11 +53,21 @@ function captureBusy() {
 // Hold a slot until the temporary file is removed, including storage upload.
 // These limits are per server process; the run byte budget is database-backed.
 const activeByCompany = new Map<string, number>();
-const waiters = new Set<{ companyId: string; completedBytes?: number; admit: () => boolean }>();
+type CaptureWaiter = { startedAt: number; admit: () => void };
+type Admission = { companyId: string; runId?: string; bytes: number };
+export type CaptureAttempt = { runId: string; ready: () => boolean; startedAt: number; releaseAdmission?: () => void };
+// A place stays charged through the locked budget check, even when its owner temporarily leaves the queue.
+// Only a call starting in a free slot can use a return place. Bound those across both queues: releasing
+// a slot on a budget miss must not let successive waves of new calls claim the same allowance.
+const directAdmissions = new Set<Admission>();
+const completedAdmissions = new Set<Admission>();
+const readAdmissions = new Set<Admission>();
+const completedWaiters = new Set<CaptureWaiter>();
+const readWaiters = new Set<CaptureWaiter>();
 let active = 0;
 function tryAcquireSlot(companyId: string): (() => void) | undefined {
   const companyActive = activeByCompany.get(companyId) ?? 0;
-  if (active >= PROCESS_CAPTURE_SLOTS || companyActive >= COMPANY_CAPTURE_SLOTS) return;
+  if (active >= PROCESS_CAPTURE_SLOTS || companyActive >= RUNNER_API_COMPANY_CAPTURE_SLOTS) return;
   active++;
   activeByCompany.set(companyId, companyActive + 1);
   let released = false;
@@ -62,8 +78,10 @@ function tryAcquireSlot(companyId: string): (() => void) | undefined {
     const remaining = activeByCompany.get(companyId)! - 1;
     if (remaining) activeByCompany.set(companyId, remaining);
     else activeByCompany.delete(companyId);
-    for (const waiter of waiters) {
-      if (waiter.admit()) break;
+    // A returning call keeps its original place. Check even after the freed slot is taken:
+    // the same settlement may unblock a call that kept its own slot.
+    for (const queue of [completedWaiters, readWaiters]) {
+      for (const waiter of [...queue].sort((a, b) => a.startedAt - b.startedAt)) waiter.admit();
     }
   };
 }
@@ -74,46 +92,82 @@ export function acquireRunnerApiResponseSlot(companyId: string): () => void {
   return release;
 }
 
-// Fork: a completed action's result (completedBytes) waits longer than a read, which can be sent again. The two have
-// separate bounds. Beyond them the caller answers at once.
-export async function waitForRunnerApiResponseSlot(companyId: string, signal: AbortSignal, onWait?: () => void, completedBytes?: number): Promise<() => void> {
+// Fork: a completed action's result (completedBytes) and a read, which can be sent again, have separate bounds.
+// Beyond them the caller answers at once.
+export async function waitForRunnerApiResponseSlot(
+  companyId: string, signal: AbortSignal, onWait?: () => void, completedBytes?: number,
+  read?: { limits: typeof RUNNER_READ_CAPTURE_LIMITS; bytes?: number; minimumBytes?: number },
+  run?: CaptureAttempt,
+  heldSlot?: () => void,
+): Promise<() => void> {
   signal.throwIfAborted();
-  const release = tryAcquireSlot(companyId);
+  const limits = completedBytes === undefined ? read?.limits : RUNNER_COMPLETED_RESULT_LIMITS;
+  const startedAt = run?.startedAt ?? performance.now();
+  const expiresAt = startedAt + (limits?.waitMs ?? RUNNER_API_CAPTURE_WAIT_MS);
+  if (performance.now() >= expiresAt) throw captureBusy();
+  const trySlot = () => run && !run.ready() ? undefined : heldSlot ?? tryAcquireSlot(companyId);
+  const release = trySlot();
   if (release) return release;
-  const limits = RUNNER_COMPLETED_RESULT_LIMITS;
-  const completedAction = completedBytes !== undefined;
-  const alike = [...waiters].filter(waiter => (waiter.completedBytes !== undefined) === completedAction);
-  const ofCompany = alike.filter(waiter => waiter.companyId === companyId);
-  const bytesWith = (others: typeof alike) => others.reduce((sum, waiter) => sum + (waiter.completedBytes ?? 0), completedBytes ?? 0);
-  if (completedAction
-    ? alike.length >= limits.processResults || ofCompany.length >= limits.companyResults
-      || bytesWith(alike) > limits.processBytes || bytesWith(ofCompany) > limits.companyBytes
-    : alike.length >= PROCESS_CAPTURE_WAITERS || ofCompany.length >= COMPANY_CAPTURE_WAITERS) throw captureBusy();
+  const waiters = completedBytes === undefined ? readWaiters : completedWaiters;
+  const admissions = completedBytes === undefined ? readAdmissions : completedAdmissions;
+  // A stream without a decoded length gets one equal share, never less than the wire length or bytes already held.
+  const share = limits ? limits.companyBytes / limits.companyResults : 0;
+  const bytes = completedBytes ?? Math.max(read?.minimumBytes ?? 0, read?.bytes ?? share);
+  const admission = { companyId, runId: run?.runId, bytes };
+  if (!run?.releaseAdmission) {
+    let places: Set<Admission> | undefined = admissions;
+    if (heldSlot && directAdmissions.size < PROCESS_CAPTURE_SLOTS
+      && [...directAdmissions].filter(entry => entry.companyId === companyId).length < RUNNER_API_COMPANY_CAPTURE_SLOTS) {
+      places = directAdmissions;
+    } else {
+      const alike = [...admissions];
+      const ofCompany = alike.filter(entry => entry.companyId === companyId);
+      const companyLimit = limits?.companyResults ?? RUNNER_API_COMPANY_CAPTURE_WAITERS;
+      const bytesWith = (others: Admission[]) => others.reduce((sum, entry) => sum + entry.bytes, bytes);
+      if (alike.length >= (limits?.processResults ?? PROCESS_CAPTURE_WAITERS)
+        || ofCompany.length >= companyLimit
+        || (run && ofCompany.filter(entry => entry.runId === run.runId).length >= RUNNER_API_RUN_CAPTURE_WAITERS)
+        || (limits && (bytesWith(alike) > limits.processBytes || bytesWith(ofCompany) > limits.companyBytes))) {
+        if (!heldSlot) throw captureBusy();
+        // No admission to trade for this slot. Keep it until an open save refunds the run.
+        places = undefined;
+      }
+    }
+    if (run && places) {
+      places.add(admission);
+      run.releaseAdmission = () => places.delete(admission);
+    }
+  }
+  if (heldSlot && run?.releaseAdmission) {
+    heldSlot();
+    heldSlot = undefined;
+  }
   onWait?.();
+  signal.throwIfAborted();
 
-  const waitMs = completedAction ? limits.waitMs : RUNNER_API_CAPTURE_WAIT_MS;
-  const expiresAt = performance.now() + waitMs;
+  // Rejoining does not restart the clock.
+  const waitMs = expiresAt - performance.now();
   return new Promise((resolve, reject) => {
     const finish = () => {
       waiters.delete(waiter);
+      if (!run) admissions.delete(admission);
       clearTimeout(timeout);
       signal.removeEventListener("abort", abort);
     };
     const abort = () => { finish(); reject(signal.reason); };
     const expire = () => { finish(); reject(captureBusy()); };
     const waiter = {
-      companyId,
-      completedBytes,
+      startedAt,
       admit: () => {
-        if (performance.now() >= expiresAt) { expire(); return false; }
-        const release = tryAcquireSlot(companyId);
-        if (!release) return false;
+        if (performance.now() >= expiresAt) return expire();
+        const release = trySlot();
+        if (!release) return;
         finish();
         resolve(release);
-        return true;
       },
     };
     const timeout = setTimeout(expire, waitMs);
+    if (!run) admissions.add(admission);
     waiters.add(waiter);
     signal.addEventListener("abort", abort, { once: true });
   });

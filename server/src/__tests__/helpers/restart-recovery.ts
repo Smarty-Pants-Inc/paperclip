@@ -31,6 +31,7 @@ import { remoteTerminationReceipt } from "../../services/remote-execution-termin
 import { createSystemRecovery } from "../../services/system-recovery-state.js";
 import { appendHeartbeatRunEvent } from "../../services/heartbeat-run-events.js";
 import { createHeartbeatRunState } from "../../services/heartbeat/run-state.js";
+import { holdAgentStarts } from "./hold-agent-starts.fork.js";
 import { issueService } from "../../services/issues.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { requestInterruptedNativeTurnRetry } from "../../services/heartbeat/restart-interrupted-turn.js";
@@ -177,7 +178,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     return browser;
   }
 
+  // A busy agent holds back its other runs, but no longer what a person wrote. Both wait until the slot is given back.
   async function occupySlot() {
+    const start = await holdAgentStarts(db, agentId);
     const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
     const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } }).returning();
     return async () => {
@@ -187,6 +190,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       await heartbeat.drainActiveRunExecutions();
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, busy!.id)));
+      await start();
     };
   }
 

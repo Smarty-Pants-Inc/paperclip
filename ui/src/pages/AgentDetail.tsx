@@ -36,6 +36,7 @@ import {
   agentsApi,
   type AgentKey,
   type ClaudeLoginResult,
+  type AgentPermissionGrantUpdate,
   type AgentPermissionUpdate,
 } from "../api/agents";
 import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtInAgents";
@@ -860,6 +861,22 @@ export function AgentDetail() {
     },
   });
 
+  const updatePermissionGrant = useMutation({
+    mutationFn: (grant: AgentPermissionGrantUpdate) =>
+      agentsApi.updatePermissionGrant(agentLookupRef, grant, resolvedCompanyId ?? undefined),
+    onSuccess: () => {
+      setActionError(null);
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentLookupRef) });
+      if (resolvedCompanyId) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
+      }
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "Failed to update permissions");
+    },
+  });
+
   useEffect(() => {
     const crumbs: { label: string; href?: string }[] = [
       { label: "Agents", href: "/agents" },
@@ -1391,6 +1408,7 @@ export function AgentDetail() {
             onSavingChange={setConfigSaving}
             onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
+            updatePermissionGrant={updatePermissionGrant}
             canConfigureProviderTrace={canUseProviderTrace}
             content="runtime"
             hidePromptTemplate
@@ -1410,6 +1428,7 @@ export function AgentDetail() {
             onSavingChange={setConfigSaving}
             onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
+            updatePermissionGrant={updatePermissionGrant}
             content="secrets"
           />
         </div>
@@ -1441,6 +1460,7 @@ export function AgentDetail() {
             onSavingChange={setConfigSaving}
             onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
+            updatePermissionGrant={updatePermissionGrant}
             content="permissions"
           />
         </div>
@@ -1896,6 +1916,7 @@ export function ConfigurationTab({
   onSavingChange,
   onSaved,
   updatePermissions,
+  updatePermissionGrant,
   hidePromptTemplate,
   hideInstructionsFile,
   content = "runtime",
@@ -1909,6 +1930,7 @@ export function ConfigurationTab({
   onSavingChange: (saving: boolean) => void;
   onSaved?: () => void;
   updatePermissions: { mutate: (permissions: AgentPermissionUpdate) => void; isPending: boolean };
+  updatePermissionGrant: { mutate: (grant: AgentPermissionGrantUpdate) => void; isPending: boolean };
   hidePromptTemplate?: boolean;
   hideInstructionsFile?: boolean;
   content?: "runtime" | "permissions" | "secrets";
@@ -1998,6 +2020,9 @@ export function ConfigurationTab({
   const canCreateAgents = Boolean(agent.permissions?.canCreateAgents);
   const canCreateSkills = agent.permissions?.canCreateSkills !== false;
   const canAssignTasks = Boolean(agent.access?.canAssignTasks);
+  // On when a person saved the grant and it has no scope. Whether that person may still act, only the server checks.
+  const canRetryTasks = Boolean(agent.access?.grants?.some((grant) =>
+    grant.permissionKey === "tasks:retry" && grant.grantedByUserId && Object.keys(grant.scope ?? {}).length === 0));
   const taskAssignSource = agent.access?.taskAssignSource ?? "none";
   const taskAssignLocked = agent.role === "ceo" || canCreateAgents;
   const taskAssignHint =
@@ -2121,6 +2146,26 @@ export function ConfigurationTab({
                 })
               }
               disabled={updatePermissions.isPending || taskAssignLocked}
+            />
+          </div>
+          <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
+            <div className="space-y-1">
+              <div id="agent-retry-tasks-label">Can retry tasks</div>
+              <p id="agent-retry-tasks-hint" className="text-xs text-muted-foreground">
+                This agent can press Retry as the person who turned this on: at most three times a day for each task, never in a chat. The work that follows runs in the name of that person or of somebody else on the task, and can use the connected apps of whoever that is.
+              </p>
+            </div>
+            <ToggleSwitch
+              aria-labelledby="agent-retry-tasks-label"
+              aria-describedby="agent-retry-tasks-hint"
+              checked={canRetryTasks}
+              onCheckedChange={(next) =>
+                updatePermissionGrant.mutate({
+                  permissionKey: "tasks:retry",
+                  enabled: next,
+                })
+              }
+              disabled={updatePermissionGrant.isPending || updatePermissions.isPending}
             />
           </div>
         </div>

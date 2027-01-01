@@ -19,8 +19,10 @@ import type {
   PaperclipQuestionSetPayload,
 } from "@paperclipai/shared";
 import type { PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
+import { alias } from "drizzle-orm/pg-core";
 import { isUniqueViolation } from "../db-errors.js";
-import { isConversation } from "../lib/conversation-wake-policy.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
+import { isConversation, RESET_WHITESPACE } from "../lib/conversation-wake-policy.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -29,6 +31,11 @@ import { nativeSha256 } from "./native-runtime/canonical.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { unansweredHandedInputs } from "./conversation-owed-input.js";
+import { reopenForAnswer } from "./question-answer-reopens.fork.js";
+import { toldToLeaveAnswer } from "./answers-not-brought.fork.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
 const DELIVERY_CLAIM_STALE_MS = 30_000;
@@ -83,6 +90,171 @@ type QuestionResponseSteer = (input: {
 type NativeQuestionResponseResolver = (
   interaction: AskUserQuestionsInteraction,
 ) => Promise<"not_native" | "pending" | "queued">;
+
+type WakeRow = typeof agentWakeupRequests.$inferSelect;
+/** The wake that carries a card's answer. The message it names is the one its card came from: a turn has read that message already. */
+export const isAnswerWake = (wake: Pick<WakeRow, "idempotencyKey">) => wake.idempotencyKey?.startsWith(DELIVERY_CORRELATION_PREFIX) === true;
+const heldByStop = sql`${agentWakeupRequests.status} = 'cancelled' and ${agentWakeupRequests.payload} ? 'heldByPersonStop'`;
+
+/**
+ * Fork: a person's Stop takes back what they had waiting, but an answer to a card has no input box to go back to. It is kept: its wake is
+ * cancelled, so nothing starts for it, and names the stopped run (`heldByPersonStop`) until the person's next step takes it along
+ * (takeHeldAnswers). Another person's answer, one given after the press, one in a connected chat and one on its way into the turn are left as
+ * they are; one the turn has read is not kept. The caller holds the task, these wakes and the run, and no turn was given the wakes.
+ * Ours: the turn that asked goes on after its question, so it can look at its card. That says nothing about whether it has taken the answer up: it's kept.
+ * So is one that the stopped turn was told to leave to the next.
+ */
+export async function holdStoppedAnswers(tx: Pick<Db, "update">, wakes: WakeRow[],
+  stop: { runId: string; userId: string; pressedAt: string; received: string[] }) {
+  const own = wakes.filter(wake => isAnswerWake(wake) && wake.requestedByActorType === "user" && wake.requestedByActorId === stop.userId &&
+    wake.payload?.externalChatContinuation !== true && !Object.keys(record(wake.payload?.queuedSteeringReservations)).length &&
+    !stop.received.includes(String(wake.payload?.interactionId)));
+  if (!own.length) return;
+  const { payload, companyId } = agentWakeupRequests, at = new Date();
+  await tx.update(agentWakeupRequests).set({ status: "cancelled", runId: null, finishedAt: at, updatedAt: at,
+    payload: sql`case when exists (select 1 from heartbeat_run_events seen where seen.company_id = ${companyId} and seen.run_id = ${stop.runId}
+        and seen.event_type = 'interaction.response_read' and seen.payload->>'interactionId' = ${payload}->>'interactionId'
+        and seen.payload->>'status' = 'answered' and not exists (select 1 from issue_thread_interactions asked where asked.company_id = ${companyId}
+          and asked.id::text = ${payload}->>'interactionId' and (asked.source_run_id = ${stop.runId}::uuid
+            or ${toldToLeaveAnswer(own[0]!.companyId, sql`${stop.runId}::uuid`, sql`asked.resolved_at`)}))) then ${payload}
+      else ${payload} || ${JSON.stringify({ heldByPersonStop: stop.runId })}::jsonb end`,
+  }).where(and(inArray(agentWakeupRequests.id, own.map(wake => wake.id)), sql`exists (select 1 from issue_thread_interactions card
+    where card.company_id = ${companyId} and card.id::text = ${payload}->>'interactionId' and card.resolved_at <= ${stop.pressedAt}::timestamptz)`));
+}
+
+type AnswerStep = { companyId: string; wakeId: string; context: Record<string, unknown>; responsibleUserId: string };
+type AnswerRelease = { companyId: string; agentId: string; issueId: string; runId: string };
+
+/** Both sides of the race take the task lock. Admission can win before release, or find a wake
+ * an older server left bound. A Stop belongs to the person; an ordinary failure belongs to the task. */
+async function unheardAnswers(tx: Db, input: AnswerStep | AnswerRelease) {
+  const w = agentWakeupRequests, step = alias(w, "next_step"), r = heartbeatRuns;
+  // A startup cancellation alone can also be a timeout or a budget pause.
+  const stopped = sql`(${r.resultJson}->>'cancelledByActorType' in ('user', 'board') or ${r.resultJson}->>'cancelledByUserId' is not null
+    or ${r.resultJson}#>>'{cancellation,source}' = 'operator' or ${r.resultJson}#>>'{startupCancellation,requestedBy,type}' = 'board'
+    or ${r.resultJson} ?| array['personStop', 'personStopHeld'] or exists (select 1 from person_stop_receipts s where s.run_id = ${r.id})) is true`;
+  const ended = inArray(r.status, ["failed", "timed_out", "interrupted", "cancelled"]);
+  const query = tx.select({ id: w.id, runId: w.runId, payload: w.payload, adapterType: agents.adapterType }).from(w)
+    .innerJoin(agents, and(eq(agents.id, w.agentId), eq(agents.companyId, w.companyId)))
+    .leftJoin(r, and(eq(r.id, w.runId), eq(r.companyId, w.companyId), eq(r.agentId, w.agentId),
+      sql`coalesce(${r.nativeIssueId}::text, ${r.issueId}::text, ${r.contextSnapshot}->>'issueId') = ${w.payload}->>'issueId'`));
+  const fallen = and(ended, sql`not (${stopped})`);
+  const waiting = and(isNull(w.runId), eq(w.status, "deferred_issue_execution"), sql`${w.payload} ? 'answerRetryOfRunId'`);
+  const ownStop = and(eq(step.requestedByActorType, "user"), eq(step.requestedByActorId, w.requestedByActorId),
+    or(and(ended, stopped), heldByStop));
+  const scoped = "wakeId" in input ? query.innerJoin(step, and(eq(step.companyId, w.companyId), eq(step.id, input.wakeId),
+    eq(step.agentId, w.agentId), sql`${step.id} <> ${w.id} and coalesce(${step.payload}->>'issueId', ${compactLine(input.context.issueId)}::text) = ${w.payload}->>'issueId'`,
+    eq(w.requestedByActorId, input.responsibleUserId), or(fallen, waiting, ownStop))) : query;
+  const held = await scoped.where(and(eq(w.companyId, input.companyId), eq(w.requestedByActorType, "user"),
+      "runId" in input ? and(eq(w.runId, input.runId), eq(w.agentId, input.agentId), sql`${w.payload}->>'issueId' = ${input.issueId}`, fallen) : undefined,
+      sql`${w.idempotencyKey} like 'question-response:%' and ${w.idempotencyKey} = 'question-response:' || (${w.payload}->>'interactionId')
+        and ${w.payload}->>'interactionStatus' = 'answered' and ${w.payload}->'externalChatContinuation' is distinct from 'true'::jsonb
+        and coalesce(${w.payload}->'queuedSteeringReservations', '{}'::jsonb) = '{}'::jsonb`,
+      sql`not exists (select 1 from issue_question_response_deliveries d where d.company_id = ${w.companyId}
+        and d.interaction_id = ${canonicalExecutionUuid(sql`${w.payload}->>'interactionId'`)} and (d.status = 'failed' or d.delivery_mode = 'steered'))`,
+      sql`not exists (select 1 from agent_wakeup_requests other where other.company_id = ${w.companyId} and other.idempotency_key = ${w.idempotencyKey}
+        and other.id <> ${w.id} and other.idempotency_key like 'question-response:%' and other.status not in ('skipped', 'failed', 'cancelled'))`,
+      sql`not exists (select 1 from issue_comments said where said.company_id = ${w.companyId}
+        and said.id = ${canonicalExecutionUuid(sql`${"context" in input ? compactLine(input.context.wakeCommentId) : null}::text`)} and btrim(said.body, ${RESET_WHITESPACE}) = '/new')`,
+      // An answer from before a '/new' belongs to the conversation that ended there.
+      sql`not exists (select 1 from issue_comments reset where reset.company_id = ${w.companyId} and reset.issue_id = ${canonicalExecutionUuid(sql`${w.payload}->>'issueId'`)}
+        and btrim(reset.body, ${RESET_WHITESPACE}) = '/new' and reset.created_at > ${w.requestedAt})`))
+    .orderBy(asc(w.requestedAt), asc(w.id)).for("update", { of: w });
+  if (!held.length) return held;
+  const { readQueuedInteractionResponse } = await import("./queued-interaction-response.js");
+  const owed: typeof held = [];
+  for (const answer of held) {
+    const issueId = String(answer.payload?.issueId), card = String(answer.payload?.interactionId);
+    if (owed.some(other => other.payload?.interactionId === card)) continue;
+    // Try the bound run first, but a retry may have replaced the actual taker. Order only IDs,
+    // then open one context at a time until we have proof (including on older, failed runs).
+    const [taker] = await tx.execute(sql`
+      with candidates as materialized (
+        select ${answer.runId}::uuid as id
+        union all
+        (select id from heartbeat_runs where company_id = ${input.companyId} and context_snapshot->>'issueId' = ${issueId}
+          and id is distinct from ${answer.runId}::uuid order by created_at desc)
+      )
+      select id from candidates c where exists (
+        select 1 from heartbeat_runs h where h.company_id = ${input.companyId} and h.id = c.id
+          and (h.id = ${answer.runId}::uuid or h.context_snapshot->'interactionIds' ? ${card}
+            or (h.context_snapshot->>'interactionId' = ${card} and h.context_snapshot->>'interactionStatus' = 'answered'))
+          and (h.status in ('queued', 'running', 'scheduled_retry', 'succeeded')
+            -- A proved local refusal never sent the order. A lost acknowledgement might have.
+            or (h.runtime_mode is distinct from 'native' and (h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb
+              or (h.runtime_mode_resolved_at is not null and h.started_at is not null)))
+            or (h.error_code is distinct from 'native_turn_start_refused' and h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb)
+            or h.result_json#>'{executionRecovery,providerWorkStarted}' = 'true'::jsonb
+            or exists (select 1 from native_run_results result where result.company_id = h.company_id and result.run_id = h.id)
+            or exists (select 1 from heartbeat_run_events turn where turn.company_id = h.company_id and turn.run_id = h.id
+              and ((turn.event_type like 'turn.%' and (turn.event_type <> 'turn.submitted' or h.error_code is distinct from 'native_turn_start_refused'))
+                or turn.event_type like 'tool.%' or turn.event_type like 'semantic_tool.%'
+                or turn.event_type like 'item.%' or turn.event_type in ('provider.event', 'provider.rpc_result', 'run.result.proposed')
+                or (turn.event_type = 'interaction.response_read' and turn.payload->>'interactionId' = ${card}
+                  and turn.payload->>'status' = 'answered'))))
+        offset 0
+      ) limit 1`);
+    if (taker) continue;
+    const response = await readQueuedInteractionResponse(tx, input.companyId, issueId, answer.payload);
+    if (response?.source.interactionKind === "ask_user_questions") owed.push(answer);
+  }
+  return owed;
+}
+
+/** Return the very same receipt to the ordinary release drain once. Its source message
+ * was already heard when the card was asked; it is provenance, not another comment. */
+export async function returnUnheardAnswers(tx: Db, input: AnswerRelease) {
+  const answers = await unheardAnswers(tx, input);
+  for (const answer of answers) {
+    const payload = withQueuedCommentIdsInWakePayload(answer.payload, []);
+    const waiting = Boolean(payload.answerRetryOfRunId);
+    delete payload.heldByPersonStop;
+    delete payload.wakeCommentId;
+    delete payload.wakeCommentIds;
+    const { interactionId, sourceRunId, sourceCommentId, carriedQuestionCommentIds } = payload;
+    payload._paperclipWakeContext = { ...record(payload._paperclipWakeContext), issueId: input.issueId, taskId: input.issueId,
+      source: "issue.interaction.respond", wakeReason: "issue_commented", mutation: "interaction", interactionId,
+      interactionKind: "ask_user_questions", interactionStatus: "answered", sourceRunId, sourceCommentId, carriedQuestionCommentIds };
+    if (waiting) {
+      payload.preDispatchInputOnly = true;
+      payload.executionWait = { ...record(payload.executionWait), reason: "answer_waiting",
+        message: "The agent couldn't start. Your answer is saved for the next turn." };
+    } else payload.answerRetryOfRunId = input.runId;
+    const w = agentWakeupRequests;
+    if (!waiting) await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: answer.id, immediate: true });
+    await tx.update(w).set({ status: "deferred_issue_execution", runId: null, payload, claimedAt: null, finishedAt: null,
+      error: null, updatedAt: new Date() }).where(and(eq(w.companyId, input.companyId), eq(w.id, answer.id), eq(w.runId, input.runId)));
+  }
+  // The queue owns the one repeat. Don't also request a generic recovery of this start.
+  return answers.length > 0;
+}
+
+/** Under the task lock, take answers with the next fresh or promoted start. Non-Runner adapters read one card per run. */
+export async function takeHeldAnswers(tx: Db, next: AnswerStep) {
+  const { context } = next, w = agentWakeupRequests;
+  const nothing = { context, bind: async (_runId: string) => {} };
+  if (context.contextCompactionRequestId || context.antigravitySwarmCommentId || context.chatConversationId || context.externalChatContinuation ||
+      String(context.source ?? "").startsWith("chat:")) return nothing;
+  const own = compactLine(context.interactionId), owed = await unheardAnswers(tx, next);
+  const taken = owed[0]?.adapterType === "paperclip_runner" ? owed : own ? [] : owed.slice(0, 1);
+  if (!taken.length) return nothing;
+  const cards = taken.map(answer => String(answer.payload?.interactionId));
+  const list = (ids: unknown) => Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+  const interactionIds = [...new Set([...cards, ...list(context.interactionIds), ...(own ? [own] : [])])];
+  return {
+    // A compact resume sends just the primary answer, after the messages. Keep the full framing and the new message's own identity.
+    context: { ...context, interactionIds, savedInteractionIds: [...new Set([...list(context.savedInteractionIds), ...cards])],
+      ...(own ? {} : { interactionId: cards.at(-1), interactionKind: "ask_user_questions", interactionStatus: "answered" }) },
+    bind: async (runId: string) => {
+      const at = new Date();
+      await tx.update(w).set({ status: "coalesced", runId, finishedAt: at, updatedAt: at, error: null,
+        // Admission beat release: this is already the next try. Do not grant another if it falls too.
+        payload: sql`case when ${w.runId} is not null and not (${w.payload} ? 'answerRetryOfRunId')
+          then ${w.payload} || jsonb_build_object('answerRetryOfRunId', ${w.runId}) else ${w.payload} end`,
+      }).where(and(eq(w.companyId, next.companyId), inArray(w.id, taken.map(answer => answer.id))));
+    },
+  };
+}
 
 export interface QuestionResponseDeliveryEnvelope {
   schema: "paperclip.question_response_delivery.v1";
@@ -863,9 +1035,10 @@ export function questionResponseDeliveryService(
         and(
           eq(agentWakeupRequests.companyId, input.companyId),
           eq(agentWakeupRequests.idempotencyKey, input.idempotencyKey),
-          inArray(agentWakeupRequests.status, [
+          // An answer a Stop kept is saved too: a second wake for it would start by itself.
+          or(inArray(agentWakeupRequests.status, [
             ...DURABLE_WAKE_REQUEST_STATUSES,
-          ]),
+          ]), heldByStop),
         ),
       )
       .orderBy(desc(agentWakeupRequests.createdAt))
@@ -929,7 +1102,7 @@ export function questionResponseDeliveryService(
       });
     }
 
-    const [issue, agent, sourceRun, externalInteractionPublication] =
+    const [savedIssue, agent, sourceRun, externalInteractionPublication] =
       await Promise.all([
         db
           .select()
@@ -985,6 +1158,36 @@ export function questionResponseDeliveryService(
           .then((rows) => rows[0] ?? null),
       ]);
     const adapter = agent?.adapterType ?? "unknown";
+    const hydratedInteraction = hydrateQuestionInteraction(interaction);
+    const envelope = buildQuestionResponseDeliveryEnvelope(hydratedInteraction);
+    if (nativeSha256(envelope) !== claimed.payloadSha256) {
+      return recordTerminal({
+        delivery: claimed,
+        interaction,
+        status: "failed",
+        mode: null,
+        targetRunId: null,
+        adapter,
+        errorCode: "question_response_payload_digest_mismatch",
+      });
+    }
+    // Ours: the agent has finished its task while its question was open, or while this answer was on its way. The task is opened only for the answer that was saved
+    // (just checked), and only while this delivery is still this worker's: otherwise it'd stay open with nobody at work on it.
+    let issue = savedIssue;
+    if (savedIssue?.status === "done") try {
+      issue = await reopenForAnswer(db, { companyId: interaction.companyId, issueId: interaction.issueId, interactionId: interaction.id }, async tx => {
+        const [own] = await tx.select({ id: issueQuestionResponseDeliveries.id }).from(issueQuestionResponseDeliveries).where(and(eq(issueQuestionResponseDeliveries.id, claimed.id),
+          eq(issueQuestionResponseDeliveries.status, "delivering"), eq(issueQuestionResponseDeliveries.attemptCount, claimed.attemptCount))).for("update");
+        if (!own) throw new DeliveryClaimUnavailableError();
+      }) ?? savedIssue;
+    } catch (error) {
+      if (error instanceof DeliveryClaimUnavailableError) return terminalOutcome(interactionId);
+      // The task can't be opened again, for example because nobody can give its agent work any more. As for a wake that fails: this answer is tried
+      // again a few times and is then over, and the answers behind it in the same sweep go on. What went wrong stands in the server's log only.
+      const errorCode = "question_response_reopen_failed", exhausted = await releaseForRetry(claimed, errorCode);
+      logger.warn({ err: error, deliveryId: claimed.id, interactionId, errorCount: claimed.errorCount + 1, exhausted }, "question response could not open its finished task again");
+      return exhausted ? recordTerminal({ delivery: claimed, interaction, status: "failed", mode: null, targetRunId: null, adapter, errorCode }) : null;
+    }
     if (
       !issue ||
       !issue.assigneeAgentId ||
@@ -1031,6 +1234,9 @@ export function questionResponseDeliveryService(
       && ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"].includes(interaction.kind)
       && await ownCardTookUpSteer(db, { companyId: interaction.companyId, runId: interaction.sourceRunId, cardId: interaction.id,
         commentId: continuationSourceCommentId })
+      // Ours: nor is a chat message that the reply beside the card has answered.
+      || (continuationSourceCommentId && issue.conversationAgentId
+        && (await unansweredHandedInputs(db, interaction.companyId, interaction.issueId, [continuationSourceCommentId])).length === 0)
       ? null : continuationSourceCommentId;
 
     const liveRuns = await db
@@ -1166,19 +1372,6 @@ export function questionResponseDeliveryService(
           (run.status === "queued" || run.status === "scheduled_retry") &&
           run.id !== interaction.sourceRunId,
       ) ?? null;
-    const hydratedInteraction = hydrateQuestionInteraction(interaction);
-    const envelope = buildQuestionResponseDeliveryEnvelope(hydratedInteraction);
-    if (nativeSha256(envelope) !== claimed.payloadSha256) {
-      return recordTerminal({
-        delivery: claimed,
-        interaction,
-        status: "failed",
-        mode: null,
-        targetRunId: null,
-        adapter,
-        errorCode: "question_response_payload_digest_mismatch",
-      });
-    }
 
     // A provider input request can keep its source process alive while it waits
     // for an answer in either runtime mode. External chat answers intentionally

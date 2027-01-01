@@ -1,4 +1,4 @@
-import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
+import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
@@ -44,6 +44,7 @@ import {
   isNativeRunPayloadTooLarge,
 } from "./native-runtime/native-run-payload-too-large.js";
 import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-cancellation.js";
+import { isCompanyEmergencyStop, isRunCutByPause } from "./governance-pause-stop.js";
 import {
   GITHUB_REVIEW_REQUESTER_MISMATCH,
   GITHUB_REVIEW_SOURCE_UNAVAILABLE,
@@ -88,6 +89,8 @@ const resourceWaitRetryReasons = new Set<string>([WORKSPACE_BUSY_RETRY_REASON, A
 
 // A due same-run resume dispatches within seconds; past this, offer Retry.
 const NATIVE_RESUME_DISPATCH_GRACE_MS = 2 * 60_000;
+// A planned continuation can wait for a free place for hours. Its hour has passed then, but nothing is broken.
+const CONTINUATION_REASONS = new Set<string>([NATIVE_TOOL_CALL_LIMIT_CODE, "max_turns_continuation"]), CONTINUATION_GRACE_MS = 12 * 60 * 60_000;
 // A queued-message Interrupt waits for the stopped run's cleanup before its
 // successor starts. Past this, a hand-off that never started offers Retry.
 const QUEUED_INTERRUPT_HANDOFF_GRACE_MS = 5 * 60_000;
@@ -180,7 +183,7 @@ type ProjectionState = {
   projectAccessProjectId?: string | null;
   workspaceSelectionAvailable?: boolean;
   project?: Pick<typeof projects.$inferSelect, "pausedAt" | "pauseReason">;
-  company?: Pick<typeof companies.$inferSelect, "status" | "pauseReason">;
+  company?: Pick<typeof companies.$inferSelect, "status" | "pauseReason"> & { lastResumedAt?: Date | null };
   paused: boolean;
   /** The paused subtree's hold on this task, named for a Retry refusal. */
   treeHold?: TaskRetryHold;
@@ -402,6 +405,20 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
   const hold: TaskRetryHold | null = input.treeHold ?? null;
   if (hold && presentation && presentation.state !== "resolved")
     presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
+  // The assigned-work sweep can take time to pick up a cut task. Keep its Retry capability intact.
+  const { run, company, freshContinuation } = input;
+  if (!issue.conversationAgentId && company?.status === "active" && run && run.agentId === issue.assigneeAgentId
+      && presentation?.observedRunId === run.id && presentation.responsibility === "system" && presentation.state !== "resolved"
+      && !presentation.retryRefusal && !presentation.retryWait && !run.resultJson?.personStopped
+      && isCompanyEmergencyStop(run) && isRunCutByPause(run)) {
+    if (freshContinuation?.state === "continuing" || (freshContinuation?.state === "scheduled" && freshContinuation.nextCheckAt > now)) {
+      presentation.companyStopContinuation = "planned";
+    } else if (company.lastResumedAt && (presentation.state !== "failed" || presentation.canRetry)) {
+      const resumed = company.lastResumedAt.getTime();
+      const until = resumed + 120_000;
+      if (resumed <= now && now < until) presentation.companyStopContinuation = { until: new Date(until).toISOString() };
+    }
+  }
   return presentation;
 }
 
@@ -574,6 +591,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "working", canRetry: true, retryAction: "move_forward" };
   if (["running", "queued"].includes(run.status)) return { ...base, state: "working" };
   // Paperclip is continuing the task by itself: no failed attempt and no Retry.
+  if (retryWait?.sourceRunId === run.id && retryWait.executionWaitReason === "setup_workspace_settling")
+    return { ...base, intentId: retryWait.id, state: "working", retryWait: { reason: retryWait.executionWaitReason,
+      message: "Retry will start automatically when the previous setup finishes releasing the workspace." } };
   if (input.freshContinuation?.state === "continuing") {
     const pendingSince = input.freshContinuation.pendingSince;
     if (pendingSince !== undefined && !input.retryWait && run.agentId === issue.assigneeAgentId
@@ -646,7 +666,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     nextRetryAt: new Date(retryAt).toISOString(), canRetry: !preparationPending && !nativeResumeAt && run.status !== "scheduled_retry",
     ...(system?.nextAttemptAt && recoveryStep ? { recoveryStep } : {}) };
   const dispatchDueAt = nativeResumeAt ?? (run.status === "scheduled_retry" ? run.scheduledRetryAt?.getTime() : undefined);
-  if (dispatchDueAt && !system && now - dispatchDueAt < NATIVE_RESUME_DISPATCH_GRACE_MS)
+  if (dispatchDueAt && !system && now - dispatchDueAt < (!nativeResumeAt && CONTINUATION_REASONS.has(run.scheduledRetryReason ?? "")
+    ? CONTINUATION_GRACE_MS : NATIVE_RESUME_DISPATCH_GRACE_MS))
     return { ...base, state: "working" };
   if (recoveryRunning) return { ...base, state: "working", ...(recoveryStep ? { recoveryStep } : {}) };
   const providerRecoveryAt = run.providerRecoveryAt?.getTime();
@@ -1228,14 +1249,27 @@ export async function taskInterruptionPresentations(
     if (list) list.push(row);
     else freshRowsByKey.set(key, [row]);
   }
-  const freshContinuationFor = (issueId: string, runId: string | undefined): ProjectionState["freshContinuation"] => {
-    const rows = runId ? (freshRowsByKey.get(`${issueId}:${runId}`) ?? []) : [];
+  const freshContinuationFor = (issueId: string, run: ProjectionRun | undefined): ProjectionState["freshContinuation"] => {
+    if (!run) return undefined;
+    const runId = run.id;
+    const rows = freshRowsByKey.get(`${issueId}:${runId}`) ?? [];
     // Only the primary record (it carries `freshContinuation`) says whether a
     // continuation is still on its way; holds coalesced into it never do.
     if (rows.some(row => row.recorded && ["not_requested", "pending"].includes(row.delivery ?? ""))) {
       const pendingSince = Math.max(...rows.filter(row => row.recorded && row.delivery === "pending" && row.status === "resolved"
         && row.schema === pendingSchema && row.reconciledRunId === runId).map(row => Date.parse(row.recordedAt ?? "")));
       return Number.isFinite(pendingSince) ? { state: "continuing", pendingSince } : { state: "continuing" };
+    }
+    // A sibling can still be checking the restore after its stop wait passed to the board.
+    // That check (or eligibility for it) isn't a scheduled turn. Keep real deliveries above
+    // and backoff below; let the normal Retry and restore-hold checks decide the offer.
+    const action = actionMap.get(issueId);
+    if (action?.boardHold && (run.status === "failed" || run.status === "timed_out") && !run.resultJson?.personStopped
+        && !run.resultJson?.pauseStop && !rows.some(row => row.checkKind === "backoff")) {
+      const recovery = readSystemRecovery(action.evidence);
+      if (recovery?.sourceRunId === runId && recovery.state === "exhausted" && !recovery.freshAttemptRunId
+          && recovery.failure?.retryClass === "user_action_required" && recovery.failure.cause?.label === "saved_stop_pending")
+        return undefined;
     }
     const [next] = rows.filter(row => ["exact_recovery_pending", "backoff"].includes(row.checkKind ?? "") && row.nextCheckAt)
       .sort((a, b) => Number(a.nextCheckAt) - Number(b.nextCheckAt));
@@ -1350,7 +1384,7 @@ export async function taskInterruptionPresentations(
     const projectionInput: ProjectionState = { ...facts,
       owedInput: owedInputs.get(issue.id), modelRetryOwed: modelRetryOwed.has(issue.id), failureRun: owedInputs.has(issue.id) ? failureRunMap.get(issue.id) ?? null : undefined,
       claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),
-      freshContinuation: freshContinuationFor(issue.id, facts.run?.id),
+      freshContinuation: freshContinuationFor(issue.id, facts.run),
       automaticDispositionAt: automaticDispositionAt.get(issue.id),
       waitingContinuation: waitingContinuationFor(facts.run),
       recoveryHandedToPerson: handedToPerson.has(issue.id),
@@ -1382,9 +1416,15 @@ export async function taskInterruptionPresentations(
     projectionInputs.set(issue.id, projectionInput);
     result.set(issue.id, finishPresentation(issue, projectTaskInterruption(issue, projectionInput, now)));
   }
-  const offered = [...result].flatMap(([issueId, presentation]) =>
-    (presentation?.canRetry || presentation?.canRetryWithModel)
-      && (restoreHoldCandidateIssueIds.has(issueId) || hasRequiredWorkspaceRecovery(runMap.get(issueId)?.resultJson)) ? [issueId] : []);
+  // A saved message normally means delivery is under way. After a hard Pause it can instead be parked behind
+  // the cancelled turn's no-replay hold. Ask the existing restore check whether the chat owner can continue it.
+  const offered = [...result].flatMap(([issueId, presentation]) => {
+    const input = projectionInputs.get(issueId);
+    const parked = presentation?.state === "working" && !presentation.retryRefusal && input?.run?.status === "cancelled"
+      && input.owedInput && input.wait?.queuedComment && !input.retryWait && !input.freshContinuation && !input.run.nativeResumeAt;
+    return (presentation?.canRetry || presentation?.canRetryWithModel || parked)
+      && (restoreHoldCandidateIssueIds.has(issueId) || hasRequiredWorkspaceRecovery(input?.run?.resultJson)) ? [issueId] : [];
+  });
   const disclosures = [...result.entries()].flatMap(([issueId, presentation]) =>
     (presentation?.providerFailure || presentation?.workspaceFailure || presentation?.setupFailure) && presentation.observedRunId
       ? [{ issueId, id: presentation.observedRunId, providerFailureRunId: runMap.get(issueId)?.providerFailureRunId ?? presentation.observedRunId,
@@ -1414,7 +1454,14 @@ export async function taskInterruptionPresentations(
               }
               continue;
             }
-            if (blocker.canRetry) continue;
+            if (blocker.canRetry) {
+              if (!presentation.canRetry && presentation.state === "working" && blocker.runStatus === "cancelled"
+                  && blocker.runId === presentation.observedRunId) {
+                presentation.state = "failed";
+                presentation.canRetry = true;
+              }
+              continue;
+            }
             presentation.canRetry = false;
             delete presentation.canRetryWithModel;
             delete presentation.retryAction;

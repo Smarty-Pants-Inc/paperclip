@@ -129,6 +129,7 @@ export type ExecutionPhase =
   | "workspace.snapshot.sandbox_upload" | "workspace.snapshot.sandbox_extract"
   | "workspace.remote.export_cleanup" | "workspace.remote.snapshot_lookup" | "workspace.remote.retired_check"
   | "workspace.remote.snapshot_download" | "workspace.remote.directory_prepare" | "workspace.remote.repositories"
+  | "workspace.remote.repositories_early"
   | "workspace.remote.recovery_attachments" | "workspace.remote.commit" | "workspace.remote.provision"
   | "workspace.remote.initial_stage" | "workspace.remote.initial_save"
   | "environment.acquire.settle_wait" | "environment.acquire.fingerprint" | "environment.acquire.pass_over"
@@ -217,13 +218,13 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  * left out, at most 200 per run, and at most 256 runs are held until drained.
  */
 /** What a step may say about itself beyond its timing: sizes, the dispatched method, and for a retirement the reason it was taken. */
-export type PhaseDetails = { fileCount?: number; bytes?: number; reason?: string; method?: string };
+export type PhaseDetails = { fileCount?: number; bytes?: number; reason?: string; detail?: string; method?: string };
 export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed";
-  attributes?: { reason?: string; method?: string } };
+  attributes?: { reason?: string; detail?: string; method?: string } };
 function detailAttributes(details: PhaseDetails | undefined): RecordedPreparationPhase["attributes"] {
   if (!details) return undefined;
   const attributes: NonNullable<RecordedPreparationPhase["attributes"]> = {};
-  for (const key of ["reason", "method"] as const) {
+  for (const key of ["reason", "detail", "method"] as const) {
     const value = details[key];
     if (typeof value === "string" && /^[\x20-\x7e]{1,120}$/.test(value)) attributes[key] = value;
   }
@@ -263,7 +264,7 @@ function isControllerPhaseName(name: string): boolean {
 
 function recordPreparationPhase(runId: string, phase: RecordedPreparationPhase,
   recorded = recordedPreparationPhases, maxPerRun = MAX_RECORDED_PHASES_PER_RUN) {
-  if (phase.endedAtMs - phase.startedAtMs < MIN_RECORDED_PHASE_MS) return;
+  if (phase.endedAtMs - phase.startedAtMs < MIN_RECORDED_PHASE_MS && !phase.attributes?.detail) return;
   let phases = recorded.get(runId);
   if (!phases) {
     if (recorded.size >= MAX_RECORDED_RUNS) {

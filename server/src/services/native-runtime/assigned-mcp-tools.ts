@@ -30,6 +30,7 @@ import {
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import type { ToolDiscoveryAdmission } from "../tool-discovery-scheduler.js";
+import type { RunWorkspaceFileOpener } from "../mcp-task-files.js";
 import {
   acquireDigestCatalogEntry,
   acquireOrBuildAssignedCatalog,
@@ -614,6 +615,7 @@ export interface AssignedMcpTools {
   readonly hasCustomByteBudget?: boolean;
   readonly directToolNames?: readonly string[];
   readonly catalogDigest?: string;
+  catalogParts?(): Record<string, string>;
   readonly reservedDefinitions?: readonly ToolDefinition[];
   deferDirectTools?(): void;
   prepareDirectTools?(reserved: readonly ToolDefinition[]): Promise<void>;
@@ -629,6 +631,8 @@ export interface AssignedMcpTools {
   has(name: string): boolean;
   isReadOnlyTool?(call: { tool: string; arguments: unknown }): boolean;
   execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown>;
+  /** The run's authority says how to open a file in its work folder, for an action that sends one (MCP File Uploads). */
+  useWorkspaceFiles?(open: RunWorkspaceFileOpener): void;
   rebindForRun?(next: {
     gatewayPublicId: string;
     bearerToken: string;
@@ -695,6 +699,8 @@ export async function createAssignedMcpTools(input: {
   }
 
   function buildBoundAssignedTools(bound: { gatewayPublicId: string; bearerToken: string; ownsCatalog: boolean }): AssignedMcpTools {
+    // Kept per binding, so a tool set bound to the next run never opens the last run's files.
+    let openWorkspaceFile: RunWorkspaceFileOpener | undefined;
     // Intersect fresh grants with this session's pinned catalog. Revocations
     // take effect immediately; newly assigned tools require a new session.
     async function authorizedTools(currentWorkMode?: WorkMode, candidates?: readonly AssignedTool[]) {
@@ -828,6 +834,7 @@ export async function createAssignedMcpTools(input: {
         }
         return tools.get(call.tool)?.tool.risk === "read";
       },
+      useWorkspaceFiles(open: RunWorkspaceFileOpener): void { openWorkspaceFile = open; },
       async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
         if (call.tool === SEARCH_TOOL) return search(call.arguments, currentWorkMode);
         let name = call.tool;
@@ -855,8 +862,10 @@ export async function createAssignedMcpTools(input: {
         return executeAssignedAction(() => input.gateway.executeTool({
             gatewayPublicId: bound.gatewayPublicId,
             sessionToken: bound.bearerToken,
+            assignedAgentCall: true,
             tool: descriptor.name,
             parameters,
+            ...(openWorkspaceFile ? { openWorkspaceFile } : {}),
           }),
           input.delivery === "on_demand", () => reviewPublicationTools.has(descriptor.name));
       },

@@ -22,6 +22,8 @@ export async function recordNativeWorkAssessment(input: {
   assessment: NativeEvidenceAssessment;
   /** Workspace repair changes the status decision even when work evidence is unchanged. */
   workspaceFinalizeStatus?: "succeeded" | "failed";
+  /** One decision per assessment: a newly visible wake must not reuse a failed decision's input digest. */
+  interactionResponsePath?: "queued" | "taken" | null;
   /** Timer delivery can settle an old wait without changing the work evidence. */
   monitorDelivery?: NativeMonitorDelivery | null;
   /** A persisted schedule can regain settlement authority after a policy repair. */
@@ -55,6 +57,7 @@ export async function recordNativeWorkAssessment(input: {
     policyVersion: input.policyVersion,
     assessment: assessmentJson,
     ...(input.workspaceFinalizeStatus ? { workspaceFinalizeStatus: input.workspaceFinalizeStatus } : {}),
+    ...(input.interactionResponsePath ? { interactionResponsePath: input.interactionResponsePath } : {}),
   });
   const existing = await input.db.select().from(workAssessments).where(and(
     eq(workAssessments.issueId, input.issueId),

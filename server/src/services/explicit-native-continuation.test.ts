@@ -35,6 +35,7 @@ import { heartbeatService, persistHeartbeatRunProcessMetadata, type HeartbeatEnv
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { createDurableChatWakeupRequest } from "./durable-chat-wakeup.js";
 import { recordNativeFinalizationFailure } from "./native-runtime/native-run-finalizer.js";
+import { holdAgentStarts } from "../__tests__/helpers/hold-agent-starts.fork.js";
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_CONTINUATION_TEST_DATABASE_URL");
 const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("explicit native conversation continuation", () => {
@@ -229,6 +230,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       },
     });
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const heartbeat = heartbeatService(db);
     if (origin === "new") {
       await heartbeat.wakeup(f.agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
@@ -297,6 +299,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
     // Keep execution queued so this admission test does not invoke a provider.
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const [wake] = await db.insert(agentWakeupRequests).values({
       companyId: f.companyId, agentId: f.agentId, source: "on_demand", reason: "issue_commented",
       requestedByActorType: "user", requestedByActorId: "board", status: "deferred_issue_execution",
@@ -368,6 +371,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     } }).where(eq(heartbeatRuns.id, f.sourceRunId)).returning();
     // Occupy the agent slot: admission is real, but no provider should launch.
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     if (gate === "pause") {
       const holdId = randomUUID();
       await db.insert(issueTreeHolds).values({ id: holdId, companyId: f.companyId, rootIssueId: f.issueId, mode: "pause", status: "active" });
@@ -441,6 +445,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     await db.update(issueRecoveryActions).set({ cause: "legacy_execution_requires_reconciliation" })
       .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const queueId = randomUUID();
     await db.insert(agentWakeupRequests).values({ id: queueId, companyId: f.companyId, agentId: f.agentId,
       source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
@@ -566,6 +571,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     await db.insert(environmentLeases).values({ ...lease, status: pending ? "pending_cleanup" : "released", releasedAt: new Date(),
       cleanupStatus: pending ? "failed" : "success", metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "destroyed" }) } });
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running", contextSnapshot: { issueId: randomUUID() } });
+    await holdAgentStarts(db, f.agentId);
     await db.insert(agentWakeupRequests).values({ id: queueId, companyId: f.companyId, agentId: f.agentId,
       source: "on_demand", reason: "issue_commented", status: "deferred_issue_execution",
       requestedByActorType: "user", requestedByActorId: "board",
@@ -669,6 +675,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       await db.update(issueComments).set({ body: "/new" }).where(eq(issueComments.id, f.commentId));
       await db.update(heartbeatRuns).set({ processPid: null }).where(eq(heartbeatRuns.id, f.sourceRunId));
       await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+      await holdAgentStarts(db, f.agentId);
       if (workspaceHold) await db.update(issueRecoveryActions).set({
         evidence: { runId: f.sourceRunId, workspaceRestoreFailure: "restore_unsafe_archive", automaticRecovery: { replay: "blocked" } },
       }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
@@ -727,6 +734,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     // Hold adapter startup so the test can exercise the real dispatch envelope
     // deterministically, without invoking a provider.
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const queueId = randomUUID();
     await db.insert(agentWakeupRequests).values({ id: queueId, companyId: f.companyId, agentId: f.agentId,
       source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
@@ -1159,6 +1167,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, f.agentId));
     // Hold agent capacity so the test observes durable admission without launching a provider.
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.sourceRunId));
     const resultJson = { status: "cancelled", acpToolInventoryComplete: true, acpPendingToolCount: 0,
       cancellation: { source: "provider", expected: false, initiator: { type: "provider" },
@@ -1425,6 +1434,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
         // Exercise the real message admission path while keeping the provider slot occupied.
         await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+        await holdAgentStarts(db, f.agentId);
         const heartbeat = heartbeatService(db);
         for (let n = 0; n < 2; n++) await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system",
           reason: "issue_commented", requestedByActorType: "user", requestedByActorId: "board",
@@ -1595,6 +1605,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
   ])("resumes saved input after a historical pause suppressed an unclaimed workspace retry (parent hold: $parentHold, retry now: $retryNow)", async ({ parentHold, retryNow }) => {
     const f = await seedHistoricalPausedWorkspaceRetry(parentHold, retryNow);
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
       source: "on_demand", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: "board",
       status: "deferred_issue_execution", updatedAt: new Date(0), payload: { issueId: f.issueId, commentId: f.commentId,
@@ -1656,6 +1667,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
   it.each(["message", "retry"])("admits an unclaimed workspace retry through the heartbeat %s path", async kind => {
     const f = await seedCancelledWorkspaceWaitRetry();
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const successor = await heartbeatService(db).wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual",
       reason: kind === "retry" ? "retry_failed_run" : "issue_commented",
       ...(kind === "retry" ? { failedRunId: f.sourceRunId } : {}), requestedByActorType: "user", requestedByActorId: "board",
@@ -1670,6 +1682,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
   it("resumes saved input after an unclaimed workspace retry exactly once", async () => {
     const f = await seedCancelledWorkspaceWaitRetry();
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
       source: "on_demand", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: "board",
       status: "deferred_issue_execution", updatedAt: new Date(0), payload: { issueId: f.issueId, commentId: f.commentId,
@@ -1758,6 +1771,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(notice).toMatchObject({ canRetry: true, runError: "Waiting for review; this continuation never started." });
     expect(notice?.nextAction).not.toContain("Inspect the run before sending a new message");
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const successor = await heartbeat.wakeup(f.agentId, { source: kind === "retry" ? "on_demand" : "automation", triggerDetail: "manual",
       reason: kind === "retry" ? "retry_failed_run" : "issue_commented",
       ...(kind === "retry" ? { failedRunId: f.sourceRunId } : {}), requestedByActorType: "user", requestedByActorId: "board",
@@ -1779,6 +1793,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       finally { encoding.mockRestore(); }
     }
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const leaseId = randomUUID();
     await db.insert(environmentLeases).values({ id: leaseId, companyId: f.companyId,
       heartbeatRunId: f.sourceRunId, provider: "local", status: "pending_cleanup", cleanupStatus: "failed" });
@@ -1820,6 +1835,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const f = await seedHistoricalCancelledPreparation(receipt);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ canRetry: true });
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const successor = await heartbeatService(db).wakeup(f.agentId, {
       source: "on_demand", triggerDetail: "manual", reason: kind === "retry" ? "retry_failed_run" : "issue_commented",
       ...(kind === "retry" ? { failedRunId: f.sourceRunId } : {}), requestedByActorType: "user", requestedByActorId: "board",
@@ -1838,6 +1854,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     "resumes saved input after historical native preparation expires across restart exactly once ($kind, receipt: $receipt)", async ({ receipt, kind }) => {
     const f = await seedHistoricalCancelledPreparation(receipt);
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() + 60_000) })
       .where(eq(heartbeatRuns.id, f.sourceRunId));
     await heartbeatService(db).wakeup(f.agentId, { source: "automation", reason: "issue_commented",
@@ -1921,6 +1938,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
       expect(await admit(f, true)).toBeNull();
       await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+      await holdAgentStarts(db, f.agentId);
       const successor = await heartbeatService(db).wakeup(f.agentId, {
         source: "on_demand", triggerDetail: "manual", reason: kind === "retry" ? "retry_failed_run" : "issue_commented",
         ...(kind === "retry" ? { failedRunId: f.sourceRunId } : {}), requestedByActorType: "user", requestedByActorId: "board",
@@ -2040,6 +2058,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
   it.each(["stopped_process", "cancelled_startup"])("resumes saved local messages after restart exactly once: %s", async kind => {
     const f = kind === "cancelled_startup" ? await seedCancelledStartup() : await seed();
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     await db.update(heartbeatRuns).set({ processPid: process.pid }).where(eq(heartbeatRuns.id, f.sourceRunId));
     // A prior cancelled admission is also held, but cannot select the native
     // retry source. The newest blocker must win just as it does on Send.
@@ -2080,7 +2099,8 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const [paused] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting.id));
     expect(paused.payload?.executionWait).toMatchObject({ reason: "issue_tree_hold_active" });
     await db.update(issueTreeHolds).set({ status: "released" }).where(eq(issueTreeHolds.id, holdId));
-    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, maxDailyRuns: 0 } } }).where(eq(agents.id, f.agentId));
+    // The daily number of runs no longer holds back what a person wrote. The daily spending limit still does.
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, maxDailyCostCents: 0 } } }).where(eq(agents.id, f.agentId));
     for (let attempt = 0; attempt < 2; attempt++) {
       await makeDue();
       await heartbeatService(db).resumeExecutionWaitComments();
@@ -2174,6 +2194,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
   it("retries exhausted cleanup only for the selected failed run and adopts concurrent Retry clicks", async () => {
     const f = await seed(), other = await seed();
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const identities = [f, other].map(fixture => ({ id: randomUUID(), companyId: fixture.companyId,
       heartbeatRunId: fixture.sourceRunId, provider: "daytona", providerLeaseId: fixture.sourceRunId }));
     for (const identity of identities) await db.insert(environmentLeases).values({ ...identity,
@@ -2212,6 +2233,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
   it("allows a later user cleanup attempt after transient failure without resetting automatic retries", async () => {
     const f = await seed();
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const identity = { id: randomUUID(), companyId: f.companyId, heartbeatRunId: f.sourceRunId,
       provider: "daytona", providerLeaseId: f.sourceRunId };
     await db.insert(environmentLeases).values({ ...identity, status: "pending_cleanup", leasePolicy: "ephemeral",
@@ -2248,6 +2270,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
   it("queues one exact Retry with fresh history and adopts repeated clicks", async () => {
     const f = await seed();
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const service = heartbeatService(db);
     const request = { source: "on_demand" as const, triggerDetail: "manual" as const,
       reason: "retry_failed_run", failedRunId: f.sourceRunId,
@@ -2337,6 +2360,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     }
     // Keep the successor queued so this test never starts an actual provider.
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const [environment] = await db.insert(environments).values({ name: `pending-${f.sourceRunId}`, driver: "sandbox" }).returning();
     const identity = { id: randomUUID(), companyId: f.companyId, heartbeatRunId: f.sourceRunId,
       provider: "daytona", providerLeaseId: "pending-sandbox" };
@@ -2377,6 +2401,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const f = await seed();
     // Occupy this agent's only slot so this admission test never starts a provider.
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const wake = await heartbeatService(db).wakeup(f.agentId, {
       source: "automation", triggerDetail: "system", reason: "issue_commented",
       requestedByActorType: "user", requestedByActorId: "board",
@@ -2398,6 +2423,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
   it.each(["pause", "dependency", "state"])("keeps the existing %s gate on the actual user wake", async gate => {
     const f = await seed();
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     if (gate === "pause") {
       const holdId = randomUUID();
       await db.insert(issueTreeHolds).values({ id: holdId, companyId: f.companyId, rootIssueId: f.issueId, mode: "pause", status: "active" });
@@ -2448,6 +2474,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
   it("saves a user message instead of deadlocking with a coordinator-first writer of its source run", async () => {
     const f = await seed();
     const [filler] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
+    await holdAgentStarts(db, f.agentId);
     const lockWaits = () => db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
       where datname = current_database() and wait_event_type = 'Lock'
         and query like '%from "native_run_finalizations"%for update%'`).then(rows => rows[0]?.waiting ?? 0);
@@ -2505,6 +2532,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const f = await seed();
     await db.update(issueComments).set({ createdAt: new Date("2026-09-11T09:59:00Z") }).where(eq(issueComments.id, f.commentId));
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     let queuedIds = [f.commentId];
     let expectedIds = queuedIds;
     if (["mixed_authors", "last_delivered"].includes(gate)) {
@@ -2565,6 +2593,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
     expect(blocker).toMatchObject({ runId: f.sourceRunId, canRetry: true });
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const service = heartbeatService(db);
     const successor = await service.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run",
       failedRunId: f.sourceRunId, requestedByActorType: "user", requestedByActorId: "board", payload: { issueId: f.issueId } });
@@ -2656,6 +2685,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       }).where(eq(issues.id, f.issueId));
       // Occupy the agent slot so admission is real without launching a provider.
       await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+      await holdAgentStarts(db, f.agentId);
       const lease = { id: randomUUID(), companyId: f.companyId, heartbeatRunId: f.sourceRunId,
         provider: "daytona", providerLeaseId: "dickens-stopped-sandbox" };
       await db.insert(environmentLeases).values({ ...lease, status: "active", leasePolicy: "ephemeral" });
@@ -2800,6 +2830,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const [sourceBefore] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
     const [coordinatorBefore] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.sourceRunId));
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const heartbeat = heartbeatService(db);
     await heartbeat.resumeQueuedCommentInterrupt(f.companyId, f.requestId);
     await heartbeat.resumeQueuedCommentInterrupt(f.companyId, f.requestId);
@@ -2827,6 +2858,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       .where(eq(nativeRunFinalizations.runId, f.sourceRunId));
     const [sourceBefore] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const heartbeat = heartbeatService(db);
     await heartbeat.resumeQueuedCommentInterrupt(f.companyId, f.requestId);
     await heartbeat.resumeQueuedCommentInterrupt(f.companyId, f.requestId);
@@ -2852,6 +2884,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         workspaceStrategy: { type: "git_worktree" } }, projectId: null, projectWorkspaceId: null,
         executionWorkspaceId: null }).where(eq(issues.id, f.issueId));
       await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+      await holdAgentStarts(db, f.agentId);
       await heartbeatService(db).resumeQueuedCommentInterrupt(f.companyId, f.requestId);
       expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
         eq(heartbeatRuns.issueId, f.issueId), sql`${heartbeatRuns.id} <> ${f.sourceRunId}`))).toHaveLength(0);
@@ -2886,6 +2919,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     if (fault === "missing result") await db.update(nativeRunFinalizations).set({ resultId: null })
       .where(eq(nativeRunFinalizations.runId, f.sourceRunId));
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const heartbeat = heartbeatService(db);
     await heartbeat.resumeQueuedCommentInterrupt(f.companyId, f.requestId);
     expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
@@ -2916,6 +2950,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId });
     }
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     await heartbeatService(db).resumeQueuedCommentInterrupt(f.companyId, f.requestId);
     expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
       eq(heartbeatRuns.issueId, f.issueId), sql`${heartbeatRuns.id} <> ${f.sourceRunId}`))).toHaveLength(0);
@@ -3018,6 +3053,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "destroyed" }),
       } });
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     await db.update(agentWakeupRequests).set({ updatedAt: new Date(0) }).where(eq(agentWakeupRequests.id, f.requestId));
     const heartbeat = heartbeatService(db);
     await Promise.all([heartbeat.resumeExecutionWaitComments(), heartbeat.resumeExecutionWaitComments()]);
@@ -3047,6 +3083,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await db.transaction(tx => admitExplicitNativeContinuation({ ...f, db: tx as unknown as typeof db, onBlocked: blocked, dryRun: true }))).toBeNull();
     expect(blocked).toHaveBeenCalledWith("finalizing_saved_result", expect.any(String));
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+    await holdAgentStarts(db, f.agentId);
     const wake = await heartbeatService(db).wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
       requestedByActorType: "user", requestedByActorId: "board", payload: { issueId: f.issueId, commentId: f.commentId },
       contextSnapshot: { source: "issue.comment", issueId: f.issueId, wakeCommentId: f.commentId },
@@ -3086,6 +3123,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
       if (scenario === "completed") expect(blocker).toBeNull(); else expect(blocker).not.toBeNull();
       await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+      await holdAgentStarts(db, f.agentId);
       const wake = await heartbeatService(db).wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
         requestedByActorType: "user", requestedByActorId: "board", payload: { issueId: f.issueId, commentId: f.commentId },
         contextSnapshot: { source: "issue.comment", issueId: f.issueId, wakeCommentId: f.commentId },
@@ -3114,6 +3152,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         if (scenario === "remote_cleanup") await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: f.sourceRunId, provider: "daytona", providerLeaseId: "old-chat-environment", status: "active", leasePolicy: "ephemeral" });
         if (scenario === "controller") await db.update(nativeRunFinalizations).set({ leaseOwner: "old-controller" }).where(eq(nativeRunFinalizations.runId, f.sourceRunId));
         await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+        await holdAgentStarts(db, f.agentId);
         const wake = await heartbeatService(db).wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
           requestedByActorType: "user", requestedByActorId: "board", payload: { issueId: f.issueId, commentId: f.commentId },
           contextSnapshot: { source: "issue.comment", issueId: f.issueId, wakeCommentId: f.commentId },
@@ -3251,6 +3290,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         expect({ outcome, refusals }).toMatchObject({ outcome: { previousRunId: f.sourceRunId, commentId: f.commentId }, refusals: [] });
         // Exercise normal dispatch without starting a provider in this fixture.
         await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+        await holdAgentStarts(db, f.agentId);
         const heartbeat = heartbeatService(db);
         const resume = () => heartbeat.wakeup(f.agentId, {
           source: "assignment", triggerDetail: "system", reason: "External chat message received",
@@ -3278,6 +3318,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const f = await seed();
       // Keep execution queued so this tests real admission without launching a provider.
       await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+      await holdAgentStarts(db, f.agentId);
       const authorize = vi.fn(async () => { if (scenario === "revoked") throw new Error("chat_authorization_revoked"); });
       const request = createDurableChatWakeupRequest({ id: randomUUID(), ...f,
         requestedByActorType: scenario === "unlinked" ? "system" : "user",

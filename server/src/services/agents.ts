@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { retryDeadlockedTransactionOnce } from "./transient-lock-contention.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { type BudgetServiceHooks } from "./budgets.js";
@@ -157,6 +158,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       }
 
       const updated = await db.transaction(async tx => {
+        await lockAgentChange(tx, id);
         await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId: options?.actorAgentId,
           operation: "configure", targetAgentId: id, lock: "update" });
         const [current] = await tx.select().from(agents).where(eq(agents.id, id)).for("update");

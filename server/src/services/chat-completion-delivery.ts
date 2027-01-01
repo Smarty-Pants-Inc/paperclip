@@ -6,6 +6,7 @@ import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, ch
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
@@ -27,7 +28,13 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Connection = Db | Tx;
 const pending = ["pending", "queued"] as const;
 const activeRuns = ["queued", "scheduled_retry", "running"];
-function ids(run: Run): string[] {
+/** The columns existingChatCompletionReply and acknowledgeChatCompletionReply read. */
+const completionReplyRunColumns = {
+  companyId: heartbeatRuns.companyId,
+  agentId: heartbeatRuns.agentId,
+  contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["chatCompletionDeliveryIds"]),
+};
+function ids(run: { contextSnapshot: { chatCompletionDeliveryIds?: unknown } | null }): string[] {
   const value = run.contextSnapshot?.chatCompletionDeliveryIds;
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
@@ -261,6 +268,8 @@ async function earlierCompletionReply(tx: Connection, row: NonNullable<Awaited<R
       and handoff_read.event_type = ${COMPLETED_HANDOFF_READ_EVENT} and handoff_read.payload->>'taskId' = ${task.id}
       and (handoff_read.payload->>'statusVersion')::bigint >= ${delivery.statusVersion}
       and handoff_read.created_at <= ${issueComments.createdAt}
+      -- A failed turn's text reports nothing, however it reads: a note can link the task it is still checking.
+      and answer_run.status not in ('failed', 'timed_out')
       -- A progress link is not a report. A later reply from the same run can still report the task.
       and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
         then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
@@ -395,7 +404,7 @@ export function chatCompletionInstruction(context: Record<string, unknown>) {
 
 /** Called under the comment transaction, before insertion. An event can publish only once. */
 export async function existingChatCompletionReply(tx: Connection, runId: string, issueId: string) {
-  const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const [run] = await tx.select(completionReplyRunColumns).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   if (!run || ids(run).length === 0) return null;
   const rows = await tx.select().from(deliveries).where(and(eq(deliveries.companyId, run.companyId), inArray(deliveries.id, ids(run))));
   for (const delivery of rows) {
@@ -413,17 +422,45 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
   if (rows.length !== ids(run).length) throw new Error("chat_completion_superseded");
   return null;
 }
+/** Of the texts a turn saved, the one that may settle its report: the first that links a reported task, else the
+ * first. A message that joined the turn can be answered before the report is written. */
+export async function reportingReply<T extends { text: string }>(tx: Connection, runId: string, replies: T[]): Promise<T> {
+  const [run] = await tx.select({ updates: sql<Array<{ identifier?: string | null }> | null>`${heartbeatRuns.contextSnapshot}->'chatCompletionUpdates'` })
+    .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const reported = new Set((run?.updates ?? []).flatMap(update => update.identifier ? [update.identifier.toUpperCase()] : []));
+  return replies.find(reply => extractIssueReferenceMatches(reply.text)
+    .some(match => reported.has(match.identifier.toUpperCase()))) ?? replies[0]!;
+}
+
 /** The opening reply owns only the frozen input; later steering requires explicit attribution. */
 export async function acknowledgeChatCompletionReply(tx: Connection, runId: string, commentId: string, answers?: string[]) {
   let reported = answers;
   if (!reported) {
-    const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [run] = await tx.select({ ...completionReplyRunColumns,
+      updates: sql<Array<{ identifier?: string | null }> | null>`${heartbeatRuns.contextSnapshot}->'chatCompletionUpdates'`,
+      joined: sql<boolean>`coalesce(jsonb_path_exists(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
+        '$.* ? (@.status == "acknowledged")'), false)`,
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     reported = run ? ids(run) : [];
+    // A message that joined the report's turn can draw the text to itself. Then only a task the text links is
+    // reported; the others stay queued, and the delivery's own repeat reports them.
+    if (run?.joined && reported.length) {
+      const [comment] = await tx.select({ body: issueComments.body }).from(issueComments)
+        .where(and(eq(issueComments.id, commentId), eq(issueComments.companyId, run.companyId)));
+      const linked = new Set(extractIssueReferenceMatches(comment?.body ?? "").map(match => match.identifier.toUpperCase()));
+      // The frozen updates are in the order of the delivery ids (prepareChatCompletionTurn).
+      reported = reported.filter((_, index) => {
+        const identifier = run.updates?.[index]?.identifier;
+        return !identifier || linked.has(identifier.toUpperCase());
+      });
+    }
   }
   if (!reported.length) return;
   await tx.update(deliveries).set({ status: "delivered", responseCommentId: commentId, error: null })
     .where(and(eq(deliveries.targetRunId, runId), eq(deliveries.status, "queued"),
-      inArray(sql<string>`${deliveries.id}::text`, reported)));
+      inArray(sql<string>`${deliveries.id}::text`, reported),
+      // A failed turn's text, a first note for example, reports nothing: the delivery's own repeat does.
+      sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${runId} and ${heartbeatRuns.status} in ('failed', 'timed_out'))`));
 }
 
 export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentId: string, options: {

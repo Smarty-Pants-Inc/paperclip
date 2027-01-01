@@ -36,6 +36,7 @@ import {
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+import { holdAgentStarts } from "./helpers/hold-agent-starts.fork.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -870,6 +871,7 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
       invocationSource: "assignment",
       contextSnapshot: {},
     });
+    await holdAgentStarts(db, agentId);
 
     const services = buildHostServices(
       db,

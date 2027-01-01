@@ -53,6 +53,7 @@ import {
   readSshEnvironmentPrivateKeySecretId,
   type ParsedEnvironmentConfig,
 } from "../services/environment-config.js";
+import { keyGoesWithEnvironment, settleEnvironmentKeys } from "../services/environment-own-key.fork.js";
 import { probeEnvironment } from "../services/environment-probe.js";
 import { secretService } from "../services/secrets.js";
 import {
@@ -1189,6 +1190,7 @@ export function environmentRoutes(
       config: await normalizeEnvironmentConfigForPersistence({
         db,
         operation: "create",
+        applyProviderDefaults: true,
         companyId,
         environmentName: req.body.name,
         driver: req.body.driver,
@@ -1219,6 +1221,7 @@ export function environmentRoutes(
       );
       return created;
     });
+    await settleEnvironmentKeys(db, { after: environment, sent: req.body.config }); // Fork: marks a pasted key as made for it.
     await logInstanceEnvironmentActivity({
       actor,
       action: "environment.created",
@@ -1353,6 +1356,8 @@ export function environmentRoutes(
         ? {
             config: await normalizeEnvironmentConfigForPersistence({
               db,
+              // Another driver starts a new config. The same driver edits the saved one, which stays as it is.
+              applyProviderDefaults: nextDriver !== existing.driver,
               companyId: companyIdForSecrets!,
               environmentName: nextName,
               driver: nextDriver,
@@ -1408,6 +1413,7 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment not found" });
       return;
     }
+    await settleEnvironmentKeys(db, { before: existing, after: environment, sent: configSource }); // Fork: only once the save has worked.
     let customImageReconciliation: Awaited<
       ReturnType<typeof customImages.reconcileActiveTemplateForConfigChange>
     > = { action: "none" };
@@ -1567,7 +1573,7 @@ export function environmentRoutes(
       ]),
     );
     const secretId = readSshEnvironmentPrivateKeySecretId(existing);
-    if (secretId) {
+    if (secretId && await keyGoesWithEnvironment(db, existing, secretId)) { // Fork: a secret that was only picked stays.
       await secrets.remove(secretId);
     }
     await logInstanceEnvironmentActivity({

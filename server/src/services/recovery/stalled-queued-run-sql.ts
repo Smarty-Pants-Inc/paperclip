@@ -1,6 +1,7 @@
 import { sql, type SQLWrapper } from "drizzle-orm";
 import { OLDEST_DISPATCH_SHARE, QUEUED_RUN_AGING_MS } from "../heartbeat/queued-run-dispatch-order.js";
-import { personOriginRunSql } from "../heartbeat/queued-run-line.js";
+import { askedByPersonSql, personOriginRunSql } from "../heartbeat/queued-run-line.js";
+import { cutOffSql, runSlotShare } from "../heartbeat/run-slot-priority.js";
 import { stalledRunServerLimitClause } from "../heartbeat/stalled-queued-run.js";
 
 /**
@@ -26,6 +27,28 @@ function personWaitingRunSql(alias: string) {
       and person_task.created_by_user_id is not null))`;
 }
 
+/** While places go by priority, a start of its agent that goes before a run by the order itself does not pass it over: one
+ * of a higher priority, or of the same one that goes on with a turn a lost machine or this server cut off. A replacement would
+ * lose the time it has waited. */
+function startedBeforeByOrderSql(run: StalledRunColumns) {
+  if (runSlotShare() === null) {
+    return sql`and not (${personWaitingRunSql("started")} and not exists (select 1 from heartbeat_runs waiting
+      where waiting.id = ${run.id} and ${personWaitingRunSql("waiting")}))`;
+  }
+  const task = (alias: string) => sql.raw(`coalesce(${alias}.issue_id, ${alias}.native_issue_id,
+    case when ${alias}.context_snapshot->>'issueId' ~* '${UUID_TEXT}' then (${alias}.context_snapshot->>'issueId')::uuid end)`);
+  const rank = (alias: string, source: string) => {
+    const id = sql.raw(`${alias}.id`), companyId = sql.raw(`${source}.company_id`), at = aliasedRun(source);
+    return sql`case when ${askedByPersonSql(companyId, sql.raw(`${source}.id`))} then 0
+      else case ${sql.raw(`${alias}.priority`)} when 'critical' then 1 when 'high' then 2 when 'low' then 4 else 3 end
+        - case when ${cutOffSql(at, id, sql`and before.created_at < ${at.createdAt}`)} then 0.5 else 0 end end`;
+  };
+  return sql`and not exists (select 1 from heartbeat_runs waits
+    left join issues own on own.company_id = waits.company_id and own.id = ${task("waits")}
+    left join issues other on other.company_id = started.company_id and other.id = ${task("started")}
+    where waits.id = ${run.id} and ${rank("other", "started")} < ${rank("own", "waits")})`;
+}
+
 export function queuedRunStalledSql(run: StalledRunColumns, at: Date) {
   const agedBefore = new Date(at.getTime() - QUEUED_RUN_AGING_MS).toISOString();
   return sql<boolean>`(${run.status} = 'queued' and ${run.createdAt} <= ${agedBefore}::timestamptz${stalledRunServerLimitClause(run.id)}
@@ -33,9 +56,7 @@ export function queuedRunStalledSql(run: StalledRunColumns, at: Date) {
       and older.agent_id = ${run.agentId} and older.status = 'queued' and older.created_at < ${run.createdAt})
     and (select count(*) from (select 1 from heartbeat_runs started where started.company_id = ${run.companyId}
       and started.agent_id = ${run.agentId} and started.id <> ${run.id}
-      -- Work people wait on goes ahead of a run they do not by design; it does not pass that run over.
-      and not (${personWaitingRunSql("started")} and not exists (select 1 from heartbeat_runs waiting
-        where waiting.id = ${run.id} and ${personWaitingRunSql("waiting")}))
+      ${startedBeforeByOrderSql(run)}
       and started.started_at > greatest(${run.createdAt} + ${`${QUEUED_RUN_AGING_MS} milliseconds`}::interval,
         (select max(coalesce(prior.started_at, prior.finished_at)) from heartbeat_runs prior
           where prior.company_id = ${run.companyId} and prior.agent_id = ${run.agentId} and prior.created_at < ${run.createdAt}

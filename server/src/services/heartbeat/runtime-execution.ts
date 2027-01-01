@@ -18,8 +18,10 @@ import { readNativeWorkspaceSyncReference } from "../native-runtime/native-works
 import { INTERACTION_DELIVERY_DENIED, preparedRunInteractionDeliveryDenied } from "../agent-interaction-delivery.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
+import { saveWorkspaceAtTurnEnd } from "../native-runtime/turn-end-workspace-save.fork.js";
 import { environmentService } from "../environments.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
+import { assertNoPersonMessageWaits } from "../person-message-waits.fork.js";
 import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "../native-runtime/native-plugin-workspace-finalization.js";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -67,7 +69,7 @@ import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { registerAdapterExecutionControl } from "../adapter-execution-control.js";
 import { resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
@@ -330,6 +332,15 @@ function readClippedChatWakeComment(
   return { id, body };
 }
 
+export async function dispatchInitialSaveWithEvent(
+  onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>,
+  ...args: Parameters<typeof initialSaveDispatch>
+) {
+  const decision = await initialSaveDispatch(...args);
+  if (decision) await onAdapterEvent({ eventType: "workspace.initial_save", stream: "system", level: "info",
+    message: `Initial workspace save: ${decision}`, payload: { elected: true, decision, joined: decision === "joined" } });
+}
+
 export async function dispatchWithAdmissionTiming<T>(
   runId: string,
   admit: (
@@ -354,6 +365,10 @@ export function createReassignmentStop(
   db: Db, { getRun, cancelRunInternal }: Pick<HeartbeatRuntimeExecutionInput["services"], "getRun" | "cancelRunInternal">,
 ): NonNullable<NativeSessionInput["stopTaskForReassignment"]> {
   return async target => {
+    // Fork: the agent's tool hands on only tasks that its run doesn't work on. It is asked here, before the task's own run is stopped, and once more
+    // where the change is saved.
+    const [task] = await db.select().from(issues).where(and(eq(issues.companyId, target.companyId), eq(issues.id, target.issueId)));
+    if (task) await assertNoPersonMessageWaits(db, task, { assigneeAgentId: null, asking: true }, null);
     await settleLiveRunnerGoalBeforeInterrupt(db, target);
     if (!target.runId) return;
     const prior = await getRun(target.runId);
@@ -728,7 +743,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     // run at attach, before anything is written or restored.
     await registerStoredRunProtectedText(db, run.companyId, run.id);
     if (remoteWorkspaceAuthority && persistedExecutionWorkspace) {
-      const decision = await initialSaveDispatch(db, persistedExecutionWorkspace, run.id, nativeRuntimeResolution.kind, async () => {
+      await dispatchInitialSaveWithEvent(onAdapterEvent, db, persistedExecutionWorkspace, run.id, nativeRuntimeResolution.kind, async () => {
         const lease = remoteWorkspaceAuthority.location
           ? await environmentService(db).getLeaseById(remoteWorkspaceAuthority.location.leaseId) : null;
         if (!lease || lease.companyId !== run.companyId || lease.heartbeatRunId !== run.id) throw new Error("remote_workspace_lease_changed");
@@ -739,8 +754,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             }
           } }));
       });
-      if (decision) await onAdapterEvent({ eventType: "workspace.initial_save", stream: "system", level: "info",
-        message: `Initial workspace save: ${decision}`, payload: { elected: true, decision, joined: decision === "joined" } });
     }
     if (nativeRuntimeResolution.kind === "native") {
       if (!nativeExecution || !nativeRunnerInstanceId)
@@ -890,6 +903,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               }),
             );
             let nativeRunnerEnvironment: Record<string, string> = {};
+            let removeConversation: (() => Promise<void>) | undefined;
             return executePaperclipNativeSession({
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
@@ -897,7 +911,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               db,
               execution: nativeExecution,
               observability,
-              getFreshSessionHandoff: getNativeFreshSessionHandoff,
+              getFreshSessionHandoff: getNativeFreshSessionHandoff && nativeExecution.provider.kind === "pi_rpc"
+                ? () => getNativeFreshSessionHandoff({ runId: run.id, context, target: executionTarget,
+                  onCleanup: remove => { removeConversation = remove; } }) : getNativeFreshSessionHandoff,
               refreshTools: context.refreshTools === true || input.runtime.settingsChanged === true,
               otherConfiguredEnvironmentDigest: otherConfiguredEnvironmentDigest(configuredTaskEnvironment),
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
@@ -1040,7 +1056,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 markDispatchStarted();
                 await persistRunProcessMetadata(run.id, { ...meta, targetKind: executionTarget?.kind ?? "local" });
               },
-            });
+            }).finally(() => removeConversation?.());
           },
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
@@ -1280,8 +1296,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             throw new Error("workspace_sync_out_unrecoverable");
           }
           await recordWorkspaceFinalize("succeeded", { owningService: "native_workspace_finalizer", storage: "remote" },
-            async () => { await saveRemoteWorkspace({ db, workspace: current, runId: run.id, lease,
-              target: executionTarget, assertOwned: ownership.assertHeld }); });
+            async () => { await saveWorkspaceAtTurnEnd({ db, companyId: run.companyId, agentId: run.agentId, runId: run.id },
+              { workspace: current, lease, target: executionTarget, assertOwned: ownership.assertHeld, ordinaryRunEnd: true }); });
         }
         if (nativeWorkspaceSync) {
           const exported = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(

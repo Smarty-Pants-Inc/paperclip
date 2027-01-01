@@ -742,6 +742,98 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect((await read(run.id)).runnerProfileJson).toMatchObject({ nativeExecutionInput: { provider: expected } });
   });
 
+  it("persists the Antigravity task model without accepting task provider, tool, permission, sign-in or computer changes", async () => {
+    const { input, run, issue } = await fixture();
+    const adapterConfig = {
+      provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-carbon-high", acpxPermissionMode: "approve-reads",
+      aiConnection: "agent-sign-in", env: { GEMINI_API_KEY: "agent-key" },
+    };
+    input.agent = { ...input.agent, adapterConfig };
+    await db.update(agents).set({ adapterConfig }).where(eq(agents.id, input.agent.id));
+    input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+      persisted: input.run, enabled: true, runtimeConfig: {}, adapterConfig,
+      agent: input.agent, issue, target: null, workspaceId: null,
+    });
+    input.config.issueAssigneeOverrides = { adapterConfig: {
+      model: "gemini-4-neon-high", provider: "codex", acpxAgent: "claude", acpxPermissionMode: "approve-all",
+      homeMode: "preconfigured", aiConnection: "task-sign-in",
+      env: { GEMINI_API_KEY: "task-key", PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER: "gemini2" },
+      cwd: "/other/computer", environmentId: randomUUID(),
+    } };
+    const selected = await selectHeartbeatRuntime(db, input);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native Antigravity selection");
+    const expected = { kind: "acpx", agent: "antigravity", model: "gemini-4-neon-high", permissionMode: "approve-reads" };
+    expect(selected.nativeExecution.provider).toMatchObject(expected);
+    expect(selected.nativeExecution.workspace.cwd).toBe("/tmp/paperclip-runtime-selection");
+    expect("homeMode" in selected.nativeExecution ? selected.nativeExecution.homeMode : "isolated").toBe("isolated");
+    expect((await read(run.id)).runnerProfileJson).toMatchObject({ nativeExecutionInput: { provider: expected } });
+  });
+
+  it.each([null, { adapterConfig: {} }, { adapterConfig: { model: "   " } }])(
+    "keeps the Antigravity agent model when the task names no model (%j)",
+    async (overrides) => {
+      const { input, run, issue } = await fixture();
+      const adapterConfig = { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-carbon-high", acpxPermissionMode: "approve-reads" };
+      input.agent = { ...input.agent, adapterConfig };
+      await db.update(agents).set({ adapterConfig }).where(eq(agents.id, input.agent.id));
+      input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+        persisted: input.run, enabled: true, runtimeConfig: {}, adapterConfig,
+        agent: input.agent, issue, target: null, workspaceId: null,
+      });
+      input.config.issueAssigneeOverrides = overrides as HeartbeatRuntimeSelectionInput["config"]["issueAssigneeOverrides"];
+      const selected = await selectHeartbeatRuntime(db, input);
+      if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native Antigravity selection");
+      const expected = { kind: "acpx", agent: "antigravity", model: "gemini-4-carbon-high", permissionMode: "approve-reads" };
+      expect(selected.nativeExecution.provider).toMatchObject(expected);
+      expect((await read(run.id)).runnerProfileJson).toMatchObject({ nativeExecutionInput: { provider: expected } });
+    },
+  );
+
+  it.each(["claude-opus-5-5", "claude-sonnet-4-6", "gpt-6-astra", "auto", "default"])(
+    "refuses a non-Gemini task model (%s) for Antigravity before native admission",
+    async (model) => {
+      const { input, run, issue } = await fixture();
+      const adapterConfig = { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-carbon-high", acpxPermissionMode: "approve-reads" };
+      input.agent = { ...input.agent, adapterConfig };
+      await db.update(agents).set({ adapterConfig }).where(eq(agents.id, input.agent.id));
+      input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+        persisted: input.run, enabled: true, runtimeConfig: {}, adapterConfig,
+        agent: input.agent, issue, target: null, workspaceId: null,
+      });
+      input.config.issueAssigneeOverrides = { adapterConfig: { model } };
+      await expect(selectHeartbeatRuntime(db, input)).rejects.toThrow(
+        expect.objectContaining({ code: "paperclip_runner_antigravity_model_not_gemini", message: expect.stringContaining(model) }),
+      );
+      expect((await read(run.id)).runnerProfileJson ?? {}).not.toHaveProperty("nativeExecutionInput");
+      expect(await coordinators(run.id)).toEqual([]);
+    },
+  );
+
+  it("refuses a non-Gemini Antigravity task model even when a managed Google sign-in has another resolved model", async () => {
+    const { input, run, issue } = await fixture();
+    const adapterConfig = { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-carbon-high", acpxPermissionMode: "approve-reads" };
+    input.agent = { ...input.agent, adapterConfig };
+    await db.update(agents).set({ adapterConfig }).where(eq(agents.id, input.agent.id));
+    input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+      persisted: input.run, enabled: true, runtimeConfig: {}, adapterConfig,
+      agent: input.agent, issue, target: null, workspaceId: null,
+    });
+    const attribution = { connectionId: randomUUID(), grantId: randomUUID(), provider: "google" as const, method: "subscription" as const,
+      mode: "responsible_user" as const, responsibleUserId: "task-owner" };
+    input.config.managedAiRuntime = {
+      sessionIdentity: "google-grant:epoch-1", identity: "google-grant:generation-1",
+      config: { env: {}, managedAiConnection: { ...attribution, identity: "google-grant:generation-1", sessionIdentity: "google-grant:epoch-1" } },
+      attribution, accountName: "Google: Plan Gemini (gemini1)", accountOwnerUserId: "task-owner", home: instructionRoot, cleanup: async () => {},
+    };
+    input.config.resolvedConfig = { model: "gemini-4-carbon-high" };
+    input.config.issueAssigneeOverrides = { adapterConfig: { model: "claude-opus-5-5" } };
+    await expect(selectHeartbeatRuntime(db, input)).rejects.toThrow(
+      expect.objectContaining({ code: "paperclip_runner_antigravity_model_not_gemini", message: expect.stringContaining("claude-opus-5-5") }),
+    );
+    expect((await read(run.id)).runnerProfileJson ?? {}).not.toHaveProperty("nativeExecutionInput");
+    expect(await coordinators(run.id)).toEqual([]);
+  });
+
   it("persists configured GitHub instruction skills without admitting provider-mentioned skills", async () => {
     const { input, issue, run } = await fixture();
     input.config.runScopedMentionedSkillKeys = ["company/test/configured"];

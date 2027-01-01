@@ -98,6 +98,7 @@ describe("assigned-MCP digest-indexed catalog cache", () => {
     expect(f.executeTool).toHaveBeenLastCalledWith({
       gatewayPublicId: f.gatewayPublicId,
       sessionToken: "tok-run-2",
+      assignedAgentCall: true,
       tool: "recall",
       parameters: { q: "from-run-2" },
     });

@@ -2024,6 +2024,46 @@
         "stateRevision": {
           "minimum": 0,
           "type": "integer"
+        },
+        "task": {
+          "additionalProperties": false,
+          "description": "The task and assignee at the committed handoff revision.",
+          "properties": {
+            "assigneeActorId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "id": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "assigneeActorId"
+          ],
+          "type": "object"
+        },
+        "wake": {
+          "additionalProperties": false,
+          "description": "The task was saved. This assignment did not start a run. A retry reports the original attempt, not the current task or what Resume will do.",
+          "properties": {
+            "reason": {
+              "description": "assignee_paused: the agent was paused at the first attempt. budget_blocked: a budget limit or a project or company pause blocked that attempt. Check current status and budget before acting.",
+              "enum": [
+                "assignee_paused",
+                "budget_blocked"
+              ]
+            },
+            "status": {
+              "const": "not_started"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
         }
       },
       "required": [
@@ -4351,6 +4391,108 @@
         "stateRevision": {
           "minimum": 0,
           "type": "integer"
+        },
+        "task": {
+          "additionalProperties": false,
+          "properties": {
+            "assigneeActorId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "assigneeUserId": {
+              "description": "Company person ID from list_people. Mutually exclusive with assigneeActorId.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelId": {
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "channelPath": {
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "identifier": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kvLabels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "parentId": {
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "projectId": {
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "resultSchemaRef": {
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "identifier",
+            "parentId",
+            "status",
+            "assigneeActorId"
+          ],
+          "type": "object"
+        },
+        "wake": {
+          "additionalProperties": false,
+          "description": "The task was saved. This assignment did not start a run. A retry reports the original attempt, not the current task or what Resume will do.",
+          "properties": {
+            "reason": {
+              "description": "assignee_paused: the agent was paused at the first attempt. budget_blocked: a budget limit or a project or company pause blocked that attempt. Check current status and budget before acting.",
+              "enum": [
+                "assignee_paused",
+                "budget_blocked"
+              ]
+            },
+            "status": {
+              "const": "not_started"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
         }
       },
       "required": [
@@ -4746,6 +4888,17 @@
                 "string",
                 "null"
               ]
+            },
+            "wakeWhen": {
+              "description": "Wake when a task closes (PROJ-1), a GitHub pull request merges or closes (repo#2 or owner/repo#2), or a check or commit status finishes (repo@<40-hex commit>:exact name). Checks take precedence. A name missing from both for 30 minutes also wakes you. Keep nextCheckAt as fallback. Already finished names are omitted; see notices.",
+              "items": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
             }
           },
           "required": [
@@ -4758,7 +4911,7 @@
           ]
         },
         "taskId": {
-          "description": "Owned task UUID. Omit for the active task.",
+          "description": "Owned task ID (UUID or short number like SMA-123). Omit for the active task.",
           "type": "string"
         }
       },

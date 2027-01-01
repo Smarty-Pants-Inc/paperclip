@@ -55,6 +55,7 @@ import { getExecutionBlocker, hasPendingRunCleanup } from "./execution-blocker.j
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import * as workerProof from "./native-runtime/native-workspace-platform-proof.js";
 import { useWorkspaceRecoveryFixture, action, connectionString, db, makeRetryDue, replaceFixtureState, root, run, seed } from "./__tests__/workspace-recovery-fixture.js";
+import { holdAgentStarts } from "../__tests__/helpers/hold-agent-starts.fork.js";
 const targets = vi.hoisted(() => new Map<string, AdapterSandboxExecutionTarget>());
 vi.mock("./environment-execution-target.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./environment-execution-target.js")>();
@@ -78,6 +79,7 @@ describe("automatic retained workspace recovery (part 2)", () => {
     f.runtime.retryPendingSandboxTeardown.mockRejectedValue(new Error("Sandbox is in an error state"));
     const source = await run(f.runId);
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: source.agentId, status: "running" });
+    await holdAgentStarts(db, source.agentId);
     await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId,
       authorType: "user", authorUserId: "board", body: "Continue from a clean workspace." });
     await db.insert(agentWakeupRequests).values({ id: queueId, companyId: f.companyId, agentId: source.agentId,
@@ -243,6 +245,7 @@ describe("automatic retained workspace recovery (part 2)", () => {
     const queue = createHeartbeatQueue(db, queueDeps);
     vi.mocked(deps.enqueueWakeup).mockImplementation(queue.enqueueWakeup);
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: original.agentId, status: "running", invocationSource: "assignment" });
+    await holdAgentStarts(db, original.agentId);
     deps.activeRunExecutions.add(f.runId); adapterExecutionControls.set(f.runId, execution);
     return { f, original, reset, wake, queued, deps, control, execution, queueDeps, queue };
   }

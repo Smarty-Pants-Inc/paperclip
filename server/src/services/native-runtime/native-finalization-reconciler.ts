@@ -38,11 +38,13 @@ import {
   DEFERRED_INTENT_NOT_PROMOTED,
   USER_COMMENT_DROPPED_BY_STALE_RUN,
   USER_COMMENT_WITHOUT_WAKE,
+  userCommentStillWithoutWake,
   ownershipReportFingerprint,
   recheckSettlingKinds,
   runOwnershipReconciliationPass,
   type OwnershipReport,
 } from "../recovery/ownership-invariant-report.js";
+import { readTaskClaudeCodeRetryBlock } from "../claude-code-version-failure.js";
 import { deferredWorkIntentWait, promoteDeferredWorkIntents, saveUndeliveredUserComments } from "../work-intent-outbox.js";
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
@@ -95,7 +97,7 @@ import {
 import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { carriedOwnerWait, carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
-import { answersCommentOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
+import { answersCommentOnBlockedTask, carriedAnswerWait } from "./native-blocked-comment-wait.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -138,7 +140,9 @@ function isRefusedWarmOwnerWaiter(run: typeof heartbeatRuns.$inferSelect, coordi
 function refusedWaiterMayEnd(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect, now: Date) {
   return run.runtimeMode === "native" && run.status === "running" && !isNativeRunnerOwnershipHeld(run)
     && run.processPid === null && run.processGroupId === null && !coordinator.resultId
-    && coordinator.phase === "retryable_failure" && coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT
+    && coordinator.phase === "retryable_failure"
+    // Fork: also a run for an answered card that carries its wait through a failed preparation. It is checked again there.
+    && (coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || carriedAnswerWait(run, coordinator))
     && !(coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
     && !(coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now);
 }
@@ -241,7 +245,7 @@ export async function claimNativeSessionResumptions(input: {
       // A waiter refused past the bound of the wait it names ends there, the session kept and the lock released.
       const endRefusedWaiterAtBound = async () => {
         if (!refusedWaiterMayEnd(run, coordinator, now)) return false;
-        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now });
+        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now, carriedWait: carriedAnswerWait(run, coordinator) });
         if (!ended) return false;
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
         await notifyLiveRunRecovery(tx, { companyId: run.companyId, runId: run.id, agentId: run.agentId });
@@ -1094,13 +1098,18 @@ export async function applyOwnershipReportBackstops(db: Db, report: OwnershipRep
     if (!violation.companyId || !violation.issueId) continue;
     const lost = violation.reason === USER_COMMENT_WITHOUT_WAKE;
     try {
-      const [issue] = await db.select({ assigneeAgentId: issues.assigneeAgentId }).from(issues)
-        .where(and(eq(issues.companyId, violation.companyId), eq(issues.id, violation.issueId)));
+      const [issue] = await db.select({ assigneeAgentId: issues.assigneeAgentId })
+        .from(issues).where(and(eq(issues.companyId, violation.companyId), eq(issues.id, violation.issueId)));
       if (!issue?.assigneeAgentId) continue;
       const saved = await saveUndeliveredUserComments(db, { companyId: violation.companyId, issueId: violation.issueId,
         agentId: issue.assigneeAgentId, commentIds: [violation.recordId], allowedStatuses: lost ? ["todo", "in_progress", "done"] : ["done"],
-        ...(lost ? { executionWait: deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now."),
-          reopenAgentClosedDone: true } : {}) });
+        executionWait: lost ? deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now.") : undefined,
+        reopenAgentClosedDone: lost,
+        stillEligible: lost ? async (tx, locked) => {
+          if (await readTaskClaudeCodeRetryBlock(tx, locked)) return false;
+          return userCommentStillWithoutWake(tx, locked.companyId, locked.id, violation.recordId);
+        } : undefined,
+      });
       if (saved) await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: violation.companyId!,
         trigger: "reconciler_backstop", issueId: violation.issueId }));
     } catch (error) {
@@ -1174,7 +1183,13 @@ export function registerOwnershipReconciliationWork(
         return;
       }
       if (options.scanLease) {
-        const admitted = await options.scanLease.admit();
+        const admitted = await options.scanLease.admit(false, () => {
+          // Forget the old paging position and proofs, not outstanding writes.
+          Object.assign(state, createOwnershipReportState(), { unwritten: state.unwritten, reported: state.reported });
+          watchOnly = false;
+          pendingWake = true;
+          lastFingerprint = null;
+        });
         if (signal.aborted || !canRun()) return;
         if (!admitted) {
           // Keep the wake for takeover. A new holder reconstructs the

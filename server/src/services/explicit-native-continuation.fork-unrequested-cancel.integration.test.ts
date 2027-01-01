@@ -16,6 +16,7 @@ import { getExecutionBlocker } from "./execution-blocker.js";
 import { heartbeatService } from "./heartbeat.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { requestTaskRetry } from "./task-retry.js";
+import { holdAgentStarts } from "../__tests__/helpers/hold-agent-starts.fork.js";
 
 // A native run can end `cancelled` although nobody asked it to stop (the runner lost its Pi session:
 // "Native session cancelled", cancellation source `unknown`, initiator system). The run still commits the accepted
@@ -102,6 +103,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await release({ companyId, runId: sourceRunId, now: new Date(), suppressImmediateRecovery: true });
     // Occupy the agent's only slot so a new turn is admitted (queued) without launching a provider.
     await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running" });
+    await holdAgentStarts(db, agentId);
     return { companyId, agentId, issueId, sourceRunId, resultId, lease };
   }
   type Fixture = Awaited<ReturnType<typeof seedCommittedCancel>>;
