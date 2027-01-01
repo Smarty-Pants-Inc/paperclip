@@ -46,7 +46,7 @@ import {
   oweStopAfterWake,
   RESUME_RETRY_FIRST_DELAY_MS,
   resumeFailureTimedOut,
-  sandboxStateTransitionFailure,
+  sandboxIsWaking,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
@@ -2669,11 +2669,10 @@ function createSandboxEnvironmentDriver(
             return await newestAnswerIsOnlyInSandbox(db, reusableLease)
               || reusableLease.issueId !== input.issueId && !await leavesConversation() && await newestAnswerIsOnlyInSandbox(db, { ...reusableLease, issueId: input.issueId });
           };
-          // Fork: such a start needs no long wait here. With the only copy in the sandbox, waitForSandbox below waits for it and tells the
-          // person so. A new conversation needs nothing of the old sandbox.
-          const goesOnWithoutLongWait = async (cause: unknown) => canWait() && (await planFor(cause, false)
-            ? await leavesConversation() || await isStillNeeded()
-            : await planFor(cause, true) !== null);
+          // Fork: such a start needs no long wait here. A new conversation needs nothing of the old sandbox. With the only copy in the
+          // sandbox, waitForSandbox below waits for it and tells the person so.
+          const goesOnWithoutLongWait = async (cause: unknown) => await leavesConversation()
+            || canWait() && (await planFor(cause, false) ? await isStillNeeded() : await planFor(cause, true) !== null);
           let lastRun: Awaited<ReturnType<typeof resumeLeaseLastRun>> | undefined;
           const reusableLeaseProviderId = reusableLease.providerLeaseId;
           const askToResume = (timeoutMs: number): Promise<PluginEnvironmentResumeLeaseResult> => pluginWorkerManager.call(
@@ -2742,7 +2741,7 @@ function createSandboxEnvironmentDriver(
                   if (retryAt >= resumeDeadline) {
                     const waitForIdleStart = resumeDeadline < idleResumeDeadline && retryAt < idleResumeDeadline
                       // When another server sent the wake, the provider answers "still provisioning" instead of timing out.
-                      && (resumeFailureTimedOut(error) || sandboxStateTransitionFailure(error) && !await goesOnWithoutLongWait(error))
+                      && (resumeFailureTimedOut(error) || sandboxIsWaking(error) && !await goesOnWithoutLongWait(error))
                       && await reusableSandboxLeaseIsIdle({
                         db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
                       });

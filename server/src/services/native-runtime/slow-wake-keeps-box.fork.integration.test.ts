@@ -12,7 +12,7 @@ import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { closeWarmNativeSessionsForEnvironment, warmRetirementSaveWait } from "./native-session-executor.js";
 
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
-const ANSWER_MS = 50_000, NEVER = Number.POSITIVE_INFINITY;
+const ANSWER_MS = 50_000, NEVER = Number.POSITIVE_INFINITY, WAKING = "Boat sandbox is still provisioning at its start deadline";
 
 describeEmbeddedPostgres("a kept sandbox that another server is waking", () => {
   const fixture = nativeRestartFixture();
@@ -62,7 +62,7 @@ describeEmbeddedPostgres("a kept sandbox that another server is waking", () => {
   }
 
   /** The next message meets a box that needs so long to wake. */
-  async function write(wakesAfterMs: number, context: Record<string, unknown> = {}) {
+  async function write(wakesAfterMs: number, { context = {}, says = WAKING }: { context?: Record<string, unknown>; says?: string } = {}) {
     const now = Date.now.bind(Date);
     let waited = 0;
     clock = vi.spyOn(Date, "now").mockImplementation(() => now() + waited);
@@ -70,7 +70,7 @@ describeEmbeddedPostgres("a kept sandbox that another server is waking", () => {
       if (method !== "environmentResumeLease") return;
       if (waited >= wakesAfterMs) return realTime();
       waited += ANSWER_MS;
-      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat sandbox is still provisioning at its start deadline" });
+      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: says });
     };
     await t.say("Please go on.", context);
     const runs = await t.drain();
@@ -110,11 +110,29 @@ describeEmbeddedPostgres("a kept sandbox that another server is waking", () => {
 
   boxIt("doesn't wait longer than before when the person begins a new conversation", async () => {
     const box = await asleep("saved");
-    const { waited, boxes, runs } = await write(NEVER, { forceFreshSession: true });
+    const { waited, boxes, runs } = await write(NEVER, { context: { forceFreshSession: true } });
     expect(runs).toEqual(["succeeded"]);
     expect(boxes.filter(id => id !== box)).toHaveLength(1);
     expect(waited).toBeLessThanOrEqual(100_000);
     expect((await t.turns()).at(-1)!.before).toBe(0);
+  }, 240_000);
+
+  boxIt("doesn't wait longer than before for a new conversation when no version of its files is saved", async () => {
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+    const box = await asleep("on the server's disk");
+    const { waited, boxes } = await write(NEVER, { context: { forceFreshSession: true } });
+    expect(boxes, "nothing replaces a box with unsaved files").toEqual([box]);
+    expect(waited).toBeLessThanOrEqual(100_000);
+  }, 240_000);
+
+  // Waiting longer helps only a box that is on its way up.
+  boxIt.each(["The stopped Daytona sandbox is still settling cancelled work. Retry shortly.", "Sandbox state change in progress",
+    "Daytona sandbox is still stopping at its start deadline", "Boat sandbox is still error at its start deadline"])("doesn't wait longer than before when the provider says: %s", async says => {
+    const box = await asleep("saved");
+    const { waited, boxes, runs } = await write(NEVER, { says });
+    expect(runs).toEqual(["succeeded"]);
+    expect(boxes.filter(id => id !== box)).toHaveLength(1);
+    expect(waited).toBeLessThanOrEqual(100_000);
   }, 240_000);
 
   boxIt("ends the long wait when the person stops it, and the next message goes on in the same box", async () => {
@@ -124,7 +142,7 @@ describeEmbeddedPostgres("a kept sandbox that another server is waking", () => {
     t.provider.before = async method => {
       if (method !== "environmentResumeLease") return;
       asked++;
-      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat sandbox is still provisioning at its start deadline" });
+      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: WAKING });
     };
     await t.say("Please go on.");
     let over = false;

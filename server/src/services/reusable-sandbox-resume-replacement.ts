@@ -52,9 +52,21 @@ export type ReusableSandboxReplacementPlan = "retire" | "keep";
  * resolve it, so it is retried like a 5xx.
  */
 export function sandboxStateTransitionFailure(error: unknown): boolean {
+  return failureSays(error, /state change in progress|\bis still [a-z_]+ at its start deadline\b|\bis still settling cancelled work\b/i);
+}
+
+/**
+ * Fork: the provider says that this sandbox is on its way up. A wake that another server sent reads so; one of this server's own times
+ * out. Only then a longer wait helps: a sandbox that stops, is broken or settles cancelled work is not being woken.
+ */
+export function sandboxIsWaking(error: unknown): boolean {
+  return failureSays(error, /\bis still (?:pending|creating|provisioning|provisioned|cloning|starting|resuming|restoring) at its start deadline\b/i);
+}
+
+function failureSays(error: unknown, words: RegExp): boolean {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
     const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
-    if (/state change in progress|\bis still [a-z_]+ at its start deadline\b|\bis still settling cancelled work\b/i.test(message)) return true;
+    if (words.test(message)) return true;
   }
   return false;
 }
