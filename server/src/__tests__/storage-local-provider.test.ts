@@ -23,7 +23,15 @@ describe("local disk storage provider", () => {
     tempRoots.length = 0;
   });
 
-  it("round-trips bytes through storage service", async () => {
+  it.each([
+    ["demo.png", "-demo.png"],
+    ["picture...png", "-picture.png"],
+    ["Report (final)..pdf", "-Report_final_.pdf"],
+    ["a...", "-a."],
+    ["..png", "-.png"],
+    ["a..b.txt", "-a.b.txt"],
+    ["a.b.c.txt", "-a.b.c.txt"],
+  ])("round-trips %s with key suffix %s", async (originalFilename, suffix) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-storage-"));
     tempRoots.push(root);
 
@@ -32,16 +40,33 @@ describe("local disk storage provider", () => {
     const stored = await service.putFile({
       companyId: "company-1",
       namespace: "issues/issue-1",
-      originalFilename: "demo.png",
+      originalFilename,
       contentType: "image/png",
       body: content,
     });
 
-    const fetched = await service.getObject("company-1", stored.objectKey);
-    const fetchedBody = await readStreamToBuffer(fetched.stream);
-
-    expect(fetchedBody.toString("utf8")).toBe("hello image bytes");
+    expect(stored.originalFilename).toBe(originalFilename);
+    expect(stored.objectKey.endsWith(suffix)).toBe(true);
     expect(stored.sha256).toHaveLength(64);
+    const fetched = await service.getObject("company-1", stored.objectKey);
+    expect(await readStreamToBuffer(fetched.stream)).toEqual(content);
+  });
+
+  it.each([
+    { namespace: "issues/issue-1", objectKey: "company-1/issues/file..txt" },
+    { namespace: "issues/issue..1" },
+  ])("rejects consecutive dots in %j", async (location) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-storage-"));
+    tempRoots.push(root);
+    const service = createStorageService(createLocalDiskStorageProvider(root));
+
+    await expect(service.putFile({
+      companyId: "company-1",
+      ...location,
+      originalFilename: "file.txt",
+      contentType: "text/plain",
+      body: Buffer.from("hello"),
+    })).rejects.toMatchObject({ status: 400, message: "Invalid object key" });
   });
 
   it("writes streamed files with exact metadata", async () => {
