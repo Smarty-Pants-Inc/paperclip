@@ -8,7 +8,8 @@ import {
   issueReadSqlCondition,
   type AuthorizationActor,
 } from "../authorization.js";
-import { readActionRequired } from "../issue-display-status.js";
+import { issueDisplayStatusSql, readActionRequired } from "../issue-display-status.js";
+import { externalConversationStateSql } from "../slack-conversation-state.js";
 
 export const LINK_PREVIEW_TTL_MS = 60 * 60 * 1000;
 
@@ -186,6 +187,8 @@ export async function mintPhotonLinkPreviewUrl(
         title: issues.title,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
+        displayStatus: issueDisplayStatusSql(),
+        externalConversationState: externalConversationStateSql(),
       })
       .from(issues)
       .where(issueWhere)
@@ -207,7 +210,13 @@ export async function mintPhotonLinkPreviewUrl(
       assigneeName = agent?.name ?? null;
     }
 
-    const statusLabel = formatStatusLabel(issue.status);
+    // Red only where the app's sign is red: a task it shows as blocked, paused or in review, that needs somebody.
+    const shown = issue.status === "in_progress" ? issue.displayStatus : issue.status;
+    const actionRequired = (shown === "blocked" || shown === "paused"
+        || (shown === "in_review" && issue.externalConversationState !== "waiting"))
+      && Boolean((await readActionRequired(db, input.companyId, [issue.id])).get(issue.id));
+    // A red card never calls the task by a stored status that the app doesn't show.
+    const statusLabel = formatStatusLabel(actionRequired ? shown : issue.status);
     card = {
       schema: 1,
       kind: "issue",
@@ -215,9 +224,7 @@ export async function mintPhotonLinkPreviewUrl(
       title: truncateText(issue.title || "Open task in Paperclip", 120),
       subtitle: assigneeName ? `Assigned to ${truncateText(assigneeName, 40)}` : "Paperclip task",
       status: statusLabel,
-      // Red only where the app's own sign is red: on a task shown as blocked or in review, not on one shown as to do.
-      actionRequired: (issue.status === "blocked" || issue.status === "in_review")
-        && Boolean((await readActionRequired(db, input.companyId, [issue.id])).get(issue.id)),
+      actionRequired,
       destinationPath: target.destinationPath,
       previewExpiresAt,
     };

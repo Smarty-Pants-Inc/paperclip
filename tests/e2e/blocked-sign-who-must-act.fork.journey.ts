@@ -2164,17 +2164,19 @@ test("the card of a task that needs somebody has a red dot in review too", async
   expect(`#${[data[at], data[at + 1], data[at + 2]].map((v: number) => v.toString(16).padStart(2, "0")).join("")}`).toBe("#ef4444");
   expect(await (await request.get(`/p/${token}`)).text()).toContain('<meta property="og:description" content="In Review · Paperclip task" />');
 
-  // The cards the server makes: a task with an open question stays without red while it is shown as to do.
+  // The cards the server makes follow the sign the app shows, through a question and its answer.
   const { createDb } = await import("../../packages/db/src/client.js");
   const { mintPhotonLinkPreviewUrl } = await import("../../server/src/services/photon/link-preview-cards.js");
   const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
   const db = createDb(config.database.connectionString);
   const asked = await create("Choose the flowers");
-  await json(await request.post(`/api/issues/${asked.id}/interactions`, { data: QUESTION }));
+  const question = await json(await request.post(`/api/issues/${asked.id}/interactions`, { data: QUESTION }));
   const dot = async (pill: string) => {
     const link = await mintPhotonLinkPreviewUrl(db, { companyId: company.id, endpointId: endpoint, assignedAgentId: idle.id,
       baseUrl: baseURL, url: `${baseURL}/issues/${asked.identifier}` });
-    const image = await (await request.get(`${new URL(link).pathname}/card.png`)).body();
+    const card = new URL(link).pathname;
+    expect.soft(await (await request.get(card)).text(), `the words of the ${pill} card`).toContain(`content="${pill} ·`);
+    const image = await (await request.get(`${card}/card.png`)).body();
     fs.writeFileSync(info.outputPath(`card-made-${pill.replace(" ", "-")}.png`), image);
     const pixels = await sharp(image).raw().toBuffer({ resolveWithObject: true });
     // The pill is as wide as its words need, and ends at the same place; its dot sits 30 points in.
@@ -2182,7 +2184,20 @@ test("the card of a task that needs somebody has a red dot in review too", async
     const offset = (120 * pixels.info.width + x) * pixels.info.channels;
     return `#${[0, 1, 2].map((n) => pixels.data[offset + n]!.toString(16).padStart(2, "0")).join("")}`;
   };
-  expect.soft(await dot("Todo"), "the made card of a to-do task").not.toBe("#ef4444");
+  expect.soft(await dot("Todo"), "a to-do task with a question").toBe("#eab308");
   await patch(asked, { status: "in_review" });
-  expect.soft(await dot("In Review"), "the made card of the task in review").toBe("#ef4444");
+  expect.soft(await dot("In Review"), "a task in review with a question").toBe("#ef4444");
+  // Stored as in progress with no run at work: the app shows it in review, waiting for the answer.
+  const seeded = await database();
+  try {
+    await seeded`update issues set status = 'in_progress', assignee_agent_id = ${idle.id}
+      where company_id = ${company.id} and id = ${asked.id}`;
+  } finally {
+    await seeded.end();
+  }
+  expect((await json(await request.get(`/api/issues/${asked.id}`))).displayStatus).toBe("in_review");
+  expect.soft(await dot("In Review"), "a task shown in review for its question").toBe("#ef4444");
+  await json(await request.post(`/api/issues/${asked.id}/interactions/${question.id}/respond`,
+    { data: { answers: [{ questionId: "day", optionIds: ["mon"] }] } }));
+  expect.soft(await dot("In Progress"), "the same task once the question is answered").toBe("#3b82f6");
 });
