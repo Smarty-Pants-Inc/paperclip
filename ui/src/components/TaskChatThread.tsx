@@ -7018,7 +7018,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
   const assigneeNotice = assignedAgentForNotice && !isTerminalIssueStatus(issueStatus) &&
     (companyState === "stopped" || assignedAgentForNotice.status === "paused") ? (
-    <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2",
+    // While the agent resumes, the notice draws nothing: the box around it then takes no room either.
+    <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2 empty:hidden",
       !noticeInDock && "md:mb-[calc(var(--task-composer-dock-height)+var(--task-chat-status-space))]", ANALYTICS_MASK_CLASS)}>
       <IssueAssigneePausedNotice
         agent={assignedAgentForNotice}
