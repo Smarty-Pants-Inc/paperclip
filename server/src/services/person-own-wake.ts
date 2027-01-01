@@ -1,6 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests } from "@paperclipai/db";
-import { dispatchedRetryReceiptId, personPressedRetryReceiptSql } from "./task-retry-presser.js";
+import { agentPressedChatRetryWakeSql, dispatchedRetryReceiptId, personPressedRetryReceiptSql } from "./task-retry-presser.js";
 
 type WakeSql = { id: SQL; companyId: SQL; requestedByActorType: SQL; payload: SQL; idempotencyKey: SQL; requestedByActorId?: SQL };
 // Closed producer audit: these save a run's old input, not a new person's act.
@@ -13,9 +13,15 @@ const DISPATCH_PREFIX = "task-retry-dispatch:";
 /** BUGS-41 v5 §7.1: (i) user, (ii) no system rewrite, (iii) not input-only.
  * A Retry is a person's own wake only with positive evidence that the person pressed it: its receipt (the wake itself, or
  * the receipt its dispatch wake names) records a person's own press, consistent with its requester. An agent's press
- * for the person, and a receipt from before the presser was recorded, are not the person's own wake.
+ * for the person, and a receipt from before the presser was recorded, are not the person's own wake. A connected chat's
+ * Retry has a wake of its own, in the name of the message's author: an agent's press makes that no act of theirs either.
  * Pass SQL column expressions, not alias strings; a null counts as false. */
 export function isPersonOwnWakeSql(wake: WakeSql): SQL {
+  return sql`(${carriesPersonsInputSql(wake)} and not ${agentPressedChatRetryWakeSql(wake)})`;
+}
+
+/** The same without the question who pressed a connected chat's Retry: whoever did, the wake carries the person's message. */
+function carriesPersonsInputSql(wake: WakeSql): SQL {
   return sql`(${sql.join([sql`coalesce(${wake.requestedByActorType} = 'user', false)`,
     ...rewrittenReceiptPrefixes.map(prefix => sql`not (left(coalesce(${wake.idempotencyKey}, ''), length(${prefix})) = ${prefix})`),
     sql`not (coalesce(jsonb_typeof(${wake.payload}#>'{taskRetry,initiatedBy}') = 'string', false))`,
@@ -36,8 +42,9 @@ export function isPersonOwnWakeSql(wake: WakeSql): SQL {
  * message" (pausing-new-messages.ts, pause-turn-before-cancel.ts): a person's own wake, or another
  * message a person's Stop re-admitted "like a later one" (person-stop-before-turn.ts). Never a run's
  * saved input (continuous-unanswered:, pause-returned:, interaction-retained:, a task retry, input-only).
+ * A connected chat's Retry is kept whoever pressed it: it carries the chat's message, and may have taken newer ones along.
  */
-export const personMessageWakeRequestSql = sql`(${isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`,
+export const personMessageWakeRequestSql = sql`(${carriesPersonsInputSql({ id: sql`${agentWakeupRequests.id}`,
   companyId: sql`${agentWakeupRequests.companyId}`, requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`,
   payload: sql`${agentWakeupRequests.payload}`, idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}`,
   requestedByActorId: sql`${agentWakeupRequests.requestedByActorId}` })}

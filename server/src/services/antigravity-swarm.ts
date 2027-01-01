@@ -25,7 +25,7 @@ import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from 
 export const ANTIGRAVITY_SWARM_COMMAND = "swarm" as const;
 export { ANTIGRAVITY_SWARM_REQUESTED_ACTION, ANTIGRAVITY_SWARM_UNAVAILABLE, isAntigravityAgent } from "./antigravity-swarm-refusal.js";
 import { ANTIGRAVITY_CLI_QUOTA_SCOPE, ANTIGRAVITY_SWARM_REQUESTED_ACTION, ANTIGRAVITY_SWARM_UNAVAILABLE, isAntigravityAgent } from "./antigravity-swarm-refusal.js";
-import { dispatchedRetryReceiptId, personPressedRetryReceiptSql } from "./task-retry-presser.js";
+import { agentPressedChatRetryWakeSql, dispatchedRetryReceiptId, personPressedRetryReceiptSql } from "./task-retry-presser.js";
 import { PROVIDER_QUOTA_SCOPE_CONTEXT_KEY } from "./native-runtime/native-startup-retry.js";
 /** Automatic wakes (recovery, sweeps) attempt one swarm request at most this often; the user can always ask again. */
 export const ANTIGRAVITY_SWARM_AUTOMATIC_ATTEMPTS = 3;
@@ -441,7 +441,8 @@ async function userRetryStartedRun(db: Db, input: { companyId: string; agentId: 
       or(
         sql`${agentWakeupRequests.reason} = 'retry_failed_run' and ${agentWakeupRequests.source} = 'on_demand'
           and ${agentWakeupRequests.triggerDetail} = 'manual' and ${agentWakeupRequests.payload}->'taskRetry' is null
-          and ${heartbeatRuns.retryOfRunId} is not null and ${agentWakeupRequests.requestedAt} > ${input.since.toISOString()}::timestamptz`,
+          and ${heartbeatRuns.retryOfRunId} is not null and ${agentWakeupRequests.requestedAt} > ${input.since.toISOString()}::timestamptz
+          and not ${agentPressedChatRetryWakeSql({ companyId: sql`${agentWakeupRequests.companyId}`, payload: sql`${agentWakeupRequests.payload}` })}`,
         sql`exists (select 1 from ${agentWakeupRequests} swarm_receipt where swarm_receipt.company_id = ${input.companyId}
           and swarm_receipt.id = ${dispatchedRetryReceiptId(sql`${agentWakeupRequests.idempotencyKey}`)}
           and swarm_receipt.requested_at > ${input.since.toISOString()}::timestamptz

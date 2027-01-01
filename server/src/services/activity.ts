@@ -114,8 +114,8 @@ export type RunRetryReceipt = {
  * not say this: a person's Retry is an on-demand run whose responsible user
  * may also own automatic retries. Only the run's own initiating wake says it:
  * a Task Retry's run starts from its dispatch wake (`task-retry-dispatch:<receipt
- * id>`), and that receipt records who pressed it (a person, or an agent for a
- * person). A receipt from before the presser was recorded says only for whom
+ * id>`), or from a connected chat's own wake that names the receipt, and that
+ * receipt records who pressed it (a person, or an agent for a person). A receipt from before the presser was recorded says only for whom
  * Retry was pressed. A run that a Retry did not start itself, though its
  * context names an earlier Retry, is not that Retry's run. Automatic recovery
  * creates an automation run. Returns null for a run that is not a retry or
@@ -123,7 +123,8 @@ export type RunRetryReceipt = {
  */
 export function describeRunRetry(
   run: { retryOfRunId: string | null; taskRetryRequestId?: string | null; invocationSource: string | null },
-  wake: { reason: string | null; requestedByActorType: string | null; idempotencyKey?: string | null; boundToRun?: boolean } | null,
+  wake: { reason: string | null; requestedByActorType: string | null; idempotencyKey?: string | null; boundToRun?: boolean;
+    /** A connected chat's own wake that names a Retry receipt in its payload. */ chatRetry?: boolean } | null,
   personName: string | null,
   retry?: { receipt: RunRetryReceipt | null; agentName: string | null },
 ): RunRetriedBy | null {
@@ -134,7 +135,7 @@ export function describeRunRetry(
     return { kind: "automatic", summary: "Paperclip retried the failed run automatically; no person pressed Retry." };
   }
   const name = personName?.trim() || "A board member";
-  const dispatch = Boolean(wake?.idempotencyKey?.startsWith("task-retry-dispatch:") && wake.boundToRun !== false);
+  const dispatch = Boolean((wake?.idempotencyKey?.startsWith("task-retry-dispatch:") || wake?.chatRetry) && wake.boundToRun !== false);
   if (retry !== undefined && run.taskRetryRequestId && !dispatch && wake?.reason !== "retry_failed_run") {
     return { kind: "earlier_in_chain", summary: "A Retry pressed earlier in this chain led to this run; this run was not started by a Retry press." };
   }
@@ -153,6 +154,8 @@ export function describeRunRetry(
       return { kind: "unknown", personName: name,
         summary: `Retry was pressed for ${name}. The record does not show who pressed it.` };
     }
+    // A connected chat's wake carries the author of the message, a guest too: the receipt says who pressed.
+    return { kind: "person", personName: name, summary: `${name} pressed Retry on the failed run. Paperclip did not retry it automatically.` };
   }
   if (wake?.requestedByActorType === "user" && wake.reason && PERSON_RETRY_WAKE_REASONS.has(wake.reason)) {
     return { kind: "person", personName: name, summary: `${name} pressed Retry on the failed run. Paperclip did not retry it automatically.` };
@@ -471,6 +474,8 @@ export function activityService(db: Db) {
           requestedByActorId: agentWakeupRequests.requestedByActorId,
           requestedByUserName: authUsers.name,
           idempotencyKey: agentWakeupRequests.idempotencyKey,
+          chatRetryReceiptId: sql<string | null>`case when ${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'
+            then ${agentWakeupRequests.payload}->>'taskRetryRequestId' end`,
           runId: agentWakeupRequests.runId,
         }).from(agentWakeupRequests)
           .leftJoin(
@@ -517,7 +522,7 @@ export function activityService(db: Db) {
     const savedPlanByIssueId = new Map(savedPlans.map((plan) => [plan.issueId, plan]));
     const retryWakeById = new Map(retryWakes.map((wake) => [wake.id, wake]));
     const dispatchReceiptId = (wake: (typeof retryWakes)[number] | undefined | null) => {
-      const id = wake?.idempotencyKey?.match(/^task-retry-dispatch:([0-9a-f-]{36})$/i)?.[1];
+      const id = wake?.idempotencyKey?.match(/^task-retry-dispatch:([0-9a-f-]{36})$/i)?.[1] ?? wake?.chatRetryReceiptId;
       return id && UUID_PATTERN.test(id) ? id : null;
     };
     // Receipts named by the runs' own dispatch wakes, and those a run's context copied (history, verified to exist).
@@ -561,7 +566,7 @@ export function activityService(db: Db) {
         && presser.forUserId === intent?.actorId && intent?.generationId === row.id && !intent?.canonicalIntentId);
       return { receipt: { presser, automatic: Boolean(intent?.initiatedBy || intent?.automaticOrigin),
         requestedByActorId: row.requestedByActorId, consistent },
-        personName, agentName: row.presserAgentName ?? null };
+        chatActionId: intent?.chatActionId ?? null, personName, agentName: row.presserAgentName ?? null };
     };
     const retryReceiptById = new Map(retryReceipts.map((row) => [row.id, receiptView(row)]));
     const pendingRetryByRunId = new Map<string, RunPendingRetry>();
@@ -577,10 +582,13 @@ export function activityService(db: Db) {
       const wake = wakeId ? retryWakeById.get(wakeId) ?? null : null;
       const receiptId = dispatchReceiptId(wake);
       const found = receiptId && wake?.runId === run.runId ? retryReceiptById.get(receiptId) ?? null : null;
-      // The dispatch that started the run names this receipt for the same requester.
-      const receipt = found && found.receipt.requestedByActorId === wake?.requestedByActorId ? found : null;
+      // The dispatch that started the run names this receipt for the same requester. A connected chat's wake has the author
+      // of the message as its requester; there the receipt names the wake.
+      const chatRetry = Boolean(wake?.chatRetryReceiptId);
+      const receipt = found && (chatRetry ? found.chatActionId === wake?.id : found.receipt.requestedByActorId === wake?.requestedByActorId)
+        ? found : null;
       const actorId = wake?.requestedByActorId ?? null;
-      const personName = receipt?.personName ?? (wake?.requestedByActorType === "user" && actorId
+      const personName = receipt?.personName ?? (wake?.requestedByActorType === "user" && actorId && !chatRetry
         ? (wake.requestedByUserName?.trim() || activityActorFallbackName("user", actorId))
         : null);
       // An earlier Retry is named only when the receipt the context copied exists (verified history).
@@ -592,7 +600,7 @@ export function activityService(db: Db) {
           taskRetryRequestId: receiptId || history ? copied : null,
           invocationSource: run.invocationSource,
         },
-        wake ? { ...wake, boundToRun: wake.runId === run.runId } : null,
+        wake ? { ...wake, boundToRun: wake.runId === run.runId, chatRetry } : null,
         personName,
         { receipt: receipt?.receipt ?? null, agentName: receipt?.agentName ?? null },
       );

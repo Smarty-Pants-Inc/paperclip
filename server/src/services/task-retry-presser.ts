@@ -1,4 +1,5 @@
-import { sql, type SQL } from "drizzle-orm";
+import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { textAsUuid } from "../database-id-filter.js";
 
@@ -77,6 +78,42 @@ export function personPressedRetryReceiptSql(wake: { payload: SQL; requestedByAc
  */
 export function dispatchedRetryReceiptId(key: SQL): SQL<string | null> {
   return textAsUuid(sql`(case when ${key} like 'task-retry-dispatch:%' then substr(${key}, 21) end)`);
+}
+
+/**
+ * The Retry receipt that the wake which started a run names as its own. A dispatch wake names it in its key. A connected
+ * chat (Slack, GitHub) admits the Retry itself: its wake carries the chat's own key and the author of the message, and names
+ * the receipt in its payload (`taskRetryRequestId`). Null for any other wake.
+ */
+export function startedRetryReceiptId(wake: { idempotencyKey: SQL; payload: SQL }): SQL<string | null> {
+  return textAsUuid(sql`(case when ${wake.idempotencyKey} like 'task-retry-dispatch:%' then substr(${wake.idempotencyKey}, 21)
+    when ${wake.idempotencyKey} like 'chat-inbound:%' then ${wake.payload}->>'taskRetryRequestId' end)`);
+}
+
+/** With {@link startedRetryReceiptId}: the receipt belongs to this wake. A dispatch has the receipt's requester; a connected
+ * chat's wake has the author of the message, and the receipt names that wake. */
+export function retryReceiptOfWakeSql(wake: { id: SQL; idempotencyKey: SQL; payload: SQL; requestedByActorId: SQL },
+  receipt: { id: SQL; payload: SQL; requestedByActorId: SQL }): SQL<boolean> {
+  return sql<boolean>`(${receipt.id} = ${startedRetryReceiptId(wake)} and case when ${wake.idempotencyKey} like 'chat-inbound:%'
+    then ${receipt.payload}#>>'{taskRetry,chatActionId}' = ${wake.id}::text
+    else ${receipt.requestedByActorId} = ${wake.requestedByActorId} end)`;
+}
+
+/** This wake is a connected chat's Retry that an agent pressed: its requester wrote the message and pressed nothing. */
+export function agentPressedChatRetryWakeSql(wake: { companyId: SQL; payload: SQL }): SQL<boolean> {
+  return sql<boolean>`exists (select 1 from agent_wakeup_requests chat_retry_receipt where chat_retry_receipt.company_id = ${wake.companyId}
+    and chat_retry_receipt.id = ${textAsUuid(sql`${wake.payload}->>'taskRetryRequestId'`)}
+    and ${agentPressedRetryReceiptSql(sql`chat_retry_receipt.payload`)})`;
+}
+
+/** This saved wake is a connected chat's Retry that an agent pressed and that still waits to start. */
+export async function isWaitingAgentsChatRetry(db: Pick<Db, "select">, wake: { companyId: string; payload: Record<string, unknown> | null }) {
+  const receiptId = wake.payload?.taskRetryRequestId;
+  if (typeof receiptId !== "string") return false;
+  const [receipt] = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.id, receiptId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId))).limit(1);
+  return Boolean(receipt && isAgentPressedRetryReceipt(receipt));
 }
 
 /** An agent pressed this Retry receipt (any basis). */

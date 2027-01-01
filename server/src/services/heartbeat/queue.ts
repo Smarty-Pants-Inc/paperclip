@@ -6487,7 +6487,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   retry.actorId !== taskRetryActorId || retry.sourceRunId !== durableRequest.failedRunRetry?.failedRunId)
                 throw new FailedChatRunRetryAuthorizationError();
               if (!await taskRetryMutationAllowed(tx as unknown as Db, { companyId: agent.companyId, issueId,
-                actorId: retry.actorId, actorSource: retry.actorSource })) return { kind: "deferred" as const };
+                actorId: retry.actorId, actorSource: retry.actorSource, pressedBy: retry.pressedBy })) return { kind: "deferred" as const };
             }
           } else {
             if (

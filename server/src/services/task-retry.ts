@@ -854,7 +854,12 @@ async function continueRefusedTaskChatRetry(db: Db, wake: typeof agentWakeupRequ
         workspace.runId === evidence.runId && recoveredRunIds.includes(workspace.runId);
     })) return false;
     if (!await taskRetryMutationAllowed(tx as unknown as Db, { companyId: wake.companyId, issueId,
-      actorId: intent.actorId, actorSource: intent.actorSource })) return false;
+      actorId: intent.actorId, actorSource: intent.actorSource, pressedBy: intent.pressedBy })) return false;
+    // An agent's press continues only while what it was pressed by still holds, asked before the receipt is converted and a
+    // saved message is bound to it: otherwise the Retry ends here and the message goes on waiting by itself.
+    if (intent.pressedBy?.kind === "agent" && !await (await import("./owner-agent-retry.js")).delegatedRetryStillHolds(
+      tx as unknown as Db, { companyId: wake.companyId, issueId, presser: intent.pressedBy, sourceRunId: intent.sourceRunId,
+        receiptId: wake.id })) return false;
     const [chatReceipt] = await tx.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
       .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.id, chat.id)));
     if (chatReceipt && (chatReceipt.runId || !["failed", "skipped", "cancelled"].includes(chatReceipt.status))) return false;

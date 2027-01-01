@@ -1,5 +1,5 @@
 import { eq, sql } from "drizzle-orm";
-import { dispatchedRetryReceiptId, personPressedRetryReceiptSql } from "../task-retry-presser.js";
+import { agentPressedChatRetryWakeSql, dispatchedRetryReceiptId, personPressedRetryReceiptSql, retryReceiptOfWakeSql } from "../task-retry-presser.js";
 import { automaticRunBrakes, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { PERSON_WAKE_REASONS } from "../heartbeat/queued-run-dispatch-order.js";
@@ -413,7 +413,8 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
             and (coalesce(w.idempotency_key, '') not like 'task-retry-dispatch:%' or exists (select 1 from agent_wakeup_requests brake_receipt
               where brake_receipt.company_id = w.company_id and brake_receipt.id = ${dispatchedRetryReceiptId(sql`w.idempotency_key`)}
                 and ${personPressedRetryReceiptSql({ payload: sql`brake_receipt.payload`, id: sql`brake_receipt.id`,
-                  requestedByActorType: sql`brake_receipt.requested_by_actor_type`, requestedByActorId: sql`brake_receipt.requested_by_actor_id` })})))
+                  requestedByActorType: sql`brake_receipt.requested_by_actor_type`, requestedByActorId: sql`brake_receipt.requested_by_actor_id` })}))
+            and not ${agentPressedChatRetryWakeSql({ companyId: sql`w.company_id`, payload: sql`w.payload` })})
         or exists (select 1 from heartbeat_runs h, source
           where h.company_id = ${companyId} and h.context_snapshot->>'issueId' = ${work.issueId}
             and h.created_at > coalesce(source.finished_at, '-infinity'::timestamptz)
@@ -424,8 +425,10 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
             and (not (h.context_snapshot ? 'taskRetryRequestId') or exists (select 1 from agent_wakeup_requests h_dispatch,
                 agent_wakeup_requests h_receipt
               where h_dispatch.company_id = h.company_id and h_dispatch.id = h.wakeup_request_id and h_dispatch.run_id = h.id
-                and h_receipt.id = ${dispatchedRetryReceiptId(sql`h_dispatch.idempotency_key`)} and h_receipt.company_id = h.company_id
-                and h_dispatch.requested_by_actor_id = h_receipt.requested_by_actor_id
+                and h_receipt.company_id = h.company_id
+                and ${retryReceiptOfWakeSql({ id: sql`h_dispatch.id`, idempotencyKey: sql`h_dispatch.idempotency_key`,
+                  payload: sql`h_dispatch.payload`, requestedByActorId: sql`h_dispatch.requested_by_actor_id` },
+                { id: sql`h_receipt.id`, payload: sql`h_receipt.payload`, requestedByActorId: sql`h_receipt.requested_by_actor_id` })}
                 and ${personPressedRetryReceiptSql({ payload: sql`h_receipt.payload`, id: sql`h_receipt.id`,
                   requestedByActorType: sql`h_receipt.requested_by_actor_type`, requestedByActorId: sql`h_receipt.requested_by_actor_id` })}))) as asked`)];
     if (asked?.asked) return true;

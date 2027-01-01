@@ -20,7 +20,7 @@ import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
 import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { readTaskRetryIntent, retireSupersededTaskRetry } from "../../../services/task-retry.js";
-import { agentPressedRetryReceiptSql, isAgentPressedRetryReceipt } from "../../../services/task-retry-presser.js";
+import { agentPressedChatRetryWakeSql, agentPressedRetryReceiptSql, isAgentPressedRetryReceipt, isWaitingAgentsChatRetry } from "../../../services/task-retry-presser.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -504,6 +504,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           const sourceRunId = readTaskRetryIntent(row.payload)?.sourceRunId;
           if (!sourceRunId || !await retireSupersededTaskRetry(tx, { companyId, issueId, requestId: row.id, sourceRunId }))
             excludedWakeIds.push(row.id);
+          continue;
+        }
+        // Fork: nor the wake that a connected chat saved for such a Retry. It waits for the chat's own way, which asks for
+        // the basis again, and if it is gone gives back the messages that the Retry had taken along.
+        if (await isWaitingAgentsChatRetry(tx, row)) {
+          excludedWakeIds.push(row.id);
           continue;
         }
         // Fork: a refused assignment can be newer than the stopped review.
@@ -1762,6 +1768,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' is null`,
             // Nor an agent's Retry for a person: it may never start, and the request would wait with it.
             not(agentPressedRetryReceiptSql(sql`${agentWakeupRequests.payload}`)),
+            not(agentPressedChatRetryWakeSql({ companyId: sql`${agentWakeupRequests.companyId}`, payload: sql`${agentWakeupRequests.payload}` })),
             // A passive handback cannot absorb a newly authorized request:
             // it joins that request's first turn instead of inheriting its start.
             sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,

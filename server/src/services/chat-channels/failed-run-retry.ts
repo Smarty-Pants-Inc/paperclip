@@ -1633,10 +1633,13 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
         updatedAt: now,
       })
       .returning();
+    // An agent pressed for the person: the row names the agent, as the task's own row of that Retry does.
+    const pressedBy = input.retryIntentId ? (await readTaskChatRetryIntent(tx as unknown as Db, { companyId: input.companyId,
+      issueId: input.issueId, agentId: input.agentId, sourceRunId: input.failedRunId, intentId: input.retryIntentId }))?.intent.pressedBy : undefined;
     await logActivity(tx as unknown as Db, {
       companyId: input.companyId,
-      actorType: "user",
-      actorId: input.initiatedByUserId,
+      ...(pressedBy?.kind === "agent" ? { actorType: "agent" as const, actorId: pressedBy.agentId, agentId: pressedBy.agentId, runId: pressedBy.runId }
+        : { actorType: "user" as const, actorId: input.initiatedByUserId }),
       action: "chat.failed_run_retry_requested",
       entityType: "heartbeat_run",
       entityId: input.failedRunId,
@@ -1644,6 +1647,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
         retryActionId: intent.id,
         issueId: input.issueId,
         ...(source ? { commentCount: source.commentIds.length } : { sourceAuthorizationPending: true }),
+        ...(pressedBy?.kind === "agent" ? { pressedBy, onBehalfOfUserId: input.initiatedByUserId } : {}),
       },
     });
     return { actionId: intent.id, issueId: input.issueId };

@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
-import { dispatchedRetryReceiptId, personPressedRetryReceiptSql } from "../task-retry-presser.js";
+import { personPressedRetryReceiptSql, retryReceiptOfWakeSql } from "../task-retry-presser.js";
 import { inUuidArray, textAsUuid } from "../../database-id-filter.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
@@ -90,12 +90,19 @@ function namedRetrySql(run: SQL) {
 
 /**
  * A Retry's receipt and its dispatch carry the person as their requester, whoever pressed it. So on a run that somebody else's
- * Retry started they don't make it the person's work; a message of the person's that joined that run still does.
+ * Retry started they don't make it the person's work; a message of the person's that joined that run still does. The same
+ * holds for a connected chat's own wake of a Retry, which carries the author of the message.
  */
 function ownRequestSql(chain: SQL, wake: SQL) {
   return sql`(not ${chain}.others_retry or (${wake}.payload->'taskRetry' is null
-          and coalesce(${wake}.idempotency_key, '') not like 'task-retry-dispatch:%'))`;
+          and coalesce(${wake}.idempotency_key, '') not like 'task-retry-dispatch:%'
+          and ${wake}.payload->>'taskRetryRequestId' is null))`;
 }
+
+/** The Retry receipt that the run's own start wake names (a dispatch, or a connected chat's wake). */
+const proofReceiptSql = retryReceiptOfWakeSql({ id: sql`proof_dispatch.id`, idempotencyKey: sql`proof_dispatch.idempotency_key`,
+  payload: sql`proof_dispatch.payload`, requestedByActorId: sql`proof_dispatch.requested_by_actor_id` },
+{ id: sql`proof_receipt.id`, payload: sql`proof_receipt.payload`, requestedByActorId: sql`proof_receipt.requested_by_actor_id` });
 
 export function personOriginRunSql(companyId: SQL, runId: SQL) {
   const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
@@ -197,8 +204,7 @@ export async function listPersonOriginSourceRunIds(db: Db, companyId: string, so
               select 1 from agent_wakeup_requests proof_dispatch, agent_wakeup_requests proof_receipt
               where proof_dispatch.company_id = source.company_id and proof_dispatch.id = source.wakeup_request_id
                 and proof_dispatch.run_id = source.id and proof_receipt.company_id = source.company_id
-                and proof_receipt.id = ${dispatchedRetryReceiptId(sql`proof_dispatch.idempotency_key`)}
-                and proof_dispatch.requested_by_actor_id = proof_receipt.requested_by_actor_id
+                and ${proofReceiptSql}
                 and ${personPressedRetryReceiptSql({ payload: sql`proof_receipt.payload`, id: sql`proof_receipt.id`,
                   requestedByActorType: sql`proof_receipt.requested_by_actor_type`, requestedByActorId: sql`proof_receipt.requested_by_actor_id` })}))` : sql`true`})
             and not_a_person.found is null,
@@ -225,8 +231,7 @@ export async function listPersonOriginSourceRunIds(db: Db, companyId: string, so
               select 1 from agent_wakeup_requests proof_dispatch, agent_wakeup_requests proof_receipt
               where proof_dispatch.company_id = parent.company_id and proof_dispatch.id = parent.wakeup_request_id
                 and proof_dispatch.run_id = parent.id and proof_receipt.company_id = parent.company_id
-                and proof_receipt.id = ${dispatchedRetryReceiptId(sql`proof_dispatch.idempotency_key`)}
-                and proof_dispatch.requested_by_actor_id = proof_receipt.requested_by_actor_id
+                and ${proofReceiptSql}
                 and ${personPressedRetryReceiptSql({ payload: sql`proof_receipt.payload`, id: sql`proof_receipt.id`,
                   requestedByActorType: sql`proof_receipt.requested_by_actor_type`, requestedByActorId: sql`proof_receipt.requested_by_actor_id` })}))` : sql`true`})
             and not_a_person.found is null,
