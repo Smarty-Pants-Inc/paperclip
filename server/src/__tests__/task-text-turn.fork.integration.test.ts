@@ -201,7 +201,13 @@ const support = await getEmbeddedPostgresTestSupport();
       create trigger refuse_wait before update on agent_wakeup_requests for each row
         when (new.company_id = '${companyId}' and new.payload ? 'executionWait' and new.payload->>'mutation' = 'task_text_change')
         execute function refuse_wait();`));
-    return { issueId, waiting, waitsFor, handBack, retryOfTry, refuseToWait, workErrors, save, comment, agentSaves, otherSaves, task, turns, settle, reasons, endFirst, switchOffWaking, stop, block, claimTextWake };
+    /** A press that reaches the turn while it already ends: it is on record there and gives nothing back. */
+    const recordPress = async () => {
+      const [first] = await turns();
+      await db.update(heartbeatRuns).set({ resultJson: { personStop: { requestedAt: new Date().toISOString(), userId } } })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, first!.id)));
+    };
+    return { issueId, waiting, waitsFor, recordPress, handBack, retryOfTry, refuseToWait, workErrors, save, comment, agentSaves, otherSaves, task, turns, settle, reasons, endFirst, switchOffWaking, stop, block, claimTextWake };
   }
 
   const given = (run: { contextSnapshot: Record<string, unknown> | null }) =>
@@ -357,6 +363,16 @@ const support = await getEmbeddedPostgresTestSupport();
     await handBack(new Date().toISOString(), "other-person");
     expect(await waiting()).toEqual([]);
     await agentSaves({ status: "done" });
+    await settle();
+    expect(await reasons()).toEqual(["issue_assigned"]);
+  }, 60_000);
+
+  it("gives no turn for a change before a Stop that is only on record", async () => {
+    const { save, agentSaves, recordPress, settle, reasons, endFirst } = await fixture();
+    await save({ description: "Changed text" });
+    await recordPress();
+    await agentSaves({ status: "done" });
+    endFirst();
     await settle();
     expect(await reasons()).toEqual(["issue_assigned"]);
   }, 60_000);

@@ -17,6 +17,8 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { heartbeatService } from "../heartbeat.js";
+import { issueService } from "../issues.js";
+import { stopTaskPauseTurn } from "../pause-turn-before-cancel.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { giveBackClaimOfStoppedStart } from "./stopped-before-runner.fork.js";
@@ -358,6 +360,47 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(runs[2]!.sessionIdBefore).toBe(t.first.sessionIdAfter);
       expect(runs[2]!.contextSnapshot?.wakeCommentId).toBe(blake);
       expect(runs[2]!.contextSnapshot?.wakeCommentIds ?? []).not.toContain(held);
+    }, 150_000);
+
+  // The same as with waiting words, for the turn that a changed title or text of the task is owed (task-text-turn.fork.ts).
+  realProcessIt.each(["one of them presses Stop", "both press Stop at once", "both press Stop, one after the other", "one of them pauses the task"] as const)(
+    "two people change the task's title and text during a turn and %s", async who => {
+      const t = await task({ noHeldResult: true });
+      await t.hold();
+      const draining = t.comment(t.avery, "Check April too.").then(() => t.drain());
+      let runId = "";
+      await waitForCondition("the provider has a live turn", async () => {
+        runId = (await t.runs())[1]?.id ?? "";
+        return !!runId && t.held() && (await t.providerWork(runId)).includes("turn.started");
+      }, 60_000);
+      await issueService(t.db).update(t.issueId, { title: "Blake's title", actorUserId: t.blake });
+      await issueService(t.db).update(t.issueId, { description: "Avery's text", actorUserId: t.avery });
+      const both = who.startsWith("both"), paused = who === "one of them pauses the task";
+      // A Pause of the task ends the turn as a Stop does, and takes nothing back.
+      if (paused) expect(await stopTaskPauseTurn(t.db, runId, t.avery, randomUUID())).toBe(true);
+      else {
+        const first = t.stop(runId, t.avery);
+        if (who === "both press Stop, one after the other") await first;
+        const presses = await Promise.all([first, ...(both ? [t.stop(runId, t.blake)] : [])]);
+        // 202: the turn already ends, and the press is on record for it.
+        for (const press of presses) expect([200, 202]).toContain(press.status);
+      }
+      await draining;
+      const runs = await t.drain();
+      expect(runs[1]!.status).toBe("cancelled");
+      const [saved] = await t.db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.agentId, t.agentId), sql`${agentWakeupRequests.payload}->>'mutation' = 'task_text_change'`));
+      const turns = runs.filter(run => run.contextSnapshot?.wakeReason === "issue_text_changed");
+      if (both) {
+        expect(saved).toMatchObject({ status: "cancelled", runId: null });
+        expect(turns).toEqual([]);
+        return;
+      }
+      // Whoever pressed Stop asks for nothing any more: the turn is the other one's.
+      expect(saved).toMatchObject({ status: "completed", requestedByActorId: paused ? t.avery : t.blake });
+      expect(turns).toHaveLength(1);
+      expect(turns[0]!.status, turns[0]!.error ?? "the turn for the other one").toBe("succeeded");
+      expect(turns[0]!.contextSnapshot?.paperclipIssue).toMatchObject({ title: "Blake's title", description: "Avery's text" });
     }, 150_000);
 
   realProcessIt("when both authors press Stop their own waiting words stay returned", async () => {

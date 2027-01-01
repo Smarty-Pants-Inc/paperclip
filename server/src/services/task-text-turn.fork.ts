@@ -164,17 +164,21 @@ export async function saveTaskTextTurn(tx: Db, input: {
  * A person's Stop holds their own change as it holds their waiting comment: what they saved up to
  * the press starts no turn. A change saved after the press is new input. Where anyone else changed
  * the text too, the turn stays owed to them, as their comment would stay, until they press as well.
- * `lockedWakeIds`: a Stop that has locked the task's wakes works on those only.
+ * `lockedWakeIds`: a Stop that has locked the task's wakes works on those only. True when nobody is left and the turn is off.
  */
 export async function dropStoppedTaskTextTurn(tx: Db, scope: Scope, userId: string, pressedAt: string, lockedWakeIds?: string[]) {
   const [saved] = await tx.select().from(agentWakeupRequests).where(and(savedTurns(scope),
     !lockedWakeIds ? undefined : lockedWakeIds.length ? inArray(agentWakeupRequests.id, lockedWakeIds) : sql`false`)).for("update");
   const savers = saversOf(saved?.payload ?? null);
   const left = savers.filter(saver => saver.type !== "user" || saver.id !== userId || !(Date.parse(saver.at) <= Date.parse(pressedAt)));
-  if (!saved || left.length === savers.length) return;
-  if (!left.length) return drop(tx, scope, "A person pressed Stop");
+  if (!saved || left.length === savers.length) return false;
+  if (!left.length) {
+    await drop(tx, scope, "A person pressed Stop");
+    return true;
+  }
   await tx.update(agentWakeupRequests).set(owedTo(left))
     .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, saved.id)));
+  return false;
 }
 
 /**

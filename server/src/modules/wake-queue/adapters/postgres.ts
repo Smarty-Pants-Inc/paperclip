@@ -48,7 +48,7 @@ import { SAVED_CONVERSATION_UNREAD_ACTION, unreadSaveOf } from "../../../service
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
 import { AWAITS_REVIEW_STOP_KEY, automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
-import { spentTaskTextTurn, taskTextWakeSql } from "../../../services/task-text-turn.fork.js";
+import { dropStoppedTaskTextTurn, spentTaskTextTurn, taskTextWakeSql } from "../../../services/task-text-turn.fork.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
@@ -951,6 +951,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async spentTaskTextTurn(scope) {
+      // A Stop that reached the turn while it already ended is only on record there. It has given nothing back yet.
+      // A Pause of the task uses the Stop's way to the turn, and takes nothing back.
+      const paused = typeof parseObject(run.resultJson?.treeHoldTurnStop).holdId === "string";
+      for (const { userId, pressedAt } of paused ? [] : effectivePersonStopPresses(run)) {
+        if (userId && await dropStoppedTaskTextTurn(tx as unknown as Db, scope, userId, pressedAt)) return "A person pressed Stop";
+      }
       return spentTaskTextTurn(tx as unknown as Db, scope);
     },
 
