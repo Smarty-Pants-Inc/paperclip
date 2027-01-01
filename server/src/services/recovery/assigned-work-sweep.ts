@@ -53,7 +53,7 @@ import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { followRefusalRelay, REFUSAL_RECHECK_MS, refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
-import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitText } from "../setup-wait.fork.js";
+import { readSetupWait, setupWaitEvidence, setupWaitRecord } from "../setup-wait.fork.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { companyDefersStranding } from "./pause-hold-guard.js";
@@ -168,6 +168,9 @@ async function checksOlderThanCut(db: Db, companyId: string, runIds: string[]): 
     && (run.resultJson?.cancellation === undefined ? run.errorCode === null
       : run.errorCode === "cancelled" && readRunCancellation(run.resultJson)?.expected === false)).map(row => row.issueId));
 }
+
+/** Fork: what `taskInterruptionPresentations` said about the tasks, by task. */
+export type KnownInterruptions = ReadonlyMap<string, TaskInterruptionPresentation | null>;
 
 export type PrefetchedAssignedWork = { issue: IssueRow; facts: AssignedWorkFacts };
 
@@ -359,7 +362,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    * that reach other connections are skipped there (`proveOwners: false`):
    * a lapsed lease still counts as live unless this check already proved its owner gone. */
   async function loadFacts(companyId: string, issueRows: IssueRow[],
-    options: { database?: Db; proveOwners?: boolean; goneOwners?: Map<string, string> } = {}): Promise<Map<string, AssignedWorkFacts>> {
+    options: { database?: Db; proveOwners?: boolean; goneOwners?: Map<string, string>; interruptions?: KnownInterruptions } = {}): Promise<Map<string, AssignedWorkFacts>> {
     const database = options.database ?? db;
     const proveOwners = options.proveOwners ?? true;
     const treeControl = database === db ? sweepTreeControl : issueTreeControlService(database);
@@ -517,7 +520,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             and ${blockDecisionSql({ action: sql`a.action`, actorType: sql`a.actor_type`, details: sql`a.details` })}
           order by a.created_at desc limit 1
         ) latest`) : [],
-      taskInterruptionPresentations(database, companyId, issueRows.map(issue => ({ id: issue.id, companyId: issue.companyId,
+      options.interruptions ?? taskInterruptionPresentations(database, companyId, issueRows.map(issue => ({ id: issue.id, companyId: issue.companyId,
         status: issue.status, assigneeAgentId: issue.assigneeAgentId, projectId: issue.projectId })), { setupWaits: false }),
       // Saved-work recoveries the recovery queue still owes: exactly what its
       // worker selects, so "pending" means the worker will start it.
@@ -935,15 +938,16 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
 
   /** Preload issues and facts for a batch of suspects in one `loadFacts` pass,
    * so `registerAssignedWork` evaluates a 25-issue batch with 1 fan-out instead
-   * of 25. Repairs still re-lock and re-read facts inside `claimContinuation`. */
-  async function prefetchBatch(companyId: string, issueIds: readonly string[]): Promise<Map<string, PrefetchedAssignedWork>> {
+   * of 25. Repairs still re-lock and re-read facts inside `claimContinuation`.
+   * Fork: a caller that has just read the tasks' interruptions passes them on. */
+  async function prefetchBatch(companyId: string, issueIds: readonly string[], known: { interruptions?: KnownInterruptions } = {}): Promise<Map<string, PrefetchedAssignedWork>> {
     const uniqueIds = [...new Set(issueIds)];
     const prefetched = new Map<string, PrefetchedAssignedWork>();
     if (uniqueIds.length === 0) return prefetched;
     const batchIssues = await loadIssues(companyId, undefined, uniqueIds.length, inArray(issues.id, uniqueIds));
     if (batchIssues.length === 0) return prefetched;
     const goneOwners = new Map<string, string>();
-    const factsMap = await loadFacts(companyId, batchIssues, { goneOwners });
+    const factsMap = await loadFacts(companyId, batchIssues, { goneOwners, ...known });
     for (const issue of batchIssues) {
       const facts = factsMap.get(issue.id);
       if (!facts) continue;
@@ -1159,7 +1163,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             returnOwnerAgentId: issue.assigneeAgentId,
             cause: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
             fingerprint,
-            nextAction: stopped ? setupWaitText(setupWaitCard(stopped))
+            nextAction: stopped ? setupWaitRecord(stopped).message
               : "Automatic recovery stopped after repeated failures without progress. Review the failure and retry when ready.",
             attemptCount: 1,
             evidence: {
