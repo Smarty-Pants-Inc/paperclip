@@ -49,6 +49,43 @@ for (const [name, demo, text] of red) if (only.test(name)) {
   wants(name, share(p, '1', demo), 1, /"exit":1/);
   wants(`${name}: the verdict`, sum(p), 1, text);
 }
+// Score a real failed browser run against different editions of the list, without changing the failure.
+if (only.test('known')) {
+  const p = prepared(), file = path.join(p.at, 'known.json');
+  wants('known: original failure', share(p, '1', 'fail'), 1, /expected .*Bread.* to equal .*Jam/);
+  const today = Date.now(), date = (offset: number) => new Date(today + offset * 86400000).toISOString().slice(0, 10);
+  const entry = { flow: 'list: add', role: 'shopper', size: 'phone', step: 'outside a step',
+    errorPrefix: 'expected ["Bread"] to equal', entered: date(0), expires: date(7) };
+  const score = (change = {}, trial = p) => {
+    fs.writeFileSync(file, JSON.stringify([{ ...entry, ...change }]));
+    return run(['sum', path.join(trial.state, 'plan.json'), trial.out, '--run', trial.id, '--known', file]);
+  };
+  wants('known: exact failure', score(), 0, /KNOWN until .*list: add .*phone .*\nGREEN: 7 of 8/);
+  for (const field of ['flow', 'role', 'size', 'step', 'errorPrefix']) {
+    wants('known: different ' + field, score({ [field]: 'different' }), 1, /flow red: list: add/);
+  }
+  wants('known: empty prefix', score({ errorPrefix: '' }), 1, /expected .*errorPrefix/);
+  wants('known: expired', score({ entered: date(-1), expires: date(0) }), 1, /expired on/);
+  wants('known: eight days', score({ expires: date(8) }), 1, /one to seven days/);
+  wants('known: future', score({ entered: date(1) }), 1, /starts in the future/);
+  const fixed = prepared();
+  wants('known: fix', share(fixed, '1'), 0, /8 of 8 flows green/);
+  wants('known: green again', score({}, fixed), 0, /GREEN AGAIN: list: add .*phone; remove/);
+  wants('known: expired even after repair', score({ entered: date(-1), expires: date(0) }, fixed), 1, /expired on/);
+  const report = path.join(p.out, 'share-1.result.json'), original = JSON.parse(fs.readFileSync(report, 'utf8'));
+  const red = original.results.find((r: { ok: boolean }) => !r.ok);
+  for (const [name, results, reason] of [
+    ['missing', original.results.filter((r: unknown) => r !== red), /flow missing/],
+    ['doubled', [...original.results, red], /or twice/],
+  ] as const) {
+    fs.writeFileSync(report, JSON.stringify({ ...original, results }));
+    wants('known: ' + name, score(), 1, reason);
+  }
+  fs.writeFileSync(report, JSON.stringify({ ...original, errors: ['teardown failed'] }));
+  wants('known: worker error', score(), 1, /teardown failed/);
+  fs.writeFileSync(report, JSON.stringify({ run: p.id, shares: [1], notRun: 'package', results: [] }));
+  wants('known: undelivered', score(), 2, /NOT RUN/);
+}
 // The tool's own files changed: a test that nobody planned, one left out, a second try for a red one, no tool at all.
 const changed: [string, string, string, string, RegExp][] = [
   ['a test nobody planned', 'all.e2e.ts', 'made, units);', "made, units); (await import('@e2e-dev/web')).test('stranger', async () => {});", /unknown or repeated flow: stranger/],

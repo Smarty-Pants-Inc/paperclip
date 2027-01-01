@@ -14,8 +14,11 @@ function outside(file) {
 }
 
 const { changed } = mergeDiff(process.env.GITHUB_SHA, process.env.PR_HEAD);
-const skip = changed.length > 0 && changed.every(outside);
-const message = skip
+const listOnly = changed.length === 1 && changed[0] === "tests/fast-flows/known-reds.json";
+const skip = listOnly || (changed.length > 0 && changed.every(outside));
+const message = listOnly
+  ? "Only the known list changed. Check the entries and approval, not the app."
+  : skip
   ? "Nothing to run, because only documentation, CI or other tests changed."
   : "All flows, because the change can affect the app or the flow runner, or the comparison is empty.";
 console.log(message);
