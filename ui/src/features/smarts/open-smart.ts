@@ -10,7 +10,7 @@ import { onlyOneDocument } from "./not-here";
 import { hue } from "./people";
 import { keepLineInView, preparePhone } from "./phone";
 import { backTo } from "./restore";
-import { type Around, type Here, type SaveState, Shell, type View } from "./shell";
+import { type Around, type Help, type Here, type SaveState, Shell, type View } from "./shell";
 import { liveAddress, type Smart, SmartRefusal, smartsApi } from "./smarts-api";
 import { LiveDocs, LivePeople, Pictures } from "./sources";
 
@@ -171,7 +171,7 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     ws.docSync.onStatusChange.subscribe(({ step }) => (synced$.value = step === DocEngineStep.Synced));
     const sync$ = computed<SaveState>(() =>
       conn.full$.value ? "full" : !conn.open$.value ? "offline" : !conn.may$.value.write ? "reading" : conn.unsaved$.value > 0 || !synced$.value ? "saving" : "saved");
-    const save$ = computed<SaveState>(() => (sync$.value === "saved" && words.broken$.value ? "partly" : sync$.value));
+    const save$ = computed<SaveState>(() => (sync$.value === "saved" && (words.broken$.value || words.unread$.value) ? "partly" : sync$.value));
 
     await ws.docSync.waitForLoadedRootDoc();
     if (conn.may$.peek().write) await seedOnce(ws, conn, smart);
@@ -188,6 +188,7 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     const mayWrite = conn.may$.peek().write;
     if (mayWrite) await words.putBack(parts);
     const mustWait = !mayWrite && await words.isWaiting();
+    const readAgain = async () => { await (conn.may$.peek().write ? words.putBack(parts) : words.isWaiting()); };
     for (const [part, ydoc] of parts) {
       const keep = (data: Uint8Array, _origin: unknown, _doc: Y.Doc, change: Y.Transaction) => { if (change.local) words.keep(part, data); };
       ydoc.on("update", keep);
@@ -223,16 +224,20 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     awareness.on("change", readPeople);
     readPeople();
 
-    /** Where somebody's words are while the service doesn't have them, and for how long. */
-    const unsaved$ = computed(() => {
-      const until = words.until$.value, broken = words.broken$.value, state = save$.value;
-      const day = (at: number) => new Date(at).toLocaleDateString([], { month: "long", day: "numeric" });
-      if (state === "partly" && broken) return `Some of what you typed here earlier can’t be put back, because this browser has lost a piece of it. What’s left is only in this browser, until ${day(broken.until)}: “${broken.words}”`;
-      if (until === null || (state !== "offline" && state !== "reading")) return null;
-      if (until === "not") return "What you typed isn’t saved, and this browser can’t keep it. Copy your text before you close this page.";
-      return state === "offline" ? `Only in this browser until ${day(until)}. It’s saved as soon as you’re connected again.`
-        : `What you typed here isn’t saved yet. It’s only in this browser until ${day(until)}, and goes in as soon as you may write here again.`;
+    /** Where somebody's words are while the service doesn't have them, for how long, and what they can do. */
+    const told$ = computed((): { say: string; help?: Help } | null => {
+      const until = words.until$.value, broken = words.broken$.value, state = save$.value, lasting = words.lasting$.value;
+      // A browser that hasn't agreed to keep it may forget it sooner, so no day is named then.
+      const day = (at: number) => (lasting ? ` until ${new Date(at).toLocaleDateString([], { month: "long", day: "numeric" })}` : "");
+      // First, and in every state but saved: the only copy is on this page.
+      if (until === "not" && state !== "saved" && state !== "partly") return { say: "What you typed isn’t saved, and this browser can’t keep it. Copy your text before you close this page." };
+      if (typeof until === "number" && state === "offline") return { say: `Only in this browser${day(until)}. It’s saved as soon as you’re connected again.${lasting ? "" : " Do that soon, or copy your text."}` };
+      if (typeof until === "number" && state === "reading") return { say: `What you typed here isn’t saved yet. It’s only in this browser${day(until)}, and goes in as soon as you may write here again.` };
+      if (words.unread$.value) return { say: "This browser couldn’t check whether something you typed here earlier still waits to be saved.", help: { again: readAgain } };
+      if (state === "partly" && broken) return { say: `Some of what you typed here earlier can’t be put back, because this browser has lost a piece of it. What’s left is only in this browser${day(broken.until)}:`, help: { left: broken.words } };
+      return null;
     });
+    const unsaved$ = computed(() => told$.value?.say ?? null), help$ = computed(() => told$.value?.help ?? null);
 
     const title$ = signal("");
     const readTitle = () => (title$.value = String(store.root?.props.title ?? ""));
@@ -267,14 +272,15 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     };
 
     shell = new Shell(root, around, now);
-    const live = await shell.open({ user, editor, comments, people$, save$, unsaved$, may$: conn.may$, title$, history: () => smartsApi.history(smart.id), openVersion, restore });
+    const live = await shell.open({ user, editor, comments, people$, save$, unsaved$, help$, may$: conn.may$, title$, history: () => smartsApi.history(smart.id), openVersion, restore });
     if (closed) return;
     offs.push(effect(() => { if (conn.full$.value) shell.say(conn.full$.value, 60_000); }));
-    // Not for a line that is gone for a moment. Later a tap on the state says it again.
+    // Not for a line that is gone for a moment, or a save that is on its way. Later a tap on the state says it again.
+    let telling = false;
     offs.push(effect(() => {
       const told = unsaved$.value;
-      if (!told) return;
-      const soon = setTimeout(() => shell.say(told, 20_000), 2_000);
+      if (!told) { telling = false; return; }
+      const soon = setTimeout(() => { telling = true; void words.askToLast(); shell.say(told, help$.peek() ? 60_000 : 20_000); }, telling ? 0 : 2_000);
       return () => { clearTimeout(soon); shell.unsay(told); };
     }));
     if (IS_MOBILE) offs.push(keepLineInView(live));

@@ -9,7 +9,8 @@ import { signal, Y } from "smarts-editor";
  * has sent does (`lib/account-browser-data.ts`): it waits for the person who
  * typed it. What they left in a document goes 30 days after their last edit
  * there, all of it at once, because one edit may need the one before it. That
- * happens the next time anybody opens a living document in this browser.
+ * happens the next time anybody opens a living document in this browser. A
+ * browser may forget it sooner, unless it has agreed to keep it (`lasting$`).
  */
 const DATABASE = "paperclip-smarts", TABLE = "unsaved";
 const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
@@ -20,7 +21,7 @@ const done = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => 
   request.onerror = () => reject(request.error);
 });
 
-function open(): Promise<IDBDatabase> {
+async function open(): Promise<IDBDatabase> {
   const request = indexedDB.open(DATABASE, 1);
   request.onupgradeneeded = () => {
     const rows = request.result.createObjectStore(TABLE, { keyPath: "id", autoIncrement: true });
@@ -40,20 +41,25 @@ function holds(ydoc: Y.Doc, edit: Uint8Array): boolean {
     && [...Y.decodeUpdate(edit).ds.clients].every(([client, gone]) => gone.every(({ clock, len }) => has(client, clock + len)));
 }
 
-/** The words in edits that can't be put back, so that their author can still read and copy them. */
+/** All the words in edits that can't be put back, so that their author can still read and copy them. Each text begins on a line of its own. */
 const wordsIn = (rows: Row[]) =>
-  rows.flatMap(row => Y.decodeUpdate(row.data).structs).map(one => (one instanceof Y.Item && one.content instanceof Y.ContentString ? one.content.str : "")).join("").trim().slice(0, 300);
+  rows.flatMap(row => Y.decodeUpdate(row.data).structs).map(one => (one instanceof Y.Item && one.content instanceof Y.ContentString ? (one.origin || one.rightOrigin ? "" : "\n") + one.content.str : "")).join("").trim();
 
 export class KeptWords {
   /** Until when this browser keeps what the service hasn't saved yet. "not" if it can't keep it, null if nothing waits. */
   readonly until$ = signal<number | "not" | null>(null);
   /** What was left behind and can't be put back, because this browser has lost a piece of it. */
   readonly broken$ = signal<{ until: number; words: string } | null>(null);
+  /** The browser didn't say whether something was left behind. That isn't the same as nothing. */
+  readonly unread$ = signal(false);
+  /** Whether the browser has agreed to keep it that long. Without that, Safari for one forgets it after a week away from the site. */
+  readonly lasting$ = signal(false);
+  private asked = false;
   private readonly owner: string;
   /** Two tabs may have the document open. Each forgets only its own edits, and those it has put back itself. */
   private readonly tab = Math.random().toString(36).slice(2);
   private readonly inPage = new Set<number>();
-  private readonly database = open();
+  private opened: Promise<IDBDatabase> | null = null;
   private last: Promise<unknown> = Promise.resolve();
   /** Edits that wait for one turn. They are written together, so a slow disk is never more than two turns behind the keyboard. */
   private batch: Row[] | null = null;
@@ -62,7 +68,7 @@ export class KeptWords {
 
   constructor(person: string, smart: string) {
     this.owner = `${person}:${smart}`;
-    this.database.catch(() => {}); // a browser that keeps nothing: the page works all the same
+    void navigator.storage?.persisted?.().then(yes => { this.lasting$.value = yes; }, () => {});
     void this.inTurn(async rows => {
       const before = Date.now() - KEEP_MS;
       const old = (await done(rows.index("at").getAll(IDBKeyRange.upperBound(before)))) as Row[];
@@ -73,10 +79,25 @@ export class KeptWords {
     }, undefined);
   }
 
+  /** Opened anew after a failure, or after the browser has closed it. */
+  private database(): Promise<IDBDatabase> {
+    return this.opened ??= open().then(database => {
+      database.onclose = () => { this.opened = null; };
+      return database;
+    }).catch((err: unknown) => { this.opened = null; throw err; });
+  }
+
+  /** Asks the browser once to keep it for as long as we do. One may ask the person, so only when something is at stake. */
+  async askToLast() {
+    if (this.asked || this.lasting$.peek()) return;
+    this.asked = true;
+    this.lasting$.value = await navigator.storage?.persist?.().catch(() => false) ?? false;
+  }
+
   /** One after another, in the order they were asked for. Each is over once the browser has written it. A failure costs only what it was about. */
   private inTurn<T>(work: (rows: IDBObjectStore) => Promise<T>, otherwise: T): Promise<T> {
     const next = this.last.then(async () => {
-      const turn = (await this.database).transaction(TABLE, "readwrite");
+      const turn = (await this.database()).transaction(TABLE, "readwrite");
       const written = new Promise<void>((resolve, reject) => {
         turn.oncomplete = () => resolve();
         turn.onabort = () => reject(turn.error);
@@ -108,16 +129,18 @@ export class KeptWords {
     }, undefined).then(() => { this.until$.value = null; });
   }
 
-  private async left(): Promise<Row[]> {
-    const rows = await this.inTurn(async all => (await done(all.index("owner").getAll(this.owner))) as Row[], []);
-    return rows.filter(row => row.tab !== this.tab);
+  /** What was left behind last time. Null if the browser couldn't read it. */
+  private async left(): Promise<Row[] | null> {
+    const rows = await this.inTurn<Row[] | null>(async all => (await done(all.index("owner").getAll(this.owner))) as Row[], null);
+    this.unread$.value = !rows;
+    return rows && rows.filter(row => row.tab !== this.tab);
   }
 
-  /** Whether something was left behind last time. */
+  /** Whether something was left behind last time, or may have been. */
   async isWaiting() {
     const rows = await this.left();
-    if (rows.length) this.until$.value = endOf(rows);
-    return rows.length > 0;
+    if (rows?.length) this.until$.value = endOf(rows);
+    return !rows || rows.length > 0;
   }
 
   /**
@@ -126,6 +149,7 @@ export class KeptWords {
    */
   async putBack(parts: Map<string, Y.Doc>) {
     const rows = await this.left(), broken: Row[] = [];
+    if (!rows) return;
     for (const part of new Set(rows.map(row => row.doc))) {
       const edits = rows.filter(row => row.doc === part), ydoc = parts.get(part);
       if (!ydoc) { broken.push(...edits); continue; }
@@ -146,6 +170,6 @@ export class KeptWords {
 
   async close() {
     await this.last;
-    (await this.database.catch(() => null))?.close();
+    (await this.opened?.catch(() => null))?.close();
   }
 }
