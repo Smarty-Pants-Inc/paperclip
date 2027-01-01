@@ -2,8 +2,11 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
 import {
+  agents,
+  agentWakeupRequests,
   chatActions,
   chatConversations,
+  chatEndpointResources,
   chatEndpointLeases,
   chatEndpoints,
   chatExternalPrincipals,
@@ -14,11 +17,12 @@ import {
   issues,
 } from "@paperclipai/db";
 import { resolveSlackTaskAuthority } from "../../services/connectors/slack-authority.js";
+import { heartbeatService } from "../../services/heartbeat.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { initializeRunIdentity } from "../../services/run-identity.js";
 import { postgresErrorCode } from "../../services/transient-lock-contention.js";
 import { createChatChannelHarness } from "./harness.js";
-import { type TestDb, describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.js";
+import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime, fakeSlackFetch, makeMessage, makeThread } from "./providers.js";
 
 /**
  * A run's setup checks the agent's Slack access while Slack accepts the run's
@@ -97,7 +101,8 @@ describeEmbeddedPostgres("chat channels: recording a sent Slack message while a 
     };
     const checkSlackAccess = () => resolveSlackTaskAuthority(db, { companyId: fixture.companyId, agentId: fixture.assignedAgentId,
       runId, issueId, endpointId: endpoint.id }).then(authority => authority.slackUserId, error => postgresErrorCode(error) ?? String(error));
-    return { answerAndPublish, checkSlackAccess, companyId: fixture.companyId, conversation: conversation!, endpoint,
+    const [receipt] = await h.readAgentWakeupRequestsById(wakeup!.id);
+    return { answerAndPublish, checkSlackAccess, wakeup: receipt!, commentId: String(wakeup!.payload.commentId), companyId: fixture.companyId, conversation: conversation!, endpoint,
       issueId, readWorking, runId, service, slack, working: working! };
   }
 
@@ -316,6 +321,110 @@ describeEmbeddedPostgres("chat channels: recording a sent Slack message while a 
     await s.answerAndPublish();
     expect(await s.readWorking()).toMatchObject({ state: "delivery_unknown", attempts: 1 });
     expect(s.slack.posts.map(p => p.text)).toEqual(["Maya is working…"]);
+  });
+
+  it.each(["leave", "resolve"])("keeps a Slack %s event behind the run without holding its conversation", async kind => {
+    const s = await seedStartingSlackRun("CEVENT");
+    const endpoint = await s.service.get(s.endpoint.id);
+    const [action] = kind === "resolve" ? await db.insert(chatActions).values({
+      companyId: s.companyId, endpointId: s.endpoint.id, conversationId: s.conversation.id,
+      kind: "provider_effect", status: "delivery_unknown", providerActionId: "unconfirmed-notice",
+      payload: { version: 1, effect: "thread_message", threadId: "slack:CEVENT:7300.1", text: "Done",
+        settleDelivery: false, runtimeGeneration: 1, credentialFingerprint: "", completeConversationId: s.conversation.id },
+    }).returning() : [];
+    const gate = holdTask(s);
+    await gate.isOpen;
+    const access = s.checkSlackAccess();
+    try {
+      await waitForLockWaiter(/"conversation_session_generation"/);
+      const result = (action
+        ? s.service.resolveAction(s.endpoint.id, action.id, "mark_delivered", "owner-user")
+        : s.service.handleWebhook(s.endpoint.publicId, "slack", new Request("https://paperclip.example/slack", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ event_id: "Ev-leave", event: { type: "member_left_channel", event_ts: "9000",
+              user: endpoint.botExternalId, channel: "CEVENT", channel_type: "C" } }),
+          }))).then(() => "ok", error => postgresErrorCode(error) ?? String(error));
+      await waitForLockWaiter(/chat_endpoints/);
+      gate.release();
+      expect({ access: await access, result: await result }).toEqual({ access: "UASKER", result: "ok" });
+      const [conversation] = await s.service.listConversations(s.endpoint.id);
+      expect(conversation.state).toBe(action ? "completed" : "unavailable");
+      if (action) {
+        expect(await h.readChatActionsById(action.id)).toMatchObject([{ status: "processed" }]);
+      } else {
+        expect(await h.readChatDeliveriesByEndpointId(s.endpoint.id)).toContainEqual(
+          expect.objectContaining({ eventKind: "uninstallation", attempts: 1, state: "processed" }));
+      }
+    } finally {
+      gate.release();
+      expect(await gate.ended).toBe("committed");
+    }
+  });
+
+  it("serializes channel inventory with a run checking the missing channel", async () => {
+    const s = await seedStartingSlackRun("CINVENTORY");
+    const channel = heldTransaction(tx => tx.select({ id: chatEndpointResources.id }).from(chatEndpointResources)
+      .where(and(eq(chatEndpointResources.companyId, s.companyId), eq(chatEndpointResources.endpointId, s.endpoint.id),
+        eq(chatEndpointResources.providerResourceId, "CINVENTORY"))).for("no key update"));
+    await channel.isOpen;
+    // The Slack inventory is empty. Reconnect must mark the old channel and
+    // conversation unavailable without the run locking them in reverse.
+    const refresh = s.service.configure(s.endpoint.id, { action: "reconnect" }, "owner-user")
+      .then(() => "ok", error => postgresErrorCode(error) ?? String(error));
+    try {
+      await waitForLockWaiter(/^update "chat_endpoint_resources"/);
+      const access = s.checkSlackAccess();
+      await waitForLockWaiter(/^select .*from "chat_endpoint(s|_resources)"/s);
+      channel.release();
+      // Once inventory wins, the newly unavailable destination must be denied.
+      expect({ refresh: await refresh, access: await access }).toEqual({ refresh: "ok", access: expect.stringMatching(/forbidden|authoriz/i) });
+      expect(await s.service.listConversations(s.endpoint.id)).toMatchObject([{ state: "unavailable" }]);
+    } finally {
+      channel.release();
+      expect(await channel.ended).toBe("committed");
+    }
+  });
+
+  it("starts the same deferred Slack request after a busy endpoint refused the scheduler's NOWAIT check", async () => {
+    const s = await seedStartingSlackRun("CSCHEDULE");
+    const heartbeat = heartbeatService(db);
+    await s.service.shutdown();
+    h.createService(new FakeChatSdkRuntime(), fakeSlackFetch(), { wakeup: heartbeat.wakeup });
+    const { companyId, agentId, id: requestId, payload } = s.wakeup;
+    const receipt = and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, requestId));
+    await db.update(agents).set({ adapterType: "process", adapterConfig: { command: "true" },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, s.runId)));
+    await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution",
+      payload: { ...payload, _paperclipWakeContext: { wakeCommentIds: [s.commentId] } } }).where(receipt);
+    const busy = heldTransaction(tx => tx.select({ id: chatEndpoints.id }).from(chatEndpoints)
+      .where(and(eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.id, s.endpoint.id))).for("no key update"));
+    await busy.isOpen;
+    try {
+      await heartbeat.resumeQueuedRuns();
+      expect(await db.select().from(agentWakeupRequests).where(receipt)).toMatchObject([{
+        status: "deferred_issue_execution", runId: null, payload: { chatResume: { reason: "resume_failed", attempts: 1 } },
+      }]);
+    } finally {
+      busy.release();
+      expect(await busy.ended).toBe("committed");
+    }
+    await db.update(agentWakeupRequests).set({
+      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{chatResume,nextAttemptAt}', '"1970-01-01T00:00:00Z"')`,
+    }).where(receipt);
+    await heartbeat.resumeQueuedRuns();
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const runs = await db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.wakeupRequestId, requestId)));
+      if (runs[0]?.finishedAt || Date.now() > deadline) {
+        expect(runs.map(run => ({ status: run.status, comment: run.contextSnapshot?.wakeCommentId, error: run.error })))
+          .toEqual([{ status: "succeeded", comment: s.commentId, error: null }]);
+        break;
+      }
+    }
   });
 
   it("records the message, sets up the run, and delivers the answer when both meet", async () => {
