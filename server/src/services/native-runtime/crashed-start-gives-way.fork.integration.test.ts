@@ -90,7 +90,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   /** The model never answers this start's resume. Cut off: once the Runner has said so, no order of the server reaches
    * it any more, and its box stops with the Runner still up. */
   async function fall(begin: () => Promise<unknown>, cutOff: boolean, live: () => string | undefined) {
-    shortenProviderWait();
+    const longWaitAgain = shortenProviderWait();
     await t.holdNextResume();
     // The Runner writes its answer down before it sends it.
     if (cutOff) t.provider.cutOff = () => {
@@ -102,6 +102,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await begin();
     const fallen = (await t.drain()).at(-1)!;
     delete t.provider.cutOff;
+    longWaitAgain();
     expect(fallen, fallen.error ?? "fallen start").toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
     const journal = await loadNativeRunnerCheckpoint(t.db, { companyId: t.companyId, issueId: t.issueId, runId: fallen.id });
     const rest = cutOff ? "pending" : "completed";
@@ -238,7 +239,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const first = await sleepingConversation(), NEXT = "Check May as well.";
     let live: string | undefined, pressed: Promise<void> | undefined;
     t.provider.beforeArchive = async path => { live = path; };
-    shortenProviderWait();
+    const longWaitAgain = shortenProviderWait();
     await t.holdNextResume();
     // The Runner writes down that the conversation didn't open before it tells the server.
     if (when === "as it gives up") t.provider.cutOff = () => {
@@ -250,6 +251,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await t.say(WORDS);
     const fallen = (await t.drain()).at(-1)!;
     delete t.provider.cutOff;
+    longWaitAgain();
     await (pressed ??= pressStop(fallen.id));
     expect((await t.runs()).at(-1)!.resultJson, "the Stop is on record").toMatchObject({ personStop: { userId: t.owner } });
     expect(await t.heard(WORDS)).toBe(0);
@@ -545,13 +547,15 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   };
 
   boxIt.each(["the model doesn't open the conversation", "an upload is refused"])("a task's first run, an assignment, that falls before its turn is followed by one that answers: %s", async why => {
+    let longWaitAgain: (() => void) | undefined;
     if (why.includes("upload")) t.provider.refuse = tr => { if (tr.direction !== "in") return false; t.provider.refuse = () => false; return true; };
     else {
-      shortenProviderWait();
+      longWaitAgain = shortenProviderWait();
       await t.holdNextStart();
     }
     await assign();
     const [fallen] = await t.drain();
+    longWaitAgain?.();
     expect(fallen!.status, fallen!.error ?? "first run").toBe("failed");
     await expect.poll(async () => (await pass(20)).at(-1)!.status, { timeout: 120_000 }).toBe("succeeded");
     expect((await t.turns()).map(turn => turn.before)).toEqual([0]);
