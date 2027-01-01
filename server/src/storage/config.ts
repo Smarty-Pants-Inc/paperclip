@@ -45,6 +45,42 @@ export function loadRemoteWorkspaceSnapshotCompression(env: NodeJS.ProcessEnv = 
   throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_COMPRESSION must be on or off");
 }
 
+/** Whether saves may leave out what the folder's last whole save has. See doc/workspace-storage.md before turning it on. */
+export interface WorkspaceDeltaSaveConfig {
+  mode: "on" | "beside" | "off";
+  companyIds: string[];
+  /** `owner/name` in lower case, or `*`. */
+  repositories: string[];
+  /**
+   * So many deltas may name one base, and it may be this old. Then the next save is whole. Never 48 hours or more: a replaced whole
+   * save can be deleted from the store two days after it was replaced, and a delta must not be hung on one by then.
+   */
+  maxSaves: number;
+  maxAgeMs: number;
+  /** With `beside`: whether this server reads each pair back and compares it. */
+  compares: boolean;
+  /** So much a comparison may write to this server's disk, on average. After each one the next waits that long. */
+  compareBytesPerSecond: number;
+}
+
+export function loadWorkspaceDeltaSaves(env: NodeJS.ProcessEnv = process.env): WorkspaceDeltaSaveConfig {
+  const name = "PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_DELTA", mode = env[name]?.trim() ?? "off";
+  if (mode !== "on" && mode !== "beside" && mode !== "off") throw new Error(`${name} must be on, beside, or off`);
+  const list = (key: string) => [...new Set((env[`${name}_${key}`] ?? "").split(",").map(item => item.trim().toLowerCase()).filter(Boolean))];
+  const whole = (key: string, fallback: number, most: number) => {
+    const raw = env[`${name}_${key}`]?.trim() ?? String(fallback);
+    if (!/^[1-9]\d{0,3}$/.test(raw) || Number(raw) > most) throw new Error(`${name}_${key} must be a whole number from 1 to ${most}`);
+    return Number(raw);
+  };
+  const companyIds = list("COMPANIES"), repositories = list("REPOSITORIES");
+  if (companyIds.some(id => !z.guid().safeParse(id).success)) throw new Error(`${name}_COMPANIES must be comma-separated company UUIDs`);
+  if (repositories.some(item => item !== "*" && !/^[^/\s]+\/[^/\s]+$/.test(item))) throw new Error(`${name}_REPOSITORIES must be comma-separated owner/name, or *`);
+  const compares = env[`${name}_COMPARE`]?.trim() ?? "on";
+  if (compares !== "on" && compares !== "off") throw new Error(`${name}_COMPARE must be on or off`);
+  return { mode, companyIds, repositories, compares: compares === "on", compareBytesPerSecond: whole("COMPARE_MB_PER_SECOND", 10, 1_000) * 1_000_000,
+    maxSaves: whole("MAX_SAVES", 10, 100), maxAgeMs: whole("MAX_HOURS", 24, 47) * 3_600_000 };
+}
+
 export interface StorageConfig {
   storageProvider: StorageProvider;
   storageLocalDiskBaseDir: string;

@@ -28,6 +28,7 @@ import {
   COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES,
   inspectWorkspaceArchiveFile,
   REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
+  untilAborted,
   workspaceArchiveFormat,
 } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
@@ -394,7 +395,7 @@ function remoteWorkspaceTreeSizeLimit() {
  * clean index entries), because a change in the same clock tick could leave the times unchanged. A later
  * save whose fingerprint matches returns that receipt without reading the files; the server then accepts it
  * only if it names the committed parent snapshot exactly. Any other case runs the full capture. A save that needs a
- * base leaves no record (the header check below): the server would accept it again without asking for that base.
+ * base comes from the same whole archive, so it leaves the same record. The server asks for the base before it accepts it.
  */
 const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
 /** Exported for its own test. */
@@ -984,6 +985,13 @@ export async function captureRemoteWorkspaceArchive(input: {
    * the server's read-only fallback always writes v1.
    */
   compressFiles?: boolean;
+  /**
+   * Have the sandbox make a delta of the archive it has captured, against `base`. The folder is read once for both. The delta
+   * is what comes back, and `whole` gets the whole archive if the delta is refused; with `beside` it is the other way round.
+   * When the sandbox makes none, the whole archive comes back alone, and `noDelta` says why, if it tried. Without a base it only keeps the
+   * list of this save, `saveId`. All of it takes the sandbox `limitMs` at most.
+   */
+  delta?: { saveId: string; base: { snapshotId: string; manifestDigest: string } | null; beside: boolean; limitMs: number };
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -1005,6 +1013,14 @@ export async function captureRemoteWorkspaceArchive(input: {
     }
   }
 }
+
+type SaveCapture = Parameters<typeof captureRemoteWorkspaceArchive>[0];
+/** How long the end of a turn can wait for the sandbox to make a delta, the count of Git's objects included. Past it the save is whole. */
+export const DELTA_LIMIT_MS = 30_000;
+/** What the sandbox spent on a delta, in milliseconds, and why there is none if it failed. */
+type DeltaWork = { deltaMs?: number; noDelta?: "too_slow" | "sandbox" };
+/** A smaller folder is saved whole, and so is one that is larger than a server puts together. */
+export const DELTA_OVER_BYTES = 1_000_000;
 
 const TRANSIENT_READONLY_CAPTURE_FAILURE =
   /^remote_workspace_readonly_capture_failed: stage=[a-z]+ reason=(?:operation_failed|timed_out) transport=(?:transport_closed|transport_timeout|provider_unavailable|provider_rate_limited|sandbox_state_transition)(?: |$)/;
@@ -1108,12 +1124,9 @@ export async function captureReadOnlyWorkspaceArchive(input: {
   }
 }
 
-async function captureSandboxWorkspaceArchive(input: {
-  target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
-  checkedGit?: WorkspaceGitCheck | null;
-  reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
-  compressFiles?: boolean;
-}) {
+async function captureSandboxWorkspaceArchive(given: SaveCapture) {
+  // Nothing in the sandbox begins on a delta that has no time left. What is captured then is what a server without the setting captures.
+  const late = given.delta !== undefined && given.delta.limitMs <= 0, input = late ? { ...given, delta: undefined } : given;
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
   // A tree whose metadata still matches the last full capture's record reuses that capture's receipt
@@ -1138,7 +1151,7 @@ async function captureSandboxWorkspaceArchive(input: {
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
   const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}(async()=>{
-   const [helper,root,directory,budget]=process.argv.slice(1),canonical=path.join(directory,'captured');
+   const [helper,root,directory,budget${input.delta ? ",delta" : ""}]=process.argv.slice(1),canonical=path.join(directory,'captured');
    const readPair=async(dir,layout,required)=>{
     const st=await fs.lstat(dir).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(!st)return null;
     if(!st.isDirectory()||st.isSymbolicLink()||await fs.realpath(dir)!==dir)throw Error('unsafe_capture');
@@ -1155,7 +1168,7 @@ async function captureSandboxWorkspaceArchive(input: {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...process.argv.slice(5)],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...process.argv.slice(${input.delta ? 6 : 5})],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''${input.delta?.base ? ",PAPERCLIP_WORKSPACE_GIT_COUNTS:path.join(attempt,'git.json'),PAPERCLIP_WORKSPACE_GIT_COUNTS_MS:String(JSON.parse(delta).limitMs)" : ""}}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1169,7 +1182,15 @@ async function captureSandboxWorkspaceArchive(input: {
    }
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
    const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
-   process.stdout.write(JSON.stringify(Number.isSafeInteger(availableBytes)&&availableBytes>=0?{...result,availableBytes}:result));}finally{if(attempt)await fs.rm(attempt,{recursive:true,force:true});}
+${!input.delta ? "" : String.raw`   // The whole archive is finished and stays as it is, whatever happens here.
+   const {limitMs,...wanted}=JSON.parse(delta),from=result.layout==='captured'?canonical:directory,countsPath=path.join(from,'git.json'),began=Date.now();
+   const counted=await fs.readFile(countsPath,'utf8').then(JSON.parse).catch(()=>null),spent=()=>(counted?.ms??0)+Date.now()-began;
+   try{const name='delta-'+require('node:crypto').randomUUID()+'.pcws',left=limitMs-spent();if(left<=0)throw Object.assign(Error(),{killed:true});
+    const {stdout}=await promisify(cp.execFile)(process.execPath,[helper,'delta',path.join(from,'workspace.pcws'),path.join(directory,name),result.manifestDigest,
+     JSON.stringify({...wanted,countsPath})],{maxBuffer:1048576,timeout:left,killSignal:'SIGKILL'});
+    const {sha256,byteSize}=JSON.parse(stdout);result.delta=byteSize?{name,sha256,byteSize,ms:spent()}:{ms:spent()};
+   }catch(e){result.delta={failed:e?.killed?'too_slow':String(e?.stderr??'').trim()||failureDetail(e)||'unknown',ms:spent()};}
+`}   process.stdout.write(JSON.stringify(Number.isSafeInteger(availableBytes)&&availableBytes>=0?{...result,availableBytes}:result));}finally{if(attempt)await fs.rm(attempt,{recursive:true,force:true});}
   })().catch(error=>{
    const gitOperation='remote_workspace_archive_git_operation_in_progress: finish or abort the Git operation before saving the workspace';
    process.stderr.write(typeof error?.stderr==='string'&&error.stderr.trim()===gitOperation?gitOperation
@@ -1186,10 +1207,13 @@ async function captureSandboxWorkspaceArchive(input: {
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
   // The helper reads the size bounds for compression and then the parent save's Git record by their place. "0" bounds compress nothing.
   const args = ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)];
+  if (input.delta) args.push(JSON.stringify({ saveId: input.delta.saveId, base: input.delta.base,
+    listPath: path.posix.join(input.remoteCwd, ".paperclip-runtime", "workspace-save-base", "list.json"),
+    overBytes: DELTA_OVER_BYTES, upToBytes: COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES, limitMs: input.delta.limitMs }));
   if (input.compressFiles) args.push(String(COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES), String(COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES));
   else if (input.checkedGit) args.push("0", "0");
   if (input.checkedGit) args.push(JSON.stringify({ states: input.checkedGit.states, packs: input.checkedGit.packs }));
-  const runCapture = () => command(input.target, "capture", args, undefined, captureTimeoutMs);
+  const runCapture = () => command(input.target, "capture", args, undefined, captureTimeoutMs + (input.delta?.limitMs ?? 0));
   let output: string;
   try { output = await runCapture(); }
   catch (error) {
@@ -1203,9 +1227,10 @@ async function captureSandboxWorkspaceArchive(input: {
       throw retry instanceof Error && retry.message === REMOTE_WORKSPACE_RESTORE_PENDING ? new Error(REMOTE_WORKSPACE_SANDBOX_RESTORING) : retry;
     });
   }
-  const { layout, availableBytes, gitCheck: reportedGitCheck, gitCheckRuns: reportedGitCheckRuns, ...receipt } = JSON.parse(output) as {
+  const { layout, availableBytes, delta, gitCheck: reportedGitCheck, gitCheckRuns: reportedGitCheckRuns, ...receipt } = JSON.parse(output) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
     gitCheck?: unknown; gitCheckRuns?: unknown;
+    delta?: { name?: string; sha256?: string; byteSize?: number; failed?: unknown; ms?: number };
   };
   const gitCheck = readWorkspaceGitCheck(reportedGitCheck), gitCheckRuns = readWorkspaceGitCheckRuns(reportedGitCheckRuns);
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
@@ -1224,14 +1249,32 @@ async function captureSandboxWorkspaceArchive(input: {
     if (manifest) return { ...receipt, ...manifest, ...(gitCheck ? { gitCheck } : {}), archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
       ...(sandboxAvailableBytes !== undefined ? { sandboxAvailableBytes } : {}) };
   }
+  const whole = () => fetchCapturedArchive(input, sandboxArchive, receipt, gitCheck, sandboxAvailableBytes);
+  if (delta?.failed !== undefined) logger.warn({ operationId: input.operationId, cause: /^[\w= ]{1,300}$/.test(String(delta.failed)) ? delta.failed : "unknown" },
+    "The sandbox made no delta of a workspace save, so there is only the whole one");
+  const work: DeltaWork = { ...(Number.isSafeInteger(delta?.ms) && delta!.ms! >= 0 ? { deltaMs: delta!.ms } : {}),
+    ...(late ? { noDelta: "too_slow" } : delta?.failed === undefined ? {} : { noDelta: delta.failed === "too_slow" ? "too_slow" : "sandbox" }) };
+  if (!input.delta?.base || !delta?.name || !/^delta-[a-f0-9-]{36}\.pcws$/.test(delta.name) || !delta.sha256 || !/^[a-f0-9]{64}$/.test(delta.sha256)
+    || !Number.isSafeInteger(delta.byteSize) || delta.byteSize! <= 0) return { ...await whole(), ...work };
+  const { name, sha256, byteSize } = delta as { name: string; sha256: string; byteSize: number };
+  const small = (signal?: AbortSignal) => fetchCapturedArchive({ ...input, timing: input.delta!.beside ? {} : timing }, path.posix.join(staged.directory, name),
+    { ...receipt, sha256, byteSize }, gitCheck, sandboxAvailableBytes, signal);
+  return input.delta.beside ? { ...await whole(), ...work, beside: small } : { ...await small(), ...work, whole };
+}
+
+async function fetchCapturedArchive(input: SaveCapture, sandboxArchive: string, receipt: CapturedWorkspaceReceipt, gitCheck: WorkspaceGitCheck | null,
+  sandboxAvailableBytes: number | undefined, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-upload-"));
   const archivePath = path.join(root, "workspace.pcws");
+  let transfer: Promise<unknown> | undefined;
   try {
     const transferStarted = performance.now();
-    await transferArchive(input.target, "syncOut", [{ operationId: input.operationId,
+    transfer = transferArchive(input.target, "syncOut", [{ operationId: input.operationId,
       files: [{ kind: "file", sourcePath: sandboxArchive, targetPath: archivePath }],
     }], receipt.byteSize);
-    timing.transferMs = elapsedSince(transferStarted);
+    await untilAborted(transfer, signal);
+    if (input.timing) Object.assign(input.timing, { transferMs: (input.timing.transferMs ?? 0) + elapsedSince(transferStarted), byteSize: receipt.byteSize });
     const transferred = await lstat(archivePath);
     if (!transferred.isFile() || transferred.size !== receipt.byteSize) throw new Error(REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH);
     return {
@@ -1244,7 +1287,9 @@ async function captureSandboxWorkspaceArchive(input: {
     };
   } catch (error) {
     await rm(root, { recursive: true, force: true });
-    if (!(error instanceof Error && error.message === REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH)) noteProviderRefusal("download", error);
+    // A provider can't be told to stop a transfer. Nobody waits for it any more, and what it still brings is removed once it's through.
+    if (signal?.aborted) void transfer?.catch(() => undefined).then(() => rm(root, { recursive: true, force: true })).catch(() => undefined);
+    else if (!(error instanceof Error && error.message === REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH)) noteProviderRefusal("download", error);
     throw error;
   }
 }
@@ -1279,7 +1324,6 @@ async function readUnchangedWorkspaceCapture(target: RemoteWorkspaceTarget, remo
     manifestPath: path.posix.join(remoteCwd, ".paperclip-runtime", "workspace-capture-cache", "manifest.pcws") };
 }
 
-// For a save that needs a base this fails, and the caller takes the whole archive. No capture of this build is one.
 async function transferCapturedManifest(target: RemoteWorkspaceTarget, operationId: string, directory: string,
   sandboxArchive: string, manifestDigest: string) {
   const manifestPath = path.posix.join(directory, `manifest-${manifestDigest}`, "workspace.pcws");

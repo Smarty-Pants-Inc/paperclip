@@ -630,10 +630,9 @@ Two limits bound what a compressed archive can put on the server's disk:
   margin. A restore in a sandbox does not check.
 
 A save can also need another one, its base (`paperclip.remote-workspace-archive.v3`).
-**This build reads such a save and cannot make one.** No product code gives a save
-a base. The capture has the options `base` and `keepList` for it, which nothing in
-the product passes and no setting turns on. A build without this reader refuses such
-a save with `remote_workspace_archive_invalid_header`.
+A server writes such saves only where [a setting](#saves-that-keep-only-what-has-changed)
+asks for them. A build without this reader refuses such a save with
+`remote_workspace_archive_invalid_header`.
 
 Such a save has the full list of the folder, so the list's digest is the one that a
 whole save of the same folder has. A file that the base has with the same bytes at
@@ -663,9 +662,9 @@ which isn't deleted still names.
   `workspace_unavailable` if either part cannot be verified. Its scratch limit
   counts the larger of rebuilding the archive and extracting it, not both at
   once. The stored sizes include the notes, even for a very small folder.
-- **When it is received,** its row must name the base already, and no row of this
-  build does. So the server refuses such an archive from a sandbox that sends it by
-  itself, before it stores anything. A sandbox can only spoil its own save that way.
+- **When it is received,** its row must name the base already. So the server refuses
+  such an archive from a sandbox that sends it by itself, before it stores anything. A
+  sandbox can only spoil its own save that way.
   For a row that names its base, the server checks that each file is in the save,
   whole, or is in the base's list and was still taken from the base by the save
   before it.
@@ -676,26 +675,214 @@ itself is missing, damaged or doesn't match. A start that ends with either name 
 not retried, and never starts the task in an empty folder. A storage outage and a
 full disk keep their own names.
 
-**This build does not finish a save of a later build.** After a step back, a run can
-have an unfinished save, pending or uploaded, whose row names a base. This build
-does not publish it, and it keeps the upload and the base for a limited time ([below](#an-unfinished-upload-that-needs-a-base)).
-The run's next try saves the
-whole folder in a row of its own, with the next generation. If that gives exactly the
-current save again (the same list, archive hash and size), and the store still has
-that save's object at its recorded size, the current save stays, as for every run. A
-later try finds the newest row. What remains:
+**A run's next try takes up its own unfinished save again,** in the same row. An upload
+that is complete and on record is published, if the store still has the base. Otherwise
+the folder is captured again, or the capture that is still in the sandbox is used. If the
+setting is off by then, or the base is gone, the row lets its base go and the save is a
+whole one. An earlier upload that needs the base stays listed for the cleanup, and is
+never published after that, also when it ends later. What remains:
 
-- If the sandbox is gone too, this build cannot save that run. An upload that was
-  completed is still in the store, and the server's operator can get its files back.
+- If the sandbox is gone before the upload was complete, that run can't be saved.
+- A recovery that captures the folder of a run anew saves it whole in a row of its own,
+  because the folder can be another one by then. The run's earlier upload and the base are
+  kept for a limited time ([below](#an-unfinished-upload-that-needs-a-base)).
 - A server that stops in the middle of a multipart upload can leave parts in the
   store. They are no readable copy. They are aborted when the row ends, as for every
   save, or when the bucket itself expires incomplete uploads.
 - A stopped SSH writer still saves once for each boundary, so its unfinished save
   stays the reason to refuse another.
 
-If the later build had already let the base go, to start the same save over as a
-whole one, this build finishes that row with a whole archive. It never publishes it
-from an upload that needs the base.
+#### Saves that keep only what has changed
+
+`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_DELTA` is `off` (the default), `on` or `beside`. Any
+other value stops the start of the server. Only the server's own environment sets it:
+
+| Setting, each begins with `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_DELTA` | Meaning |
+|---|---|
+| `_COMPANIES` | comma-separated company UUIDs. A company that isn't listed has the setting off |
+| `_REPOSITORIES` | comma-separated `owner/name`, or `*`. Every repository of the folder has to be listed. An empty list means no folder |
+| `_MAX_SAVES` | so many deltas on one base, 1 to 100, default 10 |
+| `_MAX_HOURS` | how old a base may be, 1 to 47, default 24. A replaced whole save can be cleared from the store 48 hours after it was replaced, so a base is never that old |
+| `_COMPARE` | `on` (the default) or `off`: whether a server with `beside` compares the pairs it makes |
+| `_COMPARE_MB_PER_SECOND` | so many megabytes a second the comparisons of a server may write to its disk on average, 1 to 1000, default 10 |
+
+Turn it on only when every server, controller and cleanup worker runs a build that reads
+such saves. After the first one, don't go back to a build that doesn't.
+
+**A save is a delta only if all of this holds,** and whole otherwise:
+
+- The base is the workspace's newest whole save. It is committed, is within the two
+  limits above, has more than 1 MB of files, and has the folder's size on its row. So it
+  was made after the setting was turned on for the folder.
+- The store has the base now, at its recorded length. If it doesn't answer within 15
+  seconds, the save is whole.
+- The delta before this one was under a quarter of the base.
+- The sandbox still holds the list of exactly that base, in
+  `.paperclip-runtime/workspace-save-base/list.json`. A new sandbox has none.
+- The folder has more than 1 MB, and at most 32 GiB.
+- This server does not delete old saves of the company itself
+  (`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION=on`). Its cleanup can't end a delta
+  yet. If both are set, the server says so once at its start.
+- The save comes from a sandbox, not from a machine over SSH, and not from a recovery that
+  captures the folder anew.
+
+**How it is made.** The base is chosen and named in the transaction that reserves the
+save. The sandbox captures the whole folder as always. Then a second process in the
+sandbox makes the delta out of that finished archive. It doesn't read the folder again. With
+the count of Git's objects it has 30 seconds. The server fetches only the delta and checks it against the base's list.
+
+**When something about the base fails,** the same save starts over whole, once, from the
+whole archive that is still in the sandbox. A base that the store no longer has, also
+after a second question, goes on record as `workspace.snapshot_missing` in the company's
+activity log, and as an error in the server log. That also happens when nothing in the
+folder has changed. After such a start over, the next save is whole once more, because the
+sandbox still holds the list of the old base.
+
+**Nothing has changed** goes by the list's digest when the last save is a delta, and only
+while the store has its base. The list holds every file's hash.
+
+**`metadata.folder` of a save has the folder's real size,** `bytes` and `files`, for every
+save of a folder that the setting covers, whole ones too. If a folder has lost more than
+half of either since the save before, that save and its base get no end date
+(`metadata.keptBeforeShrink`), and the cleanup leaves them alone. That holds with `beside`
+too, and where this server's own cleanup is on: more is kept than before, never less.
+
+**After a lost base** a start is refused by name and the loss goes on record. A sandbox that
+still has the task's folder is then the only place with all its files, so the server
+stops it and doesn't remove it. No start uses it by itself.
+
+**In this build the task then waits,** as after every start that couldn't open its save. The
+folder stays bound to the start that failed, so a message is kept and tried again, but it
+doesn't get through, also when the base is back. A person's Retry takes a new, empty folder.
+The conversation doesn't go on there, and the old folder's record and saves stay as they were.
+So turn `on` only where a Retry stays in the task's own folder. `beside` isn't affected: no
+start needs a delta.
+
+**`beside` is for a trial.** Every save is whole, written as without the setting, and
+counts. The delta of the same moment is laid beside it. Nothing about it can fail the
+save, and it holds the end of a turn for **ten seconds at most, in all**: the question about
+the base, the sandbox's work on the delta, its way to the store, and the wait for the save's
+row if somebody else holds that or the table. Then it is given up, and no later answer can lay
+it: a write that comes too late is rolled back. Only the database's own last step, the commit,
+can still end after the turn has gone on. It
+has no row. `metadata.beside` on the whole save's row says where it is, on which base, both
+sums, and how long it held the turn (`heldMs`). Nothing keeps the base of such a delta.
+
+**The bucket has to expire `<company>/workspace-snapshots-beside/` by itself.** Set that before
+you turn `beside` on. No code that opens a save accepts these objects, and no cleanup looks at
+them. One can also stay there without a pair: when the store took it but didn't say so in time,
+or when the server ended just then. In the first case `metadata.besideResult.objectKey` names it.
+
+**What is given up** stops as far as it can be stopped. A question to the store, an upload and
+the server's own work end at once. A sandbox provider can't be told to stop a transfer: the
+server removes its part of the file at once, and once more when the provider is through.
+
+**A trial that leaves no delta says so on the whole save's row,** in `metadata.besideResult`:
+the result, its reason, the base and `heldMs`. The row has an entry from the moment the save
+counts, so a server that ends in the middle can't lose one. The turn doesn't wait for the last
+word beyond the ten seconds: if somebody else holds the row, or the database is away, the server
+tries again for an hour.
+
+**A `different` also gets an entry of its own in the company's activity log,**
+`workspace.snapshot_trial_different`, with the save's number and the reason. Nobody who holds the
+save's row can keep that from being written. So the difference counts even if the server ends
+before the row has it. Where the rules above ask for a
+whole save, or the sandbox has no list of the base, there is no trial and no entry.
+
+| `result` | meaning | `reason` |
+|---|---|---|
+| `different` | the delta didn't fit the whole save, or a part was damaged; also an error in the server log | `delta`, `base`, `transfer` |
+| `given_up` | it couldn't be done, and says nothing about the two | `too_slow`, `base_gone`, `base_unanswered`, `sandbox`, `server_ended`, `failed` |
+
+**The server that made a pair compares it by itself,** once both are in the store. A process
+of its own reads the whole save, the delta and the base back from the store, not from the
+server's own copies. It puts the delta together with its base without writing the result, and
+checks the list and every file's bytes on both sides. Then it makes the last check of a
+start: each repository has the Git objects that the sandbox counted. It changes neither save.
+
+- One pair at a time on each server. No save, no end of a turn and no cleanup waits for it.
+- **It writes about four times the folder to the server's disk:** the base and the whole save,
+  each encrypted and decrypted, and the folder's Git objects once more. A folder of 304 MB wrote
+  1,220 MB without them. So after each pair the next one waits until `_COMPARE_MB_PER_SECOND`
+  covers all that the process wrote (`written`, in bytes), and as much as it could have written
+  if it broke off. With the default, a folder of 1.3 GB is compared every nine to eleven minutes,
+  and a small one at once.
+- At most five pairs wait. Of one more, any of the six is left out, by lot.
+- It needs room in the server's temporary folder for the three objects and the larger one
+  of the whole save and the base once more, and leaves 5% of the disk free, 256 MiB at least.
+  When those are read, the Git objects of the folder take the place of the larger one.
+- It ends with its server, and after an hour at the latest. A pair that was waiting or being
+  compared when the server ended has no result, and nobody takes it up again.
+- Before it looks at a pair, the server says so on the row (`metadata.beside.comparing`). If it
+  can't, it doesn't compare the pair now, and tries again ten seconds later. So a pair whose
+  result got lost with its server is `unfinished`, and only one that nobody looked at is `not yet`.
+- A result that can't be written to the row is tried again for an hour. The next pair doesn't
+  wait for that. A `different` also goes into the activity log and the server log at once.
+- **What was found stays.** If the two don't fit together, it's `different`, even if the store
+  loses a part right afterwards. Only a part that is gone before it was read is `not_compared`.
+
+The result is `metadata.beside.compared` on the whole save's row, with the time, the
+seconds, the bytes written, the number of entries in the list and the three sizes:
+
+| `result` | meaning | `reason` |
+|---|---|---|
+| `equal` | the same folder, file by file | |
+| `different` | not the same, also as an error in the server log | `sum`, or the damaged part: `delta`, `base`, `whole`, `git` |
+| `not_compared` | it says nothing about the pair and never counts as equal | `base_gone`, `delta_gone`, `whole_gone`, `no_room`, `process_ended`, `process_not_started`, `failed` |
+| `left_out` | by lot, because too many waited | |
+
+One question counts them all, the trials without a delta too. A difference in the activity log
+counts for its save, whatever the row says:
+
+```sql
+with found as (select details->>'snapshotId' as save, min(details->>'reason') as reason from activity_log
+  where company_id = '<company-uuid>' and action = 'workspace.snapshot_trial_different' group by 1)
+select case when found.save is not null then 'different'
+    else coalesce(metadata->'besideResult'->>'result', metadata->'beside'->'compared'->>'result',
+      case when metadata->'beside' ? 'comparing' then 'unfinished' else 'not yet' end) end as result,
+  coalesce(found.reason, metadata->'besideResult'->>'reason', metadata->'beside'->'compared'->>'reason') as reason,
+  count(*), min(created_at), max(created_at)
+from execution_workspace_snapshots left join found on found.save = id::text
+where company_id = '<company-uuid>' and metadata ?| array['beside', 'besideResult']
+group by 1, 2 order by 1, 2;
+```
+
+**What it says about turning `on` on:**
+
+- **Any `different` speaks against it,** wherever it was found.
+- **`unfinished` and `server_ended` are open, and an open one stops the decision.** The server
+  ended while it was at work on that save, and it may have found a difference that it could no
+  longer write anywhere but in its own log. Look for the save's number in that log: a line with
+  `different` counts as one. If the log of that time is gone, count the save as different. An
+  `unfinished` that is younger than two hours can still be at work.
+- **`not yet` for a pair older than a few hours** means that its server ended before anybody
+  looked at it. That says nothing about the two.
+
+The numbers of the open ones:
+
+```sql
+select id, created_at from execution_workspace_snapshots
+where company_id = '<company-uuid>' and (metadata->'besideResult'->>'reason' = 'server_ended'
+    or metadata->'beside' ? 'comparing' and not metadata->'beside' ? 'compared')
+  and not exists (select 1 from activity_log where activity_log.company_id = execution_workspace_snapshots.company_id
+    and action = 'workspace.snapshot_trial_different' and details->>'snapshotId' = execution_workspace_snapshots.id::text);
+```
+
+**The way back:** turn the setting off. The next save of each folder is whole, also when
+nothing has changed. The deltas from before still open. Before you go back to a build that
+can't read them, every folder needs a whole save.
+
+**Before you go back to a build that doesn't know `metadata.keptBeforeShrink`,** also after
+`beside` alone: where that build's own cleanup is on, it gives the saves with this mark an end
+date and deletes them. Leave the cleanup off there, or leave the company out of it
+(`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES`), or run this once after the
+last server of this build has stopped, and before the cleanup is on. An older cleanup goes by the
+date alone:
+
+```sql
+update execution_workspace_snapshots set delete_after = '9999-12-31'
+where metadata ? 'keptBeforeShrink' and status = 'superseded';
+```
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
@@ -722,12 +909,12 @@ the check, but a crash can leave it behind.
 before it looks for a replacement: at the claim, before the deletion and in a dry
 run. Cleanup cannot verify a save that needs a base yet. It neither deletes a
 published one nor accepts it as a replacement, so that save stays in the store, and
-its base with it. A build that writes such saves needs a cleanup that can end them.
+its base with it. That is why a server whose own cleanup is on writes none.
 An unfinished one ends as follows.
 
 #### An unfinished upload that needs a base
 
-This build cannot finish such a save, and its upload can hold the only copy of a file.
+If its run doesn't come back to such a save, its upload can hold the only copy of a file.
 **A newer whole save of the same run does not end it early:** that save may have been made
 while the sandbox lacked a file, or the store may have lost it since. So the upload and its
 base stay for 90 days from the start of the save. Then cleanup writes a report, and
