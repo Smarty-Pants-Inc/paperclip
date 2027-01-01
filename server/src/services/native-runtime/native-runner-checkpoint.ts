@@ -560,11 +560,16 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
           lock: "native_run_finalizations", operation: "source_recovery_coordinators",
         }, () => lockSourceRecoveryCoordinators(tx, owner.companyId, [owner.runId, owner.authorityRunId]));
-        await assertNativeSourceCheckpointConsumer(tx, owner, checkpoint);
       }
       const locked = await lockNativeRunnerCheckpointOwner(tx, owner);
       const activeOwner = owner.leaseOwner !== null && locked.leaseOwner === owner.leaseOwner
         && locked.leaseExpiresAt !== null && locked.leaseExpiresAt > new Date(locked.now);
+      if (owner.runId !== owner.authorityRunId) {
+        // Fork: this asks about the earlier run's checkpoint. Its refusal has the same code as a lost run, so the server's own
+        // lease is looked at first, and a refusal while that one is held says so.
+        try { await assertNativeSourceCheckpointConsumer(tx, owner, checkpoint); }
+        catch (error) { throw activeOwner && error instanceof Error ? Object.assign(error, { ownLeaseHeld: true }) : error; }
+      }
       if (!activeOwner) leaseExpiredOrSettled = true;
       let notifiedRecovery = false;
       const notifyRecoveryOnce = async () => {
@@ -706,7 +711,9 @@ export function nativeRunnerCheckpointPersistence(db: Db, bootId: string, author
   return { db, bootId, authorityRunId, onFailure: async (runId: string, leaseOwner: string, error?: unknown) => {
     // Fork: a save refused because the run is another controller's now is how this one often learns of it first. It has
     // to say so: a plain detach still tears its GitHub bridge down with commands in the sandbox, which is the other's.
-    const ownerLost = (error as { code?: unknown } | undefined)?.code === "native_runner_checkpoint_owner_lost";
+    // A save refused only for an earlier run's checkpoint is no such loss: this server still has its run, and its sandbox.
+    const refusal = error as { code?: unknown; ownLeaseHeld?: unknown } | undefined;
+    const ownerLost = refusal?.code === "native_runner_checkpoint_owner_lost" && refusal.ownLeaseHeld !== true;
     try { await detach([runId], leaseOwner, { ownerLost }); }
     finally {
       // End only a live lease. Setting a lapsed one to the current time would

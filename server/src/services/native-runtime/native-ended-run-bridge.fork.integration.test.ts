@@ -14,7 +14,9 @@ import { agents, environmentLeases, nativeRunFinalizations, toolApplications, to
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { prepareUnconfirmedSourceSandboxStop } from "../sandbox-stop-and-retain.js";
-import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
+import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
+import { loadNativeRunnerCheckpoint, nativeRunnerCheckpointPersistence, registerNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { detachNativeSessionsForRestart, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 /** The longest wait between two looks of an idle bridge, and how long without one counts as silent. */
 const LOOK_MS = 400, SILENT_MS = 10 * LOOK_MS;
@@ -214,6 +216,96 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
     await t.heartbeat.drainActiveRunExecutions();
     await silent();
     expect(commands.slice(sent).filter(({ line }) => !isLook(line)).map(({ line }) => line)).toEqual([]);
+  }, 300_000);
+
+  /** As when another start has taken over what an earlier run left behind: nothing more is written into that run's checkpoint. */
+  const closeCheckpointOf = (earlier: { id: string }) => t.db.update(environmentLeases)
+    .set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ portableTaskSuccessor: { targetLeaseId: randomUUID() } })}::jsonb` })
+    .where(eq(environmentLeases.heartbeatRunId, earlier.id));
+
+  boxIt("takes its bridge out of the box as usual when only the checkpoint of an earlier run is refused", async () => {
+    await begin();
+    // The server of the first turn dies. This one goes on with the person's next message from the first run's checkpoint.
+    const other = await t.otherServer({ sameDisk: true });
+    await t.say("Check March.", {}, other.wakeup);
+    const [earlier] = await t.runs();
+    expect(earlier!.status, earlier!.error ?? "first turn").toBe("succeeded");
+    const died = new Promise(resolve => other.child.once("exit", resolve));
+    other.child.kill("SIGKILL");
+    await died;
+    freezeRunner();
+    void t.say("Check April too.");
+    await asking();
+    // The bridges whose folder is in the box. The dead server took nothing with it.
+    const bridges = async () => [...new Set((await readdir([...t.boxes.values()].at(-1)!.outside("/box"), { recursive: true }))
+      .flatMap(path => /\/github\/(native-session-[0-9a-f-]{36})/.exec(path)?.[1] ?? []))];
+    const run = await last(), mine = [...looks.keys()].at(-1)!, left = (await bridges()).filter(bridge => bridge !== mine);
+    expect(await bridges()).toContain(mine);
+    await closeCheckpointOf(earlier!);
+    const [held] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+    expect(held!.leaseExpiresAt!.getTime(), "this server has the run").toBeGreaterThan(Date.now());
+    signal("SIGCONT");
+    await t.heartbeat.drainActiveRunExecutions();
+    await silent();
+    expect(await bridges()).toEqual(left);
+  }, 300_000);
+
+  /** The journal of an earlier run is still open in this server, and saves for the run that the server has now. */
+  async function journalOf(earlier: { id: string }, run: { id: string }) {
+    const binding = { companyId: t.companyId, issueId: t.issueId, runId: earlier.id }, saved = (await loadNativeRunnerCheckpoint(t.db, binding))!;
+    const folder = join(t.controller, "earlier"), { identity } = JSON.parse(saved.records.get("header")!).state;
+    saved.restoreSessionDirectory(folder);
+    const journal = new DurablePrpControlPlane({ stateDirectory: join(folder, "control-plane"), identity,
+      expectedRunnerVersion: saved.runnerVersion, expectedRunnerDigest: saved.runnerDigest });
+    const [held] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+    await registerNativeRunnerCheckpoint({ binding, authority: journal,
+      ...nativeRunnerCheckpointPersistence(t.db, held!.controllerBootId!, run.id, detachNativeSessionsForRestart) });
+    return { stop: () => journal.stop(), save: () => { journal.queueCommand("session.snapshot", {}, randomUUID()); return journal.flushCheckpoint(); } };
+  }
+
+  boxIt("lets a turn that ends with a question come to its end when a late save of an earlier run is refused", async () => {
+    await begin();
+    const earlier = await firstTurn();
+    // The model hears that its turn is to end, and its last words wait.
+    await t.waitForInput();
+    void t.say("Check April too.").then(() => t.heartbeat.resumeQueuedRuns());
+    await expect.poll(() => t.heard("Check April too."), { timeout: 60_000 }).toBe(1);
+    await asking();
+    const run = await last(), mine = [...looks.keys()].at(-1)!, journal = await journalOf(earlier, run);
+    await t.calls("request_human_input", { interactionKind: "questions", title: "Which month?", prompt: "Which month?", idempotencyKey: "which-month",
+      continuationPolicy: "wake_assignee", payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1",
+        questions: [{ id: "month", prompt: "Which month?", required: true, answerMode: "text" }] } } });
+    await expect.poll(async () => ((await last()).runnerProfileJson?.sessionCheckpoint as { governedWait?: unknown } | undefined)?.governedWait,
+      { timeout: 30_000 }).toBeTruthy();
+    await closeCheckpointOf(earlier);
+    const sent = commands.length;
+    await expect(journal.save()).rejects.toThrow("native_runner_checkpoint_owner_lost");
+    // It waits for that end, and the bridge goes on. Without the wait the run's session is let go at once, and a second one begins with a bridge of its own.
+    await asking();
+    expect(commands.slice(sent).filter(({ line }) => !isLook(line)).map(({ line }) => line)).toEqual([]);
+    await t.releaseAnswer();
+    await t.heartbeat.drainActiveRunExecutions();
+    expect(await last()).toMatchObject({ id: run.id, status: "succeeded" });
+    expect([...looks.keys()].at(-1), "no second bridge").toBe(mine);
+    await journal.stop();
+  }, 300_000);
+
+  boxIt.each([
+    ["another controller has it", () => ({ controllerBootId: randomUUID(), controllerGeneration: 9, leaseOwner: "the other controller", leaseExpiresAt: new Date(Date.now() + 600_000) })],
+    ["its lease has run out", () => ({ leaseExpiresAt: new Date(0) })],
+  ])("sends the box no command when a late save of an earlier run is refused and its own run is lost as well: %s", async (_how, lost) => {
+    await begin();
+    const earlier = await firstTurn(), run = await silentWork("Check April too.");
+    await asking();
+    const journal = await journalOf(earlier, run);
+    await closeCheckpointOf(earlier);
+    await t.db.update(nativeRunFinalizations).set(lost()).where(eq(nativeRunFinalizations.runId, run.id));
+    // A lease that ran out is free: the run can begin again at once, here too, with a bridge of its own. This is about the bridge that was lost.
+    const sent = commands.length, mine = [...looks.keys()].at(-1)!;
+    await expect(journal.save()).rejects.toThrow("native_runner_checkpoint_owner_lost");
+    await expect.poll(() => Date.now() - looks.get(mine)!.at(-1)!, { timeout: 15_000 }).toBeGreaterThan(SILENT_MS);
+    expect(commands.slice(sent).filter(({ line }) => line.includes(mine) && !isLook(line)).map(({ line }) => line)).toEqual([]);
+    await journal.stop();
   }, 300_000);
 
   boxIt("is silent while the save of a session that ends with its run gets no answer", async () => {
