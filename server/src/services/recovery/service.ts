@@ -46,6 +46,8 @@ import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-contex
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
+import { extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
+import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
 import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import {
@@ -71,7 +73,7 @@ import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
-  LEGACY_DISPOSITION_REPAIR_INSTRUCTION, type LegacyDispositionEpisode,
+  LEGACY_DISPOSITION_REPAIR_INSTRUCTION, ONLY_DELIVERS_MESSAGE, onlyFollowUpIsObsolete, type LegacyContinuationInput, type LegacyDispositionEpisode,
 } from "./legacy-continuation.js";
 import {
   automaticRunCreationHeldUntil,
@@ -118,6 +120,7 @@ import {
   PRIMARY_AGENT_LINK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
+  isUuidLike,
   requiresExecutionReconciliation,
   type IssueCommentMetadata,
   type IssueCommentPresentation,
@@ -4637,6 +4640,7 @@ export function recoveryService(
     state: Awaited<ReturnType<typeof collectDispositionRepairSourceState>>,
     episode: LegacyDispositionEpisode,
     dispatchRunId?: string,
+    hasJoinedMessage?: () => Promise<boolean>,
   ) {
     const source = await readLegacyDispositionSource(db, { companyId: issue.companyId, issueId: issue.id, runId });
     if (source.kind === "skip") return source.decision;
@@ -4659,7 +4663,7 @@ export function recoveryService(
       parseObject(context.paperclipWorkspace).mode === "shared_workspace" ? healthyOpenChildIssues(issue, true) : Promise.resolve([]),
     ]);
     const ownsRepair = active?.kind === "deliberate_wait_without_target" && active.ownerType === "agent";
-    return decideLegacyContinuation({
+    const input: LegacyContinuationInput = {
       run, issue, agent, episode,
       gates: {
         stopped: stop.kind !== "clear" || isOperatorCancelledRun(run, run.agentId),
@@ -4674,10 +4678,34 @@ export function recoveryService(
         conversation: Boolean(issue.conversationAgentId) || isWaitingConversation(issue),
         agentInvokable: Boolean(agent && await isAgentInvokable(agent) && isHeartbeatWakeOnDemandEnabled(agent)),
       },
-    });
+    };
+    const decision = decideLegacyContinuation(input);
+    return decision.kind === "skip" && hasJoinedMessage && onlyFollowUpIsObsolete(input) && await hasJoinedMessage()
+      ? { kind: "skip" as const, reason: ONLY_DELIVERS_MESSAGE } : decision;
   }
 
   async function legacyRepairDispatchBlock(runId: string): Promise<string | null> {
+    const block = await decideLegacyRepairDispatch(runId);
+    return block === ONLY_DELIVERS_MESSAGE ? null : block;
+  }
+
+  /** Fork: the follow-up itself is no longer needed, and its run starts only to bring the agent a message that joined it. */
+  async function legacyRepairOnlyDeliversMessage(runId: string): Promise<boolean> {
+    return await decideLegacyRepairDispatch(runId) === ONLY_DELIVERS_MESSAGE;
+  }
+
+  /** Fork: a message on this run that still exists and that no turn of its agent has received. */
+  async function hasUnreadJoinedMessage(run: { companyId: string; agentId: string; contextSnapshot: unknown }, issueId: string): Promise<boolean> {
+    const ids = extractWakeCommentIds(parseObject(run.contextSnapshot)).filter(isUuidLike);
+    if (!ids.length) return false;
+    const live = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, ids), isNull(issueComments.deletedAt),
+    )).then(rows => rows.map(row => row.id));
+    const delivered = await deliveredQueuedCommentIds(db, { companyId: run.companyId, issueId, agentId: run.agentId, commentIds: live });
+    return live.some(id => !delivered.has(id));
+  }
+
+  async function decideLegacyRepairDispatch(runId: string): Promise<string | null> {
     const [run] = await db.select(recoveryRunFields).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
     const context = parseObject(run?.contextSnapshot);
     if (!run || !parseObject(context.legacyDispositionEpisode).id) return null;
@@ -4695,7 +4723,8 @@ export function recoveryService(
     const state = await collectDispositionRepairSourceState(db, { issue, excludeRunId: run.id, excludeWakeupRequestId: run.wakeupRequestId ?? undefined });
     // This slot has already been reserved. Check admission for that slot rather
     // than allocating or charging another repair attempt during dispatch.
-    const decision = await decidePersistedLegacyContinuation(issue, source.id, state, { ...episode, attempt: episode.attempt - 1 }, run.id);
+    const decision = await decidePersistedLegacyContinuation(issue, source.id, state, { ...episode, attempt: episode.attempt - 1 }, run.id,
+      () => hasUnreadJoinedMessage(run, issueId));
     return decision.kind === "enqueue" ? null : decision.kind === "skip" ? decision.reason : "repair_exhausted";
   }
 
@@ -8310,6 +8339,7 @@ export function recoveryService(
     reconcileActiveRecoveryActions,
     reconcileLegacyContinuation,
     legacyRepairDispatchBlock,
+    legacyRepairOnlyDeliversMessage,
     sweepStaleIssueLocks,
     reconcileResolvedDependencyWakeBackstop,
     readRecoveryTimerIntervalMs,

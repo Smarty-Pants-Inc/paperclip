@@ -3298,7 +3298,7 @@ export async function buildPaperclipWakePayload(input: {
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
-      (input.contextSnapshot.legacyDispositionEpisode ? {
+      (input.contextSnapshot.legacyDispositionEpisode && input.contextSnapshot.dispositionRepairObsolete !== true ? {
         attempt: input.contextSnapshot.dispositionRepairAttempt,
         maxAttempts: input.contextSnapshot.dispositionRepairMaxAttempts,
         sourceRunId: input.contextSnapshot.retryOfRunId,

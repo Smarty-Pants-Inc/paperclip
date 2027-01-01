@@ -104,3 +104,19 @@ export function decideLegacyContinuation(input: LegacyContinuationInput):
     instruction: LEGACY_DISPOSITION_REPAIR_INSTRUCTION,
   };
 }
+
+/** Fork: why a follow-up run that nobody needs any more still starts. */
+export const ONLY_DELIVERS_MESSAGE = "only_delivers_message";
+
+/**
+ * Fork: a message can join the follow-up run while it waits. The message's own request is then closed, and only this run still
+ * brings it to the agent. True when the follow-up is called off only because nobody needs it any more: the task waits, is in review,
+ * or has another way on. A closed task, another owner, a Stop, a pause, the budget and an agent that takes no wakes stop the run as before.
+ */
+export function onlyFollowUpIsObsolete(input: LegacyContinuationInput): boolean {
+  if (!input.issue || !["todo", "in_progress", "in_review", "blocked"].includes(input.issue.status)) return false;
+  return decideLegacyContinuation({
+    ...input, issue: { ...input.issue, status: "in_progress" },
+    gates: { ...input.gates, pendingWait: false, activeExecution: false, ownedLifecycle: false },
+  }).kind === "enqueue";
+}
