@@ -58,11 +58,16 @@ export function readThreadScrollAnchor(root: Element, viewportTop: number, viewp
   // Go into a child row only when it starts at or above the viewport top: when
   // the row's own content (a header or a closed disclosure) is read first,
   // that row stays the anchor and its own content does not move.
+  // A pinned thread header covers the top of the viewport: a row wholly under
+  // it is not being read, and holding it would let what is added below it push
+  // the reader's text. Offsets stay measured from the viewport top.
+  const header = root.querySelector("[data-pinned-thread-header]");
+  const readingTop = Math.max(viewportTop, header?.getBoundingClientRect().bottom ?? viewportTop);
   let anchor = null as ThreadScrollAnchor | null;
   let scope: Element = root;
-  for (let visible = firstVisibleRow(scope, viewportTop, viewportBottom); visible;
-    visible = firstVisibleRow(scope, viewportTop, viewportBottom)) {
-    if (anchor && visible.rect.top > viewportTop) break;
+  for (let visible = firstVisibleRow(scope, readingTop, viewportBottom); visible;
+    visible = firstVisibleRow(scope, readingTop, viewportBottom)) {
+    if (anchor && visible.rect.top > readingTop) break;
     const id = visible.row.dataset.threadAnchor!;
     if (id !== anchor?.id) {
       anchor = { id, top: visible.rect.top - viewportTop, ...(anchor ? { outer: anchor } : {}) };
