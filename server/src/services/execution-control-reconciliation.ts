@@ -30,6 +30,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { NATIVE_STARTUP_CLEANUP_PENDING, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-runtime/native-startup-cleanup.js";
 import { releaseAbandonedNativeOwners } from "./native-runtime/native-failed-run-owner-release.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runtime/native-runner-ownership.js";
+import { isStoppedNativeRetry, stoppedRemoteExitRecorded, stoppedRetryLeaseLive, stoppedRetryNeedsRemoteRecovery } from "./native-runtime/stopped-retry-end.fork.js";
 
 /** Fork: when a start fails, its server ends the native record first and gives the run its control deadline after that. A server that dies in between
  * leaves a running run with no owner, no next try and no deadline, which nothing would ever end. It gets that deadline here. */
@@ -201,9 +202,12 @@ export async function reconcileAbandonedExecutionControl(
             }
             return false;
           }
-          if (coordinator && !coordinator.resultId && run.status === "running") {
-            const nativeOwnerLeaseAt = coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now
-              ? coordinator.leaseExpiresAt : null;
+          // A stopped retry can already be failed. A controller may have renewed since the deadline was set.
+          const stoppedRetry = isStoppedNativeRetry(run, coordinator) && Boolean(coordinator.controlDeadlineAt && coordinator.controlDeadlineAt <= now);
+          if (coordinator && !coordinator.resultId && (run.status === "running" || stoppedRetry)) {
+            const leaseLive = stoppedRetry ? await stoppedRetryLeaseLive(tx as unknown as Db, coordinator)
+              : coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now;
+            const nativeOwnerLeaseAt = leaseLive ? coordinator.leaseExpiresAt : null;
             const sameRunResumeScheduled = coordinator.phase === "retryable_failure" && !coordinator.leaseOwner;
             const nativeSettlementDue = Boolean(coordinator.controlDeadlineAt && coordinator.controlDeadlineAt <= now);
             if (!nativeSettlementDue && (nativeOwnerLeaseAt || sameRunResumeScheduled)) {
@@ -219,12 +223,22 @@ export async function reconcileAbandonedExecutionControl(
               return false;
             }
           }
+          if (stoppedRetry && !stoppedRemoteExitRecorded(run, coordinator)
+            && await stoppedRetryNeedsRemoteRecovery(tx as unknown as Db, run)) {
+            // Discard a stale deadline and return the still-owned retry to remote recovery.
+            await tx.update(nativeRunFinalizations).set({ controlDeadlineAt: null })
+              .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)));
+            await tx.update(heartbeatRuns).set({ executionControlDeadlineAt: null })
+              .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+            await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+            return false;
+          }
           await tx
             .update(heartbeatRuns)
             .set({ executionControlDeadlineAt: null })
             .where(eq(heartbeatRuns.id, run.id));
           if (
-            [
+            !stoppedRetry && [
               "succeeded",
               "failed",
               "cancelled",
@@ -292,29 +306,31 @@ export async function reconcileAbandonedExecutionControl(
           await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
           await notifyUnsafeWorkspaceExportRunChange(tx, run);
           await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+          // A parked failure already has its final result and finish time. Only its retry
+          // is settling now. The coordinator and watchdog carry that separate decision.
           const [updatedRun] = await tx
             .update(heartbeatRuns)
             .set({
-              status: "failed",
               executionStatusDeliveryId: randomUUID(),
-              finishedAt: now,
-              ...(coordinator
-                ? { nativePhase: "terminal_failure", nativePhaseUpdatedAt: now }
-                : {}),
-              errorCode: cause,
-              error: nextAction,
-              nextAction,
-              ...(recordsOriginalFailure
-                ? { resultJson: { ...run.resultJson, originalFailureCode: priorFailureCode } }
-                : {}),
+              ...(coordinator ? { nativePhase: "terminal_failure", nativePhaseUpdatedAt: now } : {}),
+              ...(run.status === "failed" ? {} : {
+                status: "failed",
+                finishedAt: now,
+                errorCode: cause,
+                error: nextAction,
+                nextAction,
+                ...(recordsOriginalFailure
+                  ? { resultJson: { ...run.resultJson, originalFailureCode: priorFailureCode } }
+                  : {}),
+              }),
               updatedAt: now,
             })
-            .where(eq(heartbeatRuns.id, run.id))
+            .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)))
             .returning();
           if (updatedRun && isNewTerminalRunFailure(run, updatedRun)) {
             terminalRunToReport = updatedRun;
           }
-          endedRunningRun = Boolean(updatedRun) && run.status === "running";
+          endedRunningRun = Boolean(updatedRun) && (run.status === "running" || stoppedRetry);
           await tx
             .update(agents)
             // A run settling records a heartbeat, as finalizeAgentStatus does, so
