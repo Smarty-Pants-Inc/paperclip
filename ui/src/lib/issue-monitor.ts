@@ -57,13 +57,26 @@ export interface MonitorDateTimeFormatOptions {
   timeZone?: string;
 }
 
-export function areAutomaticMonitorChecksPaused(issue: Pick<MonitorIssueLike, "status">): boolean {
-  return issue.status !== undefined && issue.status !== "in_progress" && issue.status !== "in_review";
-}
-
-export function canCheckIssueMonitorNow(issue: Pick<MonitorIssueLike, "status">, serviceName?: string | null): boolean {
-  return !areAutomaticMonitorChecksPaused(issue) ||
-    (issue.status === "blocked" && serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME);
+export function monitorPauseReason(
+  issue: Pick<MonitorIssueLike, "status"> & Pick<Issue, "monitorHold" | "executionBlocker">,
+  serviceName?: string | null,
+): string | null {
+  if (issue.status === "blocked") {
+    if (serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME || issue.monitorHold === "quota") {
+      return "Resume this task before checking provider usage.";
+    }
+    switch (issue.monitorHold) {
+      case "task": return "This task is paused. The check is saved until work resumes.";
+      case "agent": return "The agent is paused. The check is saved until the agent resumes.";
+      case "company": return "The company is paused. The check is saved until work resumes.";
+      case "project": return "The project is paused. The check is saved until work resumes.";
+      case "emergency_stop": return "Emergency stop is active. The check is saved until work resumes.";
+      case "stopped": return "The last run was stopped. Resume the task to continue checking.";
+    }
+    return issue.executionBlocker ? "The previous run needs recovery. The check is saved until recovery finishes." : null;
+  }
+  return issue.status !== undefined && issue.status !== "in_progress" && issue.status !== "in_review"
+    ? "Resume this task to continue checking." : null;
 }
 
 function toTimestamp(value: MonitorDate): number {
@@ -319,7 +332,9 @@ export function shouldQuietMonitor(
 ): boolean {
   return derived.source === "monitor" && quietUntil !== null && toTimestamp(now) < quietUntil &&
     derived.state !== "overdue" && derived.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME &&
-    !areAutomaticMonitorChecksPaused({ status: issueStatus }) && !monitorRequestsReview(derived, pendingPullRequestReviews);
+    // A blocked task always explains its next check, even during a conversation.
+    (issueStatus === undefined || issueStatus === "in_progress" || issueStatus === "in_review") &&
+    !monitorRequestsReview(derived, pendingPullRequestReviews);
 }
 
 export function hasVisibleMonitorSurface(

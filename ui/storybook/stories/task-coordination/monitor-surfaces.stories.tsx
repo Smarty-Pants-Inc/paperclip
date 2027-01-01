@@ -357,7 +357,7 @@ export const BlockedTask: Story = {
       capabilities: ["task-coordination/tree-control", "tasks/properties"],
       implementation: "production",
       boundary: "fixtures",
-      notes: "A retained monitor on a blocked task. Automatic checks are paused. Clicking Check now shows the shared pending state; dispatch is simulated.",
+      notes: "A retained monitor on a blocked task still runs when due. Clicking Check now shows the shared pending state; dispatch is simulated.",
     },
   },
 };

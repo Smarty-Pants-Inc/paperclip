@@ -4299,14 +4299,20 @@ export class PaperclipRunnerToolAuthority {
         && canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary);
       await assertCanManageIssueMonitor(access, { actor }, target.companyId, target.assigneeAgentId, true,
         wakeKeepsTrust ? { monitor: input.monitor, existing: normalizeIssueExecutionPolicy(target.executionPolicy)?.monitor ?? null } : undefined);
+      // Only this task's live monitor turn may arrange its next check while
+      // blocked. A different task owned by the same agent gets no exception.
+      const blockedCheck = target.status === "blocked" && target.id === context.run.nativeIssueId &&
+        target.executionRunId === context.run.id && context.run.contextSnapshot?.source === "issue.monitor" &&
+        context.run.contextSnapshot.wakeReason === "issue_monitor_due" &&
+        context.run.contextSnapshot.allowDeliverableWork !== false && target.monitorLastTriggeredAt !== null;
       if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId ||
-          !["in_progress", "in_review"].includes(target.status)) {
-        throw forbidden("Monitors require an in-progress or in-review task assigned to this agent");
+          (!blockedCheck && !["in_progress", "in_review"].includes(target.status))) {
+        throw forbidden("Monitors require an assigned task in progress or review, or its own blocked check");
       }
-      return { target, actor };
+      return { target, actor, blockedCheck };
     };
     const result = await this.#withMutationReceipt("set_task_monitor", input.idempotencyKey, input, async (tx, context) => {
-      const { target, actor } = await authorizeTarget(tx, context);
+      const { target, actor, blockedCheck } = await authorizeTarget(tx, context);
       // The task lock also serializes retries after a new run resumes the task.
       // Keep the durable receipt in the existing run ledger, without a new table.
       // A connection-data deletion keeps an earlier run's receipt only under the hash of its key, without its input.
@@ -4332,7 +4338,7 @@ export class PaperclipRunnerToolAuthority {
         return { taskId: target.id, status: target.status, monitor: replayMonitor };
       }
       await notifyIssueAttentionRetentionWork(tx, { companyId: this.binding.companyId, issueId: target.id });
-      const patch = prepareIssueMonitorUpdate(target, input.monitor, actor);
+      const patch = prepareIssueMonitorUpdate(target, input.monitor, actor, new Date(), { blockedCheck });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyStatusCardIssueChange(tx, this.binding.companyId);
       const [updated] = await tx.update(issues).set({ ...patch, updatedAt: new Date() })

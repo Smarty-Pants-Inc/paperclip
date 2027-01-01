@@ -848,6 +848,10 @@ export function shouldAutoCheckoutIssueForWake(input: {
   if (isContextCompactionRun(input.contextSnapshot)) return false;
   const wakeReason = readNonEmptyString(input.contextSnapshot?.wakeReason);
   if (!wakeReason) return false;
+  // A check can inspect a blocked task. Checkout would set it in progress
+  // and erase the pending request before the agent has answered it.
+  if (issueStatus === "blocked" && (input.contextSnapshot?.source === "issue.monitor" ||
+      input.contextSnapshot?.source === "issue.monitor.recovery")) return false;
   // Losing the last explicit blocker during handover does not turn a child stall notice into a checkout.
   if (wakeReason === ISSUE_BLOCKER_STALLED_WAKE_REASON && input.contextSnapshot?.dependencyBlockedInteraction === true) return false;
   if (wakeReason === "issue_comment_mentioned") return false;
