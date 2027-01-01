@@ -165,7 +165,8 @@ export async function findUnchangedWorkspaceSnapshot(input: {
   db: Db; storage: StorageService; snapshot: SnapshotRow; manifestDigest: string; archiveSha256: string; archiveBytes: number;
   timing?: WorkspaceSnapshotStorageTiming;
 }): Promise<WorkspaceSnapshotRef | null> {
-  return withRequestStats(input.timing, async () => {
+  // A background copy-back has no run's storage scope. Without its own wait it would fail at once in an outage.
+  return withRequestStats(input.timing, () => waitOutStorageOutages(() => storageOutageWaitFor("saving the workspace", async () => {
     const { snapshot } = input;
     if (!snapshot.parentSnapshotId || snapshot.status !== "pending" || snapshot.objectKey !== null
       || snapshot.sha256 !== null || snapshot.byteSize !== null || snapshot.key !== null || snapshot.manifestDigest !== null
@@ -183,7 +184,7 @@ export async function findUnchangedWorkspaceSnapshot(input: {
     if (key.plaintextSha256 !== input.archiveSha256 || key.plaintextBytes !== input.archiveBytes) return null;
     const head = await input.storage.headObject(ref.companyId, ref.objectKey);
     return head.exists && head.contentLength === ref.byteSize ? ref : null;
-  });
+  })));
 }
 
 export async function recoverWorkspaceSnapshotUpload(input: {
