@@ -8,19 +8,24 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import {
+  activityLog,
   agents,
   companies,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
+import { currentProcessSpaceHash } from "../controller-process-identity.js";
 import { nativeSha256 } from "./canonical.js";
 import {
   nativeToolContractFingerprintForTarget,
@@ -250,6 +255,18 @@ const cases = [
 generated(
   "generated warm transition → real restart classifier → guarded server admission",
   () => {
+    // Backend construction requires the controller's bound API address.
+    // This suite stops at admission, before a provider can send any requests.
+    const api = createServer((_request, response) => response.writeHead(503).end());
+    beforeAll(async () => {
+      await new Promise<void>((resolve, reject) => {
+        api.once("error", reject);
+        api.listen(0, "127.0.0.1", resolve);
+      });
+      registerLocalRuntimeApiServer(api);
+    });
+    afterAll(() => new Promise<void>(resolve => api.close(() => resolve())));
+
     it.each(cases)("%s / %s", async (fixtureName, fault) => {
       const fixtureRoot =
         fixtureName === "managed-before-result-routed"
@@ -403,7 +420,10 @@ generated(
           nativeExecutionInput: currentExecution,
           nativeToolContractFingerprint:
             nativeToolContractFingerprintForTarget("local"),
-          sessionCheckpoint: rebound,
+          // Rebinding transfers the conversation, not the previous run's process.
+          // At the captured loss point this run was already attached to the same
+          // warm Runner. Record its observed process as well as the run columns.
+          sessionCheckpoint: { ...rebound!, process: fixture.firstEvidence },
         };
         const common = {
           companyId,
@@ -415,6 +435,7 @@ generated(
           processPid: fixture.runner.pid,
           processGroupId: fixture.runner.processGroupId,
           processStartedAt: new Date(fixture.runner.startedAt),
+          processHostHash: currentProcessSpaceHash(),
         };
         await db.insert(heartbeatRuns).values([
           {
@@ -825,11 +846,17 @@ generated(
             await db
               .delete(nativeRunFinalizations)
               .where(eq(nativeRunFinalizations.companyId, companyId));
+            // The recovery claim records an event on the synthetic run.
+            await db.delete(heartbeatRunEvents).where(and(
+              eq(heartbeatRunEvents.companyId, companyId),
+              eq(heartbeatRunEvents.runId, fixture.newIdentity.runId),
+            ));
             await db
               .delete(heartbeatRuns)
               .where(eq(heartbeatRuns.companyId, companyId));
             await db.delete(issues).where(eq(issues.companyId, companyId));
             await db.delete(agents).where(eq(agents.companyId, companyId));
+            await db.delete(activityLog).where(eq(activityLog.companyId, companyId));
             await db.delete(companies).where(eq(companies.id, companyId));
           }
         } catch (cleanupError) {
