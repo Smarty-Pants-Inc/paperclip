@@ -34,6 +34,9 @@ import { storeStillHolds } from "./native-turn-end-backup.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+/** A save is proved by one question for exactly the version it made. The close's own question asks what the store would serve now, without a version. */
+const PROOF = "HEAD of the saved version";
+const kind = (request: { method: string; path: string }) => request.method === "HEAD" && request.path.includes("versionId=") ? PROOF : request.method;
 
 async function files(root: string) {
   const found: Record<string, string> = {};
@@ -140,7 +143,7 @@ describeEmbeddedPostgres("one session backup a run", () => {
       const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
       return { ...box, turnEnd: turnEnd!, turnEndStamp, stamp: await stamp(), after: await rows(), owner: owner!, providerLeaseId, scopeDigest, workspace,
         copies: copies - turnEndCopies, log: log.slice(logged),
-        requests: store.snapshot().requests.slice(requests).filter(request => request.path.includes(scopeDigest)).map(request => request.method) };
+        requests: store.snapshot().requests.slice(requests).filter(request => request.path.includes(scopeDigest)).map(kind) };
     } finally {
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
       await tunnel.close();
@@ -174,7 +177,7 @@ describeEmbeddedPostgres("one session backup a run", () => {
   const twoBackups = (session: Session) => {
     expect(session.after.map(row => row.status)).toEqual(["superseded", "current"]);
     expect(session.after.every(row => !("close" in row.reference))).toBe(true);
-    expect(session.requests).toEqual(expect.arrayContaining(["PUT", "GET"]));
+    expect(session.requests).toEqual(expect.arrayContaining(["PUT", PROOF]));
     expect(session.stamp).not.toEqual(session.turnEndStamp);
   };
   /**
@@ -372,7 +375,7 @@ describeEmbeddedPostgres("one session backup a run", () => {
 
   it("sends a failing store three requests in all, whether closes come one by one or together", async () => {
     const since = await switchedOn();
-    const heads = () => store.snapshot().requests.filter(request => request.method === "HEAD").length;
+    const heads = () => store.snapshot().requests.filter(request => kind(request) === "HEAD").length;
     // One close that is kept starts the count again. Closes at the same time all get their answer.
     const kept = await warmSession({ since });
     expect(kept.requests).toEqual(["HEAD"]);

@@ -1180,7 +1180,13 @@ export function registerOwnershipReconciliationWork(
         return;
       }
       if (options.scanLease) {
-        const admitted = await options.scanLease.admit();
+        const admitted = await options.scanLease.admit(false, () => {
+          // Forget the old paging position and proofs, not outstanding writes.
+          Object.assign(state, createOwnershipReportState(), { unwritten: state.unwritten, reported: state.reported });
+          watchOnly = false;
+          pendingWake = true;
+          lastFingerprint = null;
+        });
         if (signal.aborted || !canRun()) return;
         if (!admitted) {
           // Keep the wake for takeover. A new holder reconstructs the

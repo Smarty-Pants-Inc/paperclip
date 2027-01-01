@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
+import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
   issues, issueTreeHolds, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
 import { attentionService } from "../services/attention.js";
@@ -42,6 +45,7 @@ const flag = "This content was flagged for possible cybersecurity risk.";
 
 describeEmbeddedPostgres("a provider refused a task turn", () => {
   const fixture = nativeRestartFixture();
+  afterEach(() => { vi.unstubAllEnvs(); });
   const continues = ["ordinary", "overload", "other turn"] as const;
   // A refusal after some work is held like one before any.
   const afterWork = ["flag after output", "after output", "second call", "after tool", "after text", "reasoning", "usage report", "incomplete usage"] as const;
@@ -49,23 +53,36 @@ describeEmbeddedPostgres("a provider refused a task turn", () => {
   const heldFlags = { "flag, blocked": "blocked", "flag, backlog": "backlog", "flag, in review": "in_review",
     "flag, paused": "in_progress", "flag, taken over": "in_progress" } as const;
   const heldNames = Object.keys(heldFlags) as (keyof typeof heldFlags)[];
-  it.each(["policy", "flag", "zero output", "earlier turn", ...afterWork, ...continues, "model", "new owner", "board block", "subtask block", "Stop", "flag again", ...heldNames] as const)("commits one decision: %s", async scenario => {
+  it.each(["policy", "flag", "zero output", "earlier turn", ...afterWork, ...continues, "model", "new owner", "board block", "subtask block", "Stop", "flag again", ...heldNames,
+    "coding refusal", "coding refusal after output", "coding ordinary", "coding human", "coding Claude"] as const)("commits one decision: %s", async scenario => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const { db, issueId, runId, native, preparedProfile } = await fixture.seedRun(randomUUID());
     const userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
     await db.update(companies).set({ defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
-    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "fixture/model" } }).where(eq(agents.id, agentId));
-    const [issue] = await db.update(issues).set({ responsibleUserId: userId, createdByUserId: userId }).where(eq(issues.id, issueId)).returning();
+    const coding = scenario.startsWith("coding "), group = randomUUID(), peer = randomUUID();
+    const model = !coding ? "fixture/model" : scenario === "coding Claude" ? "fixture/claude-test" : "fixture/gpt-test";
+    if (coding) {
+      vi.stubEnv("PAPERCLIP_CODING_PROVIDER_CHOICE", "true");
+      vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "10");
+      vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "50");
+      await db.insert(agents).values({ id: peer, companyId, role: "engineer", status: "idle", name: peer,
+        adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "fixture/claude-test", piRpcThinkingLevel: "high" },
+        metadata: { codingGroup: group } });
+    }
+    await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model }, metadata: coding ? { codingGroup: group } : null })
+      .where(eq(agents.id, agentId));
+    const [issue] = await db.update(issues).set({ responsibleUserId: userId,
+      createdByUserId: !coding || scenario === "coding human" ? userId : null }).where(eq(issues.id, issueId)).returning();
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
     const { normalizedSessionId: sessionId, runnerInstanceId: sourceInstanceId, turnId } = native;
     const execution = buildNativeExecutionInput({ companyId, runId, agentId, issue: issue!, taskPrompt: "Prepare the report.",
       workspace: { id: runId, cwd: runtimeRoot, repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: sessionId,
-      provider: "pi_rpc", model: "fixture/model", runtimeContext: nativeRuntimeContextFixture(),
+      provider: "pi_rpc", model, runtimeContext: nativeRuntimeContextFixture(),
       completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: contract!.schemaVersion,
         contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) } });
-    await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", responsibleUserId: userId,
+    await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", responsibleUserId: userId, ...(coding ? { startedAt: new Date() } : {}),
       runnerProfileJson: { ...preparedProfile, provider: "pi_rpc", nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
     if (scenario === "flag again") {
       // This run is the one automatic continuation of a turn that failed before it.
@@ -82,8 +99,8 @@ describeEmbeddedPostgres("a provider refused a task turn", () => {
     const port = new PaperclipControlPlanePort(db, { ...identity, completionContractId: contract!.id,
       completionContractSha256: contract!.canonicalSha256, sourceInstanceId, controlPlaneSourceInstanceId: randomUUID() });
     await port.openRun({ identity, backendKind: "runner", sourceInstanceId });
-    const error = scenario === "ordinary" || scenario === "overload" || scenario === "model" || scenario === "flag" ? failures[scenario]
-      : scenario === "flag after output" ? { ...failures.policy, message: flag, providerFailure: { ...failures.policy.providerFailure, message: flag } }
+    const error = scenario === "coding ordinary" ? failures.ordinary : scenario === "ordinary" || scenario === "overload" || scenario === "model" || scenario === "flag" ? failures[scenario]
+      : scenario === "flag after output" || scenario === "coding refusal after output" ? { ...failures.policy, message: flag, providerFailure: { ...failures.policy.providerFailure, message: flag } }
       : scenario.startsWith("flag") ? failures.flag : failures.policy;
     let sourceSeq = 0;
     const append = async (eventType: PrpEvent["eventType"], payload: Record<string, unknown>,
@@ -107,7 +124,7 @@ describeEmbeddedPostgres("a provider refused a task turn", () => {
       await append("turn.completed", {}, "earlier");
     }
     await append("turn.started", {});
-    if (scenario === "after output" || scenario === "flag after output" || scenario === "usage report") await usage(1, 5_246);
+    if (scenario === "after output" || scenario === "coding refusal after output" || scenario === "flag after output" || scenario === "usage report") await usage(1, 5_246);
     if (scenario === "zero output" || scenario === "incomplete usage") await usage(1, 0);
     if (scenario === "second call") await usage(2, 0);
     if (scenario === "reasoning") await append("item.delta", { kind: "reasoning", channel: "summary", text: "Checking" });
@@ -161,6 +178,40 @@ describeEmbeddedPostgres("a provider refused a task turn", () => {
     const retries = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.idempotencyKey, `native-status:${decision.id}:retry`)));
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    if (coding) {
+      if (!scenario.startsWith("coding refusal")) {
+        expect(task!.assigneeAgentId).toBe(agentId);
+        expect(await db.$count(agentWakeupRequests, eq(agentWakeupRequests.agentId, peer))).toBe(0);
+        return;
+      }
+      expect(decision).toMatchObject({ reasonCode: "coding_provider_handoff", applicationState: "applied" });
+      expect(task).toMatchObject({ assigneeAgentId: peer, status: "in_progress", unblockDescriptor: null,
+        assigneeAdapterOverrides: { adapterConfig: { model: "fixture/claude-test", piRpcThinkingLevel: "high" } } });
+      expect(retries).toHaveLength(0);
+      const [intent] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, peer));
+      const limits = (claude: number) => instanceSettingsService(db).updateGeneral({
+        runSlotsByModel: { gpt: 5, claude, claudeHelpers: 1 },
+      });
+      await limits(0);
+      const deps = createHeartbeatQueueTestDependencies(db);
+      deps.getAgent.mockImplementation(async id => (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null);
+      deps.instanceSettings.getExperimental.mockResolvedValue({} as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+      const queue = createHeartbeatQueue(db, deps);
+      for (let n = 0; n < 2; n++) await queue.dispatchPendingNativeStatusWakeups({ companyId, requestId: intent!.id });
+      while (deps.activeRunExecutionPromises.size) await Promise.allSettled([...deps.activeRunExecutionPromises]);
+      const turns = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, peer));
+      const wakes = await db.select({ status: agentWakeupRequests.status, reason: agentWakeupRequests.reason, error: agentWakeupRequests.error,
+        runId: agentWakeupRequests.runId }).from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, peer));
+      expect(wakes).toEqual(expect.arrayContaining([expect.objectContaining({ status: "queued", runId: expect.any(String) })]));
+      expect(await turns()).toMatchObject([{ agentId: peer, status: "queued", sessionIdBefore: null, retryOfRunId: null,
+        contextSnapshot: { forceFreshSession: true } }]);
+      await limits(2);
+      await queue.resumeQueuedRunsAfterDrain();
+      while (deps.activeRunExecutionPromises.size) await Promise.allSettled([...deps.activeRunExecutionPromises]);
+      expect(await turns()).toMatchObject([{ agentId: peer, issueId, status: "running" }]);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.agentId, peer));
+      return;
+    }
     if (continues.some(name => name === scenario)) {
       expect(decision.reasonCode).toBe("run_failed_partial_evidence_preserved");
       expect(retries).toHaveLength(1);

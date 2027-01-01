@@ -50,6 +50,7 @@ import {
 } from "./feedback-redaction.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { withoutHeldOutput } from "../redaction.js";
+import { withoutVariableValues } from "../run-variable-values.fork.js";
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { isObjectJournalBusyError } from "./object-byte-journal.js";
 import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-recovery.js";
@@ -1622,8 +1623,8 @@ async function buildFeedbackTraceBundleFromRow(
       }));
 
       const sanitizedEvents = sanitizeFeedbackValue(
-        // A stored native event's held output is the control plane's recovery state, never bundled.
-        redactRun(withoutHeldOutput(events)),
+        // A stored native event's held output is the control plane's recovery state, never bundled, and its start keeps the names of its variables only.
+        redactRun(withoutHeldOutput(events).map(withoutVariableValues)),
         state,
         "bundle.paperclipRun.events",
         MAX_TRACE_FILE_CHARS,

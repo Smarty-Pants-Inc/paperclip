@@ -278,6 +278,8 @@ async function earlierCompletionReply(tx: Connection, row: NonNullable<Awaited<R
       and handoff_read.event_type = ${COMPLETED_HANDOFF_READ_EVENT} and handoff_read.payload->>'taskId' = ${task.id}
       and (handoff_read.payload->>'statusVersion')::bigint >= ${delivery.statusVersion}
       and handoff_read.created_at <= ${issueComments.createdAt}
+      -- A failed turn's text reports nothing, however it reads: a note can link the task it is still checking.
+      and answer_run.status not in ('failed', 'timed_out')
       -- A progress link is not a report. A later reply from the same run can still report the task.
       and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
         then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
@@ -442,17 +444,45 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
   if (!left && joined?.runId === run.id && Array.isArray(joined.commentIds) && joined.commentIds.length) throw new ChatCompletionSupersededError();
   return null;
 }
+/** Of the texts a turn saved, the one that may settle its report: the first that links a reported task, else the
+ * first. A message that joined the turn can be answered before the report is written. */
+export async function reportingReply<T extends { text: string }>(tx: Connection, runId: string, replies: T[]): Promise<T> {
+  const [run] = await tx.select({ updates: sql<Array<{ identifier?: string | null }> | null>`${heartbeatRuns.contextSnapshot}->'chatCompletionUpdates'` })
+    .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const reported = new Set((run?.updates ?? []).flatMap(update => update.identifier ? [update.identifier.toUpperCase()] : []));
+  return replies.find(reply => extractIssueReferenceMatches(reply.text)
+    .some(match => reported.has(match.identifier.toUpperCase()))) ?? replies[0]!;
+}
+
 /** The opening reply owns only the frozen input; later steering requires explicit attribution.
  * Returns the reported tasks that were opened again before this reply. */
 export async function acknowledgeChatCompletionReply(tx: Connection, runId: string, commentId: string, answers?: string[]) {
-  const [run] = await tx.select(completionReplyRunColumns()).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-  const reported = answers ?? (run ? ids(run) : []);
+  const [run] = await tx.select({ ...completionReplyRunColumns(),
+    updates: sql<Array<{ identifier?: string | null }> | null>`${heartbeatRuns.contextSnapshot}->'chatCompletionUpdates'`,
+    joined: sql<boolean>`coalesce(jsonb_path_exists(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
+      '$.* ? (@.status == "acknowledged")'), false)`,
+  }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  let reported = answers ?? (run ? ids(run) : []);
+  // A message that joined the report's turn can draw the text to itself. Then only a task the text links is
+  // reported; the others stay queued, and the delivery's own repeat reports them.
+  if (!answers && run?.joined && reported.length) {
+    const [comment] = await tx.select({ body: issueComments.body }).from(issueComments)
+      .where(and(eq(issueComments.id, commentId), eq(issueComments.companyId, run.companyId)));
+    const linked = new Set(extractIssueReferenceMatches(comment?.body ?? "").map(match => match.identifier.toUpperCase()));
+    // The frozen updates are in the order of the delivery ids (prepareChatCompletionTurn).
+    reported = reported.filter((_, index) => {
+      const identifier = run.updates?.[index]?.identifier;
+      return !identifier || linked.has(identifier.toUpperCase());
+    });
+  }
   if (!run || !reported.length) return [];
   const mine = reportsOfRun(run, reported);
   await setReopenedReportsAside(tx, mine);
   const reopened = await reopenedTasksForReader(tx, run.companyId, mine);
   await tx.update(deliveries).set({ status: "delivered", responseCommentId: commentId, error: null })
-    .where(and(mine, eq(deliveries.status, "queued")));
+    .where(and(mine, eq(deliveries.status, "queued"),
+      // A failed turn's text, a first note for example, reports nothing: the delivery's own repeat does.
+      sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${runId} and ${heartbeatRuns.status} in ('failed', 'timed_out'))`));
   // A report that was set aside stays so. It only keeps the answer that told of it, which is posted once.
   await tx.update(deliveries).set({ responseCommentId: commentId }).where(and(mine, eq(deliveries.status, "superseded")));
   return reopened;

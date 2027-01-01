@@ -61,6 +61,7 @@ import { documentService } from "../documents.js";
 import { readPortableTaskReseed } from "../plugin-task-ownership.js";
 import type { PluginTaskDescription } from "../environment-task-runtime.js";
 import { managedAgentProfileService } from "../managed-agent-profiles.js";
+import { NO_REQUEST_LEFT } from "../person-stop-result.js";
 import { remoteAgentProfileService } from "../remote-agent-profiles.js";
 import { authorizeCompanyMicrosoftFoundryConnection } from "../microsoft-foundry/index.js";
 import {
@@ -682,13 +683,17 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // Preserve every admitted pending chat request while also
       // retaining newer user direction materialized by recovery.
       // A file-only wake must not inherit an old task objective.
-      const latestComment =
-        executionContinuation?.messages.findLast(
+      // Fork: the current request is the one that the continuation names. The newest message can be one that its sender stopped:
+      // that is told with a note, and is nothing that this turn has to fulfil.
+      const currentRequest = executionContinuation?.objectiveSource;
+      const latestComment = executionContinuation?.objective === NO_REQUEST_LEFT || (currentRequest && currentRequest.kind !== "comment") ? undefined
+        : executionContinuation?.messages.findLast(
           (message) =>
             message.authorType === "user" &&
             !message.createdByRunId &&
             !message.deleted &&
-            message.body.trim().length > 0,
+            message.body.trim().length > 0 &&
+            (!currentRequest || message.id === currentRequest.id),
         );
       const latestRequest = latestComment?.body;
       // The same comment can arrive both ways: the wake's inline copy is cut to 4,000 characters
@@ -1282,7 +1287,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         || nativeRuntimeResolution.profile.backend === "opencode_server"
         || nativeRuntimeResolution.profile.backend === "pi_rpc"
         || (nativeRuntimeResolution.profile.backend === "acpx_runtime"
-          && parseObject(agent.adapterConfig).acpxAgent === "copilot")
+          && (parseObject(agent.adapterConfig).acpxAgent === "copilot"
+            || parseObject(agent.adapterConfig).acpxAgent === "antigravity"))
         ? projectPaperclipRunnerTaskConfig(
             nativeRuntimeResolution.profile.backend,
             agent.adapterConfig,

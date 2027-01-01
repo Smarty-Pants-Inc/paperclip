@@ -10,33 +10,38 @@ export const CRASH_START_OWED_TEXT = "Your message is waiting until the last tur
 
 export type HistoryExclusions = ReadonlySet<string> & { waiting?: ReadonlySet<string> };
 
-/** A Stop returns a comment to its author. Until the browser removes it, it still appears on the task.
- * A later turn need not name that Stop: read the task's returns, by ID (a new send has a new ID),
- * and compare the author with the person this run acts for. Several people can stop the same run.
- * Only crash recovery also leaves out messages still waiting for their own turns (`waiting`). What an earlier start left
- * and this run took into its own input (`taken`) waits no longer, although its request stays open until the turn begins. */
+/** Crash recovery leaves messages that still wait for their own turns out of its start's history (`waiting`). What an earlier start left
+ * and this run took into its own input (`taken`) waits no longer, although its request stays open until the turn begins.
+ * What a Stop gave back to its author is never left out: its author may not have it in their input box, so whoever writes next is told of it
+ * with a note (takenBackByStop in person-stop-result.ts). It doesn't wait either, though its request can still be open. Read the task's returns
+ * by ID (a new send has a new ID), and compare the author with the person this run acts for: several people can stop the same run. */
 export async function historyExclusions(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; runId: string; leavesWaitingMessages: boolean; taken?: unknown;
 }): Promise<HistoryExclusions> {
+  if (!input.leavesWaitingMessages) return new Set<string>();
   const { companyId, issueId, agentId, runId } = input;
   const returned = sql`${heartbeatRuns.resultJson}#>'{personStop,returned}'`;
-  const ids = db.select({ id: sql<string>`jsonb_array_elements_text(case when jsonb_typeof(${returned}) = 'array' then ${returned} end)` })
+  const ids = db.select({ id: sql<string>`jsonb_array_elements_text(case when jsonb_typeof(${returned}) = 'array' then ${returned} end)`,
+    last: sql<string>`case when ${heartbeatRuns.resultJson}->'treeHoldTurnStop' is null then ${heartbeatRuns.resultJson}#>>'{personStop,lastPressedAt}' end` })
     .from(heartbeatRuns).where(runOfTaskSql(companyId, issueId));
-  const omitted = db.select({ id: sql<string | null>`${issueComments.id}::text`, payload: sql<unknown>`null::jsonb` }).from(issueComments).where(and(
+  const givenBack = db.select({ id: sql<string | null>`${issueComments.id}::text`, payload: sql<unknown>`null::jsonb` }).from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
-    sql`${issueComments.id} = any(array(select ${canonicalExecutionUuid(sql`stopped.comment_id`)} from (${ids.getSQL()}) as stopped(comment_id)))`,
-    sql`not exists (select 1 from heartbeat_runs current_run where current_run.company_id = ${companyId}
-      and current_run.agent_id = ${agentId} and current_run.id = ${runId}
-      and current_run.responsible_user_id = ${issueComments.authorUserId})`));
-  const rows = input.leavesWaitingMessages ? await omitted.unionAll(db.select({ id: sql<string | null>`null::text`, payload: sql<unknown>`${agentWakeupRequests.payload}` })
+    // A second Stop can return a message to this very person. Then it waits no longer, either. An edit after Stop is new input.
+    sql`exists (select 1 from (${ids.getSQL()}) as stopped(comment_id, pressed_at)
+      where ${issueComments.id} = ${canonicalExecutionUuid(sql`stopped.comment_id`)}
+        and (${issueComments.updatedAt} <= stopped.pressed_at::timestamptz
+          or not exists (select 1 from heartbeat_runs current_run where current_run.company_id = ${companyId}
+            and current_run.agent_id = ${agentId} and current_run.id = ${runId}
+            and current_run.responsible_user_id = ${issueComments.authorUserId})))`));
+  const rows = await givenBack.unionAll(db.select({ id: sql<string | null>`null::text`, payload: sql<unknown>`${agentWakeupRequests.payload}` })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
       eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))) : await omitted;
+      isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)));
   const own = input.taken as { runId?: unknown; commentIds?: unknown } | null | undefined;
   const taken: unknown[] = own?.runId === runId && Array.isArray(own.commentIds) ? own.commentIds : [];
   const back = rows.flatMap(row => row.id ? [row.id] : []);
   const waiting = new Set(rows.flatMap(row => row.id ? [] : queuedCommentIdsFromWakePayload(row.payload)).filter(id => isUuidLike(id) && !taken.includes(id) && !back.includes(id)));
-  return Object.assign(new Set([...back, ...waiting]), { waiting });
+  return Object.assign(new Set(waiting), { waiting });
 }
 
 /** What the page says over the task while somebody waits for that start: the same as beside the message. The hold's own words ask the person to

@@ -21,6 +21,7 @@ import { retryDeadlockedTransactionOnce } from "./transient-lock-contention.js";
 import { budgetServiceInTransaction, policyBlocks, type BudgetServiceHooks } from "./budgets.js";
 import { recordAgentStatusEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
+import { lockTasksWithOtherSettings } from "./main-agent-task-settings.fork.js";
 import { deleteAgentDependencies } from "./agent-deletion.js";
 import { retireInboxReadWhenRestrictionLifted } from "./inbox-read-grant-scope.js";
 import { lockAgentConfigurationInteractions, prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
@@ -116,6 +117,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}, opt
     prepareConfiguration: prepareAgentConfiguration,
     completeConfiguration: completeAgentConfiguration,
     resolveApprovedHireRunner,
+    lockDraftTasks: lockTasksWithOtherSettings,
     prepareHire: prepareAgentHire,
     initializeHire: options.hiresGrantMembership ? initializeAgentHireWithMembership : initializeAgentHire,
     initializeHeadless: initializeDurableAgentFiles,

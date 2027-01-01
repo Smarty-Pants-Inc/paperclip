@@ -9,13 +9,14 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, chatConversations, chatMessageLinks, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions,
+import { agents, agentWakeupRequests, channels, chatConversations, chatMessageLinks, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions,
   principalPermissionGrants } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { agentmailMessageSchema } from "../services/agentmail-api.js";
 import { emailChannelService } from "../services/email-channels.js";
+import { dispatchManagedChannelPool } from "../services/headless-managed-pool.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { createReassignmentStop } from "../services/heartbeat/runtime-execution.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -69,12 +70,16 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
   }
   /** X's agent has asked her something on a card, and she answers. Returns the card. */
   async function sheAnswers() {
+    const card = await answersCard();
+    await expect.poll(async () => (await t.carrying(card)).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
+    return card;
+  }
+  async function answersCard() {
     const [card] = await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.x, createdByAgentId: t.worker, kind: "ask_user_questions",
       status: "pending", title: "Which month?", continuationPolicy: "wake_assignee", addresseeUserId: t.person, payload: { version: 1, questions: [{ id: "month", prompt: "Which month?",
         options: [{ id: "march", label: "March" }, { id: "april", label: "April" }], selectionMode: "single", required: true }] } }).returning();
     const answered = await request(t.asPerson()).post(`/api/issues/${t.x}/interactions/${card!.id}/respond`).send({ answers: [{ questionId: "month", optionIds: ["april"] }] });
     expect(answered.status, JSON.stringify(answered.body)).toBe(200);
-    await expect.poll(async () => (await t.carrying(card!.id)).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
     return card!.id;
   }
   /** X's agent has asked her for a yes, and she gives it. Returns the card. */
@@ -381,6 +386,19 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
         expect(await t.hearers(hers)).toEqual([t.worker]);
       } finally { await own.close(); }
     }, 60_000);
+    // A new blocker lets the start for an answer fail, for good. A message's start goes on.
+    it.each(["an answer", "a message"] as const)("adds a blocker while %s waits: an answer refuses it, and she is heard next", async what => {
+      const own = await t.realRunOn(t.x, 3_000);
+      try {
+        const hers = await (what === "a message" ? t.personWrites() : sheAnswers());
+        const [blocker] = await t.db.insert(issues).values({ companyId: t.companyId, title: "Task Z", status: "todo", assigneeAgentId: t.colleague, responsibleUserId: t.person }).returning();
+        const adds = () => request(t.as(own.id)).patch(`/api/issues/${t.x}`).send({ blockedByIssueIds: [blocker!.id] });
+        if (what === "an answer") await isRefused(adds); else expect((await adds()).status).toBe(200);
+        await own.over();
+        expect(await t.listens(hers, 30_000)).toBe(true);
+        expect(await t.hearers(hers)).toEqual([t.worker]);
+      } finally { await own.close(); }
+    }, 60_000);
     it("hands the task on as something to do while an answer waits: that goes through", async () => {
       const own = await t.run(t.x);
       await t.enter(t.x, { checkoutRunId: own, executionRunId: own });
@@ -484,6 +502,21 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
     expect({ status: closed.status, code: closed.body.details?.code }).toEqual({ status: 409, code: EITHER });
     expect((await t.task()).status).toBe("in_progress");
     expect(await t.heard(hers)).toBe(true);
+  }, 60_000);
+
+  it.each(["done", "cancelled"] as const)("a message waits on a task that stands in line for the next free agent of its channel: %s is refused, and the task is still taken up", async status => {
+    const [line] = await t.db.insert(channels).values({ companyId: t.companyId, path: `line-${randomUUID()}`, createdByUserId: "local-board",
+      queueConfig: { managedPool: { agentId: t.worker, maxConcurrency: 1 } } }).returning();
+    await set({ channelId: line!.id, assigneeAgentId: null, status: "todo" });
+    await t.db.update(issues).set({ channelId: line!.id }).where(eq(issues.id, t.y));
+    expect((await request(t.asPerson()).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." })).status).toBe(201);
+    const next = () => dispatchManagedChannelPool(t.db, t.companyId, line!.id, { heartbeat: t.heartbeat });
+    expect((await next()).dispatchedIssueIds, "its agent has no free place yet").toEqual([]);
+    await isRefused(() => byY({ status }));
+    await t.yIsOver();
+    expect((await next()).dispatchedIssueIds).toEqual([t.x]);
+    expect(await t.task()).toMatchObject({ status: "todo", assigneeAgentId: t.worker });
+    await expect.poll(async () => (await t.wakesOf()).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
   }, 60_000);
 
   it("an agent that has no run is asked as well", async () => {
@@ -609,6 +642,23 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
     }, 60_000);
   });
 
+  // The agent stays, but this way sets a status as well, to do if none is named. That throws an answer's start away.
+  describe("by the short way /handoff, without another agent,", () => {
+    it.each([["an answer", {}], ["an answer", { status: "backlog" }], ["a message", { status: "backlog" }]] as const)("is refused while %s waits (%j), and she is heard afterwards", async (what, body) => {
+      await workedOn();
+      const hers = await (what === "an answer" ? sheAnswers() : t.personWrites());
+      await isRefused(() => short(theRun(t.yRun), "handoff", body));
+      expect(await t.heard(hers)).toBe(true);
+      expect(await t.hearers(hers)).toEqual([t.worker]);
+    }, 60_000);
+    it("goes through while a message waits and the task stays to do, and she is heard all the same", async () => {
+      await workedOn();
+      const hers = await t.personWrites(), answer = await short(theRun(t.yRun), "handoff", {});
+      expect(answer.status, JSON.stringify(answer.body).slice(0, 300)).toBe(200);
+      expect(await t.heard(hers)).toBe(true);
+    }, 60_000);
+  });
+
   // Three more short ways write the task themselves: a question to a person or to an agent blocks it, and a dependency is a new blocker.
   describe("by the short ways that block the task,", () => {
     const ways = { ask: async () => ({ question: "Which list?" }), confirm: async () => ({ prompt: "Shall I send it?" }), dependencies: async () => ({ add: [(await t.db.insert(issues).values({ companyId: t.companyId,
@@ -660,12 +710,73 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       await t.end(own);
       expect(await t.heard(hers)).toBe(true);
     }, 60_000);
+    // A paused agent reads nothing until somebody resumes it. The words travel with the task (hand-over.fork.ts), so whoever gets it can answer.
+    it.each(["the task's page", "/assign", "/handoff"] as const)("goes through when its agent has been paused since, by %s, and the new agent hears her", async way => {
+      const server = await lead(), hers = await t.personWrites();
+      await t.db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", ""], cwd: tmpdir() } }).where(eq(agents.id, t.colleague));
+      const [leadRun] = await t.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, t.colleague));
+      await t.db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, t.worker));
+      const answer = way === "the task's page" ? await request(server).patch(`/api/issues/${t.x}`).send({ assigneeAgentId: t.colleague })
+        : await short(theRun(t.yRun), way === "/assign" ? "assign" : "handoff", way === "/assign" ? { assigneeAgentId: t.colleague } : { assignee: "Colleague" });
+      expect(answer.status, JSON.stringify(answer.body).slice(0, 300)).toBe(200);
+      expect((await t.task()).assigneeAgentId).toBe(t.colleague);
+      // The colleague was the lead that handed it on. Its own turn is over now.
+      await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, leadRun!.id));
+      expect(await t.heard(hers, 60_000)).toBe(true);
+      expect(await t.hearers(hers), "once, by the agent that has the task now").toEqual([t.colleague]);
+    }, 90_000);
+    it("a paused agent's task still can't be closed while her message waits", async () => {
+      const server = await lead();
+      await t.personWrites();
+      await t.db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, t.worker));
+      await isRefused(() => change(server, { status: "done" }));
+      await isRefused(() => change(server, { status: "cancelled", assigneeAgentId: t.colleague }));
+    }, 60_000);
+    it.each(["nobody", "a person"] as const)("a paused agent's task can't go to %s while her message waits, and she is heard after the resume", async whom => {
+      const server = await lead(), hers = await t.personWrites();
+      await t.db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date(), adapterConfig: { command: process.execPath, args: ["-e", ""], cwd: tmpdir() } }).where(eq(agents.id, t.worker));
+      await isRefused(() => request(server).patch(`/api/issues/${t.x}`).send(to[whom]()));
+      await t.db.update(agents).set({ status: "idle", pauseReason: null, pausedAt: null }).where(eq(agents.id, t.worker));
+      expect(await t.heard(hers)).toBe(true);
+      expect(await t.hearers(hers)).toEqual([t.worker]);
+    }, 60_000);
+    it("the agents' own tool may take a task away from a paused agent", async () => {
+      const hers = await t.personWrites();
+      await t.db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, t.worker));
+      const [task] = await t.db.select().from(issues).where(eq(issues.id, t.x));
+      await expect(createReassignmentStop(t.db, { getRun: async () => null, cancelRunInternal: async () => null } as never)({ companyId: t.companyId, issueId: t.x, runId: null } as never)).resolves.toBeUndefined();
+      expect((await t.db.select().from(issues).where(eq(issues.id, t.x)))[0]).toEqual(task);
+      expect((await t.carrying(hers)).length).toBeGreaterThan(0);
+    }, 60_000);
     it.each([["assign", {}], ["assign", { force: true }], ["handoff", {}]] as const)("by the short way /%s %j is refused, and she is heard afterwards", async (way, more) => {
       const server = theRun(t.yRun), hers = await t.personWrites();
       await lead();
       await isRefused(() => short(server, way, { ...(way === "assign" ? { assigneeAgentId: t.colleague } : { assignee: "Colleague" }), ...more }));
       expect(await t.heard(hers)).toBe(true);
       expect(await t.hearers(hers)).toEqual([t.worker]);
+    }, 60_000);
+    // This way sets the status too, also when the task keeps its agent.
+    it.each([[{}, "backlog"], [{ force: true }, "in_progress"]] as const)(
+      "an answer waits: the short way /assign %j is refused although the task keeps its agent (it is %s), and she is heard afterwards", async (more, status) => {
+        await workedOn();
+        await lead();
+        const holder = "force" in more ? await t.run(null) : null;
+        if (holder) await t.enter(t.x, { checkoutRunId: holder, executionRunId: holder });
+        const hers = await sheAnswers();
+        await set({ status });
+        await isRefused(() => short(theRun(t.yRun), "assign", { assigneeAgentId: t.worker, ...more }));
+        await set({ status: "in_progress" });
+        if (holder) await t.end(holder);
+        expect(await t.heard(hers)).toBe(true);
+        expect(await t.hearers(hers)).toEqual([t.worker]);
+      }, 60_000);
+    it.each([["handoff", "nobody"], ["assign", "nobody"], ["handoff", "a message"], ["assign", "a message"]] as const)("the short way /%s goes through to do for the agent it has when %s waits", async (way, waits) => {
+      await workedOn();
+      await lead();
+      const hers = waits === "a message" ? await t.personWrites() : null;
+      if (way === "assign") await set({ status: "backlog" });
+      await goesThrough(await short(theRun(t.yRun), way, way === "assign" ? { assigneeAgentId: t.worker } : {}), "todo");
+      if (hers) expect(await t.heard(hers)).toBe(true);
     }, 60_000);
     it("goes through when nobody waits, for a person, and for the task's own run", async () => {
       expect((await request(t.as(t.yRun)).patch(`/api/issues/${t.x}`).send({ assigneeAgentId: t.colleague })).status).toBe(200);
@@ -782,6 +893,14 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       await goesThrough(await change(t.as(own), { status: "done" }));
       await t.end(own);
       expect(await t.heard(hers)).toBe(true);
+    }, 60_000);
+
+    it.each(["a message", "an answer"] as const)("when the task has no agent whom %s could reach", async what => {
+      await set({ assigneeAgentId: null, status: "todo" });
+      if (what === "an answer") await answersCard();
+      else expect((await request(t.asPerson()).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." })).status).toBe(201);
+      await goesThrough(await byY({ status: "cancelled" }), "cancelled");
+      expect(await t.wakesOf(), "nothing was to bring it").toEqual([]);
     }, 60_000);
 
     describe("when nobody brings her message any more:", () => {

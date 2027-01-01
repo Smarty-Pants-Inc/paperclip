@@ -12,6 +12,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { chatMilestoneRunColumns, chatRunMilestoneSweepSource } from "../services/chat-run-milestone-candidates.js";
 import { boundRunIssueIdSql } from "../services/run-task-binding.js";
+import { chatRunMilestoneWork } from "../services/chat-run-milestone-work.js";
 import { loadChatRunLifecycleMilestoneScopes } from "../services/chat-run-publications.js";
 
 type Scope = { companyId: string; issueId?: string };
@@ -42,6 +43,29 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId, provider: "slack", publicId: endpointId, assignedAgentId: agentId });
     return { companyId, agentId, otherAgentId, endpointId };
   }
+
+  it("plans the milestone search only for a task with an open conversation in this company", async () => {
+    const { companyId, endpointId } = await chatCompany("Hints");
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Target" });
+    const worker = chatRunMilestoneWork(db);
+    const previous = db.$client.options.debug;
+    let searches = 0;
+    db.$client.options.debug = (_, query) => { if (query.includes("chat_milestone_runs")) searches++; };
+    try {
+      const entry = { companyId, issueId, id: `${companyId}:${issueId}`, dueAt: 0 };
+      expect(await worker.check(entry)).toBeNull();
+      expect(searches).toBe(0);
+      await db.insert(chatConversations).values({ companyId, endpointId, issueId, externalConversationId: "hint",
+        externalLabel: "Hint", state: "waiting" });
+      await worker.check({ ...entry, companyId: randomUUID() });
+      expect(searches).toBe(0);
+      await worker.check(entry);
+      expect(searches).toBe(1);
+    } finally {
+      db.$client.options.debug = previous;
+    }
+  });
 
   it("derives each context value as the stored row's direct expression, and scopes inside the fence", async () => {
     const since = new Date("2026-10-20T00:00:00.000Z");

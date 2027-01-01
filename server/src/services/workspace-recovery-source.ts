@@ -175,11 +175,13 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
   const recoveryReference = reference ?? remoteReference;
   // So does a finished turn's failed save, until its files are saved: the same
   // terms as unreconciledNativeExportPredicate. The pass that saved them reads
-  // its own source back before a start that waited can have begun.
+  // its own source back before a start that waited can have begun. Fork: it lasts
+  // until the rescue is settled, with the stop that is booked after the save.
   const reconciliation = action.evidence.executionReconciliation as { workspaceReconstruction?: unknown } | undefined;
   const saveHoldGatesTaskDispatch = workspaceExportCauses.includes(action.cause)
     && run.runtimeMode === "native" && run.status === "failed" && run.nativeIssueId === input.issueId
-    && (recoveryReference?.state === "prepared" || options.savedInThisPass === true)
+    && recoveryReference !== null && (recoveryReference.state === "prepared" || options.savedInThisPass === true
+      || ["active", "escalated"].includes(action.status) && ["scheduled", "running", "awaiting_evidence"].includes(readSystemRecovery(action.evidence)?.state ?? ""))
     && reconciliation?.workspaceReconstruction == null
     && (["active", "escalated"].includes(action.status)
       || (action.status === "resolved" && action.resolutionNote === "new_source_execution_path"));

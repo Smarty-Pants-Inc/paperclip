@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, projects } from "@paperclipai/db";
 import { DELIVERY_QUEUES as q, type DeliveryQueue } from "../services/delivery-work-notifications.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -136,8 +137,14 @@ async function controller(value?: string, crossProcess = true) {
       },
     }, () => !readTaskDrain(new Date()));
   }
-  return { db, heartbeat, start, hint, admit, schedule, coordinator, counts, collected, idleWorkSnapshot,
-    probe, crash: leases.stop, startTaskDrain, stopTaskDrain,
+  function reader(reads: string[]) {
+    return registerScopedDeadlineWork<{ id: string; companyId: string; dueAt: number }, string>(coordinator, {
+      queue: q.strandedAssignments, initialHint: "changed", decodeScope: hint => hint === "*" ? undefined : hint, matches: () => true,
+      load: async scope => { reads.push(scope ?? "*"); return []; }, check: async () => null,
+    }, () => !readTaskDrain(new Date()));
+  }
+  return { db, heartbeat, start, hint, admit, reader, schedule, coordinator, counts, collected, idleWorkSnapshot,
+    probe, crash: async () => { await leases.stop(); await coordinator.stop(); }, startTaskDrain, stopTaskDrain,
     databaseWorkPending, publishDatabaseWorkSettled, warnings };
 }
 
@@ -157,7 +164,8 @@ describe("controllers sharing a database", () => {
     for (const [reader, queues] of [[full, sharedQueues], [carrier, retainedQueues]] as const) {
       for (const queue of queues) {
         await carrier.hint(queue);
-        await vi.waitFor(() => expect(reader.counts.get(queue), queue).toBeGreaterThan(0), { timeout: 5_000 });
+        // A resting server with no run of its own looks every ten seconds.
+        await vi.waitFor(() => expect(reader.counts.get(queue), queue).toBeGreaterThan(0), { timeout: 15_000 });
       }
     }
     process.stdout.write(`after commit ${JSON.stringify({ full: Object.fromEntries(full.counts), carrier: Object.fromEntries(carrier.counts) })}\n`);
@@ -233,21 +241,54 @@ describe("controllers sharing a database", () => {
     }
   }, 90_000);
 
+  it("starts with its ordinary first look and reads everything only as a carrier", async () => {
+    const servers: { server: Awaited<ReturnType<typeof controller>>; reads: string[] }[] = [];
+    for (let i = 0; i < 2; i++) {
+      const server = await controller("1"), reads: string[] = [];
+      await server.reader(reads).ready;
+      expect(reads, "before its lease").toEqual(["changed"]);
+      await server.admit();
+      servers.push({ server, reads });
+    }
+    const [older, newer] = servers as [typeof servers[number], typeof servers[number]];
+    await vi.waitFor(() => expect(older.reads).toEqual(["changed", "*"]), { timeout: 5_000 });
+    await new Promise(resolve => setTimeout(resolve, 7_000));
+    expect(newer.reads, "behind an older one").toEqual(["changed"]);
+    older.server.startTaskDrain();
+    await vi.waitFor(() => expect(newer.reads).toEqual(["changed", "*"]), { timeout: 7_000 });
+    expect(older.reads).toEqual(["changed", "*"]);
+  }, 60_000);
+
   it("does not start a scope collector, schedule a wake or take an idle hold for 100,000 hints", async () => {
     const oldest = await controller("1");
     await oldest.admit();
     const carrier = await controller("1");
     await carrier.admit();
     await carrier.start(shared);
+    const issue = carrier.heartbeat.registerIssueStateRecoveryWork(carrier.coordinator, () => true);
+    const receipts = carrier.heartbeat.registerDeferredReceiptWork(carrier.coordinator, () => true);
+    await Promise.all([issue.ready, receipts.ready]);
+    const parked = [...sharedQueues, q.strandedAssignments, q.resolvedDependencies, q.orphanBlockers, q.activeRecoveryActions,
+      q.taskWatchdogs, q.taskRetryReceiptSettlement, q.nativeStatusWakeIntents];
+    carrier.counts.clear();
     const before = carrier.idleWorkSnapshot();
     for (let i = 0; i < 100_000; i++) {
-      carrier.publishDatabaseWorkSettled(carrier.db, sharedQueues[i % sharedQueues.length]!, JSON.stringify({ companyId: randomUUID() }));
+      carrier.publishDatabaseWorkSettled(carrier.db, parked[i % parked.length]!, JSON.stringify({ companyId: randomUUID() }));
     }
     process.stdout.write(`100000 hints ${JSON.stringify({ collectors: carrier.collected.size, next: carrier.coordinator.nextWakeAt(), idle: carrier.idleWorkSnapshot() })}\n`);
     expect(carrier.coordinator.nextWakeAt()).toBeNull();
     expect(carrier.collected.size).toBe(0);
     expect(carrier.counts.size).toBe(0);
     expect(carrier.idleWorkSnapshot()).toEqual({ ...before, active: 0 });
+    const probes = [q.staleIssueLocks, q.assignedWorkInvariant, q.deferredExecutionReceipts];
+    for (let i = 0; i < 100_000; i++) {
+      carrier.publishDatabaseWorkSettled(carrier.db, probes[i % probes.length]!, JSON.stringify({ companyId: randomUUID() }));
+    }
+    await vi.waitFor(() => expect(carrier.counts.size).toBeGreaterThanOrEqual(2), { timeout: 15_000 });
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    process.stdout.write(`local probes ${JSON.stringify(Object.fromEntries(carrier.counts))}\n`);
+    expect([...carrier.counts.values()].every(n => n === 1)).toBe(true);
+    expect(carrier.coordinator.nextWakeAt()).toBeNull();
     await carrier.coordinator.stop();
   });
 
@@ -276,6 +317,75 @@ describe("controllers sharing a database", () => {
     expect(oldest.counts.has(q.nativeStatusReassessment)).toBe(true);
     expect(peer.counts.has(q.nativeStatusReassessment)).toBe(false);
   });
+
+  it("checks only local locks and receipts, then ignores a recent saved pass on takeover", async () => {
+    const first = await controller("1");
+    await first.admit();
+    const second = await controller("1");
+    await second.admit();
+    const { db, coordinator } = second;
+    const { currentProcessSpaceHash } = await import("../services/controller-process-identity.js");
+    const { PROCESS_IDENTITY_RECORDED, recordedLocalExecutionStopped } = await import("../services/native-local-process-stop.js");
+    const { registerIssueRecoveryWork } = await import("../services/recovery/work.js");
+    const { registerDeferredReceiptWork } = await import("../services/heartbeat/deferred-receipt-work.js");
+    const companyId = randomUUID(), agentId = randomUUID(), old = new Date(Date.now() - 7_200_000);
+    await db.insert(companies).values({ id: companyId, name: "Mixed", issuePrefix: "MIX" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Work", adapterType: "process", createdAt: old, updatedAt: old });
+    const task = async (local: boolean) => {
+      const issueId = randomUUID(), requestId = randomUUID();
+      const processHostHash = local ? currentProcessSpaceHash() : "remote";
+      await db.insert(issues).values({ id: issueId, companyId, assigneeAgentId: agentId, title: "Work", status: "in_progress", createdAt: old, updatedAt: old });
+      const [running, stopped] = await db.insert(heartbeatRuns).values(["running", "cancelled"].map(status => ({
+        companyId, agentId, status, contextSnapshot: { issueId }, processPid: 99_999_993, processGroupId: 99_999_993,
+        processStartedAt: old, processHostHash, controllerProcess: { hostHash: processHostHash }, createdAt: old, updatedAt: old,
+      }))).returning();
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: stopped!.id, seq: 1, eventType: PROCESS_IDENTITY_RECORDED,
+        payload: { hostname: local ? hostname() : "another-host", targetKind: "local", processPid: stopped!.processPid,
+          processGroupId: stopped!.processGroupId, processStartedAt: old.toISOString() }, createdAt: old });
+      await db.update(issues).set({ executionRunId: running!.id, updatedAt: old }).where(eq(issues.id, issueId));
+      await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "execution_recovery", cause: "process_lost",
+        evidence: { runId: stopped!.id }, fingerprint: issueId, nextAction: "retry", createdAt: old, updatedAt: old });
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, id: requestId, source: "automation", requestedByActorType: "user",
+        reason: "issue_execution_deferred", status: "deferred_issue_execution", payload: { issueId, executionWait: {} }, createdAt: old, updatedAt: old });
+      return { issueId, requestId, stopped: stopped! };
+    };
+    const here = await task(true), there = await task(false);
+    const waiting = randomUUID();
+    await db.insert(issues).values({ id: waiting, companyId, title: "Quiet", assigneeAgentId: agentId, status: "todo", createdAt: old, updatedAt: old });
+    await db.execute(sql`insert into issue_recovery_full_passes (company_id,queue,started_at) values (${companyId},${q.strandedAssignments},now())`);
+    const locks: string[] = [], receipts: string[] = [], assignments: string[] = [];
+    const suspects: string[] = [];
+    const schedulingSuppressed = async () => false;
+    const recovery = registerIssueRecoveryWork(db, coordinator, {
+      schedulingSuppressed, stranded: async s => assignments.push(s.issueId), orphanBlockers: async () => {}, recoveryActions: async () => {},
+      dependencies: async () => ({ enqueueFailed: 0 }), watchdogs: async () => ({ incomplete: 0 }), locks: async s => locks.push(s.issueId),
+      assignedWork: { listSuspects: async scope => { if (scope.issueId) suspects.push(scope.issueId); return []; }, checkIssue: async () => {} },
+    }, () => true);
+    const deferred = registerDeferredReceiptWork(db, coordinator, {
+      schedulingSuppressed, createNativeBatch: () => async () => {}, settleTaskChat: async () => {},
+      resume: async s => { if (s.requestId) receipts.push(s.requestId); },
+    }, () => true);
+    await Promise.all([recovery.ready, deferred.ready]);
+    expect(await recordedLocalExecutionStopped(db, here.stopped)).toBe(true);
+    expect(await recordedLocalExecutionStopped(db, there.stopped)).toBe(false);
+    expect({ locks, receipts, assignments, suspects }).toEqual({ locks: [here.issueId], receipts: [here.requestId], assignments: [], suspects: [here.issueId] });
+    expect(recovery.watchdogs.reconciliationSnapshot().reconciled).toBe(true);
+    second.counts.clear();
+    for (const queue of [q.strandedAssignments, q.resolvedDependencies, q.orphanBlockers, q.activeRecoveryActions,
+      q.taskWatchdogs, q.taskRetryReceiptSettlement, q.nativeStatusWakeIntents]) await second.hint(queue);
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    expect(second.counts.size).toBe(0);
+    first.startTaskDrain();
+    await vi.waitFor(() => {
+      expect(assignments).toContain(waiting);
+      expect(receipts).toContain(there.requestId);
+      expect(locks).toContain(there.issueId);
+    }, { timeout: 7500 });
+    await db.update(issues).set({ status: "done", executionRunId: null }).where(eq(issues.companyId, companyId));
+    await db.update(heartbeatRuns).set({ status: "cancelled", processPid: null, processGroupId: null }).where(eq(heartbeatRuns.companyId, companyId));
+    await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.companyId, companyId));
+    await db.update(companies).set({ status: "archived" }).where(eq(companies.id, companyId));
+  }, 60_000);
 
   it("lets a full peer recover a deferred message and an interrupted task with no next step", async () => {
     const peer = await controller();
@@ -322,6 +432,45 @@ describe("controllers sharing a database", () => {
     expect(queued).toHaveLength(2);
     expect(carrier.counts.size).toBe(0);
   });
+
+  it("retries a failed copy-back at its saved deadline while resting", async () => {
+    const first = await controller("1");
+    await first.admit();
+    const other = await controller("1");
+    await other.admit();
+    await other.start(shared);
+    const { db, heartbeat, coordinator } = other;
+    const companyId = randomUUID(), agentId = randomUUID(), projectId = randomUUID(), issueId = randomUUID();
+    const runId = randomUUID(), resultId = randomUUID(), completionContractId = randomUUID(), executionWorkspaceId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Save", issuePrefix: "SAV" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Agent", adapterType: "paperclip_runner", status: "running" });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Save", status: "active" });
+    const binding = { pluginId: randomUUID(), projectId, executionWorkspaceId, projectWorkspaceId: randomUUID(),
+      sourceRevision: "fixture-revision", workspaceRef: "provider:removed-plugin" };
+    await db.insert(executionWorkspaces).values({ id: executionWorkspaceId, companyId, projectId, name: "Removed plugin",
+      providerType: "plugin", providerRef: binding.workspaceRef, mode: "isolated_workspace", strategyType: "git_worktree",
+      branchName: "task-branch", metadata: { workspaceProvider: binding } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Save", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(completionContracts).values({ id: completionContractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "test-v1", risk: "standard", completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { objective: "Save" }, canonicalSha256: `contract-${completionContractId}`, createdByActorType: "system", createdByActorId: "test" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId,
+      completionContractId, runnerProfileJson: { nativeExecutionInput: { binding: { executionWorkspaceId } } } });
+    await db.insert(nativeRunResults).values({ id: resultId, companyId, runId, issueId, completionContractId, serverFingerprint: `result-${resultId}`,
+      schemaStatus: "accepted", resultJson: {}, canonicalSha256: `result-${resultId}` });
+    await db.insert(nativeRunFinalizations).values({ companyId, runId, issueId, phase: "result_accepted", resultId });
+    const worker = heartbeat.registerNativeWorkspaceFinalizationWork(coordinator, () => true);
+    const read = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).then(([row]) => row!);
+    try {
+      await worker.ready;
+      const failed = await read();
+      expect(failed.failureDetail).toMatchObject({ workspaceFinalizeAttempt: 1 });
+      await vi.waitFor(async () => expect((await read()).failureDetail).toMatchObject({ workspaceFinalizeAttempt: 2 }),
+        { timeout: 36_000, interval: 200 });
+      expect(Date.now() - failed.nextAttemptAt!.getTime()).toBeLessThan(5000);
+      expect(sharedQueues.filter(queue => other.counts.has(queue))).toEqual([]);
+    } finally { worker.stop(); }
+  }, 100_000);
 
   it.each([["on", true, 1], ["not-a-role", true, 1], ["0", true, 1], ["1.2", true, 1], ["1", false, 1], ["1", true, 0]] as const)(
     "keeps the queues for %s with cross-process work %s and warns only about the setting", async (value, crossProcess, count) => {

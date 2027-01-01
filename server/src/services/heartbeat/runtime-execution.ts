@@ -335,6 +335,15 @@ function readClippedChatWakeComment(
   return { id, body };
 }
 
+export async function dispatchInitialSaveWithEvent(
+  onAdapterEvent: NonNullable<AdapterExecutionContext["onEvent"]>,
+  ...args: Parameters<typeof initialSaveDispatch>
+) {
+  const decision = await initialSaveDispatch(...args);
+  if (decision) await onAdapterEvent({ eventType: "workspace.initial_save", stream: "system", level: "info",
+    message: `Initial workspace save: ${decision}`, payload: { elected: true, decision, joined: decision === "joined" } });
+}
+
 export async function dispatchWithAdmissionTiming<T>(
   runId: string,
   admit: (
@@ -368,7 +377,7 @@ export function createReassignmentStop(
     // Fork: the agent's tool hands on only tasks that its run doesn't work on. It is asked here, before the task's own run is stopped, and once more
     // where the change is saved.
     const [task] = await db.select().from(issues).where(and(eq(issues.companyId, target.companyId), eq(issues.id, target.issueId)));
-    if (task) await assertNoPersonMessageWaits(db, task, { assigneeAgentId: null }, null);
+    if (task) await assertNoPersonMessageWaits(db, task, { assigneeAgentId: null, asking: true }, null);
     await settleLiveRunnerGoalBeforeInterrupt(db, target);
     if (!target.runId) return;
     const prior = await getRun(target.runId);
@@ -747,7 +756,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     // run at attach, before anything is written or restored.
     await registerStoredRunProtectedText(db, run.companyId, run.id);
     if (remoteWorkspaceAuthority && persistedExecutionWorkspace) {
-      const decision = await initialSaveDispatch(db, persistedExecutionWorkspace, run.id, nativeRuntimeResolution.kind, async () => {
+      await dispatchInitialSaveWithEvent(onAdapterEvent, db, persistedExecutionWorkspace, run.id, nativeRuntimeResolution.kind, async () => {
         const lease = remoteWorkspaceAuthority.location
           ? await environmentService(db).getLeaseById(remoteWorkspaceAuthority.location.leaseId) : null;
         if (!lease || lease.companyId !== run.companyId || lease.heartbeatRunId !== run.id) throw new Error("remote_workspace_lease_changed");
@@ -758,8 +767,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             }
           } }));
       });
-      if (decision) await onAdapterEvent({ eventType: "workspace.initial_save", stream: "system", level: "info",
-        message: `Initial workspace save: ${decision}`, payload: { elected: true, decision, joined: decision === "joined" } });
     }
     if (nativeRuntimeResolution.kind === "native") {
       if (!nativeExecution || !nativeRunnerInstanceId)

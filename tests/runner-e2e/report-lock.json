@@ -1,6 +1,6 @@
 {
-  "inputSha256": "cf074014ec757060851b1a1735759258dca6676bec63831ee511c1e9e03d315c",
-  "outputSha256": "cf074014ec757060851b1a1735759258dca6676bec63831ee511c1e9e03d315c",
+  "inputSha256": "79c581d2beb179a9d4d97e5b655317ee2ca59262b59edb660e420d917ffc03da",
+  "outputSha256": "79c581d2beb179a9d4d97e5b655317ee2ca59262b59edb660e420d917ffc03da",
   "patchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "basis": "Reviewed with the refresh for koffi 3.5.1. The committed lockfile already holds the reporting correction, so none is needed."
+  "basis": "Reviewed with the refresh for koffi 3.5.1 and the database library's patch that lets its connections rest. The committed lockfile already holds the reporting correction, so none is needed."
 }

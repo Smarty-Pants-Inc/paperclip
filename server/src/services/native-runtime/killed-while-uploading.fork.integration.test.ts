@@ -53,8 +53,9 @@ describeEmbeddedPostgres("a server killed while its start uploads into the sandb
     const [good, cutOff] = (await t.runs()).slice(-2);
     const since = (goodRunId: string, currentRunId: string) => startsSince(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId,
       normalizedSessionId: good!.nativeSessionId!, goodRunId, currentRunId });
-    // After the last good run: nothing but this start, then only a start without a Runner. After the first one: a turn.
-    expect(await Promise.all([since(good!.id, cutOff!.id), since(good!.id, good!.id), since((await t.runs())[0]!.id, cutOff!.id)])).toEqual(["none", "undelivered", "other"]);
+    // After the last good run: nothing but this start. Seen from another run, it counts as one that can have a Runner for as long as
+    // it isn't over: its next try may still launch one. After the first good run: a turn.
+    expect(await Promise.all([since(good!.id, cutOff!.id), since(good!.id, good!.id), since((await t.runs())[0]!.id, cutOff!.id)])).toEqual(["none", "other", "other"]);
     // This server's periodic work, a minute later each time. The dead server's hold on the run ends by the clock.
     let minute = 0;
     await expect.poll(async () => {

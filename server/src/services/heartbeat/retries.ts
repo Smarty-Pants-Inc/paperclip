@@ -563,6 +563,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       latestRunSeenId?: string;
     },
   ) {
+    // A failed-turn retry deliberately withdrawn before dispatch is not itself a transient failure.
+    if (run.status === "cancelled" && !run.startedAt && run.errorCode === "native_status_retry_superseded") {
+      return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: "The failed-turn retry was superseded." };
+    }
     if (await refuseCapRetry(db, run)) {
       return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: CAP_START_MESSAGE };
     }

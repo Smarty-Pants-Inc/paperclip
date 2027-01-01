@@ -77,7 +77,7 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   // A file-read notice leaves resending up to the person. A later comment must not repeat that request.
   const notices = record(source.result?.fileReadNotices);
   const owed = await unansweredHandedInputs(tx, input.companyId, input.issueId, handed.filter(id => !notices[id]),
-    input.deferred ? input.userId : undefined);
+    undefined, input.deferred ? input.userId : undefined);
   // A task reply can also acknowledge input through its accepted evidence.
   const handled = input.deferred && owed.length
     ? await historyReadDeliveredCommentIds(tx, { ...input, commentIds: owed }) : null;

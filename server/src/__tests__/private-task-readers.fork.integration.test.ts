@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentRuntimeState, agentTaskSessions, chatConversations, chatEndpoints, companyLogos, createDb, emailEndpoints, issueComments, issueThreadInteractions, routineRuns, statusCards, statusCardUpdates, toolApplications, toolConnections } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
+import { mintFoundryRunMcpToken } from "../services/native-runtime/foundry-mcp-auth.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { freePort, signUp, startServerProcess, STARTUP_DEADLINE_MS, type ServerProcess } from "./helpers/private-work-switch.js";
 import { removeTestHome } from "./remove-test-home.js";
@@ -388,5 +389,34 @@ describe("the readers of a private task", () => {
       expect.soft(await max("POST", "/tool-gateway/sessions", { companyId, ...body })).toMatchObject({ status: 404, body: { error: "Issue not found" } });
 
     expect.soft(await ok(max("POST", `/agents/${quiet}/runtime-state/reset-session`, {}))).toMatchObject({ lastRunId: null, lastRunStatus: null, stateJson: {} });
+  }, 60_000);
+
+  it("C11 let an agent read or change it by the tools of a Foundry run only if it is let in", async () => {
+    const hand = await hire("Foundry hand", "sleep 120");
+    const at = await task("Open errand of a Foundry hand", "open", { assigneeAgentId: hand });
+    const runId = await running(hand);
+    const hidden = await task("Private errand without a run", "private", { description: "Private words" });
+    const { identifier } = await ok(kim("GET", `/issues/${hidden}`));
+    // The run's own token, as the server makes it: its secret and its instance's name are in the helper.
+    const secret = vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "private-work-switch-agent-jwt").stubEnv("PAPERCLIP_INSTANCE_ID", "private-work-switch");
+    const { token, urlPath } = mintFoundryRunMcpToken({ runId, companyId, agentId: hand, issueId: at });
+    secret.unstubAllEnvs();
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const answer = await fetch(`${origin}${urlPath}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      const { result } = await answer.json() as any;
+      return { refused: result.isError === true, text: result.content[0].text as string };
+    };
+    const calls = [["paperclip_get_task", {}], ["paperclip_comment_on_task", { body: "By a Foundry hand" }], ["paperclip_update_task_status", { status: "blocked", comment: "By a Foundry hand" }]] as const;
+    expect((await call("paperclip_get_task", {})).text, "its own task").toContain("Open errand of a Foundry hand");
+    const absent = await call("paperclip_get_task", { issueId: randomUUID() });
+    expect(absent.refused).toBe(true);
+    const before = await ok(kim("GET", `/issues/${hidden}`));
+    for (const issueId of [hidden, identifier]) for (const [name, args] of calls) expect.soft(await call(name, { ...args, issueId }), `${name}, by ${issueId === hidden ? "its long id" : "its number"}`).toEqual(absent);
+    expect.soft((await ok(kim("GET", `/issues/${hidden}`))).status).toBe(before.status);
+    expect.soft(JSON.stringify(await ok(kim("GET", `/issues/${hidden}/comments`)))).not.toContain("By a Foundry hand");
+    await ok(kim("POST", `/issues/${hidden}/access-grants`, { subjectType: "agent", subjectId: hand }));
+    for (const [name, args] of calls) expect((await call(name, { ...args, issueId: hidden })), `let in: ${name}`).toMatchObject({ refused: false });
+    expect((await ok(kim("GET", `/issues/${hidden}`))).status, "let in").toBe("blocked");
   }, 60_000);
 });

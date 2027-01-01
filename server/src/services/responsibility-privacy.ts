@@ -91,7 +91,8 @@ export function dashboardConversationConditionForBoard(
   return cloudSupportSession ? sql<boolean>`(${personal} and ${issues.originKind} is distinct from 'skill_test')` : personal;
 }
 
-export function dashboardConversationCondition(actor: AuthorizationActor | { type: "board"; userId: SQL }): SQL<boolean> {
+export function dashboardConversationCondition(actor: AuthorizationActor | { type: "board"; userId: SQL }
+  | { type: "agent"; agentId: SQL; linkThreadId?: never; onBehalfOfUserId?: never; authorizingUserId?: never }): SQL<boolean> {
   if ("inboxDelegate" in actor && actor.inboxDelegate) {
     const { inboxDelegate, ...person } = actor;
     return sql<boolean>`(${dashboardConversationCondition(person)} and (${ownerRuleCoversTaskCondition} or ${dashboardConversationCondition(inboxDelegate)}))`;

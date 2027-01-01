@@ -25,7 +25,6 @@ import { taskInterruptionPresentation } from "../task-interruption-presentation.
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
-import { preTurnRetrySession } from "./pre-turn-session.js";
 
 const WORDS = "Check April too.", MORE = "And May, please.";
 type Run = Awaited<ReturnType<Awaited<ReturnType<typeof refusingSandboxTask>>["runs"]>>[number];
@@ -38,14 +37,15 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
   afterEach(async () => { await t?.close(); });
 
-  /** The first box refuses the calls this names, until the returned function lets it work again. */
+  /** The first box refuses the calls this names, or every other one does, until the returned function lets it work again. */
   function refuse(when: (method: string, params: Record<string, unknown>) => boolean,
-    refusal: () => Error = () => new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" })) {
+    refusal: () => Error = () => new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" }), others = false) {
     const [box] = [...t.boxes.keys()], call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager);
     let refusing = true;
     t.pluginWorkerManager.call = (async (plugin: string, method: string, params: Record<string, unknown>, ...rest: never[]) => {
       const lease = params.lease as { providerLeaseId?: string } | undefined;
-      if (refusing && (lease?.providerLeaseId ?? params.providerLeaseId) === box && when(method, params))
+      const asked = lease?.providerLeaseId ?? params.providerLeaseId;
+      if (refusing && asked !== undefined && (asked === box) !== others && when(method, params))
         throw refusal();
       return (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, params, ...rest);
     }) as never;

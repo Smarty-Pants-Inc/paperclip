@@ -1,6 +1,7 @@
 import { heartbeatRuns, nativeRunFinalizations, providerTraceRecords, type Db } from "@paperclipai/db";
-import { and, eq, gt, isNull } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { waitEndedBeforeItBegan } from "./native-runtime/refused-waiter-end-receipt.js";
+import { traceWithinRetention } from "./provider-trace-policy.js";
 import { providerTraceStore } from "./provider-trace-store.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerDeadlineWork } from "./deadline-work.js";
@@ -47,7 +48,7 @@ export function registerProviderTraceRetentionWork(
         // Fork: a run that ended while it waited has no attempt left that could write or close its trace.
         .innerJoin(nativeRunFinalizations, waitEndedBeforeItBegan())
         .where(and(eq(providerTraceRecords.status, "capturing"),
-          isNull(providerTraceRecords.deletedAt), gt(providerTraceRecords.expiresAt, new Date())));
+          isNull(providerTraceRecords.deletedAt), traceWithinRetention(new Date())));
       const failures: unknown[] = [];
       for (const capture of pending) {
         signal.throwIfAborted();

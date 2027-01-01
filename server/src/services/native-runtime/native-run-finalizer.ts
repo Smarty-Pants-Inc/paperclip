@@ -69,6 +69,7 @@ import { findSupersededExternalReviewRequests } from "./superseded-external-revi
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { conversationNativeDecision, isConversation, settleConversationTurnForRun } from "../agent-conversations.js";
+import { acknowledgeChatCompletionReply, reportingReply } from "../chat-completion-delivery.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { randomUUID } from "node:crypto";
@@ -555,6 +556,20 @@ function readFinalizationFailureCount(resultJson: unknown) {
   return typeof count === "number" && Number.isInteger(count) && count >= 0 ? count : 0;
 }
 
+/**
+ * Fork: whether this result booked a check, its files were recovered, and its task still stands on Blocked. Lifting that block
+ * needs a proof, for example that no prerequisite has reopened. Tries that ran out have none, so the task stays Blocked; Retry
+ * settles the same result again and brings the check back. A chat gets no check back, so it moves to In review as before.
+ */
+async function keepsRecoveredCheckBlocked(tx: Db, coordinator: typeof nativeRunFinalizations.$inferSelect,
+  issue: Pick<typeof issues.$inferSelect, "status" | "conversationAgentId" | "conversationUserId"> | null | undefined) {
+  if (issue?.status !== "blocked" || isConversation(issue) || !coordinator.resultId
+    || !coordinator.recoveryHistory.some(entry => entry.kind === "preserved_result_finalization" && entry.resultId === coordinator.resultId)) return false;
+  const [result] = await tx.select({ waitsFor: sql<string | null>`${nativeRunResults.resultJson}#>>'{result,continuation,kind}'` }).from(nativeRunResults)
+    .where(and(eq(nativeRunResults.companyId, coordinator.companyId), eq(nativeRunResults.id, coordinator.resultId)));
+  return result?.waitsFor === "monitor";
+}
+
 async function recordRetryableFailure(input: {
   db: Db;
   run: typeof heartbeatRuns.$inferSelect;
@@ -624,6 +639,7 @@ async function recordRetryableFailure(input: {
         lastStatusDecisionId: issues.lastStatusDecisionId,
         status: issues.status, statusVersion: issues.statusVersion,
         assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(
@@ -839,7 +855,7 @@ async function recordRetryableFailure(input: {
       // still require a block even if the person stopped the turn.
       const mustBlock = input.failureScope === "workspace" || withheld;
       // A delayed export may still owe files after the task was closed or handed on.
-      const preserve = (!mustBlock && record(input.run.resultJson?.personStop).requestedAt !== undefined)
+      const preserve = (!mustBlock && (record(input.run.resultJson?.personStop).requestedAt !== undefined || await keepsRecoveredCheckBlocked(tx as unknown as Db, input.coordinator, issue)))
         || (input.failureScope === "workspace" && !!issue && (issue.status === "cancelled" || issue.status === "done"
           || issue.assigneeAgentId !== input.run.agentId || !!issue.assigneeUserId));
       const blocked = preserve ? issue : await issueService(tx as unknown as Db).update(
@@ -1584,6 +1600,8 @@ async function recoverCommittedNativeChatResponseInScope(
             await notifyChatRunMilestones(tx, input);
             const continuousReplies = { ...record(record(run.resultJson).continuousReplies) };
             let commentId: string | null = null;
+            // One text alone can settle a finished task's report.
+            const reporting = await reportingReply(tx, run.id, replies);
             for (const reply of replies) {
               // Include soft-deleted comments in the lookup. Replaying a reply
               // must not resurrect it or turn a same-text note into its receipt.
@@ -1592,7 +1610,7 @@ async function recoverCommittedNativeChatResponseInScope(
                 commentId = existing.id;
               } else {
                 const comment = await issueService(db).addComment(issue.id, reply.text, { agentId: run.agentId, runId: run.id },
-                  { authorizationReason: replyAuthorization, completionReply: true, clientRequestId: reply.key }, tx);
+                  { authorizationReason: replyAuthorization, completionReply: reply === reporting, clientRequestId: reply.key }, tx);
                 if (comment.clientRequestId !== reply.key || comment.createdByRunId !== run.id || comment.authorAgentId !== run.agentId) {
                   throw new Error("Steered chat reply did not return its exact comment");
                 }
@@ -1608,6 +1626,9 @@ async function recoverCommittedNativeChatResponseInScope(
               // The source event lets a reader find this reply's native completion exactly.
               continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds, sourceEventId: reply.sourceEventId };
             }
+            // Each finished task is settled by the saved text that links it: with several tasks, not by one text alone.
+            for (const reply of replies) if (reply !== reporting)
+              await acknowledgeChatCompletionReply(tx, run.id, (continuousReplies[reply.key] as { commentId: string }).commentId);
             await tx.update(heartbeatRuns).set({
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
                 continuousReplies,
@@ -2036,6 +2057,11 @@ export async function finalizeNativeRun(input: {
       ],
     };
     const monitorWaitAt = scheduledIssueMonitorWait(authoritativeIssue, run.agentId);
+    const preservedResult = run.status !== "running"
+      ? readPreservedNativeResultFinalization(input.db, {
+          companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
+        }, false, assessment.continuation?.kind === "monitor" && authoritativeIssue.status === "blocked" && !isConversation(authoritativeIssue))
+      : Promise.resolve(null);
     // An accepted monitor wait a person cleared before finalization (fork). The
     // governance gate is read later; the pause-hold read below already covers it.
     const clearedMonitorWaitBeforeGovernance = resultRow.schemaStatus === "accepted" && terminalState === "succeeded" &&
@@ -2068,11 +2094,7 @@ export async function finalizeNativeRun(input: {
       executionStageApprovedSettled,
       hasQueuedChatRequestSettled,
     ] = await Promise.allSettled([
-      run.status !== "running"
-        ? readPreservedNativeResultFinalization(input.db, {
-            companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
-          })
-        : Promise.resolve(null),
+      preservedResult,
       (async () => {
         const publishedReviewContinuation = assessment.reportedDisposition === "yielded" &&
           isPublishedGitHubReviewCompletionContinuation(assessment.continuation)
@@ -2098,9 +2120,9 @@ export async function finalizeNativeRun(input: {
       })(),
       terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
         assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "monitor"
-        ? readNativePreservedMonitorWait(input.db, {
+        ? preservedResult.then(proof => readNativePreservedMonitorWait(input.db, {
           companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
-        }, authoritativeIssue)
+        }, authoritativeIssue, proof?.monitorRestoreStatus))
         : Promise.resolve(null),
       terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
         // Fork: `done` from a run that was started in Plan mode needs its plan reviewed too. An ordinary run's `done` stays as it is.
@@ -2273,6 +2295,7 @@ export async function finalizeNativeRun(input: {
       retiredCaseHandoffSuperseded: hasRetiredCaseHandoffContinuation(result) && !ownsProviderFailureDecision,
       monitorWaitDispatched: monitorDelivery !== null,
       monitorWaitPreserved: preservedMonitorWait !== null,
+      monitorRestoreStatus: preservedResultFinalization?.monitorRestoreStatus,
       monitorWaitSuperseded: supersededMonitorWait !== null,
       monitorWaitCleared: clearedMonitorWaitCandidate && pauseHold === null,
       monitorWaitAuthorized: authoritativeIssue.workMode === "standard" && authoritativeIssue.executionRunId === run.id && monitorWaitAt !== null,
@@ -2537,6 +2560,9 @@ export async function finalizeNativeRun(input: {
         priorStatusVersion: Number(authoritativeIssue.statusVersion),
         priorDecisionId: authoritativeIssue.lastStatusDecisionId,
         decision,
+        // piRefusal comes only from isPiPolicyRefusal on the bound turn's persisted failure.
+        codingTurnRefused: Boolean(piRefusal) && ownsProviderFailureDecision && !stopRequested && !reviewContext &&
+          !governanceGate && !pauseHold && terminalState === "failed" && input.workspaceFinalizeStatus === "succeeded",
         requirePreservedResultFinalization: preservedResultFinalization ?? undefined,
         companyStoppedResultId: input.workspaceFinalizeStatus === "succeeded" && terminalState === "succeeded"
           && stoppedByCompanyOnly(run) ? resultRow.id : undefined,

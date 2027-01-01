@@ -48,6 +48,7 @@ import type {
 import {
   resolveRunnerEnvironmentForRun,
   resolveRunnerReconnectGraceMsForRun,
+  runnerIdleTimeoutOverrideMs,
   runnerLifecycleDefaultNeedsLeaseProbe,
   resolveWarmRunnerIdleTimeoutMsForRun,
 } from "./runner-environment-lifecycle.js";
@@ -347,6 +348,10 @@ function providerRenewsLeaseForRun(metadata: Record<string, unknown> | null | un
   return typeof runId === "string" && renewal?.runId === runId
     && typeof renewal.until === "number" && Number.isFinite(renewal.until) && renewal.until > Date.now();
 }
+
+/** This is a start's first command. A sandbox that just woke up can answer it late, so it has the bridge's own limit for one
+ * control command, as the GitHub launchers have. */
+const CLEAR_CONVERSATIONS_TIMEOUT_MS = 30_000;
 
 export function environmentRunOrchestrator(
   db: Db,
@@ -722,6 +727,7 @@ export function environmentRunOrchestrator(
     }
 
     // Step 2: Acquire lease
+    const idleOverrideMs = runnerIdleTimeoutOverrideMs(input.adapterConfig);
     const warmRunnerIdleTimeoutMs = resolveWarmRunnerIdleTimeoutMsForRun(
       selectedEnvironment, input.adapterType, input.adapterConfig, input.admittedLifecycleMode, lifecycleDefaultContext,
     );
@@ -743,7 +749,10 @@ export function environmentRunOrchestrator(
       replacementWorkspaceCreation: input.replacementWorkspaceCreation,
       adapterType: input.adapterType ?? null,
       newRunHarness: newTaskHostRunHarness(environment.driver, input),
-      warmRunnerIdleTimeoutMs,
+      // Plugin tasks hash the resolved environment for placement. Keep this
+      // run's override separate, just like a sandbox provider's warm window.
+      warmRunnerIdleTimeoutMs: environment.driver === "plugin" && environment.config.runnerLifecycleMode === "warm"
+        ? idleOverrideMs : warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
       ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),
     };
@@ -864,6 +873,12 @@ export function environmentRunOrchestrator(
       [, executionTransport] = await allSettledOrThrow([activityLogPromise, resolveTransportPromise] as const);
     }
     const preResolvedSandboxConfig = toPreResolvedSandboxTargetConfig(environment);
+    if (preResolvedSandboxConfig && warmRunnerIdleTimeoutMs !== undefined && idleOverrideMs !== undefined) {
+      // Change just the target, not the environment checked against the saved
+      // boot binding. Explicit agent warmth otherwise reads legacy idleTimeoutMs.
+      preResolvedSandboxConfig.runnerIdleTimeoutMs = idleOverrideMs;
+      if (input.adapterConfig?.lifecycleMode === "warm") preResolvedSandboxConfig.runnerLifecycleMode = "warm";
+    }
     return {
       environment, lease: leaseRecord.lease, leaseContext: leaseRecord.leaseContext, executionTransport,
       ...(input.deferActivityLog ? { activityLogPromise } : {}),
@@ -956,7 +971,7 @@ export function environmentRunOrchestrator(
       await input.assertOwned?.();
       const cwd = typeof lease.metadata.remoteCwd === "string" ? lease.metadata.remoteCwd : "";
       const cleared = await environmentRuntime.execute({ environment, lease, command: "node",
-        args: ["-e", clearEarlierConversations, "--", cwd], cwd: "/", bypassSession: true, timeoutMs: 4_000 });
+        args: ["-e", clearEarlierConversations, "--", cwd], cwd: "/", bypassSession: true, timeoutMs: CLEAR_CONVERSATIONS_TIMEOUT_MS });
       if (cleared.timedOut || cleared.exitCode !== 0) {
         throw new EnvironmentRunError("workspace_realization_failed", "Could not clear temporary conversations in the sandbox");
       }
@@ -1301,6 +1316,8 @@ export function environmentRunOrchestrator(
     cancelActiveWork?: boolean;
 
     respectCleanupDeadlines?: boolean;
+    /** Fork: hears of each lease left to the run's own server, and until when. */
+    waitsForServer?: (leaseId: string, until: number) => void;
     /** Explicit paperclip_runner resource lifecycle. Omitted for legacy adapters. */
     providerResourceDisposition?: ProviderResourceDisposition;
     nativeLifecycleTelemetry?: {
@@ -1325,7 +1342,8 @@ export function environmentRunOrchestrator(
         input.providerResourceDisposition,
       ];
       if (input.cancelActiveWork) releaseArgs[4] = true;
-      if (input.respectCleanupDeadlines) releaseArgs[5] = { respectCleanupDeadlines: true };
+      if (input.respectCleanupDeadlines || input.waitsForServer) releaseArgs[5] = {
+        ...(input.respectCleanupDeadlines ? { respectCleanupDeadlines: true } : {}), ...(input.waitsForServer ? { waitsForServer: input.waitsForServer } : {}) };
       releasedLeases = await environmentRuntime.releaseRunLeases(...releaseArgs);
     } catch (err) {
       result.errors.push({ leaseId: "*", error: err });

@@ -229,6 +229,11 @@ export function restoreStoppedCommentDrafts(
   }
 }
 
+/** Two texts for one box, the older one above. A blank one leaves no empty lines. */
+export function textAbove(older: string, newer: string): string {
+  return !newer.trim() ? older : !older.trim() ? newer : `${older}\n\n${newer}`;
+}
+
 export function loadDraft(draftKey: string): string {
   return loadDraftIfAvailable(draftKey) ?? "";
 }

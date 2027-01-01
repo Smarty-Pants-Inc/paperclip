@@ -39,6 +39,7 @@ import {
   pendingStopCheckSql,
 } from "../environment-cleanup-state.js";
 import { PENDING_CLEANUP_SWEEP_CONCURRENCY } from "../environment-cleanup-work.js";
+import { firstCleanupReasonSql } from "../cleanup-first-reason.fork.js";
 import { currentControllerProcess, readControllerProcess } from "../controller-process-identity.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "../native-runtime/native-execution-lease.js";
@@ -49,7 +50,7 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
-import { peerWarmCloseHoldEnds, stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
+import { peerWarmCloseHoldEnds, stopWarmSandboxesPastWindowWhenDue, warmCloseOverdue } from "../warm-sandbox-expiry.js";
 import { registerEmergencySandboxStops } from "../own-sandbox-stop.fork.js";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
@@ -1757,7 +1758,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
               pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true,
               pendingCleanupLeaseExpiresAtMs: now.getTime() + 15 * 60_000,
               pendingCleanupController: { ...controller, attemptId, countedAttempt, nextStopCheck, ordinaryAt },
-            })}::jsonb`,
+            })}::jsonb || ${firstCleanupReasonSql()}`,
           lastUsedAt: cleanupLastUsedAt(now),
           updatedAt: now,
         })
@@ -1896,7 +1897,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     // A cancelled preparation can still be legacy: it never entered native dispatch.
     const borrowedClose = readWarmCloseOwed(lease)?.borrowedCloseBootId;
-    if (!deferral && !borrowedClose && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
+    // Fork: nobody put this release off, and nobody else comes back to it. Files still to be saved have their own road.
+    const overdue = !deferral && !borrowedClose && await warmCloseOverdue(db, lease) && !await nativeWorkspaceExportPendingForLease(db, lease);
+    if (!deferral && !borrowedClose && !overdue && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
     const [owner] = await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
     const heldUntil = Math.max(run.controllerLeaseExpiresAt?.getTime() ?? 0,
@@ -1907,7 +1910,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
       status: run.status, failureReason: run.error ?? undefined,
-      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : "destroy" });
+      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : overdue ? "stop_and_retain" : "destroy" });
     const [after] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
       .from(environmentLeases).where(eq(environmentLeases.id, lease.id));
     if (after?.status !== "active") {

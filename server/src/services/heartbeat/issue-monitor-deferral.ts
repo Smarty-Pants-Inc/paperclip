@@ -1,6 +1,34 @@
-import { issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
+import { newPrivateRootsDisabled } from "../new-private-root.js";
+import { boundRunIssueIdSql } from "../run-task-binding.js";
+
+// Both scheduling and admission (after locking the issue) must wait for the
+// result, not just the status write. Keep the task and lock lookups separate
+// so each can use its own index.
+function unsettledMonitorRun(binding: SQL) {
+  return sql`exists (select 1 from ${heartbeatRuns}
+    where ${heartbeatRuns.companyId} = ${issues.companyId} and ${binding}
+      and (${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')
+        or exists (select 1 from ${nativeRunFinalizations} finalization
+          where finalization.company_id = ${heartbeatRuns.companyId}
+            and finalization.run_id = ${heartbeatRuns.id}
+            and finalization.phase not in ('committed', 'terminal_failure')
+            and not (finalization.result_id is null
+              and coalesce(finalization.failure_detail->>'replacementDenied', '') <> ''))))`;
+}
+
+export function activeNativeMonitorRun() {
+  return unsettledMonitorRun(sql`${heartbeatRuns.nativeIssueId} = ${issues.id} and ${heartbeatRuns.runtimeMode} = 'native'`);
+}
+
+// Only an actual binding to this task is a same-task holder. A run on
+// another task or an unscoped heartbeat can take this lock; neither
+// should absorb this task's wake.
+export function monitorHeldByAnotherTask() {
+  return unsettledMonitorRun(sql`${heartbeatRuns.id} = ${issues.executionRunId} and ${boundRunIssueIdSql()} is distinct from ${issues.id}::text`);
+}
 
 export const ISSUE_MONITOR_DEFERRAL_BASE_DELAY_MS = 30_000;
 export const ISSUE_MONITOR_DEFERRAL_MAX_DELAY_MS = 60 * 60_000;
@@ -193,9 +221,21 @@ function parkedOnUnchangedRecoveryHoldSql() {
         end))), false)`;
 }
 
+// Match the closedPlace fallback in dispatch: a closed project turns
+// recovery into an owner wake, not a deadline to retry on every tick.
+export function monitorRecoversWithoutWake() {
+  const policy = sql`coalesce(${issues.executionPolicy}->'monitor'->>'recoveryPolicy', 'wake_owner')`;
+  const open = newPrivateRootsDisabled()
+    ? sql`not exists (select 1 from ${projects}
+        where ${projects.id} = ${issues.projectId} and ${projects.companyId} = ${issues.companyId}
+          and ${projects.visibility} = 'private' and ${projects.archivedAt} is not null)`
+    : sql`true`;
+  return sql`(${policy} = 'escalate_to_board' or (${policy} = 'create_recovery_issue' and ${open}))`;
+}
+
 function nonWakeOwnerTimeoutAtSql() {
   return sql`(case
-    when coalesce(${issues.executionPolicy}->'monitor'->>'recoveryPolicy', 'wake_owner') in ('escalate_to_board', 'create_recovery_issue')
+    when ${monitorRecoversWithoutWake()}
       and (${issues.executionPolicy}->'monitor'->>'timeoutAt') ~ ${ISO_TS_REGEX}
     then (${issues.executionPolicy}->'monitor'->>'timeoutAt')::timestamptz
     else null
@@ -291,7 +331,7 @@ export function nextIssueMonitorAtSelectSql(heldWake?: SQL) {
   const retryAt = matchingDeferredRetryAtSql();
   return sql<string | null>`min(case
     when ${parked}
-    then greatest(${nonWakeTimeout}, ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond')
+    then greatest(${issues.monitorNextCheckAt}, ${nonWakeTimeout}, ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond')
     else greatest(${issues.monitorNextCheckAt}, ${retryAt}, ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond')
   end)`;
 }

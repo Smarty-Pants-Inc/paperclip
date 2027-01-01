@@ -126,6 +126,16 @@ Git still reports the objects that were never fetched as missing after a restore
 had and lost, or a repository that Git cannot read, refuses the save on the first try, and the refusal names the
 repository.
 
+When a project configures a ref or an existing branch, the clone checks out only
+that one. If the Git server supports filters, files that only the default branch has
+are then not fetched. A server without filter support, and a local path or `file://`
+origin, still send every file. A new task's other repositories are cloned while its
+primary one is still being cloned, at most four at once with the primary included.
+They wait in a private folder beside the task's folder, named at random for each
+attempt, and are moved into place once the primary repository is there; every check
+on a repository then runs in its final place. A recovery still prepares one
+repository at a time.
+
 After enrollment, roll back only to binaries that understand the same remote
 workspace authority and saved-version format. Older local-only binaries are
 unsupported rollback targets.
