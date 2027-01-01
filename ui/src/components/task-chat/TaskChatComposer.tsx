@@ -33,6 +33,8 @@ import {
   draftOwnerChangedSinceRead,
   loadDraft,
   loadDraftAttachments,
+  loadDraftRecoveryKey,
+  preserveDraftInTab,
   saveDraft,
   saveRestoredDraft,
   restoreStoppedCommentDrafts,
@@ -448,7 +450,7 @@ export function TaskChatComposer({
   onRestoreTask,
   onAssignNote,
   mobile = false,
-  draftKey,
+  draftKey: sharedDraftKey,
   queuedEdit = null,
   onQueuedEditChange,
   onSaveQueuedEdit,
@@ -464,6 +466,14 @@ export function TaskChatComposer({
   const streamlined = useStreamlinedTaskChatPresentation();
   const submitKey = useComposerSubmitKey();
   const stopControl = useComposerStop(onStop, stopPending, confirmedStoppedRunIds);
+  // A different tab may own the task's pending send. Stay with this tab's
+  // recovery draft through reload and send, without adopting the other request.
+  const [recovery, setRecovery] = useState<{ source: string; key: string } | null>(null);
+  const draftKey = useMemo(() => {
+    if (!sharedDraftKey) return sharedDraftKey;
+    if (recovery?.source === sharedDraftKey) return recovery.key;
+    return loadDraftRecoveryKey(sharedDraftKey) ?? sharedDraftKey;
+  }, [sharedDraftKey, recovery]);
   const [localBody, setLocalBody] = useState(() => (draftKey ? loadDraft(draftKey) : ""));
   const body = creation ? creation.value : localBody;
   const [submitting, setSubmitting] = useState(false);
@@ -659,6 +669,14 @@ export function TaskChatComposer({
   }
   function storeBelowPending(value: string) {
     const pending = pendingDraftRef.current;
+    if (!pending && !submittingRef.current && !uncertainSubmission && value.trim() &&
+        draftKey?.startsWith("paperclip:issue-comment-draft:") &&
+        !draftOwnerChangedSinceRead(draftKey) && loadDraftSubmission(draftKey)) {
+      const files = attachmentsRef.current.map(item => ({ ...item, inline: item.inline === true }));
+      const saved = preserveDraftInTab(draftKey, value, files);
+      if (saved.persisted) setRecovery({ source: draftKey, key: saved.key });
+      return;
+    }
     if (!pending || pending.draftKey !== draftKey ||
         loadDraftSubmission(pending.draftKey)?.attemptId !== pending.attemptId) return;
     // Keep text typed during delivery durable too. Navigation may happen before
