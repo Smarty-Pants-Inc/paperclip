@@ -54,7 +54,7 @@ export function checkpointListing(run: SavedRun, id: string, pieces: Piece[]) {
 }
 
 export function wrapCheckpointKey(run: SavedRun, index: Listing, key: Buffer) {
-  return wrapFileKey(key, binding(run, index), "write");
+  return wrapFileKey(key, binding(run, index), "read");
 }
 
 export function sealPiece(run: SavedRun, id: string, n: number, key: Buffer, rows: SavedRecord[]) {

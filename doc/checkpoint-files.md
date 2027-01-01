@@ -48,14 +48,17 @@ All six entries are strings. Use lowercase UUIDs, UTC time in
 A later save invalidates the old comparison. The digest describes the
 **source** ciphertext, not a stable identifier for a restored journal.
 
+Never run `move` while the master key is being changed.
 After a key change, enable reads of the previous key and writes with the
 new key before moving anything. Keep the write key stable throughout the
 batch. `move` reseals each non-header record and wraps the file key with
 the current writer. Read-back compares the original and archived bytes
 after decryption, plus each part name, timestamp and source revision.
 The header stays in the database and requires normal key rotation.
-Existing files are not rewritten by this command. Do not retire a key
-while any retained header, file key or enclosed record still requires it.
+Existing files are not rewritten by this command. Before retiring the old
+master key, restore every run moved under it: each enclosed record is also
+sealed with that key, so rewrapping the file key alone is not enough.
+Do not retire a key while any retained header or record still requires it.
 
 ## Recovery
 

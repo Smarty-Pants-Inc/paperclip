@@ -175,7 +175,7 @@ function opened<T>(reader: Cipher, row: SavedRecord, use: (bytes: Buffer) => T) 
 }
 
 function reseal(rows: SavedRecord[], reader: Cipher) {
-  const writer = createLocalEncryptedCipher("write");
+  const writer = createLocalEncryptedCipher("read");
   return rows.map(row => ({
     part: row.part, at: row.at,
     material: opened(reader, row, bytes => JSON.stringify(writer.encryptBytes(bytes))),

@@ -41,6 +41,9 @@ does not make a note good.
   (`master_key_unavailable`), no such header (`master_key_proof_missing`)
   or failed authentication (`master_key_unverified`) means exit 1 without
   changing anything. Never use a copy note as proof of the server's key.
+* Do not run any event command during master key rotation. Until the first
+  checkpoint is saved under the new key, the newest header still proves
+  the old key. While old servers finish their turns, it can prove either key.
 * Allow scratch space for the prior object, proposed
   copy and read-back. These private, unnamed files contain only sealed
   bytes; decoded rows and gzip bytes are never spooled to local files. Check
