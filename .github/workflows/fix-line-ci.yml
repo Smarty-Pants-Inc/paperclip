@@ -2517,7 +2517,7 @@ jobs:
   # signer on the default branch still decides from the completed attempt.
   repeat:
     name: repeat
-    needs: [gate, general_tests, verify_paperclip_runner, verify_serialized_server, sandbox_provider_tests]
+    needs: [gate, typecheck_release_registry, general_tests, verify_paperclip_runner, verify_serialized_server, sandbox_provider_tests]
     if: >-
       !cancelled() && needs.gate.result == 'success' &&
       github.event_name == 'pull_request' &&
