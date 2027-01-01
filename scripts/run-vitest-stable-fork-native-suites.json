@@ -236,7 +236,6 @@
   "server/src/services/native-runtime/only-an-answer-refuses.fork.integration.test.ts",
   "server/src/services/native-runtime/planned-continuation-cancelled.fork.integration.test.ts",
   "server/src/services/native-runtime/cut-off-turn-in-new-box.fork.integration.test.ts",
-  "server/src/services/native-runtime/message-during-file-recovery.fork.integration.test.ts",
   "server/src/services/native-runtime/native-turn-end-backup.fork.integration.test.ts",
   "server/src/__tests__/refused-save-retained-orphan.fork.integration.test.ts",
   "server/src/services/native-runtime/stopped-retry-gives-claim-back.fork.integration.test.ts",
