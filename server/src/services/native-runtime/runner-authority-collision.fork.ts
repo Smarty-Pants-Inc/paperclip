@@ -88,6 +88,17 @@ export async function besideTheSave(saved: string, copy: string, sessionId: stri
   return null;
 }
 
+/** Fork: whether a new copy has fewer entries of the conversation than this server's file of the last save. For a file that is damaged, while
+ * the store has no whole one to compare with: which entries are the same can't be told any more, but an older version has fewer. */
+export async function hasFewerEntries(saved: string, copy: string, sessionId: string | undefined): Promise<boolean> {
+  const count = async (file: string) => { let entries = 0; for await (const _ of entriesOf(file)) entries++; return entries; };
+  for (const { path } of await savedConversationFiles(saved, sessionId)) {
+    const file = join(copy, "runner", path);
+    if (!(await stat(file).catch(missingConversationFile))?.isFile() || await count(file) < await count(join(saved, "runner", path))) return true;
+  }
+  return false;
+}
+
 /** Every state a Runner writes for itself. */
 const LIFECYCLES = ["connecting", "ready", "backpressure", "recoverable_failure", "unrecoverable", "suspended", "stopped", "revoked"];
 
