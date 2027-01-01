@@ -1,4 +1,4 @@
-# A trial of line-reds.yml on two full runs that have ended. It comments nowhere. Not for landing.
+# A trial of line-reds.yml on two full runs that have ended. It may not write, and never lands.
 name: Line reds trial
 on:
   push:
@@ -34,8 +34,8 @@ jobs:
       - id: compare
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN: '53118045246'
-          BEFORE: '53110105190'
+          RUN: '53136195588'
+          BEFORE: '53135063307'
           ACTION: ${{ github.event.action }}
         run: |
           args=(--run "$RUN" --line "$LINE" --state state.json)
@@ -112,7 +112,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # What is red again, on each landing between the two full runs.
+  # What is red again, twice on each landing between the two full runs, on the older run's commit and on this one.
   alone:
     name: alone ${{ matrix.machine.id }}
     needs: narrow
@@ -128,7 +128,9 @@ jobs:
         machine: ${{ fromJSON(needs.narrow.outputs.machines) }}
     steps: *alone
 
-  tell:
+  # The same without the right to write: nothing new to repeat, only the age to check, or a start by hand without comments.
+  look:
+    name: tell
     needs: [compare, narrow, alone]
     if: always() && needs.compare.result == 'success'
     runs-on: ubuntu-latest
@@ -136,8 +138,9 @@ jobs:
     permissions:
       actions: read
       contents: read
-      pull-requests: write # the comment on the pull request
-    steps:
+    env:
+      DRY_RUN: true
+    steps: 
       - *node
       - *line
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -145,7 +148,6 @@ jobs:
           name: ${{ needs.narrow.result == 'success' && 'line-reds-narrowed' || 'line-reds-compared' }}
       - env:
           GH_TOKEN: ${{ github.token }}
-          DRY_RUN: 'true'
         run: |
           args=(--watch "$GITHUB_RUN_ID" --line "$LINE" --state state.json --report report.json)
           if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
