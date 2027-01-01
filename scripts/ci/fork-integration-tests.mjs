@@ -128,34 +128,85 @@ function keepsOriginal(file, name, factory) {
 const spies = (options) => options?.type === "ObjectExpression" && options.properties.length === 1 &&
   (options.properties[0].key?.name ?? string(options.properties[0].key)) === "spy" && bare(options.properties[0].value)?.value === true;
 
+// Which names the file's own code gives, and where each holds: variables, parameters, functions, classes, and imports
+// that aren't Vitest's. isMadeHere says whether such a name hides Vitest's at this place, isMaking whether this is where
+// the name is given.
+function nameIndex({ nodes, parents }) {
+  const names = new Map(); // the place where names hold -> those names
+  const makings = new Set();
+  const isPlace = (node) => isFunction(node) || /^(?:Program|BlockStatement|StaticBlock|For\w*Statement|SwitchStatement|CatchClause)$/.test(node.type);
+  const around = (node, fits = isPlace) => {
+    for (node = parents.get(node); !fits(node); ) node = parents.get(node);
+    return node;
+  };
+  const take = (place, pattern) => {
+    if (pattern?.type === "Identifier") {
+      names.set(place, (names.get(place) ?? new Set()).add(pattern.name));
+      makings.add(pattern);
+    }
+    for (const part of pattern?.properties ?? pattern?.elements ?? []) take(place, part?.value ?? part);
+    for (const part of [pattern?.left, pattern?.argument, pattern?.parameter]) if (part) take(place, part);
+  };
+  for (const node of nodes) {
+    if (node.type === "VariableDeclarator")
+      take(around(node, parents.get(node).kind === "var" ? (up) => isFunction(up) || up.type === "Program" : isPlace), node.id);
+    if (/^(?:Function|Class)Declaration$/.test(node.type)) take(around(node), node.id);
+    if (/^(?:Function|Class)Expression$/.test(node.type)) take(node, node.id);
+    if (isFunction(node)) for (const parameter of node.params) take(node, parameter);
+    if (node.type === "CatchClause") take(node, node.param);
+    if (node.type === "ImportDeclaration" && node.source.value !== "vitest") for (const { local } of node.specifiers) take(parents.get(node), local);
+  }
+  const isMadeHere = (node) => {
+    for (let place = parents.get(node); place; place = parents.get(place)) if (names.get(place)?.has(node.name)) return true;
+    return false;
+  };
+  return { isMadeHere, isMaking: (node) => makings.has(node) };
+}
+
+// The calls of vi that give vi back, by Vitest's types. The others give something else: vi.mocked(server) is the server.
+const GIVES_VI_BACK = /^(?:use(?:Fake|Real)Timers|(?:run|advance|clear|reset|restore|stub|unstub)[A-Z]\w*|setSystemTime|setTimerTickMode)$/;
+
 // "whole" when a mock of ours doesn't keep the original, "partial" when it does, "unread" when only a run would tell.
 function mocks(file) {
   const found = new Set();
   const isMock = (name) => name === "mock" || name === "doMock";
-  for (const node of file.nodes) {
-    const callee = node.type === "CallExpression" && bare(node.callee);
-    // Whatever it's called on: vi, another name for it, or what vi.mock(...) gave back.
-    const name = callee && isMock(property(callee)) ? string(node.arguments[0]) : undefined;
-    if (name !== undefined && OUR_MODULE.test(name)) {
-      const second = bare(node.arguments[1]);
-      found.add(spies(second) || keepsOriginal(file, name, second) ? "partial" : "whole");
-    }
-  }
-  // Every other use of vi has to be a plain vi.something. Handed on, taken apart or asked for a computed name, it can mock unseen.
-  const vi = new Set(["vi"]);
+  const names = new Set(["vi"]);
+  const wholeVitest = new Set(["globalThis"]);
   for (const node of file.nodes)
     if (node.type === "ImportDeclaration" && node.source.value === "vitest")
       for (const { type, imported, local } of node.specifiers)
-        if (type !== "ImportSpecifier" || ["vi", "vitest"].includes(imported.name ?? imported.value)) vi.add(local.name);
-  for (const node of readers(file, vi)) {
+        if (type !== "ImportSpecifier") wholeVitest.add(local.name);
+        else if (["vi", "vitest"].includes(imported.name ?? imported.value)) names.add(local.name);
+  const { isMadeHere, isMaking } = nameIndex(file);
+  // Is this Vitest's vi? "sure" for its name and for vitest.vi, "unsure" when that name or member can be something else
+  // here, and nothing for any other object: server.mock("./store") is a route, not a module.
+  const isMember = (node) => ["vi", "vitest"].includes(property(node));
+  const isVi = (node) => {
+    if (node?.type === "Identifier") return names.has(node.name) && (isMadeHere(node) ? "unsure" : "sure");
+    if (isMember(node)) return wholeVitest.has(bare(node.object).name) && !isMadeHere(bare(node.object)) ? "sure" : "unsure";
+    if (node?.type === "AwaitExpression") return isVi(bare(node.argument)) && "unsure";
+    const callee = node?.type === "CallExpression" && bare(node.callee);
+    const given = callee?.type === "MemberExpression" && isVi(bare(callee.object));
+    return given && (GIVES_VI_BACK.test(property(callee)) ? given : "unsure");
+  };
+  for (const node of file.nodes) {
+    const callee = node.type === "CallExpression" && bare(node.callee);
+    const vitest = callee && isMock(property(callee)) && isVi(bare(callee.object));
+    if (!vitest) continue;
+    const name = string(node.arguments[0]);
+    const second = bare(node.arguments[1]);
+    if (name === undefined || (vitest === "unsure" && OUR_MODULE.test(name))) found.add("unread");
+    else if (OUR_MODULE.test(name)) found.add(spies(second) || keepsOriginal(file, name, second) ? "partial" : "whole");
+  }
+  // Every use of vi has to be a plain vi.something(...). Handed on, taken apart or asked for a computed name, it can mock unseen.
+  wholeVitest.delete("globalThis");
+  for (const node of [...readers(file, new Set([...names, ...wholeVitest])), ...file.nodes.filter(isMember)]) {
+    if (isMaking(node)) continue;
     const member = holder(file, node);
     const name = bare(member.object) === node ? property(member) : undefined;
-    if (!name || name === "vi" || name === "vitest") found.add("unread"); // also the vi of import * as vitest
-    if (!isMock(name)) continue;
-    const call = holder(file, member);
-    const plain = bare(call.callee) === member && holder(file, call).type === "ExpressionStatement";
-    if (!plain || string(call.arguments[0]) === undefined) found.add("unread");
+    if (!name || (isMock(name) && bare(holder(file, member).callee) !== member)) found.add("unread");
   }
+  if (file.nodes.some((node) => node.type === "ImportExpression" && string(node.source) === "vitest")) found.add("unread");
   return found;
 }
 
