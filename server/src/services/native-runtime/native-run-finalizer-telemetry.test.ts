@@ -920,7 +920,7 @@ describeEmbeddedPostgres("native run finalizer / status decision committer — a
       const deadline = Date.now() + 10_000;
       for (;;) {
         const [waiting] = await db.execute<{ count: number }>(
-          sql`select count(*)::int as count from pg_locks where not granted and locktype in ('tuple', 'transactionid')`,
+          sql`select count(*)::int as count from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and locktype in ('tuple', 'transactionid')`,
         );
         if (Number(waiting?.count) > 0) break;
         if (Date.now() > deadline) throw new Error("finalizer never waited for the Stop lock");

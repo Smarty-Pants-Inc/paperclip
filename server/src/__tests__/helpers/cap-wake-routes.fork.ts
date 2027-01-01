@@ -101,7 +101,7 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
         }, { timeout: 10_000 }).toBeGreaterThan(0);
         posted = post(issueId, "Please include the checklist.");
         await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
-          where not granted and ${writer} = any(pg_blocking_pids(pid))`)).length, { timeout: 10_000 }).toBeGreaterThan(0);
+          where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and ${writer} = any(pg_blocking_pids(pid))`)).length, { timeout: 10_000 }).toBeGreaterThan(0);
       });
       await finishing;
       return await posted!;

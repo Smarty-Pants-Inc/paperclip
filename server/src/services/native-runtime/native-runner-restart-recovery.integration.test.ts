@@ -1191,7 +1191,7 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       } finally { clearTimeout(deadline); }
       const [connections] = await fixtures[0].db.execute(sql`select count(*)::int as count from pg_stat_activity
         where datname = current_database() and application_name = 'paperclip-runner-checkpoint'
-          and pid in (select pid from pg_locks where not granted)`);
+          and pid in (select pid from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted)`);
       expect(Number(connections.count)).toBe(2);
       release(); await locked;
       await Promise.all(pending);

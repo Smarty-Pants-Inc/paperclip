@@ -633,7 +633,7 @@ describe("personal Muse control plane",()=>{
       await expect.poll(()=>nativePid,{timeout:5000,interval:25}).toBeGreaterThan(0);
       await entered;
       const admissionKey=`paperclip:external-admission:${f.company.id}:${f.agent.id}`;
-      const nativeAdmission=await db.execute<{pid:number}>(sql`select pid from pg_locks where pid=${nativePid} and locktype='advisory' and granted and objsubid=1
+      const nativeAdmission=await db.execute<{pid:number}>(sql`select pid from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and pid=${nativePid} and locktype='advisory' and granted and objsubid=1
         and classid=((hashtextextended(${admissionKey},0)>>32)&4294967295)::oid and objid=(hashtextextended(${admissionKey},0)&4294967295)::oid`);
       expect(nativeAdmission).toHaveLength(1);
       idle=f.broker.act(f.subject,command).then(result=>({result}),error=>({error}));
@@ -782,7 +782,7 @@ describe("personal Muse control plane",()=>{
         idlePid=waiter?.pid??0;return idlePid;
       },{timeout:5000,interval:25}).toBeGreaterThan(0);
       const privacyKey=`issue-privacy-tree:${f.company.id}`;
-      const privacyOwners=await db.execute<{pid:number}>(sql`select pid from pg_locks where locktype='advisory' and granted
+      const privacyOwners=await db.execute<{pid:number}>(sql`select pid from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype='advisory' and granted
         and pid in (${nativePid},${idlePid}) and objsubid=1
         and classid=((hashtextextended(${privacyKey},0)>>32)&4294967295)::oid
         and objid=(hashtextextended(${privacyKey},0)&4294967295)::oid order by pid`);

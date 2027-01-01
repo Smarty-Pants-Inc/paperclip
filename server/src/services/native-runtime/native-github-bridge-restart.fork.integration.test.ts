@@ -139,7 +139,7 @@ describeEmbeddedPostgres("a run's GitHub commands while its server restarts", ()
     await isLocked;
     const asked = work.gh();
     try {
-      await expect.poll(async () => (await t.db.execute(sql`select 1 from pg_locks where not granted and relation = 'run_identity_contexts'::regclass`)).length,
+      await expect.poll(async () => (await t.db.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and relation = 'run_identity_contexts'::regclass`)).length,
         { timeout: 20_000, message: "lookups that wait" }).toBeGreaterThan(0);
       expect(await restart(work, beforeStop(async () => { lookUp(); await held; await delay(SLOW_STOP_MS); }), [asked]), "bridges in the box").toBe(1);
     } finally {

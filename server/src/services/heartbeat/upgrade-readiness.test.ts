@@ -465,7 +465,7 @@ postgresTests("upgrade readiness persisted execution evidence", () => {
       wake = heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual",
         requestedByActorType: "user", requestedByActorId: "readiness-user" });
       await vi.waitFor(async () => {
-        const locks = await db.execute(sql`select 1 from pg_stat_activity where wait_event_type = 'Lock' and query like '%from agents where id =%for update%'`);
+        const locks = await db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like '%from agents where id =%for update%'`);
         expect(locks.length).toBeGreaterThan(0);
       }, { timeout: 20_000, interval: 100 });
       expect(await saved()).toEqual([]);

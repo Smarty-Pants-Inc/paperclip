@@ -34,7 +34,7 @@ describe("native workspace failure write under a deadlock", () => {
       agentLocked();
       for (let waited = 0; ; waited += 25) {
         const blocked = await db.execute<{ pid: number }>(sql`select pid from pg_stat_activity
-          where wait_event_type = 'Lock' and query like 'insert into "issue_recovery_actions"%'`);
+          where datname = current_database() and wait_event_type = 'Lock' and query like 'insert into "issue_recovery_actions"%'`);
         if (blocked.length) break;
         if (waited > 30_000) throw new Error("failure write never waited on the agent row");
         await new Promise(resolve => setTimeout(resolve, 25));

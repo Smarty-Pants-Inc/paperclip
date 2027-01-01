@@ -254,7 +254,7 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
         await tx.execute(sql`lock table agent_wakeup_requests in share mode`);
         locked();
         const waiting = async (mode: string) => (await tx.execute(sql`select 1 from pg_locks
-          where relation = 'agent_wakeup_requests'::regclass and not granted and mode = ${mode}
+          where pid in (select pid from pg_stat_activity where datname = current_database()) and relation = 'agent_wakeup_requests'::regclass and not granted and mode = ${mode}
           and pg_backend_pid() = any(pg_blocking_pids(pid))`)).length > 0;
         await waitForCondition("local status retry inserting", () => waiting("RowExclusiveLock"));
         const skip = db.transaction(async owner => {

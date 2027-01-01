@@ -378,7 +378,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
   async function waitForRowWaiter(db: Db, blocker?: number) {
     const deadline = Date.now() + 5000;
     do {
-      const [waiting] = await db.execute(sql`select pid from pg_locks where not granted
+      const [waiting] = await db.execute(sql`select pid from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted
         and coalesce(${blocker ?? null}::int, pg_backend_pid()) = any(pg_blocking_pids(pid)) limit 1`);
       if (waiting) return Number(waiting.pid);
     } while (Date.now() < deadline);
@@ -949,7 +949,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
         edit = patch({ status: "blocked", blockedByIssueIds: [blockerId] });
         const deadline = Date.now() + 5000;
         do {
-          const [waiting] = await tx.execute(sql`select 1 from pg_locks where locktype = 'advisory'
+          const [waiting] = await tx.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory'
             and objid = 27465702 and not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`);
           if (!waiting) continue;
           const [visible] = await tx.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));

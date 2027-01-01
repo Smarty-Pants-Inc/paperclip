@@ -693,7 +693,7 @@ describe("durable Grok routine qualification", () => {
       if (++authorityChecks === 3) {
         accepting = accept();
         await vi.waitFor(async () => {
-          const waiting = await db.execute(sql`select pid from pg_locks where locktype = 'advisory' and not granted`);
+          const waiting = await db.execute(sql`select pid from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and not granted`);
           expect(waiting.length).toBeGreaterThan(0);
         });
       }

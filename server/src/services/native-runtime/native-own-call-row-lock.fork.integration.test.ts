@@ -100,7 +100,7 @@ describeEmbeddedPostgres("a running run's own call and the row of its lease", ()
         });
         const answer = call(work);
         await waitForCondition("the call's statement to be open", async () => (await outside.execute(sql`
-          select 1 from pg_locks where relation = 'own_call_gate'::regclass and not granted`)).length > 0);
+          select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and relation = 'own_call_gate'::regclass and not granted`)).length > 0);
         const result = await during();
         open();
         return { result, answer: await answer };

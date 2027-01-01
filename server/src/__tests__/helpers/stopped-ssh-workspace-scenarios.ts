@@ -303,7 +303,7 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
               await stop(first!.id);
               await expect.poll(async () => [...await tx`select (runner_profile_json#>>'{nativeWorkspaceFinalizationOwner,pid}')::int as owner
                 from heartbeat_runs where id=${first!.id} and status='cancelled' and exists
-                (select 1 from pg_locks where locktype='advisory' and classid=4109 and objid=1 and not granted)`],
+                (select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype='advisory' and classid=4109 and objid=1 and not granted)`],
               { timeout: 30_000 }).toEqual([{ owner: previous.pid }]);
               process.kill(previous.pid!, "SIGKILL");
               // PostgreSQL can keep waiting on the test barrier after the client
@@ -330,7 +330,7 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
               await tx`select pg_advisory_xact_lock(4109, 2)`;
               await stop(first!.id);
               await expect.poll(async () => [...await tx`select 1 as waiting from pg_locks
-                where locktype='advisory' and classid=4109 and objid=2 and not granted`], { timeout: 60_000 }).toHaveLength(1);
+                where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype='advisory' and classid=4109 and objid=2 and not granted`], { timeout: 60_000 }).toHaveLength(1);
               if (scenario === "write during save") await writeFile(join(first!.cwd, "late.txt"), note);
               else {
                 await writeFile(join(first!.cwd, "write"), "");

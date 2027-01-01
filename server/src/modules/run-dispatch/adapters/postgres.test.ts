@@ -1251,7 +1251,7 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
         SELECT EXISTS (
           SELECT 1
           FROM pg_stat_activity
-          WHERE state = 'active'
+          WHERE datname = current_database() and state = 'active'
             AND wait_event_type = 'Lock'
             AND query ILIKE ${`%${tableName}%`}
             AND query ILIKE '%for update%'

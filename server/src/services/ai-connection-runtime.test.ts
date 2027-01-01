@@ -194,7 +194,7 @@ describe("prepareManagedAiRuntime query efficiency and safety", () => {
       await vi.waitFor(async () => {
         const blocked = await db3.execute(sql`
           select pid from pg_stat_activity
-          where wait_event_type = 'Lock'
+          where datname = current_database() and wait_event_type = 'Lock'
             and query ilike '%for share of "company_secrets"%'
         `);
         expect(blocked.length).toBeGreaterThan(0);

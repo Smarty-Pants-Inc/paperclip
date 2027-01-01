@@ -397,7 +397,7 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
 
     // Confirm zero advisory locks remain held in pg_locks after completion/error/abort.
     const lockRows = await workerADb.execute<{ count: string }>(
-      sql`select count(*)::text as count from pg_locks where locktype = 'advisory' and database = (select oid from pg_database where datname = current_database())`,
+      sql`select count(*)::text as count from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and database = (select oid from pg_database where datname = current_database())`,
     ) as unknown as Array<{ count: string }>;
     expect(Number(lockRows[0]?.count ?? 0)).toBe(0);
   });

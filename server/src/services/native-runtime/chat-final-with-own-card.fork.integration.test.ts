@@ -651,7 +651,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     let outcome: { answer: PromiseSettledResult<unknown>; release: PromiseSettledResult<unknown> } | null = null;
     const blocked = async (advisory: boolean) => {
       for (;;) {
-        const [row] = await db.execute(sql`select count(*)::int as n from pg_locks where not granted and (locktype = 'advisory') = ${advisory}`) as unknown as Array<{ n: number }>;
+        const [row] = await db.execute(sql`select count(*)::int as n from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and (locktype = 'advisory') = ${advisory}`) as unknown as Array<{ n: number }>;
         if (row!.n > 0) return;
         await new Promise(done => setImmediate(done));
       }

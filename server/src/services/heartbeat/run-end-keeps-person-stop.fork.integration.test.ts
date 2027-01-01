@@ -50,7 +50,8 @@ describe.skipIf(!support.supported)("the end of a run keeps the person's Stop th
   const thisRun = (run: RunRef) => and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId));
   const readRun = async (run: RunRef) => (await server.db.select().from(heartbeatRuns).where(thisRun(run)))[0]!;
   const blockedWriters = async () => (await server.db.execute<{ waiting: number }>(
-    sql`select count(*)::int as waiting from pg_locks where not granted`))[0]!.waiting;
+    // Other test files use the same Postgres server at the same time, so only this file's own database counts.
+    sql`select count(*)::int as waiting from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`))[0]!.waiting;
   const stopOn = (row: { resultJson: Record<string, unknown> | null }) =>
     Object.fromEntries(Object.entries(row.resultJson ?? {}).filter(([key]) => STOP_KEYS.includes(key)));
   /** The person presses Stop in the product. */

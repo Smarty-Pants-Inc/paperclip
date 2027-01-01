@@ -308,7 +308,7 @@ describe("a moved task's run that its server hands over while it starts, on the 
       await tx`select pg_advisory_xact_lock(${CHECKOUT_LOCK})`;
       const issueId = await c.task("Handed over while it starts");
       runId = (await until("the run's start to reach its checkout", async () =>
-        (await sql`select 1 from pg_locks where locktype = 'advisory' and not granted and objid = ${CHECKOUT_LOCK}`).length > 0
+        (await sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and not granted and objid = ${CHECKOUT_LOCK}`).length > 0
           ? (await c.runs(issueId)).find(run => run.status === "running") : null)).id;
       // The start waits with the task's row in hand. The task it reads from its checkout is in the new project.
       await sql`insert into moved_task_test.moves (issue_id, at_write, project_id) values (${issueId}, 'checkout', ${c.after.id})`;

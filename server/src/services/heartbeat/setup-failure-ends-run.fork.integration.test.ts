@@ -37,9 +37,9 @@ describeEmbeddedPostgres("a start whose setup falls", () => {
       if ${condition} then perform pg_advisory_xact_lock_shared(${key}); end if; return new; end $$`));
     await holder.execute(sql.raw(`create trigger ${name} before update on ${table} for each row execute function ${name}()`));
     return {
-      waiting: async () => (await t.db.execute(sql`select pid from pg_locks where ${mine}`)).length,
+      waiting: async () => (await t.db.execute(sql`select pid from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and ${mine}`)).length,
       /** The sessions that wait here end, as they do when their server dies. */
-      end: () => t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where ${mine}`),
+      end: () => t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and ${mine}`),
       async free() { await holder.execute(sql`select pg_advisory_unlock(${key}::bigint)`); },
       async drop() { await holder.execute(sql.raw(`drop function ${name}() cascade`)); await holder.$client.end(); },
     };

@@ -559,7 +559,7 @@ describeEmbeddedPostgres("a message after a person's Stop during a slow start", 
     let stopped: Promise<unknown> = Promise.resolve();
     try {
       stopped = stopAtTheMove(start => slowStart("the same", "is whole", start));
-      const lettingGo = async () => (await barrier.execute(sql`select 1 from pg_locks where locktype = 'advisory' and objid = 4711 and not granted`)).length > 0;
+      const lettingGo = async () => (await barrier.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and objid = 4711 and not granted`)).length > 0;
       await expect.poll(lettingGo, { timeout: 120_000, interval: 20 }).toBe(true);
       await as(t.owner).write("Only April, please.");
       const later = new Promise(done => setTimeout(done, 3_000)).then(letGo);

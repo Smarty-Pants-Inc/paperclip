@@ -375,7 +375,7 @@ describeEmbeddedPostgres("gateway connector invocation telemetry", () => {
       }).then(value => ({ value }), error => ({ error }));
       await vi.waitFor(async () => {
         const [waiting] = await locker.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity
-          where wait_event_type = 'Lock' and query like 'insert into "tool_call_events"%'`);
+          where datname = current_database() and wait_event_type = 'Lock' and query like 'insert into "tool_call_events"%'`);
         expect(waiting?.count).toBe(1);
       }, { timeout: 10_000, interval: 50 });
       lockRun();

@@ -237,7 +237,7 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
     const rows = (await db.execute(sql`
       select count(*)::int as count
       from pg_locks
-      where locktype = 'advisory'
+      where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory'
         and database = (select oid from pg_database where datname = current_database())
         and pid <> pg_backend_pid()
         and granted = true

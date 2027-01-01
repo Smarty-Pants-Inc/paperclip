@@ -193,7 +193,7 @@ describe.skipIf(!support.supported)("places the board reserved for an agent", ()
       drained = f.drain();
       // The claim waits for the lock. The place is taken before the lock is free, and the claim must see that.
       await vi.waitFor(async () => {
-        const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`);
+        const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and not granted`);
         expect(row!.waiting).toBe(1);
       }, { timeout: 20_000, interval: 20 });
       const [saved] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));

@@ -251,7 +251,7 @@ async function resourceReader(source: Reader) {
 async function oneInLine(tx: Transaction) {
   await vi.waitFor(async () => {
     const [row] = await tx.execute(sql`select count(*)::int as waiting from pg_locks
-      where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`);
+      where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`);
     expect(row!.waiting).toBe(1);
   }, { timeout: 8_000 });
 }
@@ -287,7 +287,7 @@ async function waitForReservationQueue(tx: Transaction, companyId: string, count
   const lock = `budget_reservation:${companyId}`;
   await vi.waitFor(async () => {
     const [row] = await tx.execute(sql`select count(*)::int as waiting from pg_locks
-      where locktype = 'advisory' and not granted and objsubid = 1
+      where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and not granted and objsubid = 1
       and (classid::bigint << 32 | objid::bigint) = hashtextextended(${lock}, 0)`);
     expect(row!.waiting).toBe(count);
   }, { timeout: 8_000 });

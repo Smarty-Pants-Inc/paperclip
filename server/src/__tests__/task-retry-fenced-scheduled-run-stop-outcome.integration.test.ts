@@ -25,7 +25,7 @@ describeFencedRetry(() => {
       const pending = click(scheduledId).finally(() => { answered = true; });
       // The click is answered, or is waiting on Stop's transaction.
       await until("the click answered or waiting on Stop", async () => answered ||
-        (await sql`select 1 from pg_locks where locktype='transactionid' and not granted`).length > 0);
+        (await sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype='transactionid' and not granted`).length > 0);
       await fence();
       const answer = await pending;
       expect((await stop).status).toBe("cancelled");

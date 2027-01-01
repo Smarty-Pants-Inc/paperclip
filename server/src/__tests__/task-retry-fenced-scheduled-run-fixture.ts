@@ -120,7 +120,7 @@ export async function scheduledRun(databaseUrl: string) {
       };
     };
     const waiting = (key: number) => until(`waiter on ${key}`, async () => (await sql`select 1 from pg_locks
-      where locktype='advisory' and objid=${key} and not granted`).length > 0);
+      where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype='advisory' and objid=${key} and not granted`).length > 0);
     await sql.unsafe(`create function held_retry_gate() returns trigger language plpgsql as $$begin
       perform pg_advisory_xact_lock(tg_argv[0]::bigint); return new; end$$`);
     const runs = async () => sql`select h.id, h.status, h.retry_of_run_id, h.started_at,

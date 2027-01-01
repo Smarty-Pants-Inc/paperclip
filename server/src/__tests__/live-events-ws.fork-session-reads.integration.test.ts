@@ -155,7 +155,7 @@ it("sees revocation before a queued set opens, even for events already waiting",
     await tx.execute(sql`lock table heartbeat_runs in access exclusive mode`);
     const current = progress();
     await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
-      where relation = 'heartbeat_runs'::regclass and not granted`)).length).toBeGreaterThan(0);
+      where pid in (select pid from pg_stat_activity where datname = current_database()) and relation = 'heartbeat_runs'::regclass and not granted`)).length).toBeGreaterThan(0);
     for (let i = 0; i < 5; i++) progress();
     await tx.update(companyMemberships).set({ status: "suspended" })
       .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),

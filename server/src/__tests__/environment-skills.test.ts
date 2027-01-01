@@ -310,7 +310,7 @@ describeDatabase("environment managed skills", () => {
           return res;
         });
         await vi.waitFor(async () => {
-          const waiters = await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and granted = false`);
+          const waiters = await db.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and granted = false`);
           expect(waiters.length).toBeGreaterThan(0);
         }, { timeout: 15_000, interval: 25 });
         expect(response).toBeUndefined();

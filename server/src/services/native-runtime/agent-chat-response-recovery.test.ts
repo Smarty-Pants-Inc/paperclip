@@ -414,7 +414,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
 
       await vi.waitFor(async () => {
         const [row] = await db.execute(sql`select exists (select 1 from pg_locks
-          where locktype = 'advisory' and classid = 0 and objid = ${lockId}::oid and not granted
+          where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and classid = 0 and objid = ${lockId}::oid and not granted
             and database = (select oid from pg_database where datname = current_database())) as waiting`);
         expect(row.waiting).toBe(true);
       }, { timeout: 5000 });
@@ -571,7 +571,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
 
       await vi.waitFor(async () => {
         const [row] = await db.execute(sql`select exists (select 1 from pg_locks
-          where locktype = 'advisory' and classid = 0 and objid = ${lockId}::oid and not granted
+          where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and classid = 0 and objid = ${lockId}::oid and not granted
             and database = (select oid from pg_database where datname = current_database())) as waiting`);
         expect(row.waiting).toBe(true);
       }, { timeout: 5000 });

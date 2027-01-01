@@ -131,7 +131,7 @@ describeEmbeddedPostgres("system-owned holds beside a run's save", () => {
     const [save] = await f.holds();
     const previous = readSystemRecovery(save!.evidence)!;
     const exhausted = failSystemRecovery(previous, new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"));
-    const blockedWriters = async () => Number((await f.db.execute<{ count: string }>(sql`select count(*) as count from pg_locks where not granted`))[0]!.count);
+    const blockedWriters = async () => Number((await f.db.execute<{ count: string }>(sql`select count(*) as count from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted`))[0]!.count);
     let exhausting!: Promise<unknown>;
     // The pass locks the task first and then every hold of the run (continueFreshInTransaction).
     const pass = f.db.transaction(async tx => {

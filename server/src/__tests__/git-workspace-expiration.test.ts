@@ -158,7 +158,7 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     try {
       await expect(f.reopen()).rejects.toBeInstanceOf(IsolatedRepositorySourceBusy);
       const key = `execution_workspace_lifecycle:${f.workspaceId}`;
-      const locks = await db.execute(sql`select count(*)::int n from pg_locks where locktype='advisory' and granted
+      const locks = await db.execute(sql`select count(*)::int n from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype='advisory' and granted
         and classid=((hashtextextended(${key},0)>>32)&4294967295)::oid and objid=(hashtextextended(${key},0)&4294967295)::oid`);
       expect(locks[0].n).toBe(0);
     } finally { release(); await owner; }
@@ -185,7 +185,7 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
         expect(waiting[0].n).toBeGreaterThan(0);
       }, { timeout: 5000 });
       const key = `execution_workspace_lifecycle:${f.workspaceId}`;
-      const granted = await db.execute(sql`select count(*)::int n from pg_locks where locktype='advisory' and granted
+      const granted = await db.execute(sql`select count(*)::int n from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype='advisory' and granted
         and classid=((hashtextextended(${key},0)>>32)&4294967295)::oid and objid=(hashtextextended(${key},0)&4294967295)::oid`);
       expect(granted[0].n).toBe(0);
       expect(await exists(f.cwd)).toBe(false);

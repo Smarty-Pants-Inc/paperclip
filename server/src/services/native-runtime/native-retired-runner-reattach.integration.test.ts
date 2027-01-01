@@ -684,7 +684,7 @@ describe.skipIf(!support.supported)("reattach of a proven-exited retired Runner 
               }).then(() => { committed = true; });
               await vi.waitFor(async () => {
                 expect(writerPid).toBeDefined();
-                const [wait] = await db.execute(sql`select 1 from pg_locks where pid = ${writerPid} and locktype = 'advisory'
+                const [wait] = await db.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and pid = ${writerPid} and locktype = 'advisory'
                   and not granted and cardinality(pg_blocking_pids(pid)) > 0`);
                 expect(committed || !!wait).toBe(true);
               }, { timeout: 10_000 });

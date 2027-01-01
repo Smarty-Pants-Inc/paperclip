@@ -200,7 +200,7 @@ describeDatabase("goal parent company validation", () => {
       void creation.catch(() => {});
       await expect.poll(async () => {
         const [waiting] = await db.execute<{ count: number }>(sql`select count(*)::int as count from pg_locks
-          where locktype = 'advisory' and not granted and ${gatePid} = any(pg_blocking_pids(pid))`);
+          where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and not granted and ${gatePid} = any(pg_blocking_pids(pid))`);
         return waiting.count;
       }, { timeout: 5_000 }).toBe(1);
       let deletionPid!: number;
@@ -268,7 +268,7 @@ describeDatabase("goal parent company validation", () => {
       ]);
       await expect.poll(async () => {
         const [waiting] = await db.execute<{ count: number }>(sql`select count(*)::int as count
-          from pg_locks where locktype = 'advisory' and not granted
+          from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and not granted
           and ${ownerPid} = any(pg_blocking_pids(pid))`);
         return waiting.count;
       }, { timeout: 5_000 }).toBe(2);

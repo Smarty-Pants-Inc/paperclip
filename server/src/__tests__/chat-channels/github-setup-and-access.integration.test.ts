@@ -3517,7 +3517,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       const [row] = await db.execute<{ waiting: boolean }>(sql`
         select exists(
           select 1 from pg_locks
-          where locktype = 'advisory' and not granted
+          where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and not granted
             and ((classid::bigint << 32) | objid::bigint) = hashtextextended(${identityKey}, 0)
         ) as waiting`);
       return row?.waiting === true;

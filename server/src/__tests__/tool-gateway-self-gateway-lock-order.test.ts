@@ -66,7 +66,7 @@ describeEmbeddedPostgres("self-scoped named MCP gateway lock order", () => {
           firstHeld();
           while (!settled) {
             const [waiting] = await db.execute<{ count: number }>(sql`select count(*)::int as count from pg_stat_activity
-              where wait_event_type = 'Lock' and wait_event = 'advisory' and query like 'insert into "tool_mcp_gateways"%'`);
+              where datname = current_database() and wait_event_type = 'Lock' and wait_event = 'advisory' and query like 'insert into "tool_mcp_gateways"%'`);
             if (waiting?.count) break;
             await new Promise(resolve => setTimeout(resolve, 20));
           }

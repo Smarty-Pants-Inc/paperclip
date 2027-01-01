@@ -28,7 +28,7 @@ describe("remote agent directory checkpoint locking", () => {
   async function directoryLockHeld(): Promise<boolean> {
     const key = `agent-directory:${companyId}:${agentId}`;
     const [row] = await observer.execute<{ held: number }>(sql`select count(*)::int as held from pg_locks
-      where locktype = 'advisory' and granted and objsubid = 1
+      where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and granted and objsubid = 1
         and ((classid::bigint << 32) | objid::bigint) = hashtextextended(${key}, 0)`);
     return Number(row?.held ?? 0) > 0;
   }

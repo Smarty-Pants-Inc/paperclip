@@ -750,7 +750,7 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
         const [row] = await db.execute<{ waiting: number }>(sql`
           select count(*)::int as waiting
           from pg_stat_activity
-          where state = 'active'
+          where datname = current_database() and state = 'active'
             and wait_event_type = 'Lock'
             and query like '%environment_leases%'
         `);
