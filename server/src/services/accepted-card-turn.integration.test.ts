@@ -9,6 +9,7 @@ import { nativeRestartFixture } from "../__tests__/helpers/native-restart.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { getStorageService } from "../storage/index.js";
+import { documentService } from "./documents.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { issueService } from "./issues.js";
 import { confirmationTurns, giveBackConfirmationStart, readQueuedInteractionResponse } from "./queued-interaction-response.js";
@@ -447,6 +448,97 @@ describe("a confirmation has one executing turn", () => {
     const turns = (await t.turns()).map(turn => [turn.text.includes(check), turn.text.includes(waits)]);
     expect(turns[0]).toEqual([true, false]);
     expect(turns.slice(1).flat()).not.toContain(true);
+  }, 120_000);
+
+  /** A Plan in the task's own document, and the person's yes to it. */
+  async function approvedPlan(t: Awaited<ReturnType<typeof scenario>>) {
+    const { document } = await documentService(t.db).upsertIssueDocument({ issueId: t.issueId, key: "plan", format: "markdown", body: "File March first, then May." });
+    await t.db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, t.issueId));
+    const card = await t.decide("request_confirmation", true, { payload: { version: 1, prompt: "Shall I go by this plan?",
+      target: { type: "issue_document", issueId: t.issueId, documentId: document.id, key: "plan", revisionId: document.latestRevisionId, revisionNumber: document.latestRevisionNumber } } });
+    expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]?.workMode).toBe("standard");
+    return { ...card, revision: document.latestRevisionId };
+  }
+
+  it("an approved Plan whose own start fell gets that start back, in a new conversation and with its revision, and her message stays a message", async () => {
+    const t = await scenario(false, 1, true);
+    const plan = await approvedPlan(t);
+    await t.settle("listed");
+    await t.fall();
+    const before = (await t.turns()).length;
+    await t.message();
+    await t.drain();
+    const [hers, own, ...more] = (await t.turns()).slice(before);
+    expect(more).toEqual([]);
+    expect(hers?.text).toContain("And check June.");
+    expect(hers?.text).toContain(leave);
+    expect(hers?.text).not.toContain(check);
+    expect(own?.text).toContain(check);
+    expect(own?.thread).not.toBe(hers?.thread);
+    const run = (await t.runs()).at(-1)!;
+    expect([run.status, run.responsibleUserId]).toEqual(["succeeded", t.person]);
+    expect(run.contextSnapshot).toMatchObject({ interactionId: plan.id, forceFreshSession: true, workspaceRefreshReason: "accepted_plan_confirmation",
+      planReviewInteraction: { acceptedTargetRevision: { revisionId: plan.revision } } });
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it("an approved Plan isn't lost when the start that came back falls as well: her next message brings it", async () => {
+    const t = await scenario(false, 1, true);
+    const plan = await approvedPlan(t);
+    await t.settle("listed");
+    await t.fall();
+    t.hooks.beforeSelection = async run => {
+      if ((await t.runs()).find(one => one.id === run)?.contextSnapshot?.interactionId === plan.id) throw new Error("The sandbox didn't come up");
+    };
+    await t.message();
+    await t.drain();
+    t.hooks.beforeSelection = async () => {};
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it.each([["ended by itself", "in_progress", true], ["ended by itself", "in_review", true], ["was stopped by a person", "in_progress", false],
+    ["was stopped by a person", "in_review", false], ["ended a moment after her yes", "in_progress", false]] as const)(
+  "another member's turn carried nothing and %s, the task is %s: the sweep gives her start back: %s", async (how, status, back) => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    if (how !== "ended a moment after her yes") await t.age(card.id);
+    const blair = randomUUID();
+    await t.db.insert(authUsers).values({ id: blair, name: "Blair", email: `blair-${blair.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: blair, principalType: "user", status: "active", membershipRole: "owner" });
+    // A turn that only kept the session in order says "held" and gives nothing back.
+    const [theirs] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, nativeIssueId: t.issueId, status: "succeeded", runtimeMode: "native", invocationSource: "automation",
+      responsibleUserId: blair, startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: t.issueId, taskId: t.issueId, confirmationTurns: { own: [], bring: [], later: [], held: [card.id], past: [] } },
+      resultJson: how === "was stopped by a person" ? { personStop: { userId: blair, requestedAt: new Date().toISOString(), interrupt: { state: "acknowledged" } } } : {} }).returning();
+    await t.db.insert(nativeRunFinalizations).values({ companyId: t.companyId, issueId: t.issueId, runId: theirs!.id, phase: "committed", controllerBootId: randomUUID() });
+    await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
+    await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await t.drain();
+    const own = (await t.runs()).filter(run => run.contextSnapshot?.interactionId === card.id && run.status === "succeeded");
+    expect(own.map(run => run.responsibleUserId)).toEqual(back ? [t.person] : []);
+    expect((await card.wake()).status).toBe(back ? "completed" : "failed");
+  }, 120_000);
+
+  it("another member's message doesn't set off a yes from more than a week ago; hers does", async () => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    await t.db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '9 days'`, resolvedAt: sql`now() - interval '8 days'` }).where(eq(issueThreadInteractions.id, card.id));
+    await t.other("Check April.");
+    await t.drain();
+    await t.sweep();
+    expect((await t.turns()).some(turn => turn.text.includes(check))).toBe(false);
+    expect((await t.turns()).at(-1)?.text).toContain(waits);
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
   }, 120_000);
 
   it("a yes that has been carried out is history for the agent who takes the task over", async () => {

@@ -6306,14 +6306,18 @@ export function recoveryService(
         // This recovery continues the task's latest run, in the name of its person. Another person's yes gets its own start back instead.
         const giver = acceptedContinuationInteraction.confirmation && !acceptedContinuationInteraction.settled
           ? acceptedContinuationInteraction.card.resolvedByUserId : null;
-        const [foreign] = giver ? await db.select({ personId: heartbeatRuns.responsibleUserId, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+        const [foreign] = giver ? await db.select({ personId: heartbeatRuns.responsibleUserId, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
           gte(heartbeatRuns.createdAt, acceptedInteractionResolvedAt))).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1) : [];
         const anotherPersons = !!giver && !!foreign?.personId && ![giver, acceptedContinuationInteraction.worksFor].includes(foreign.personId);
         // In Ask mode an order to work stays for the next working turn. One that nobody can read would only fail.
         const notNow = !!giver && (issue.workMode === "ask" && acceptedContinuationInteraction.askedIn !== "ask" || !confirmationIsReadable(acceptedContinuationInteraction.card));
-        if (anotherPersons && !notNow && agentInvokable && foreign.status === "succeeded" && await giveBackConfirmationStart(db,
-          { companyId: issue.companyId, issueId: issue.id, card: acceptedContinuationInteraction.card }) === "later") {
+        // Like the recovery below: not within the two minutes, and not after a person's Stop, which in review nothing above has looked at.
+        const mayReturn = anotherPersons && !notNow && agentInvokable && foreign.status === "succeeded" && !personStopOutcome(foreign.resultJson);
+        const returnsAt = acceptedInteractionResolvedAt.getTime() + INTERACTION_CONTINUATION_RECOVERY_GRACE_MS;
+        if (mayReturn && recoveryNow.getTime() < returnsAt) opts?.onDeferredDeadline?.(returnsAt);
+        else if (mayReturn && await giveBackConfirmationStart(db, { companyId: issue.companyId, issueId: issue.id,
+          card: acceptedContinuationInteraction.card }) === "later") {
           result.continuationRequeued += 1;
           result.issueIds.push(issue.id);
           continue;

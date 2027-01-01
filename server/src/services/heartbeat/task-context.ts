@@ -195,7 +195,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       const works = agent.adapterType === "paperclip_runner" && !input.policy.recovering && !submitsNoTaskOpening(context);
       // Read once: the opening names these cards and the continuation leaves the same ones out, whatever happens to their starts meanwhile.
       const turns = await confirmationTurns(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, mode: issueRef.workMode === "planning" && isConversation(issueContext) ? "standard" : issueRef.workMode,
-        personId: works && issueContext?.assigneeAgentId === agent.id ? run.responsibleUserId ?? null : null, givesBack: works,
+        personId: works && issueContext?.assigneeAgentId === agent.id ? run.responsibleUserId ?? null : null, givesBack: works, message: commentIds.length > 0,
         ownIds: interactionId ? [interactionId, ...cards] : cards });
       // An accepted confirmation whose own start fell comes with this run, as its own turn would have brought it: a kept
       // conversation is given only what is new, and that start never told it. Other adapters get every decision in each turn's text.
