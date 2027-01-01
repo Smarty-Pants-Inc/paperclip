@@ -6,7 +6,7 @@ import request from "supertest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents,
-  heartbeatRuns, issueComments, issues, provisionProcessWorkClaims } from "@paperclipai/db";
+  heartbeatRuns, issueComments, issues, issueThreadInteractions, provisionProcessWorkClaims } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, PrpEvent } from "@paperclipai/paperclip-runner";
 import { nativeRestartFixture } from "../../__tests__/helpers/native-restart-fixture.js";
 import { createQueuedCommentSteeringAdapter, registerBoardQueuedCommentSteering } from "../../modules/wake-queue/index.js";
@@ -19,6 +19,7 @@ import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } 
 import { deliverConversationComments, undeliveredConversationComments } from "../agent-conversations.js";
 import { heartbeatService, type HeartbeatServiceOptions } from "../heartbeat.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { questionResponseDeliveryService } from "../question-response-delivery.js";
 import { getNativeSessionSteeringState } from "../native-runtime/native-session-executor.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { registerNativeCancellationDelivery } from "../native-runtime/native-cancellation-delivery.js";
@@ -539,8 +540,8 @@ describe("next chat turn after an interrupted reply", () => {
     expect(closed).toHaveLength(1);
   }
 
-  async function ask(f: Chat) {
-    const turn = await f.turn(1), idempotencyKey = randomUUID(), callId = randomUUID();
+  async function ask(f: Chat, n = 1) {
+    const turn = await f.turn(n), idempotencyKey = randomUUID(), callId = randomUUID();
     const options = [{ id: "north", label: "North" }, { id: "south", label: "South" }];
     const response = await f.web(turn.id).post(f.route + "/interactions").send({
       kind: "ask_user_questions", title: "Which bed?", idempotencyKey, continuationPolicy: "wake_assignee",
@@ -597,6 +598,70 @@ describe("next chat turn after an interrupted reply", () => {
       }, 150_000);
     }
   }
+
+  // ALPHA opens and BETA joins; the agent asks, and the person answers. Nobody writes while the answer's turn works, and it ends without a reply.
+  for (const about of ["ALPHA", "BETA"]) for (const then of ["a second question, put away", "a second question, answered", "nothing", "a break"]) {
+    it("keeps both messages through the answer to a question about " + about + ", then " + then, async () => {
+      const f = await chat("pi_rpc");
+      await f.join(0, "BETA");
+      const first = await ask(f, 0);
+      // The route binds a card to the newest message the model has read. An agent can also ask about the one before.
+      if (about === "ALPHA") await f.db.update(issueThreadInteractions).set({ sourceCommentId: [...f.labels].find(([, body]) => body === "ALPHA")![0] }).where(eq(issueThreadInteractions.id, first));
+      // The web server's own worker has no scripted provider: it may queue the next turn, not start it.
+      const press = async (id: string, button: "respond" | "dismiss") => {
+        const free = await reserveSlot(f);
+        await f.web().post(f.route + "/interactions/" + id + "/" + button).send(button === "respond" ? { answers: [{ questionId: "bed", optionIds: ["north"] }] } : {}).expect(200);
+        if (button === "respond") await questionResponseDeliveryService(f.db, { heartbeat: f.heartbeat }).deliver(id);
+        await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+        await free();
+        await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      };
+      (await f.turn(0)).finish("silent");
+      await expect.poll(() => f.heartbeat.getTaskDrainStatus().quiescent, deadline).toBe(true);
+      await press(first, "respond");
+      const asks = then.startsWith("a second"), turn = await f.turn(1);
+      const second = asks ? await ask(f, 1) : null;
+      turn.finish(then === "a break" ? "break" : "silent");
+      if (second) {
+        await expect.poll(() => f.heartbeat.getTaskDrainStatus().quiescent, deadline).toBe(true);
+        expect(f.turns, "nothing starts while the question waits").toHaveLength(2);
+        await press(second, then.endsWith("answered") ? "respond" : "dismiss");
+      }
+      await f.drain();
+      const named = (await f.runs()).filter(run => f.turns.some(t => t.id === run.id)).map(run => [run.contextSnapshot?.interactionId ? "answer" : run.contextSnapshot?.nativeStatusRetry ? "auto" : "turn",
+        ...[run.contextSnapshot?.wakeCommentIds, run.contextSnapshot?.carriedQuestionCommentIds].map(ids => (ids as string[] ?? []).map(id => f.labels.get(id)))]);
+      const later = named.slice(2), heard = new Set(later.flat(2));
+      if (then === "a break") expect(later, "the turn's own retry goes on, and nothing else").toEqual([["auto", [], []]]);
+      else if (then.endsWith("answered")) expect([later.length, heard.has("ALPHA"), heard.has("BETA")], "the answer's turn has both").toEqual([1, true, true]);
+      else expect(later, "one turn more, in order").toEqual([["turn", ["ALPHA", "BETA"], []]]);
+    }, 90_000);
+  }
+
+  for (const then of ["put away", "answered", "answered while it still works"]) it("keeps both messages that opened a turn together when its question is " + then, async () => {
+    const f = await broken(true, false, "pi_rpc");
+    await withdrawRetry(f);
+    const id = await ask(f), early = then.endsWith("works"), answers = then.startsWith("answered");
+    const end = async () => {
+      (await f.turn(1)).finish("silent");
+      await expect.poll(() => f.heartbeat.getTaskDrainStatus().quiescent, deadline).toBe(true);
+    };
+    if (!early) {
+      await end();
+      expect(f.turns, "nothing starts while the question waits").toHaveLength(2);
+    }
+    const free = await reserveSlot(f);
+    await f.web().post(f.route + "/interactions/" + id + (answers ? "/respond" : "/dismiss")).send(answers ? { answers: [{ questionId: "bed", optionIds: ["north"] }] } : {}).expect(200);
+    if (answers) await questionResponseDeliveryService(f.db, { heartbeat: f.heartbeat }).deliver(id);
+    if (early) await end();
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await free();
+    await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+    await f.drain();
+    const later = (await f.runs()).filter(run => f.turns.slice(2).some(t => t.id === run.id)).map(run =>
+      [run.contextSnapshot?.wakeCommentIds, run.contextSnapshot?.carriedQuestionCommentIds].flatMap(ids => (ids as string[] ?? []).map(id => f.labels.get(id))));
+    if (early) expect([...new Set(later.flat())].sort(), JSON.stringify(later)).toEqual(["ALPHA", "BETA"]);
+    else expect(later.map(ids => [...new Set(ids)].sort())).toEqual([["ALPHA", "BETA"]]);
+  }, 90_000);
 
   for (const fails of [false, true]) it("restores only the two joined messages after the daily limit lifts" + (fails ? ", also when the first return fails" : ""), async () => {
     const f = await chat();

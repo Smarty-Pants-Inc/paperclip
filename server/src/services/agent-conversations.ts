@@ -488,7 +488,7 @@ export async function settleConversationTurn(
     const [goesOn] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
       eq(heartbeatRuns.retryOfRunId, run.id), eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE),
       inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]))).limit(1);
-    const pending = pendingFollowup ?? goesOn ?? (owedOpening && !(await ownPendingCardHolds(tx, run.companyId, run.id, owedOpening.commentId))
+    const pending = pendingFollowup ?? goesOn ?? (owedOpening?.comesBack && !(await ownPendingCardHolds(tx, run.companyId, run.id, owedOpening.commentId))
       ? owedOpening : null);
     if (!pending && response && issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {

@@ -1,3 +1,4 @@
+import { beganWithMoreSql } from "./pending-steered-wake-release.js";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -232,7 +233,11 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
     opened: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeCommentIds'`,
     inbound: sql<boolean>`exists (select 1 from agent_wakeup_requests w where w.id = ${heartbeatRuns.wakeupRequestId}
       and w.company_id = ${heartbeatRuns.companyId} and w.idempotency_key like 'chat-inbound:%')`,
-    carried: sql<unknown>`${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'` })
+    carried: sql<unknown>`${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'`,
+    /* The turn's own question, which the person has closed while it still worked: it holds nothing any more. */
+    asked: sql<boolean>`exists (select 1 from issue_thread_interactions card where card.company_id = ${heartbeatRuns.companyId} and card.source_run_id = ${heartbeatRuns.id}
+      and card.kind = 'ask_user_questions' and (card.status = 'answered' or card.dismissed_at is not null))`,
+    joined: sql<boolean>`coalesce(jsonb_path_exists(${heartbeatRuns.resultJson}, '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")'), false)` })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
       eq(issues.conversationAgentId, heartbeatRuns.agentId),
       sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`))
@@ -241,8 +246,8 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
       sql`${heartbeatRuns.resultJson}->'personStop'->>'requestedAt' is null`,
       // A turn that ended reads nothing more: a steer it acknowledged but never took in leaves the opening unanswered too.
       // But the planned retry of such a turn, as after a full provider, begins with that opening again.
-      sql`((${heartbeatRuns.finishedAt} is not null and jsonb_path_exists(${heartbeatRuns.resultJson},
-          '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")') and not exists (select 1 from heartbeat_runs planned
+      sql`((${heartbeatRuns.finishedAt} is not null and (jsonb_path_exists(${heartbeatRuns.resultJson},
+          '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")') or ${beganWithMoreSql(heartbeatRuns.contextSnapshot)}) and not exists (select 1 from heartbeat_runs planned
             where planned.company_id = ${heartbeatRuns.companyId} and planned.retry_of_run_id = ${heartbeatRuns.id}
               and planned.scheduled_retry_at is not null and planned.status in ('scheduled_retry', 'queued', 'running')))
         or exists (select 1 from heartbeat_run_events en
@@ -258,7 +263,11 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
   const commentIds = await unansweredHandedInputs(db, companyId, row.issueId, candidates);
   const commentId = candidates.find(id => commentIds.includes(id));
   // All of them, also what a card's answer carried into this turn beside its own message: nothing else owns those.
-  return commentId ? { issueId: row.issueId, userId: row.userId, inbound: row.inbound, commentId, commentIds } : null;
+  // Nothing joined the turn: what a card's answer had carried into it still comes back, once, as the next turn carries nothing. A turn that broke has its
+  // own retry. Messages that only opened a turn together were heard: they come back if the turn asked about one of them and the person has closed that
+  // question since. While it waits, it holds them all.
+  const comesBack = row.joined || (!row.broke && (row.asked || (Array.isArray(row.carried) && row.carried.length > 0)));
+  return commentId ? { issueId: row.issueId, userId: row.userId, inbound: row.inbound, commentId, commentIds, comesBack } : null;
 }
 
 /** A continuation can lose its input IDs during setup. Inherit only from

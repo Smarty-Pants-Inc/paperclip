@@ -11,6 +11,7 @@ import { isRunCutByPause } from "./governance-pause-stop.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
+import { beganWithMoreSql } from "./pending-steered-wake-release.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { foreignNativeFinalizationControllerHeld, nativeFinalizationControllerColumns } from "./native-runtime/live-native-finalization.js";
@@ -404,11 +405,13 @@ export async function answerStillBeingSaved(db: Db, input: { companyId: string; 
       sql`(${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} in ('failed', 'cancelled')
         and ${heartbeatRuns.finishedAt} > now() - interval '10 seconds' and ${heartbeatRuns.resultJson}->'personStop' is null))`,
       sql`${heartbeatRuns.finishedAt} > now() - interval '10 minutes'`, sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
-      sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`, sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`,
+      sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`,
       // Once every message the turn took has been handed back, there is nothing left to wait for. A turn whose text is
       // refused (a report whose task was opened again) never gets a saved answer, and must not hold the chat.
-      sql`exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements') = 'object'
-          then ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements' else '{}'::jsonb end) taken(id)
+      sql`exists (select 1 from (select jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements') = 'object'
+          then ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements' else '{}'::jsonb end) as id
+          union all select jsonb_array_elements_text(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') = 'array'
+          then ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' else '[]'::jsonb end)) taken
         where not coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases' ? taken.id, false))`));
   return Boolean(turn) && (turn!.controllerBootId === currentControllerBootId() || await foreignNativeFinalizationControllerHeld(turn!));
 }
@@ -524,7 +527,8 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       noted: sql<boolean>`${heartbeatRuns.resultJson} ? 'steeredWakeReleasePending'`,
       status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
-      contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "conversationSessionGeneration", "firstTurnQueuedInput", "sourceRunId"]) })
+      contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "conversationSessionGeneration", "firstTurnQueuedInput", "sourceRunId"]),
+      more: sql<boolean>`coalesce(${beganWithMoreSql(heartbeatRuns.contextSnapshot)}, false)` })
       // NO KEY UPDATE, the lock an update of this row takes: it orders this run's ends and closes, and lets a card's answer, which holds the card,
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
@@ -556,7 +560,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         afterEventSeq: typeof ack.afterEventSeq === "number" ? ack.afterEventSeq : 0,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
     const first = await takenIntoFirstTurn(tx, input.companyId, run);
-    if (acknowledgements.length === 0 && first.length === 0) return restored;
+    if (acknowledgements.length === 0 && first.length === 0 && !run.more) return restored;
     const released = record(result.steeredWakeReleases);
     const holds = record(result.cardHolds);
     const notices = record(result.fileReadNotices);
@@ -570,7 +574,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     // While the turn's own card still waits (ownCardTakingUpSql), the opening waits on it instead: no run starts before the
     // person answers, the answer's wake carries the turn on, and the opening comes back once if that card closes unanswered
     // (restoreHeldOnClosedCards).
-    const opening = !stopped && acknowledgements.length > 0 ? await unansweredSteeredOpening(tx, input.companyId, run.id) : null;
+    const opening = !stopped && (acknowledgements.length > 0 || run.more) ? await unansweredSteeredOpening(tx, input.companyId, run.id) : null;
     // A waiting card holds all of its turn's opening messages, not only the last.
     const goBack: string[] = [];
     // The answer to an opening's own card runs before the opening does, and mostly settles it: such an opening waits behind it, alone.
@@ -579,6 +583,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     if (opening) for (const openingId of opening.commentIds) {
       if (released[openingId] || holds[openingId]) continue;
       const waiting = await ownCardTakingUp(tx, input.companyId, run.id, openingId, "pending");
+      if (!waiting && !opening.comesBack) continue;
       if (!waiting) { goBack.push(openingId); behindAnswer ||= await ownCardTakingUp(tx, input.companyId, run.id, openingId) !== null; continue; }
       held = true;
       holds[openingId] = { cardId: waiting.id, covers: waiting.covers, issueId: opening.issueId, generation, at: now.toISOString(), opening: { userId: opening.userId } };

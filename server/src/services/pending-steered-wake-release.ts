@@ -1,5 +1,5 @@
 import { companies, heartbeatRuns, type Db } from "@paperclipai/db";
-import { and, eq, gte, sql } from "drizzle-orm";
+import { and, eq, gte, sql, type SQLWrapper } from "drizzle-orm";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 
 // Neither the worker nor admission reads old results to find a note. They look only at chat turns that
@@ -9,10 +9,15 @@ const chat = sql`${heartbeatRuns.contextSnapshot}->>'issueId'`;
 const ended = sql`${heartbeatRuns.finishedAt} is not null and ${heartbeatRuns.status} in ('succeeded','failed','cancelled','interrupted','timed_out')`;
 
 type Turn = { companyId: string; runId: string };
+/** The turn began with more than the one message that opened it: with what a card's answer carried into it, or with several at once.
+ * Nobody else owns those, so its end has to settle them, also when nothing joined it since. */
+export const beganWithMoreSql = (context: SQLWrapper) => sql`(${context}->'carriedQuestionCommentIds'->0 is not null or ${context}->'wakeCommentIds'->1 is not null)`;
+export const beganWithMore = (context: Record<string, unknown> | null | undefined) =>
+  [[context?.carriedQuestionCommentIds, 0], [context?.wakeCommentIds, 1]].some(([ids, more]) => Array.isArray(ids) && ids.length > Number(more));
 function needsNote(input: Turn) {
   return and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), ended,
     sql`${chat} is not null and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
-    sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' and not (${pending})`);
+    sql`(${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' or ${beganWithMoreSql(heartbeatRuns.contextSnapshot)}) and not coalesce(${pending}, false)`);
 }
 
 /** Commit with the terminal status. A cancelled wake is invisible to deferred receipt recovery,
@@ -20,7 +25,7 @@ function needsNote(input: Turn) {
 export async function noteSteeredWakeRelease(tx: Pick<Db, "update">, input: Turn) {
   await notifyDeferredExecutionWork(tx, { companyId: input.companyId, steeredRunId: input.runId });
   await tx.update(heartbeatRuns).set({
-    resultJson: sql`${heartbeatRuns.resultJson} || '{"steeredWakeReleasePending":true}'::jsonb`,
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"steeredWakeReleasePending":true}'::jsonb`,
   }).where(needsNote(input));
 }
 

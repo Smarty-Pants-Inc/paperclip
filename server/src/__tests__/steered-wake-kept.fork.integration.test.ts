@@ -442,10 +442,10 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(owners(await f.deliveries(f.alphaId))).toBe(0);
   }, 60_000);
 
-  it.each([["a reply only to a later message leaves the opening", false, false],
+  it.each<[string, boolean, boolean, boolean?]>([["a reply only to a later message leaves the opening", false, false],
     ["a note about a prepared file before the next message joins, then a reply only to a later one, leaves the opening", true, false],
     ["a reply only to a later message leaves the message that had joined", false, true],
-    ["a second question, which the person puts away, leaves the message that had joined", false, true, true]] as const)(
+    ["a second question, which the person puts away, leaves the message that had joined", false, true, true]])(
     "a question before the steer: %s owed with a wake, and it gets its turn", async (_what, fileNote, aboutOpening, asksAgain = false) => {
     const f = await ended({ status: "succeeded", duringTool: true, noNote: true });
     const { companyId, issueId, agentId, userId, runId, alphaId, kiwiId } = f;
