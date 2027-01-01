@@ -397,8 +397,6 @@ export function usePiBox() {
       .map(line => JSON.parse(line) as { name: string; scores: boolean }).filter(command => command.name === name);
     /** For each Runner launch, in order: whether its command lowers the scores of the service manager and the Runner. */
     const launches = async () => (await named("paperclip-runner-launch")).map(command => command.scores);
-    /** How often the server read a pack's driver in the box. */
-    const driverReads = async () => (await named("paperclip-pi-driver")).length;
     /** The conversation's own transcript: its replies, in order. */
     const transcript = async () => (await readFile(transcriptPath, "utf8")).trim().split("\n")
       .map(line => JSON.parse(line) as { type: string; text?: string }).filter(entry => entry.type === "message").map(entry => entry.text);
@@ -412,7 +410,7 @@ export function usePiBox() {
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700);
       }
     };
-    return { db, issueId, packA, packB, uploadedPack, send, park, driverLog, starts, launches, driverReads, transcript, close,
+    return { db, issueId, packA, packB, uploadedPack, send, park, driverLog, starts, launches, transcript, close,
       runner, runnerState, remoteCwd, transcriptPath, native, logs };
   }
 

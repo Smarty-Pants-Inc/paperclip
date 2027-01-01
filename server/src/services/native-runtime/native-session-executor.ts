@@ -24543,6 +24543,10 @@ function retiredAttachCheck(cut: RetiredAttachCut): string {
  *
  * It is only for a pack whose tools raise their own score, see pi-tool-score.ts. Any other pack would hand -400 on to its
  * tools, and then the kernel would end the sandbox's own services before a tool, so nothing is lowered for it.
+ *
+ * Known limit: the user's services that run already keep their score, and new ones get 200 as before. After a
+ * `systemctl --user daemon-reload` new ones get -300, because systemd then derives their score from the manager's. The
+ * Runner still stands below them.
  */
 const REMOTE_RUNNER_OOM_SCORE = -400;
 const REMOTE_RUNNER_OOM_SCORE_SCRIPT =
@@ -25303,7 +25307,7 @@ export function createRemoteRunnerProcessLauncher(input: {
   runnerInstanceId: string;
   /** Managed sandboxes only; never on a user's own host. Outside every saved directory. */
   diskReservePath?: string;
-  /** Managed sandboxes only: the staged Pi driver. Whether its tools raise their own memory-killer score is read from it. */
+  /** Managed sandboxes only: the server's own copy of the Pi driver. Whether its tools raise their own memory-killer score is read from it. */
   toolScoreSource?: () => PiDriver | undefined;
   ensureArtifact?: (spec: RunnerProcessLaunchSpec) => Promise<void>;
   idleTurnFence?: () => IdleTurnLaunchFence | undefined;
@@ -25448,7 +25452,7 @@ export function createRemoteRunnerProcessLauncher(input: {
         }
       }
       const piDriver = pendingSignal || input.target.transport !== "sandbox" ? undefined : input.toolScoreSource?.();
-      const toolsRaiseTheirScore = piDriver !== undefined && await piToolsRaiseTheirScore(runner, piDriver);
+      const toolsRaiseTheirScore = piDriver !== undefined && await piToolsRaiseTheirScore(piDriver);
       if (pendingSignal) return cancelledBeforeDispatch();
       // runnerd-codex-transport issues a 60s bootstrap ticket. Count from before refresh, including
       // its checkpoint flush, and reserve the remote launch RPC's 20s budget for startup.
@@ -29965,8 +29969,8 @@ async function createRunnerdBackendWithinSessionClaim(
           diskReservePath: remoteRunnerDiskReservePath(remoteTarget),
           toolScoreSource: () => {
             const driver = expectedProviderPackManifest?.payload.artifacts.piProxy;
-            return input.execution.provider.kind === "pi_rpc" && activeRemoteProviderPackRoot && driver && serverHasThisPack() && startsThisPacksDriver()
-              ? { path: posix.join(activeRemoteProviderPackRoot, driver.path), sha256: driver.sha256, packDigest: expectedProviderPackManifest!.digest } : undefined;
+            return input.execution.provider.kind === "pi_rpc" && configuredProviderPackRoot && driver && serverHasThisPack() && startsThisPacksDriver()
+              ? { path: join(configuredProviderPackRoot, driver.path), sha256: driver.sha256, packDigest: expectedProviderPackManifest!.digest } : undefined;
           },
           idleTurnFence: () => savedIdleProof?.dispatch,
           // With a granted receipt the launch always goes through its fence; without host preparation's proof it refuses.
