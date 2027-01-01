@@ -417,7 +417,13 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
         expect(await recordDeferredChatWakeDecline(db, scope, { settle: "task_closed" })).toMatchObject({ outcome: "settled", reason: "task_closed" });
       } else {
         // The wake cannot resume and its retries run out: it settles with no run, the task still open.
-        for (const _ of DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS) await recordDeferredChatWakeDecline(db, scope, { retry: "resume_failed" });
+        for (const _ of DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS) {
+          await recordDeferredChatWakeDecline(db, scope, { retry: "resume_failed" });
+          // The saved time of the next try comes: only a try from then on uses up a step.
+          await db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{chatResume,nextAttemptAt}',
+            to_jsonb(${new Date(Date.now() - 1).toISOString()}::text))` }).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+            eq(agentWakeupRequests.id, receipt!.id)));
+        }
         expect(await recordDeferredChatWakeDecline(db, scope, { retry: "resume_failed" }))
           .toMatchObject({ outcome: "settled", reason: "retry_exhausted:resume_failed" });
       }

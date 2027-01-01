@@ -324,13 +324,27 @@ export async function recordDeferredChatWakeDecline(db: Db,
     const attempt = (reason: string | null) => 1 + (((earlier.reason === REVIEW_COMMENTS_NOT_SEPARATED)
       === (reason === REVIEW_COMMENTS_NOT_SEPARATED) && Number(earlier.attempts)) || 0);
     const now = new Date();
+    // Fork: only a try at or after the saved time uses up a step of the schedule. Every controller looks at the message,
+    // and a notice that names it skips the wait, so an earlier refusal keeps the saved step. This row is locked, so of
+    // several controllers that try at the saved time, one counts. The first refusal of the other count starts its own.
+    // An early refusal still uses up the first step if the next try then falls in the first hour: only then can it reopen a done task.
+    const savedNextAttemptAt = deferredChatWakeNextAttemptAt(receipt.payload);
+    const early = (reason: string) => attempt(reason) > 1 && savedNextAttemptAt !== null && savedNextAttemptAt > now.getTime()
+      ? { outcome: "retry" as const, reason, attempts: attempt(reason) - 1, nextAttemptAt: savedNextAttemptAt } : null;
+    const kept = "retry" in decline ? early(decline.retry) : null;
+    if (kept && (kept.attempts > 1 || now.getTime() + DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS[1]! > receipt.createdAt.getTime() + CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS)) return kept;
     let retry = "retry" in decline ? decline.retry : null;
     if (retry !== null && retry !== REVIEW_COMMENTS_NOT_SEPARATED && attempt(retry) > DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) retry = null;
     // Fork: a review's request is closed only when the comments that joined it have their own requests back. Until then
     // it stays, however often that takes: closing it would lose what a person wrote.
     if (retry === null && !taskMissing) {
       const { keepReviewCommentsOnClose } = await import("./superseded-review-stop.js");
-      if (!await keepReviewCommentsOnClose(tx as unknown as Db, { ...scope, agentId: receipt.agentId })) retry = REVIEW_COMMENTS_NOT_SEPARATED;
+      if (!await keepReviewCommentsOnClose(tx as unknown as Db, { ...scope, agentId: receipt.agentId })) {
+        retry = REVIEW_COMMENTS_NOT_SEPARATED;
+        // Such a failure can come before its saved time as well, and then uses up no step either.
+        const waits = early(retry);
+        if (waits) return waits;
+      }
     }
     const attempts = attempt(retry);
     if (retry !== null) {
