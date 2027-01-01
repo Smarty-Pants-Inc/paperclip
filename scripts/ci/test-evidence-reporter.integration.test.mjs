@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { evidenceFileEnv, evidencePrefix } from "./test-evidence-reporter.mjs";
+import { evidenceFileEnv, evidencePrefix, evidenceSpoolEnv } from "./test-evidence-reporter.mjs";
 
 // Each case starts the real Vitest on planted files, as a CI lane does, and reads what it printed.
 const repo = fileURLToPath(new URL("../..", import.meta.url));
@@ -27,7 +27,7 @@ function plant(t, files) {
 
 function run(root, { args = [], environment = {}, reporters = [reporter] } = {}) {
   const env = { ...process.env, NO_COLOR: "1", ...environment };
-  for (const key of ["NODE_TEST_CONTEXT", "GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "FORCE_COLOR"]) if (!(key in environment)) delete env[key];
+  for (const key of ["NODE_TEST_CONTEXT", "GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "FORCE_COLOR", evidenceFileEnv, evidenceSpoolEnv]) if (!(key in environment)) delete env[key];
   const result = spawnSync(process.execPath, [path.join(repo, "node_modules/vitest/vitest.mjs"), "run", "--maxWorkers=2",
     "--reporter=default", ...reporters.map((file) => `--reporter=${file}`), ...args],
   { cwd: path.join(root, "pkg"), env, encoding: "utf8", timeout: 60_000, maxBuffer: 1 << 26 });
@@ -223,6 +223,50 @@ test.each(Array.from({ length: 4000 }, (_, index) => index))("case %i ${"with a 
   assert.deepEqual([cases.length, cases[3999].status, end.complete], [4000, "failed", true]);
 });
 
+test("a lane that runs through Turbo gives whole records and leaves the other lines whole", (t) => {
+  const cases = 1500;
+  const vitest = `node node_modules/vitest/vitest.mjs run --root pkg --maxWorkers=2 --reporter=default --reporter=${reporter}`;
+  const json = (value) => JSON.stringify(value);
+  const files = { ".gitignore": "node_modules\n.turbo*\n", "turbo.json": json({ globalDependencies: [], globalEnv: ["CI_TASK_CACHE_SCOPE", "PAPERCLIP_*"],
+    tasks: { "//#ci:server": { inputs: ["pkg/**"], outputs: [], cache: true } } }),
+  "package.json": json({ name: "planted", private: true, packageManager: "npm@10.0.0", workspaces: ["packages/*"], scripts: { "test:run:general": vitest } }),
+  "packages/one/package.json": json({ name: "one", private: true }),
+  "package-lock.json": json({ name: "planted", lockfileVersion: 3, packages: { "": { name: "planted" } } }) };
+  for (const name of ["a", "b"]) files[`pkg/src/${name}.test.mjs`] = `import { test } from "vitest";
+test.each(Array.from({ length: ${cases} }, (_, index) => index))("case %i ${"with a long name ".repeat(4)}", (index) => { if (index === 7) throw new Error("planted"); });`;
+  files["pkg/src/green.test.mjs"] = 'import { test } from "vitest"; test("green", () => {});';
+  const root = plant(t, files);
+  rmSync(path.join(root, ".git"), { recursive: true });
+  for (const file of ["scripts/ci/run-task.mjs", "scripts/ci/execution-plan.mjs", "scripts/ci/test-selection-manifest.mjs", ".github/scripts/ci-inputs.mjs"]) {
+    mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    copyFileSync(path.join(repo, file), path.join(root, file));
+  }
+  // Turbo itself is the real one. Only the command that looks it up in this repository is replaced.
+  mkdirSync(path.join(root, "bin"));
+  writeFileSync(path.join(root, "bin/pnpm"), `#!/bin/sh\n[ "$1" = --version ] && { echo 9.15.4; exit; }\nshift 2\nexec "${repo}/node_modules/.bin/turbo" "$@"\n`, { mode: 0o755 });
+  const git = (...args) => assert.equal(spawnSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid", ...args], { cwd: root }).status, 0);
+  git("init", "-q"); git("add", "."); git("commit", "-qm", "planted");
+  const env = { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, NO_COLOR: "1", GITHUB_ACTIONS: "true", CI_TASK: "ci:server", CI_TASK_ARGS: "[]", CI_FORCE_TASKS: "true",
+    PAPERCLIP_CI_TEST_SELECTION: "", TURBO_TOKEN: "", TURBO_TEAM: "" };
+  for (const key of ["NODE_TEST_CONTEXT", evidenceFileEnv]) delete env[key];
+  // Both streams in one file, as they stand in the log of a job.
+  const log = path.join(root, ".turbo-log");
+  const output = openSync(log, "a");
+  const result = spawnSync(process.execPath, ["scripts/ci/run-task.mjs"], { cwd: root, env, stdio: ["ignore", output, output], timeout: 90_000 });
+  closeSync(output);
+  const text = readFileSync(log, "utf8");
+  assert.equal(result.status, 1, text.slice(-2_000));
+  const records = read(text);
+  assert.deepEqual(records.map(({ file, cases: rows, end }) => [file, rows.length, end.complete]).sort(),
+    [["pkg/src/a.test.mjs", cases, true], ["pkg/src/b.test.mjs", cases, true]]);
+  // Turbo tears a line only now and then. Behind its last words it can't.
+  const lines = text.split("\n");
+  const ended = lines.findLastIndex((entry) => /^\s*Tasks:\s/.test(entry));
+  assert.ok(ended >= 0 && lines.findIndex((entry) => entry.startsWith(evidencePrefix)) > ended);
+  // The count reads from these lines that a file ran.
+  for (const name of ["a", "b"]) assert.ok(lines.some((entry) => new RegExp(`^ ❯ .*src/${name}\\.test\\.mjs \\(${cases} tests \\| 1 failed\\)`).test(entry)), name);
+});
+
 test("with a file to write to, green files are written too, and nothing is printed", (t) => {
   const root = plant(t, { "pkg/src/green.test.mjs": 'import { test } from "vitest"; test("green", () => {}); test.skip("left out", () => {});' });
   const output = path.join(root, "evidence.jsonl");
@@ -244,7 +288,7 @@ test("with a file to write to, green files are written too, and nothing is print
 });
 
 test("the lanes load it on GitHub Actions only", () => {
-  for (const config of ["vitest.config.ts", "packages/paperclip-runner/vitest.config.ts"]) {
+  for (const config of ["vitest.config.ts", "packages/paperclip-runner/vitest.config.ts", "server/vitest.config.ts"]) {
     const file = path.join(repo, config);
     const reporters = (environment) => {
       const env = { ...process.env, ...environment };

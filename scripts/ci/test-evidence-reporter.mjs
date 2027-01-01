@@ -11,6 +11,9 @@ import { stripVTControlCharacters } from "node:util";
 export const evidencePrefix = "PAPERCLIP_TEST_EVIDENCE ";
 // With this set to a path, the records of all files, green ones too, are appended there and nothing is printed.
 export const evidenceFileEnv = "PAPERCLIP_TEST_EVIDENCE_FILE";
+// With this one, only the records that would be printed go to a file. run-task.mjs sets it and prints the file, because
+// Turbo cuts a line of one stream at its buffer's end (8 KB) when the other stream has something to say.
+export const evidenceSpoolEnv = "PAPERCLIP_TEST_EVIDENCE_SPOOL";
 
 // The checkout under test, which need not be the one this reporter was loaded from. Packages have a pnpm-workspace.yaml too.
 function checkoutOf(start) {
@@ -175,9 +178,10 @@ const unfinished = (module) => !module.ok() || !["passed", "skipped"].includes(m
 // Vitest reporter. Wired for GitHub Actions only; it never throws and never touches the exit code.
 export default class TestEvidenceReporter {
   constructor({ environment = process.env, write = (text) => process.stderr.write(text) } = {}) {
-    this.output = environment[evidenceFileEnv]?.trim();
+    this.all = Boolean(environment[evidenceFileEnv]?.trim());
+    const output = environment[evidenceFileEnv]?.trim() || environment[evidenceSpoolEnv]?.trim();
     // The same stream as Vitest's own list of failures, so that no line of this one can land inside that list.
-    this.write = this.output ? (text) => appendFileSync(this.output, text) : write;
+    this.write = output ? (text) => appendFileSync(output, text) : write;
     this.open = new Map();
     this.cancelled = false;
     this.flush = () => { for (const module of [...this.open.values()]) this.onTestModuleEnd(module); };
@@ -211,7 +215,7 @@ export default class TestEvidenceReporter {
   onTestModuleEnd(module) {
     this.open.delete(`${module.project.name}\0${module.moduleId}`);
     try {
-      if (!this.output && !this.cancelled && !unfinished(module)) return;
+      if (!this.all && !this.cancelled && !unfinished(module)) return;
       this.write(this.writer.record(module, { cancelled: this.cancelled }).map(line).join(""));
     } catch (error) {
       this.failed(error);

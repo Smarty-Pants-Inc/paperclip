@@ -529,8 +529,9 @@ retry as the fix. Playwright retries stay at zero.
 ## What a red test file leaves in the log
 
 `scripts/ci/test-evidence-reporter.mjs` prints one record for each Vitest file with a failed or unfinished case, in the
-lanes that use the root config or the Runner package's. Programs that compare red tests read it instead of the prose of
-the log. Green files print nothing. Every line is `PAPERCLIP_TEST_EVIDENCE ` and one JSON object with `version` (1), `id`
+lanes that use the config of the root, the server or the Runner package. Programs that compare red tests read it instead of the prose of
+the log. Green files print nothing. A lane that runs through Turbo prints all its records
+together at the end, because Turbo can cut long lines. Every line is `PAPERCLIP_TEST_EVIDENCE ` and one JSON object with `version` (1), `id`
 (the same in all lines of one record) and `kind`:
 
 | `kind` | Fields |

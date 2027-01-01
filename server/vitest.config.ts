@@ -22,6 +22,9 @@ export default defineConfig({
     ],
   },
   test: {
+    // For the lanes that start here. Under the root config only its own reporters count.
+    ...(process.env.GITHUB_ACTIONS === "true"
+      ? { reporters: [...configDefaults.reporters, "../scripts/ci/test-evidence-reporter.mjs"] } : {}),
     exclude: [...configDefaults.exclude, ...offByList(unitTestsOff["server"])],
     environment: "node",
     include: ["src/**/*.test.ts", "scripts/**/*.test.mjs"],

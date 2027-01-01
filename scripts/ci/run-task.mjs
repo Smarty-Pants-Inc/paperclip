@@ -1,7 +1,7 @@
 import { spawnSync, execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { matchesGlob } from "node:path";
+import { matchesGlob, resolve } from "node:path";
 import { executionPlan, sourceFiles } from "./execution-plan.mjs";
 import { loadSelection, selectionHash } from "./test-selection-manifest.mjs";
 import { productInputs } from "../../.github/scripts/ci-inputs.mjs";
@@ -46,14 +46,18 @@ const scope = {
   rust: version("rustc", ["--version", "--verbose"]),
   unknownInputs: unknownInputs.digest("hex"),
 };
+// The records of red test files go around Turbo, which can cut their lines; see test-evidence-reporter.mjs.
+const evidence = resolve(".turbo/test-evidence.jsonl");
+rmSync(evidence, { force: true });
 const force = process.env.CI_FORCE_TASKS === "true" || uncacheable;
 const result = spawnSync("pnpm", ["exec", "turbo", "run", execution.target,
   "--root-turbo-json", runtimeConfig, "--summarize", force ? "--cache=" : "--cache=local:rw", "--cache-dir=.turbo/cache",
   ...(process.env.CI_TASK_DRY_RUN === "true" ? ["--dry=json"] : []),
   "--", ...execution.args], {
   stdio: "inherit",
-  env: { ...process.env, TURBO_TELEMETRY_DISABLED: "1",
+  env: { ...process.env, TURBO_TELEMETRY_DISABLED: "1", PAPERCLIP_TEST_EVIDENCE_SPOOL: evidence,
     CI_TASK_CACHE_SCOPE: createHash("sha256").update(JSON.stringify(scope)).digest("hex") },
 });
+if (existsSync(evidence)) process.stdout.write(readFileSync(evidence));
 if (result.error) throw result.error;
 process.exitCode = result.status ?? 1;
