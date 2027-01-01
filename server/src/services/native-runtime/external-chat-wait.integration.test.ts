@@ -2004,7 +2004,7 @@ describe("native external-chat response wait", () => {
       await vi.waitFor(async () => {
         expect(mutationPid).toBeGreaterThan(0);
         const [waiting] = await db.execute(
-          sql`select exists(select 1 from pg_locks where pid = ${mutationPid} and not granted) as waiting`,
+          sql`select exists(select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and pid = ${mutationPid} and not granted) as waiting`,
         );
         expect(waiting!.waiting).toBe(true);
       });
@@ -2602,7 +2602,7 @@ describe("native external-chat response wait", () => {
       await vi.waitFor(async () => {
         expect(readerPid).toBeGreaterThan(0);
         const [waiting] = await db.execute(
-          sql`select exists(select 1 from pg_locks where pid = ${readerPid} and locktype = 'advisory' and not granted) as waiting`,
+          sql`select exists(select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and pid = ${readerPid} and locktype = 'advisory' and not granted) as waiting`,
         );
         expect(waiting!.waiting).toBe(true);
       });

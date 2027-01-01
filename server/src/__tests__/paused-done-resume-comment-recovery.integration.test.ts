@@ -188,7 +188,7 @@ describe.skipIf(!support.supported)("a resumed done task of a paused agent", () 
       try {
         responsePromise = postResumeComment(pathId);
         await expect.poll(async () => {
-          const waiting = await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and objid = ${gateKey} and not granted`);
+          const waiting = await db.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and objid = ${gateKey} and not granted`);
           return waiting.length;
         }, { timeout: 10_000 }).toBeGreaterThan(0);
 
@@ -257,7 +257,7 @@ describe.skipIf(!support.supported)("a resumed done task of a paused agent", () 
     try {
       const responsePromise = postResumeComment(issueId).then((response) => response);
       await expect.poll(async () => {
-        const waiting = await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and objid = ${gateKey} and not granted`);
+        const waiting = await db.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and objid = ${gateKey} and not granted`);
         return waiting.length;
       }, { timeout: 10_000 }).toBeGreaterThan(0);
 

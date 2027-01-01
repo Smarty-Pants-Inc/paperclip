@@ -2745,7 +2745,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       let blocked = false;
       const deadline = Date.now() + 5_000;
       while (!blocked && Date.now() < deadline) {
-        const rows = await db.execute(sql`select pid from pg_stat_activity where wait_event_type = 'Lock' and query like '%company_memberships%'`);
+        const rows = await db.execute(sql`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like '%company_memberships%'`);
         blocked = rows.length > 0;
         if (!blocked) await new Promise(resolve => setTimeout(resolve, 10));
       }

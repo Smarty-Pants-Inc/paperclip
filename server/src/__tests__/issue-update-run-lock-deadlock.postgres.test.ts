@@ -77,7 +77,7 @@ describeEmbeddedPostgres("issueService.update run-lock deadlock", () => {
     while (Date.now() < deadline) {
       const rows = await db.execute<{ waiting: number }>(sql`
         select count(*)::int as waiting from pg_stat_activity
-        where wait_event_type = 'Lock' and query like '%from "heartbeat_runs"%for share%'`);
+        where datname = current_database() and wait_event_type = 'Lock' and query like '%from "heartbeat_runs"%for share%'`);
       if (Number(rows[0]?.waiting ?? 0) > 0) return;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }

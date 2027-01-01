@@ -522,7 +522,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
         begun = list();
         const until = Date.now() + 20_000;
         for (;;) {
-          const waiting = await tx.execute(sql`select 1 from pg_locks where not granted and relation = 'issue_labels'::regclass`);
+          const waiting = await tx.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and relation = 'issue_labels'::regclass`);
           if (waiting.length > 0) break;
           if (Date.now() > until) throw new Error("The list did not reach the labels");
           await new Promise((resolve) => setTimeout(resolve, 20));

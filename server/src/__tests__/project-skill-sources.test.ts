@@ -211,7 +211,7 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
       () => adoptProjectSkillRepository(db, companyId, row.id, context.authorize));
     try {
       await vi.waitFor(async () => {
-        const result = await db.execute(sql`select 1 from pg_stat_activity where wait_event_type = 'Lock' and wait_event = 'advisory' and query ilike '%pg_advisory_xact_lock%'`);
+        const result = await db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and wait_event = 'advisory' and query ilike '%pg_advisory_xact_lock%'`);
         expect(result.length).toBeGreaterThan(0);
       });
       // A repository edit holding the company lock must still be able to lock

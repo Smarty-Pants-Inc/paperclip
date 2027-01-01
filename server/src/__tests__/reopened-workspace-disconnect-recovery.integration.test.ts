@@ -305,7 +305,7 @@ describe.skipIf(!support.supported)("a client disconnect while a comment resumes
         .poll(
           async () => {
             const rows = await db.execute(
-              sql`select 1 from pg_locks where locktype = 'advisory' and objid = ${recoveryLookupGateKey} and not granted limit 1`,
+              sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and objid = ${recoveryLookupGateKey} and not granted limit 1`,
             );
             return rows.length;
           },

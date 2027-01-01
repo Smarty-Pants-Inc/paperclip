@@ -106,7 +106,7 @@ describeEmbeddedPostgres("applyPendingMigrations deadlock recovery", () => {
       const waiting = await admin.unsafe<{ waiting: boolean }[]>(`
         SELECT EXISTS (
           SELECT 1 FROM pg_locks
-          WHERE relation = '"agents"'::regclass AND mode = 'ShareRowExclusiveLock' AND NOT granted
+          WHERE pid in (select pid from pg_stat_activity where datname = current_database()) and relation = '"agents"'::regclass AND mode = 'ShareRowExclusiveLock' AND NOT granted
         ) AS waiting`);
       if (waiting[0]?.waiting) break;
       if (Date.now() > deadline) throw new Error("migration never waited for the agents lock");

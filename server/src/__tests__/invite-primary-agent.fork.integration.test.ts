@@ -418,7 +418,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const accepting = accept(vic, made.body.token, named.id).then(res => res);
     try {
       await expect.poll(async () => {
-        const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks where not granted`);
+        const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted`);
         return (await member(c, vic)) === "active" && Number(row?.waiting) > 0;
       }, { timeout: 15_000 }).toBe(true);
       await archive(c, vic);
@@ -684,7 +684,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
         for (const who of people) claims.push(accept(who, made.body.token, agent?.id).then(r => r.status));
         await expect.poll(async () => {
           const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks
-            where not granted and locktype in ('transactionid', 'tuple')`);
+            where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and locktype in ('transactionid', 'tuple')`);
           return row?.waiting;
         }, { timeout: 15_000 }).toBe(2);
       });
@@ -884,7 +884,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
   async function waitForClaims(count: number, answered?: () => boolean) {
     await expect.poll(async () => {
       const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks
-        where not granted and locktype in ('transactionid', 'tuple')`);
+        where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and locktype in ('transactionid', 'tuple')`);
       return row?.waiting === count || Boolean(answered?.());
     }, { timeout: 15_000 }).toBe(true);
   }
@@ -1229,7 +1229,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
       await tx.execute(sql`lock table principal_permission_grants in share mode`);
       sent.push(accept(one.who, plain.body.token).then(r => r.status));
       await expect.poll(async () => (await db.execute(sql`select 1 from pg_locks
-        where not granted and relation = 'principal_permission_grants'::regclass`)).length, { timeout: 15_000 }).toBe(1);
+        where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and relation = 'principal_permission_grants'::regclass`)).length, { timeout: 15_000 }).toBe(1);
       sent.push(accept(one.who, one.token, kind === "named" ? one.agent.id : undefined).then(r => r.status));
       await waitForClaims(1);
     });

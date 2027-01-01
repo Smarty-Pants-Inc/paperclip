@@ -374,7 +374,7 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
     try {
       await t.say(STOPPED);
       const draining = t.drain();
-      await expect.poll(async () => (await t.db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and objid = 330 and not granted`)).length, { timeout: 60_000 }).toBe(1);
+      await expect.poll(async () => (await t.db.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and objid = 330 and not granted`)).length, { timeout: 60_000 }).toBe(1);
       const run = (await t.runs()).at(-1)!, claim = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]!;
       expect(run.id).not.toBe(first!.id);
       // The server starts that Runner again for a while. It ends each time, until the server gives this connection up.

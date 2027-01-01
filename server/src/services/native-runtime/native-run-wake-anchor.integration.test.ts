@@ -64,7 +64,7 @@ describeEmbeddedPostgres("native run wake anchor against PostgreSQL", () => {
       expect(Date.now() - probeStartedAt).toBeLessThan(1_000);
       const waiting = await locker.execute<{ count: string }>(sql`
         select count(*)::text as count from pg_stat_activity
-        where state = 'active' and wait_event_type = 'Lock' and query ilike '%agent_wakeup_requests%'`);
+        where datname = current_database() and state = 'active' and wait_event_type = 'Lock' and query ilike '%agent_wakeup_requests%'`);
       expect(Number(waiting[0]?.count ?? 0)).toBe(0);
     } finally {
       release();

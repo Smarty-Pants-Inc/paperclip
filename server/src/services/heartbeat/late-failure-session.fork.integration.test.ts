@@ -60,7 +60,7 @@ describeEmbeddedPostgres("a fallen run that writes the task's session late", () 
     await new Promise<void>(taken => void t.db.transaction(async tx => { await tx.execute(sql.raw(`select pg_advisory_xact_lock(${LATE})`)); taken(); await free; }));
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, fell.id));
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-    await until("the fallen run is written down, and the task's session isn't yet", async () => [...await t.db.execute(sql.raw(`select 1 from pg_locks where locktype = 'advisory' and objid = ${LATE} and not granted`))].length > 0);
+    await until("the fallen run is written down, and the task's session isn't yet", async () => [...await t.db.execute(sql.raw(`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and objid = ${LATE} and not granted`))].length > 0);
     expect((await t.runs())[1]!.status).toBe("failed");
     return { first: first!, fell, over: async () => { release(); await t.heartbeat.drainActiveRunExecutions(); } };
   }

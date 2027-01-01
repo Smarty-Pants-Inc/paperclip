@@ -85,7 +85,7 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer", (
     const deadline = Date.now() + 10_000;
     for (;;) {
       const waiting = await db.execute(sql`select 1 from pg_stat_activity
-        where wait_event_type = 'Lock' and pid <> pg_backend_pid()`);
+        where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_backend_pid()`);
       if (waiting.length > 0) return;
       if (Date.now() > deadline) throw new Error("The company delete never waited on the writer");
       await new Promise((resolve) => setTimeout(resolve, 20));

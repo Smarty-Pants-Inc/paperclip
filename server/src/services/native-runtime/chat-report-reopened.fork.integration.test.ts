@@ -54,7 +54,7 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
     await locked;
     try {
       await start();
-      await expect.poll(async () => Number(((await t.db.execute(sql`select count(*) n from pg_locks where locktype = 'advisory'
+      await expect.poll(async () => Number(((await t.db.execute(sql`select count(*) n from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory'
         and objid = ${HELD} and not granted`)) as unknown as { n: string }[])[0]!.n), { timeout: 60_000 }).toBeGreaterThan(0);
       await work();
     } finally { free(); await holder; }

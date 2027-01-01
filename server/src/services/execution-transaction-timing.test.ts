@@ -55,7 +55,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const update = withRunExecutionTiming(`wait-${kind}`, () => executionWorkspaceService(db).update(workspaceId, { metadata: { verified: kind } }));
     try {
       await vi.waitFor(async () => {
-        const pending = await db.execute(sql`select count(*)::int as count from pg_locks where not granted and locktype = ${"transactionid"}`);
+        const pending = await db.execute(sql`select count(*)::int as count from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and locktype = ${"transactionid"}`);
         expect(pending[0]?.count).toBeGreaterThan(0);
       });
       expect(exporter.getFinishedSpans().some(span => span.name === "workspace.row_lock")).toBe(false);

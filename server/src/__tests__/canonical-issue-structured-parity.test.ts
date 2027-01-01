@@ -1035,7 +1035,7 @@ describeEmbeddedPostgres(
           const deadline = Date.now() + 1_500;
           while (Date.now() < deadline) {
             const waiting = await tx.execute(
-              sql`select count(*)::int as cnt from pg_stat_activity where wait_event_type = 'Lock' and state = 'active'`,
+              sql`select count(*)::int as cnt from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and state = 'active'`,
             );
             const count = Number((waiting[0] as { cnt?: number } | undefined)?.cnt ?? 0);
             if (count > 0) break;

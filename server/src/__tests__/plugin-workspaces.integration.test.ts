@@ -2489,7 +2489,7 @@ const support = await getEmbeddedPostgresTestSupport();
         const [waiter] = await db.execute(sql`
           select count(*)::int as count
           from pg_locks
-          where locktype = 'advisory'
+          where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory'
             and not granted
             and (((classid::bigint << 32) | (objid::bigint & x'ffffffff'::bigint))
               = hashtextextended(${`execution_workspace_lifecycle:${workspace.id}`}, 0))

@@ -467,7 +467,7 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
       /** A statement of the call waits for the table; its transaction is as open as it would be in a long read. */
       waitedFor: (answer: Promise<string>) => Promise.race([
         waitForCondition(`a reader of ${table}`, async () => (await run.outside.execute(sql`select 1 from pg_locks
-          where relation = ${table}::regclass and not granted`)).length > 0),
+          where pid in (select pid from pg_stat_activity where datname = current_database()) and relation = ${table}::regclass and not granted`)).length > 0),
         answer.then(text => { throw new Error(`the call ended first: ${text}`); })]) };
   }
 

@@ -490,7 +490,7 @@ exec $own "$@"
     const [first, second, third] = [randomUUID(), randomUUID(), randomUUID()];
     for (const id of [first, first, second]) await lost(t.db, id);
     const log = vi.spyOn(logger, "error"), decision = sql`hashtextextended('remote-workspace-missing-save', 0)`;
-    const waits = () => t.db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and not granted and ((classid::bigint << 32) | objid::bigint) = ${decision}`);
+    const waits = () => t.db.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and not granted and ((classid::bigint << 32) | objid::bigint) = ${decision}`);
     let ended!: Promise<unknown>;
     await t.db.transaction(async tx => {
       await tx.execute(sql`select pg_advisory_xact_lock(${decision})`);

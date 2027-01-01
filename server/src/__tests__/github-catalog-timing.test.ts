@@ -111,7 +111,7 @@ const support = databaseUrl ? { supported: true } : await getEmbeddedPostgresTes
     try {
       await vi.waitFor(() => { expect(f.fetchMock).toHaveBeenCalledTimes(3); });
       await vi.waitFor(async () => {
-        const waiting = await db.execute(sql`select count(*)::int as count from pg_locks where not granted and locktype = ${"transactionid"}`);
+        const waiting = await db.execute(sql`select count(*)::int as count from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and not granted and locktype = ${"transactionid"}`);
         expect(waiting[0]?.count).toBeGreaterThan(0);
       });
       expect(exporter.getFinishedSpans().some(candidate => candidate.name === "connectors.github.grant_lock")).toBe(false);

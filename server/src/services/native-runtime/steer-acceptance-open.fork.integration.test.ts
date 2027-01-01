@@ -182,9 +182,9 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     await holder.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin
       if ${condition} then perform pg_advisory_xact_lock_shared(${key}); end if; return new; end $$`));
     await holder.execute(sql.raw(`create trigger ${name} before ${on} on ${table} for each row execute function ${name}()`));
-    const waiting = async () => (await t.db.execute(sql`select pid from pg_locks where ${mine}`)).length;
+    const waiting = async () => (await t.db.execute(sql`select pid from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and ${mine}`)).length;
     return { waiting, release: () => holder.execute(sql.raw(`select pg_advisory_unlock(${key})`)), async end() {
-      await t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where ${mine}`);
+      await t.db.execute(sql`select pg_terminate_backend(pid) from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and ${mine}`);
       await expect.poll(waiting).toBe(0);
       await holder.execute(sql.raw(`select pg_advisory_unlock(${key})`));
       await holder.execute(sql.raw(`drop function ${name}() cascade`));

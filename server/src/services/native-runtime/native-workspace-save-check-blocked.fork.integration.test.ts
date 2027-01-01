@@ -128,7 +128,7 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
         finishing = box.finish({ blocked: true, via }).then(settled => { result = settled; });
         await vi.waitFor(async () => {
           if (result !== undefined) return;
-          const writing = await db.execute(sql`select 1 from pg_locks where relation = 'heartbeat_run_events'::regclass
+          const writing = await db.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and relation = 'heartbeat_run_events'::regclass
             and mode = 'RowExclusiveLock' and not granted`);
           if (!writing.length) throw new Error("the finish has not settled or started its record");
         }, { timeout: 30_000, interval: 10 });

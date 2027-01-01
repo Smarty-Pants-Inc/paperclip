@@ -48,7 +48,7 @@ describeEmbeddedPostgres("a person's message when the database ends one of two w
       await other.unsafe("begin");
       await other.unsafe("select pg_advisory_xact_lock(421)");
       const answer = request(app).post(`/api/issues/${issueId}/comments`).send({ body: "Only April, please.", clientRequestId: randomUUID() }).then(response => response);
-      await expect.poll(async () => (await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and objid = 421 and not granted`)).length, { timeout: 20_000, interval: 20 }).toBe(1);
+      await expect.poll(async () => (await db.execute(sql`select 1 from pg_locks where pid in (select pid from pg_stat_activity where datname = current_database()) and locktype = 'advisory' and objid = 421 and not granted`)).length, { timeout: 20_000, interval: 20 }).toBe(1);
       await other.unsafe(`select id from issues where id = '${issueId}' for update`);
       await other.unsafe("commit");
       const response = await answer;
