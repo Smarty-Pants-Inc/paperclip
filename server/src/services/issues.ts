@@ -103,6 +103,8 @@ import {
   explicitBlockerCandidateCondition,
   openChildBlockerCondition,
   pendingFileSaveIssueIds,
+  pendingBlockerStarts,
+  type PendingBlockerStart,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { settingsForNewHolder } from "./main-agent-task-settings.fork.js";
@@ -4548,6 +4550,7 @@ type IssueBlockerAttentionAgentRow = {
 };
 
 export type PreloadedBlockerAttentionFacts = {
+  pendingStarts?: readonly PendingBlockerStart[];
   activeRuns?: readonly {
     id: string;
     companyId: string;
@@ -5496,26 +5499,22 @@ async function readIssueBlockerAttentionBatch(
   for (const root of admittedRoots) nodesById.set(root.id, { ...root });
 
   let graphRoots = admittedRoots;
-  const bareHeldRoots = new Set<string>();
+  const bareRoots = new Set<string>();
   if (!options?.preloaded && admittedRoots.length > 0) {
     const probeById = await probeBlockedRootsFastPath(dbOrTx, companyId, admittedRoots);
     const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
     for (const root of admittedRoots) {
       const probe = probeById.get(root.id);
-      if (probe && !probe.has_blocker_edge && !probe.has_active_work && probe.has_open_recovery) {
-        bareHeldRoots.add(root.id);
-      } else if (probe && !probe.has_blocker_edge) {
-        attentionMap.set(
-          root.id,
-          probe.has_active_work
-            ? createIssueBlockerAttention({ state: "covered", blockingTreeLive: true })
-            : createIssueBlockerAttention({
-                state: "needs_attention",
-                reason: "attention_required",
-                terminalBlockerIssueId: root.id,
-              }),
-        );
-        continue;
+      if (probe && !probe.has_blocker_edge) {
+        // An empty root with a start or hold still needs the common eligibility checks.
+        if (probe.has_active_work || probe.has_open_recovery) {
+          bareRoots.add(root.id);
+        } else {
+          attentionMap.set(root.id, createIssueBlockerAttention({
+            state: "needs_attention", reason: "attention_required", terminalBlockerIssueId: root.id,
+          }));
+          continue;
+        }
       }
       remainingGraphRoots.push(root);
     }
@@ -5527,7 +5526,7 @@ async function readIssueBlockerAttentionBatch(
 
   type Traversal = { rootId: string; nodes: Set<string>; expanded: Set<string>; frontier: string[]; truncated: boolean };
   const traversals = new Map<string, Traversal>(graphRoots.map(root => [root.id, {
-    rootId: root.id, nodes: new Set([root.id]), expanded: new Set<string>(), frontier: bareHeldRoots.has(root.id) ? [] : [root.id], truncated: false,
+    rootId: root.id, nodes: new Set([root.id]), expanded: new Set<string>(), frontier: bareRoots.has(root.id) ? [] : [root.id], truncated: false,
   }]));
   const expanded = new Set<string>();
   const queried = new Set<string>();
@@ -5838,14 +5837,11 @@ async function readIssueBlockerAttentionBatch(
   for (const node of evidenceNodes.values()) {
     if (node.executionRunId)
       issueIdByExecutionRunId.set(node.executionRunId, node.id);
-  }
-  for (const node of observedNodes.values()) {
     if (node.assigneeAgentId) agentIds.add(node.assigneeAgentId);
   }
 
   // `classifyPath` and `pathHasLiveWork` only inspect downstream blocker/child
-  // nodes (`observedNodes`). Bare roots also need their own recovery fact,
-  // but still skip the downstream interaction, approval and agent queries.
+  // nodes (`observedNodes`). Bare roots skip the interaction and approval queries.
   const explicitWaitCandidateIds = [...observedNodes.values()]
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
@@ -5872,6 +5868,7 @@ async function readIssueBlockerAttentionBatch(
   const [
     activeRunRows,
     activeWakeRows,
+    pendingStarts,
     explicitInteractionRows,
     explicitApprovalRows,
     recoveryRows,
@@ -5881,18 +5878,17 @@ async function readIssueBlockerAttentionBatch(
     preloadedCompanyActiveRuns !== undefined
       ? Promise.resolve(
           preloadedCompanyActiveRuns
-            .filter((row) => issueIdByExecutionRunId.has(row.id))
-            .map((row) => ({ id: row.id })),
+            .filter((row) => issueIdByExecutionRunId.has(row.id)),
         )
       : (async () => {
-          const out: Array<{ id: string }> = [];
+          const out: Array<{ id: string; status: string }> = [];
           for (const chunk of chunkList(
             [...issueIdByExecutionRunId.keys()],
             ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
           )) {
             out.push(
               ...(await dbOrTx
-                .select({ id: heartbeatRuns.id })
+                .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
                 .from(heartbeatRuns)
                 .where(
                   and(
@@ -5949,6 +5945,10 @@ async function readIssueBlockerAttentionBatch(
           }
           return out;
         })(),
+    preloadedCompanyActiveRuns !== undefined
+      ? preloaded?.pendingStarts ?? []
+      : dbOrTx.execute(sql`select * from (${pendingBlockerStarts(companyId)}) starts
+          where starts."issueId" = any(${sql.param(nodeIds)}::text[])`) as Promise<PendingBlockerStart[]>,
     preloaded?.pendingInteractions !== undefined
       ? Promise.resolve(
           preloaded.pendingInteractions
@@ -6290,8 +6290,24 @@ async function readIssueBlockerAttentionBatch(
     invokableAgentIds.set(agentId, invokable);
     return invokable;
   };
+  for (const start of pendingStarts) {
+    const node = evidenceNodes.get(start.issueId);
+    if (start.companyId !== companyId || !node || node.assigneeAgentId !== start.agentId ||
+        node.assigneeUserId || !["blocked", "todo", "in_progress", "in_review"].includes(node.status)) continue;
+    // A blocked dependency can still prevent dispatch. Never let a booking mask it.
+    if (!bareRoots.has(node.id) && !expanded.has(node.id)) continue;
+    if (edgesByIssueId.get(node.id)?.some(edge => !edge.childOnly &&
+        (nodesById.get(edge.blockerIssueId)?.status !== "done" || pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)))) continue;
+    activeIssueIds.add(node.id);
+  }
+  const runningIds = new Set(activeRunRows.filter(row => row.status === "running").map(row => row.id));
   const scheduledMonitorNow = Date.now();
   for (const node of evidenceNodes.values()) {
+    // Pausing the assignee prevents a start but does not stop a running turn.
+    if (activeIssueIds.has(node.id) && node.assigneeAgentId && !isAgentInvokable(node.assigneeAgentId) &&
+        !(node.executionRunId && runningIds.has(node.executionRunId))) {
+      activeIssueIds.delete(node.id);
+    }
     if (
       blockerHasLiveScheduledReviewMonitor(node, scheduledMonitorNow) &&
       isAgentInvokable(node.assigneeAgentId)
@@ -6545,7 +6561,7 @@ async function readIssueBlockerAttentionBatch(
     if (topLevelEdges.length === 0) {
       // An empty edge list can also mean the graph ran out of budget. Only the
       // direct probe or a complete expansion proves the save is the only wait.
-      const confirmedBare = bareHeldRoots.has(root.id) || expanded.has(root.id);
+      const confirmedBare = bareRoots.has(root.id) || expanded.has(root.id);
       if (rootCovered || (confirmedBare && savingFilesIssueIds.has(root.id))) {
         attentionMap.set(
           root.id,

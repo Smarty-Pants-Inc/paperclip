@@ -167,6 +167,27 @@ export function openChildBlockerCondition(tableAlias?: "child") {
   return sql`${issues.hiddenAt} is null and ${issues.status} not in ('done', 'cancelled')`;
 }
 
+export type PendingBlockerStart = { companyId: string; issueId: string; agentId: string };
+
+// The native dispatcher claims the outbox entry before it can attach a run.
+// Other claims and unlinked deferred receipts do not promise a start.
+export function pendingBlockerStarts(companyId: string) {
+  return sql`
+    select company_id as "companyId", payload ->> 'issueId' as "issueId", agent_id as "agentId"
+    from ${agentWakeupRequests}
+    where company_id = ${companyId} and status = 'claimed' and run_id is null and finished_at is null
+      and requested_by_actor_type = 'system' and requested_by_actor_id = 'native-status-committer'
+      and (reason in ('issue_blockers_resolved', 'issue_children_completed')
+        or (reason = 'issue_status_changed' and payload ->> 'continuationKind' = 'same_agent'))
+    union all
+    select company_id, coalesce(native_issue_id, issue_id)::text, agent_id
+    from ${heartbeatRuns}
+    where company_id = ${companyId} and finished_at is null
+      and (status = 'queued' or (status = 'scheduled_retry' and scheduled_retry_at > statement_timestamp()))
+      and jsonb_typeof(result_json -> 'startupCancellation') is distinct from 'object'
+      and jsonb_typeof(result_json -> 'cancellation') is distinct from 'object'`;
+}
+
 /** Canonical live heartbeat-run status predicate shared between the probe and evidence queries. */
 export function activeBlockerRunStatusCondition() {
   return sql`${heartbeatRuns.status} in ('queued', 'running')`;
@@ -196,7 +217,7 @@ export function liveBlockerWake(row: { status: string; runId: string | null }, l
  * called without preloaded company-wide run/wake facts. Identifies which
  * blocked roots actually have an unresolved explicit `blocks` relation (or a
  * `done` blocker with an execution workspace that may still be pending
- * finalize) or an open non-hidden child task. Bare roots with an open hold
+ * finalize) or an open non-hidden child task. Bare roots with a start or hold
  * use the same coverage decision as the graph, without walking any edges.
  */
 export async function probeBlockedRootsFastPath(
@@ -271,6 +292,7 @@ export async function probeBlockedRootsFastPath(
               and ${liveBlockerWakeCondition()}
               and (${agentWakeupRequests.payload} ->> 'issueId') = p.id::text
           )
+          or p.id::text in (select starts."issueId" from (${pendingBlockerStarts(companyId)}) starts)
         )
       end as has_active_work,
       case when p.has_blocker_edge then false else ${openRecovery} end as has_open_recovery

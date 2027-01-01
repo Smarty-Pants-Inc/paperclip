@@ -13,6 +13,7 @@ import {
   toolActionRequests,
   type Db,
 } from "@paperclipai/db";
+import { pendingBlockerStarts, type PendingBlockerStart } from "./issue-blocker-attention-probe.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
 import { activeWakeupRequestStatusCondition } from "./successful-run-handoff-state.js";
@@ -535,6 +536,7 @@ export async function loadSharedAttentionLivenessFacts(
 
   const [bundle] = await dbOrTx
     .select({
+      pendingStarts: sql<unknown>`_shared."pendingStarts"`,
       activeRuns: sql<unknown>`_shared."activeRuns"`,
       activeWakes: sql<unknown>`_shared."activeWakes"`,
       recoveryIssues: sql<unknown>`_shared."recoveryIssues"`,
@@ -616,6 +618,7 @@ export async function loadSharedAttentionLivenessFacts(
           select coalesce(json_agg(t), '[]'::json)
           from _shared_active_wakes t
         ) as "activeWakes",
+        (select json_agg(t) from (${pendingBlockerStarts(companyId)}) t) as "pendingStarts",
         ${sharedRecoveryIssuesExpr} as "recoveryIssues",
         ${undeliveredToolDeliveriesExpr} as "undeliveredToolDeliveries",
         ${runLinkedToolWakesExpr} as "runLinkedToolWakes",
@@ -638,6 +641,7 @@ export async function loadSharedAttentionLivenessFacts(
   }
 
   return {
+    pendingStarts: parseJsonArray<PendingBlockerStart>(bundle?.pendingStarts),
     activeRuns: parseJsonArray<RawWithDate<ActiveRunFact>>(bundle?.activeRuns).map((row) => ({
       ...row,
       createdAt: parseJsonDate(row.createdAt),

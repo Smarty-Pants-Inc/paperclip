@@ -795,6 +795,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         : [null, undefined];
       return loadBlockedGraphLane(options, pre.fastBlockedRoots, {
         activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
+        pendingStarts: shared?.pendingStarts ?? [],
         pendingInteractions: pre.pendingInteractionFacts, pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
         livenessEscalationIssues: shared?.livenessEscalationIssues ?? [], activeRecoveryActions: pre.activeRecoveryActionFacts,
         holdRuns: pre.blockerHoldRuns,
