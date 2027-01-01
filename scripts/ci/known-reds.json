@@ -49,30 +49,6 @@
    "at": "381: expect(github.methods.map((method) => method.key)).toEqual([\"manag…"
   },
   {
-   "file": "server/src/__tests__/agent-hire-auth-inheritance-routes.test.ts",
-   "title": "@paperclipai/server src/__tests__/agent-hire-auth-inheritance-routes.test.ts > hired agent provider credential inheritance > keeps the child-supplied ANTHROPIC_API_KEY and inherits no Claude credential at all",
-   "error": "AssertionError: {\"error\":\"An agent key can bind only a secret its own agent already holds (env.ANTHROPIC_API_KEY). Inside a heartbeat run, the run's own agent token can ask for the binding with POST /api/agents/me/secret-proposals (kind \\\"binding\\\"), for its own agent or one of its reports; a person … f1bd0c71ec78e3894cb2 | detail 0fcebb45a5b455d31c37",
-   "at": "532: expect(res.status, JSON.stringify(res.body)).toBe(201);"
-  },
-  {
-   "file": "server/src/__tests__/agent-hire-auth-inheritance-routes.test.ts",
-   "title": "@paperclipai/server src/__tests__/agent-hire-auth-inheritance-routes.test.ts > hired agent provider credential inheritance > treats OpenCode Google alias keys as one credential and permits child direct provider secret refs",
-   "error": "AssertionError: {\"error\":\"An agent key can bind only a secret its own agent already holds (env.GEMINI_API_KEY). Inside a heartbeat run, the run's own agent token can ask for the binding with POST /api/agents/me/secret-proposals (kind \\\"binding\\\"), for its own agent or one of its reports; a person co … 4d6752f987ffd3fe8644 | detail 0fcebb45a5b455d31c37",
-   "at": "1193: expect(res.status, JSON.stringify(res.body)).toBe(201);"
-  },
-  {
-   "file": "server/src/__tests__/agent-permissions-routes.test.ts",
-   "title": "@paperclipai/server src/__tests__/agent-permissions-routes.test.ts > agent permission routes > allows a provider credential reference without allowing arbitrary environment variables",
-   "error": "AssertionError: {\"error\":\"An agent key can bind only a secret its own agent already holds (env.ANTHROPIC_API_KEY). Inside a heartbeat run, the run's own agent token can ask for the binding with POST /api/agents/me/secret-proposals (kind \\\"binding\\\"), for its own agent or one of its reports; a person … cee1d81a58e375e74da6 | detail 76b060e01c8d0fb624e7",
-   "at": "1120: expect(res.status, JSON.stringify(res.body)).toBe(200);"
-  },
-  {
-   "file": "server/src/__tests__/agent-permissions-routes.test.ts",
-   "title": "@paperclipai/server src/__tests__/agent-permissions-routes.test.ts > agent permission routes > allows native Claude credential references in partial updates using the saved harness",
-   "error": "AssertionError: {\"error\":\"An agent key can bind only a secret its own agent already holds (env.ANTHROPIC_API_KEY). Inside a heartbeat run, the run's own agent token can ask for the binding with POST /api/agents/me/secret-proposals (kind \\\"binding\\\"), for its own agent or one of its reports; a person … cee1d81a58e375e74da6 | detail 76b060e01c8d0fb624e7",
-   "at": "1140: expect(res.status, JSON.stringify(res.body)).toBe(200);"
-  },
-  {
    "file": "server/src/__tests__/agent-task-run-telemetry.test.ts",
    "title": "@paperclipai/server src/__tests__/agent-task-run-telemetry.test.ts > Paperclip runner adapter_type coverage > reports each runner harness as its expected adapter_type",
    "error": "AssertionError: expected { codex: 'codex_local', …(16) } to deeply equal { codex: 'codex_local', …(15) } | detail edda0a3ad0af7b87fcad",
@@ -259,12 +235,6 @@
    "at": "572: expect(result.sharingEnabled).toBe(true);"
   },
   {
-   "file": "server/src/__tests__/foundry-mcp-and-hire.test.ts",
-   "title": "@paperclipai/server src/__tests__/foundry-mcp-and-hire.test.ts > Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization, and hydration contracts > persists toolConnectionInstalls when hiring Foundry agents on agent-restricted shared or personal connections so runtime authorization succeeds",
-   "error": "Error: An agy sign-in cannot be installed during hiring.",
-   "at": "41: return new HttpError(422, message, details);"
-  },
-  {
    "file": "server/src/__tests__/heartbeat-execution-configuration.test.ts",
    "title": "@paperclipai/server src/__tests__/heartbeat-execution-configuration.test.ts > heartbeat execution configuration through adapter dispatch > defaults existing SSH environments to remote authentication and honors the saved choice (saved=false)",
    "error": "AssertionError: expected [Function] to throw error including 'fixture managed account reached' but got 'Configuration changed before launch; …' | detail 49b9965c0fb0c058b56f",
@@ -311,12 +281,6 @@
    "title": "@paperclipai/server src/__tests__/heartbeat-run-detail-cold-open-perf.test.ts > heartbeat run detail cold-open perf and error precedence > POST /heartbeat-runs/:runId/cancel does NOT pass verifiedCompanyScopeReadId because company_scope:read was not checked",
    "error": "AssertionError: expected 500 to be 200 // Object.is equality | detail b13e42440817da03e192",
    "at": "399: expect(res.status).toBe(200);"
-  },
-  {
-   "file": "server/src/__tests__/heartbeat-run-event-atomic-append.test.ts",
-   "title": "@paperclipai/server src/__tests__/heartbeat-run-event-atomic-append.test.ts > atomic ordinary run events > keeps the transaction for the last events of a turn and a run, and one statement for progress-only events",
-   "error": "AssertionError: expected [ …(10) ] to deeply equal [ …(10) ] | detail 817ea0c0f22fb9ece533",
-   "at": "699: expect(paths).toEqual(["
   },
   {
    "file": "server/src/__tests__/heartbeat-run-privacy-routes.test.ts",
@@ -397,48 +361,6 @@
    "at": "server-harness.ts:282"
   },
   {
-   "file": "server/src/__tests__/projects-list-perf.test.ts",
-   "title": "@paperclipai/server src/__tests__/projects-list-perf.test.ts > projects list performance and fail-closed authorization > falls back to per-project filtering when company-wide project:read is denied even if all projects are open and in-company",
-   "error": "AssertionError: expected 500 to be 200 // Object.is equality | detail b13e42440817da03e192",
-   "at": "253: expect(res.status).toBe(200);"
-  },
-  {
-   "file": "server/src/__tests__/projects-list-perf.test.ts",
-   "title": "@paperclipai/server src/__tests__/projects-list-perf.test.ts > projects list performance and fail-closed authorization > only runs per-project decideReads on private projects when a non-admin board actor has company-wide read",
-   "error": "AssertionError: expected 500 to be 200 // Object.is equality | detail b13e42440817da03e192",
-   "at": "160: expect(res.status).toBe(200);"
-  },
-  {
-   "file": "server/src/__tests__/projects-list-perf.test.ts",
-   "title": "@paperclipai/server src/__tests__/projects-list-perf.test.ts > projects list performance and fail-closed authorization > parallelizes company-wide project:read ACL with svc.list for board actors and skips decideReads when all projects are open",
-   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times",
-   "at": "108: expect(mocks.listProjects).toHaveBeenCalledTimes(1);"
-  },
-  {
-   "file": "server/src/__tests__/projects-list-perf.test.ts",
-   "title": "@paperclipai/server src/__tests__/projects-list-perf.test.ts > projects list performance and fail-closed authorization > preserves fail-closed per-project filtering for restricted agent actors",
-   "error": "AssertionError: expected 500 to be 200 // Object.is equality | detail b13e42440817da03e192",
-   "at": "276: expect(res.status).toBe(200);"
-  },
-  {
-   "file": "server/src/__tests__/question-response-delivery.test.ts",
-   "title": "@paperclipai/server src/__tests__/question-response-delivery.test.ts > question response delivery > coalesces into a queued successor without creating another wake",
-   "error": "AssertionError: expected { …(6) } to match object { status: 'delivered', …(2) } | detail d60ef1ded84fc1221602",
-   "at": "590: expect(outcome).toMatchObject({"
-  },
-  {
-   "file": "server/src/__tests__/question-response-delivery.test.ts",
-   "title": "@paperclipai/server src/__tests__/question-response-delivery.test.ts > question response delivery > resolves an in-flight native input request before creating a continuation",
-   "error": "AssertionError: expected { …(6) } to match object { status: 'delivered', …(2) } | detail a8e34aab67c4e182045b",
-   "at": "538: expect(outcome).toMatchObject({"
-  },
-  {
-   "file": "server/src/__tests__/question-response-delivery.test.ts",
-   "title": "@paperclipai/server src/__tests__/question-response-delivery.test.ts > question response delivery > reuses a durable wake receipt instead of issuing a duplicate continuation",
-   "error": "AssertionError: expected { …(6) } to match object { status: 'delivered', …(2) } | detail d60ef1ded84fc1221602",
-   "at": "921: expect(outcome).toMatchObject({"
-  },
-  {
    "file": "server/src/__tests__/queued-comments-read-perf.test.ts",
    "title": "@paperclipai/server src/__tests__/queued-comments-read-perf.test.ts > readBoardQueuedComments fast-path > skips the agents lookup for conversation issues and keeps steeringDisposition unsupported",
    "error": "AssertionError: expected [ 'issue_comments', 'agents' ] to not include 'agents'",
@@ -449,12 +371,6 @@
    "title": "@paperclipai/server src/__tests__/queued-comments-read-perf.test.ts > readBoardQueuedComments fast-path > skips the agents lookup when queueState is null (empty queue)",
    "error": "AssertionError: expected [ 'agent_wakeup_requests', …(2) ] to deeply equal [ 'agent_wakeup_requests' ] | detail db7625ffe946d79057bb",
    "at": "118: expect(queriedTables).toEqual([\"agent_wakeup_requests\"]);"
-  },
-  {
-   "file": "server/src/__tests__/routines-e2e.test.ts",
-   "title": "@paperclipai/server src/__tests__/routines-e2e.test.ts > routine routes end-to-end > an agent acting for the routine's person > stamps sourceIssueId on routine revision activity, surfaces it in activityService.forIssue/forIssues, and serves sanitized revision diffs",
-   "error": "AssertionError: {\"error\":\"An agent can bind into a routine's env only a secret its own agent already holds (env.GH_TOKEN). A board user sets this binding on the routine. Inside a heartbeat run, the run's own agent token can first ask for the secret on its own agent with POST /api/agents/me/secret-pr … 1d875ec6e2efadaaad61 | detail 76b060e01c8d0fb624e7",
-   "at": "1295: expect(updatedRes.status, JSON.stringify(updatedRes.body)).toBe(…"
   },
   {
    "file": "server/src/__tests__/secret-binding-and-sandbox-config-cache.test.ts",
@@ -497,12 +413,6 @@
    "title": "@paperclipai/server src/__tests__/tool-gateway-service.test.ts > tool gateway service > pending review expiry worker > removes cached review deadlines after company deletion commits",
    "error": "Error: Saved run history requires this company record. Leave or pause the company instead of deleting it.",
    "at": "29: return new HttpError(409, message, details);"
-  },
-  {
-   "file": "server/src/__tests__/upstream-run-amplification.test.ts",
-   "title": "@paperclipai/server src/__tests__/upstream-run-amplification.test.ts > upstream run & control-plane amplification fixes > scopes remote workspace snapshot retention to hinted workspaceIds instead of scanning all committed snapshots",
-   "error": "AssertionError: expected +0 to be 1 // Object.is equality | detail e0bf6217652411b05bfa",
-   "at": "262: expect(result.checked).toBe(1);"
   },
   {
    "file": "server/src/__tests__/warm-prepare-after-fastpath.test.ts",
@@ -817,12 +727,6 @@
    "at": "20977: await expect(continuation).resolves.toMatchObject({ exitCode: …"
   },
   {
-   "file": "server/src/services/native-runtime/native-unconnected-continuation-retry.integration.test.ts",
-   "title": "@paperclipai/server src/services/native-runtime/native-unconnected-continuation-retry.integration.test.ts > same-run retry of continuation whose inherited runner never launched > host_preparation inspectRemoteHarnessState finds archived predecessor runner-state.json when controller epoch archive is absent on resumed sandbox",
-   "error": "AssertionError: expected { recovered: false, …(2) } to match object { recovered: false, …(1) } | detail 442fb91ab32d8478d1bd",
-   "at": "748: expect(recovery).toMatchObject({"
-  },
-  {
    "file": "server/src/services/native-runtime/runner-api.integration.test.ts",
    "title": "@paperclipai/server src/services/native-runtime/runner-api.integration.test.ts > runner API against real HTTP routes > recovers completed hire_agent receipts without repeating the write",
    "error": "AssertionError: expected { ok: false, status: 422, …(4) } to match object { ok: true, status: Any<Number>, …(1) } | detail 652f523b1773af94c901",
@@ -833,18 +737,6 @@
    "title": "@paperclipai/server src/services/native-runtime/runner-tool-query-budget.integration.test.ts > runner tool query budget > authorizes the bind from its own rows instead of re-reading them",
    "error": "AssertionError: /from \"agents\" where \"agents\"\\.\"id\" = \\$1/: expected [ Array(1) ] to deeply equal [] | detail 2b46f265ecc00c1a0606",
    "at": "232: ]) expect(queries.filter(query => reread.test(query)), String(rere…"
-  },
-  {
-   "file": "server/src/services/native-runtime/runner-tool-query-budget.integration.test.ts",
-   "title": "@paperclipai/server src/services/native-runtime/runner-tool-query-budget.integration.test.ts > runner tool query budget > binds a task comment before its receipt, before dispatch, and after the response",
-   "error": "AssertionError: expected [ …(4) ] to have a length of 3 but got 4 | detail df45f627588102ce677f",
-   "at": "302: expect(queries.filter(query => isAuthorityBind(query))).toHaveLeng…"
-  },
-  {
-   "file": "server/src/services/native-runtime/runner-tool-query-budget.integration.test.ts",
-   "title": "@paperclipai/server src/services/native-runtime/runner-tool-query-budget.integration.test.ts > runner tool query budget > does not re-bind a saved API read before its immediately granted capture slot",
-   "error": "AssertionError: expected [ …(3) ] to have a length of 2 but got 3 | detail 655f990f79060713c59f",
-   "at": "295: expect(queries.filter(query => isAuthorityBind(query))).toHaveLeng…"
   },
   {
    "file": "tests/e2e/agent-chat-sessions-navigation.spec.ts",
@@ -1591,6 +1483,294 @@
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > remoteWarmRecovery with settled exited sandbox runner > emits fresh replacement runner startup reuse when settled exited warm runner relaunches",
    "error": "TypeError: db.transaction is not a function",
    "at": "15170: return db.transaction(runUpdate);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/agent-hire-auth-inheritance-routes.test.ts",
+   "title": "@paperclipai/server src/__tests__/agent-hire-auth-inheritance-routes.test.ts > hired agent provider credential inheritance > keeps the child-supplied ANTHROPIC_API_KEY and inherits no Claude credential at all",
+   "error": "AssertionError: {\"error\":\"An agent key can bind only a secret its own agent already holds (env.ANTHROPIC_API_KEY). Inside a heartbeat run, the run's own agent token can ask for the binding with POST /api/agents/me/secret-proposals (kind \\\"binding\\\"), for its own agent or one of its reports; a person … f1bd0c71ec78e3894cb2 | detail 0fcebb45a5b455d31c37",
+   "at": "532: expect(res.status, JSON.stringify(res.body)).toBe(201);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/agent-hire-auth-inheritance-routes.test.ts",
+   "title": "@paperclipai/server src/__tests__/agent-hire-auth-inheritance-routes.test.ts > hired agent provider credential inheritance > treats OpenCode Google alias keys as one credential and permits child direct provider secret refs",
+   "error": "AssertionError: {\"error\":\"An agent key can bind only a secret its own agent already holds (env.GEMINI_API_KEY). Inside a heartbeat run, the run's own agent token can ask for the binding with POST /api/agents/me/secret-proposals (kind \\\"binding\\\"), for its own agent or one of its reports; a person co … 4d6752f987ffd3fe8644 | detail 0fcebb45a5b455d31c37",
+   "at": "1193: expect(res.status, JSON.stringify(res.body)).toBe(201);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/agent-permissions-routes.test.ts",
+   "title": "@paperclipai/server src/__tests__/agent-permissions-routes.test.ts > agent permission routes > allows a provider credential reference without allowing arbitrary environment variables",
+   "error": "AssertionError: {\"error\":\"An agent key can bind only a secret its own agent already holds (env.ANTHROPIC_API_KEY). Inside a heartbeat run, the run's own agent token can ask for the binding with POST /api/agents/me/secret-proposals (kind \\\"binding\\\"), for its own agent or one of its reports; a person … cee1d81a58e375e74da6 | detail 76b060e01c8d0fb624e7",
+   "at": "1120: expect(res.status, JSON.stringify(res.body)).toBe(200);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/agent-permissions-routes.test.ts",
+   "title": "@paperclipai/server src/__tests__/agent-permissions-routes.test.ts > agent permission routes > allows native Claude credential references in partial updates using the saved harness",
+   "error": "AssertionError: {\"error\":\"An agent key can bind only a secret its own agent already holds (env.ANTHROPIC_API_KEY). Inside a heartbeat run, the run's own agent token can ask for the binding with POST /api/agents/me/secret-proposals (kind \\\"binding\\\"), for its own agent or one of its reports; a person … cee1d81a58e375e74da6 | detail 76b060e01c8d0fb624e7",
+   "at": "1140: expect(res.status, JSON.stringify(res.body)).toBe(200);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/foundry-mcp-and-hire.test.ts",
+   "title": "@paperclipai/server src/__tests__/foundry-mcp-and-hire.test.ts > Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization, and hydration contracts > persists toolConnectionInstalls when hiring Foundry agents on agent-restricted shared or personal connections so runtime authorization succeeds",
+   "error": "Error: An agy sign-in cannot be installed during hiring.",
+   "at": "41: return new HttpError(422, message, details);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/heartbeat-run-event-atomic-append.test.ts",
+   "title": "@paperclipai/server src/__tests__/heartbeat-run-event-atomic-append.test.ts > atomic ordinary run events > keeps the transaction for the last events of a turn and a run, and one statement for progress-only events",
+   "error": "AssertionError: expected [ …(10) ] to deeply equal [ …(10) ] | detail 817ea0c0f22fb9ece533",
+   "at": "699: expect(paths).toEqual([",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/projects-list-perf.test.ts",
+   "title": "@paperclipai/server src/__tests__/projects-list-perf.test.ts > projects list performance and fail-closed authorization > falls back to per-project filtering when company-wide project:read is denied even if all projects are open and in-company",
+   "error": "AssertionError: expected 500 to be 200 // Object.is equality | detail b13e42440817da03e192",
+   "at": "253: expect(res.status).toBe(200);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/projects-list-perf.test.ts",
+   "title": "@paperclipai/server src/__tests__/projects-list-perf.test.ts > projects list performance and fail-closed authorization > only runs per-project decideReads on private projects when a non-admin board actor has company-wide read",
+   "error": "AssertionError: expected 500 to be 200 // Object.is equality | detail b13e42440817da03e192",
+   "at": "160: expect(res.status).toBe(200);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/projects-list-perf.test.ts",
+   "title": "@paperclipai/server src/__tests__/projects-list-perf.test.ts > projects list performance and fail-closed authorization > parallelizes company-wide project:read ACL with svc.list for board actors and skips decideReads when all projects are open",
+   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times",
+   "at": "108: expect(mocks.listProjects).toHaveBeenCalledTimes(1);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/projects-list-perf.test.ts",
+   "title": "@paperclipai/server src/__tests__/projects-list-perf.test.ts > projects list performance and fail-closed authorization > preserves fail-closed per-project filtering for restricted agent actors",
+   "error": "AssertionError: expected 500 to be 200 // Object.is equality | detail b13e42440817da03e192",
+   "at": "276: expect(res.status).toBe(200);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/question-response-delivery.test.ts",
+   "title": "@paperclipai/server src/__tests__/question-response-delivery.test.ts > question response delivery > coalesces into a queued successor without creating another wake",
+   "error": "AssertionError: expected { …(6) } to match object { status: 'delivered', …(2) } | detail d60ef1ded84fc1221602",
+   "at": "590: expect(outcome).toMatchObject({",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/question-response-delivery.test.ts",
+   "title": "@paperclipai/server src/__tests__/question-response-delivery.test.ts > question response delivery > resolves an in-flight native input request before creating a continuation",
+   "error": "AssertionError: expected { …(6) } to match object { status: 'delivered', …(2) } | detail a8e34aab67c4e182045b",
+   "at": "538: expect(outcome).toMatchObject({",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/question-response-delivery.test.ts",
+   "title": "@paperclipai/server src/__tests__/question-response-delivery.test.ts > question response delivery > reuses a durable wake receipt instead of issuing a duplicate continuation",
+   "error": "AssertionError: expected { …(6) } to match object { status: 'delivered', …(2) } | detail d60ef1ded84fc1221602",
+   "at": "921: expect(outcome).toMatchObject({",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/routines-e2e.test.ts",
+   "title": "@paperclipai/server src/__tests__/routines-e2e.test.ts > routine routes end-to-end > an agent acting for the routine's person > stamps sourceIssueId on routine revision activity, surfaces it in activityService.forIssue/forIssues, and serves sanitized revision diffs",
+   "error": "AssertionError: {\"error\":\"An agent can bind into a routine's env only a secret its own agent already holds (env.GH_TOKEN). A board user sets this binding on the routine. Inside a heartbeat run, the run's own agent token can first ask for the secret on its own agent with POST /api/agents/me/secret-pr … 1d875ec6e2efadaaad61 | detail 76b060e01c8d0fb624e7",
+   "at": "1295: expect(updatedRes.status, JSON.stringify(updatedRes.body)).toBe(…",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/__tests__/upstream-run-amplification.test.ts",
+   "title": "@paperclipai/server src/__tests__/upstream-run-amplification.test.ts > upstream run & control-plane amplification fixes > scopes remote workspace snapshot retention to hinted workspaceIds instead of scanning all committed snapshots",
+   "error": "AssertionError: expected +0 to be 1 // Object.is equality | detail e0bf6217652411b05bfa",
+   "at": "262: expect(result.checked).toBe(1);",
+   "runs": [
+    53145756446,
+    53145675156,
+    53144942854,
+    53144752027,
+    53142267569,
+    53142245462,
+    53142132691,
+    53141658847,
+    53140695710,
+    53139901383
+   ]
+  },
+  {
+   "file": "server/src/services/native-runtime/native-unconnected-continuation-retry.integration.test.ts",
+   "title": "@paperclipai/server src/services/native-runtime/native-unconnected-continuation-retry.integration.test.ts > same-run retry of continuation whose inherited runner never launched > host_preparation inspectRemoteHarnessState finds archived predecessor runner-state.json when controller epoch archive is absent on resumed sandbox",
+   "error": "AssertionError: expected { recovered: false, …(2) } to match object { recovered: false, …(1) } | detail 442fb91ab32d8478d1bd",
+   "at": "748: expect(recovery).toMatchObject({",
    "runs": [
     53145756446,
     53145675156,

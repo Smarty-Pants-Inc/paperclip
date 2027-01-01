@@ -6,7 +6,7 @@ import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { unitTestFiles } from './unit-gate.mjs';
-import { checkKnown, judge, readFailures } from './ci-count.mjs';
+import { checkKnown, judge, learn, readFailures } from './ci-count.mjs';
 
 const count = fileURLToPath(new URL('./ci-count.mjs', import.meta.url));
 const job = 'fork journeys (own server)';
@@ -34,10 +34,10 @@ const gate = (files = [], server = 'The whole suite runs: package.json.') => ({ 
 // Job names from a hosted run, independent of the reader's source of expected lanes.
 const numbered = (n, name) => Array.from({ length: n }, (_, i) => name(`${i + 1}/${n}`));
 const checks = ['policy', 'Build', 'Typecheck + Release Registry', 'Docker context integrity'];
-const saveBuilds = { name: 'Save the Runner builds that the lanes read', conclusion: 'success' };
+const saveBuilds = { name: 'Save the builds and packages that the lanes read', conclusion: 'success' };
 const fullLanes = [
   ...checks, 'Canary Dry Run',
-  ...[...numbered(8, n => `server (${n})`), 'chat (1/1)', 'workspaces-a (1/1)', 'workspaces-b (1/1)', 'workspaces-c']
+  ...[...numbered(12, n => `server (${n})`), 'chat (1/1)', 'workspaces-a (1/1)', 'workspaces-b (1/1)', 'workspaces-c']
     .map(label => `General tests (${label})`),
   ...['static checks', 'rust', ...numbered(3, n => `vitest package (${n})`), ...numbered(18, n => `vitest native server (${n})`)]
     .map(label => `Verify Paperclip Runner (${label})`),
@@ -62,10 +62,14 @@ const base = '${base}', head = '${head}', merge = 'c'.repeat(40);
 const path = process.argv.find(arg => arg.startsWith('repos/'));
 if (path.includes('/jobs?')) jobs.forEach(({ name, conclusion, status = "completed", labels = ['linux'], steps = [] }, id) => console.log(JSON.stringify({ id, name, conclusion, status, labels, steps })));
 else if (path.endsWith('/logs')) process.stdout.write(jobs[path.split('/').at(-2)].log ?? '');
-else if (path.includes('/files?')) files.forEach(file => console.log(file));
+else if (path.includes('/files?')) {
+  files.forEach(filename => console.log(JSON.stringify({ filename, status: 'modified' })));
+  JSON.parse(process.env.REMOVED || '[]').forEach(filename => console.log(JSON.stringify({ filename, status: 'removed' })));
+}
 else if (path.endsWith('/pulls/1')) console.log(JSON.stringify({ head: { sha: head }, labels: process.env.FULL ? [{name:'full-ci'}] : [] }));
-else if (path.endsWith('/runs/42') && process.argv.includes('.head_sha')) console.log(head);
-else if (path.endsWith('/runs/42')) console.log(JSON.stringify({ event: process.env.EVENT || 'pull_request', path: '.github/workflows/count-start.yml',
+else if (path.endsWith('/runs/42')) console.log(JSON.stringify({ id: Number(process.env.RUN_ID || 42), head_sha: head,
+  event: process.env.EVENT || (process.env.FILES ? 'pull_request' : 'push'),
+  path: process.env.WORKFLOW || (process.env.FILES ? '.github/workflows/count-start.yml' : '.github/workflows/fix-line-ci.yml'),
   referenced_workflows: [{path: 'example/project/.github/workflows/fix-line-ci.yml@' + merge, ref: 'refs/pull/1/merge', sha: merge}],
   pull_requests: [{ number: 1, base: { sha: process.env.LIVE_BASE || base, ref: 'future-line' }, head: { sha: head } }] }));
 else if (path.endsWith('/git/commits/' + merge)) console.log(JSON.stringify({parents: [{sha:base}, {sha:process.env.MERGED_HEAD || head}]}));
@@ -260,7 +264,15 @@ test('the strict count gives the signer evidence only for allowed skips on the t
     skip(9, 'e2e shard (5/16)'), skip(10, 'renamed Count of own reds')]), [3, 4, 5, 12]);
   assert.deepEqual(ids(jobs, null), []);
   assert.deepEqual(ids(jobs, { ...pr, head: pr.base }), []);
-  assert.deepEqual(ids(jobs, { ...pr, files: ['.github/workflows/fix-line-ci.yml'] }), []);
+  for (const file of ['fix-line-ci', 'count-start', 'e2e-native']) {
+    const edit = { ...pr, files: [`.github/workflows/${file}.yml`] };
+    // A workflow edit still needs manual review. Only the same-merge release proof stands.
+    assert.deepEqual(ids(jobs, edit), [5]);
+    assert.deepEqual(ids([gate, { ...release, log: checkout }, ...jobs.slice(2)], edit), []);
+    const whole = [{ ...gate, log: checkout + 'The whole suite runs: workflow edit.' }, release,
+      ...fullLanes.filter(j => j.name !== name('canary_dry_run')), ...jobs.slice(2), ...browser];
+    assert.equal(judge({ jobs: whole, known, pr: edit }).state, 'success');
+  }
   assert.deepEqual(ids([{ ...gate, logError: 'cut off' }, ...jobs.slice(1)]), []);
   assert.deepEqual(ids([gate, { ...release, log: checkout }, ...jobs.slice(2)]), [3, 4, 12]);
   assert.deepEqual(ids([gate, { ...release, log: release.log.replaceAll('cccccccc', 'dddddddd') }, ...jobs.slice(2)]), [3, 4, 12]);
@@ -541,6 +553,22 @@ test('the full count requires the fixed checks and journeys even when no config 
   assert.equal(run([...fullLanes, own, ...browser, saveBuilds]).state, 'success');
 });
 
+test('only a verified manual run may skip saving the builds outside a pull request', () => {
+  const jobs = [...fullLanes, own, ...browser, { ...saveBuilds, conclusion: 'skipped' }];
+  const manual = { EVENT: 'workflow_dispatch' };
+  assert.equal(run(jobs, manual).state, 'success');
+  for (const env of [{ EVENT: 'push' }, { EVENT: 'unknown' }, { ...manual, RUN_ID: '43' },
+    { ...manual, WORKFLOW: '.github/workflows/other.yml' }]) {
+    assert.equal(run(jobs, env).state, 'pending');
+  }
+  assert.equal(run(jobs.slice(0, -1), manual).state, 'pending');
+  assert.equal(run([...jobs.slice(0, -1), { ...saveBuilds, conclusion: 'cancelled' }], manual).state, 'pending');
+  const refresh = { jobs: jobs.map((j, i) => ({ ...j, id: i + 1, status: 'completed' })),
+    known: {}, run: 42, base, event: 'workflow_dispatch' };
+  assert.doesNotThrow(() => learn(refresh));
+  assert.throws(() => learn({ ...refresh, event: 'push' }), /Not a whole run/);
+});
+
 test('a selected run cannot lose Build, a server lane, a Runner lane or a browser shard', () => {
   const jobs = [planned(list([one])), lane(` ✓ ${one} (1 test)`), ...selected, own];
   for (const name of ['Build', jobs[1].name, nearSupport.at(-1).name, browser.at(-1).name]) {
@@ -548,6 +576,16 @@ test('a selected run cannot lose Build, a server lane, a Runner lane or a browse
     assert.equal(without.state, 'pending', name);
     assert.ok(without.unread.some(s => s.includes(name.replace(/^suite \/ /, ''))), name);
   }
+});
+
+test('a deleted package input selects its Runner lanes but needs no test result itself', () => {
+  const gate = planned(list([one]));
+  gate.log = gate.log.replace('1 for the Runner', '6 for the Runner');
+  const pkg = fullLanes.filter(j => j.name.startsWith('Verify Paperclip Runner') && !j.name.includes('native server'));
+  const jobs = [gate, lane(` ✓ ${one} (1 test)`), ...selected, ...pkg, own];
+  const env = { REMOVED: JSON.stringify(['packages/shared/src/old.integration.test.ts']) };
+  assert.equal(run(jobs, env, []).state, 'success');
+  assert.equal(run(jobs.filter(j => j !== pkg[0]), env, []).state, 'pending');
 });
 
 test('open on the line requires every error, an unchanged file and the entire evidence window', () => {

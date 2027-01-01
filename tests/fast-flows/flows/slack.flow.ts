@@ -1,12 +1,14 @@
 // Chat with an agent in Slack: the set-up, the page of the connection, and whose account it is over there. Slack is made up (product.ts).
+import fs from 'node:fs';
+import path from 'node:path';
 import { expect } from 'e2e';
-import { SLACK, button, connectSlack, dialog, pasted, paula, signIn, signedOut, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { SLACK, button, connectSlack, dialog, pasted, paula, readsWhy, signIn, signedOut, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
 const NAME = {
   choose: 'Choose an active agent', select: (agent: string) => `Select ${agent}`, next: 'Continue', token: 'App configuration access token', advanced: 'Advanced', own: 'Use an existing app', key: 'Bot User OAuth Token', secret: 'Signing Secret', connect: 'Connect Slack app',
   failed: 'Connection failed', reason: /Slack rejected the bot token: invalid_auth/, verify: 'Verify Slack connection', account: 'Connect your Slack account', mine: /^Link .* to my Paperclip account$/, linked: 'Linked to you', test: 'Continue to message test', tryIt: (agent: string) => `Try ${agent} in Slack`, done: 'Done',
   leave: 'Save & exit', installed: 'Installed', app: 'Slackbot', finish: 'Finish setup', credentials: 'Add Slack credentials',
-  activity: 'Recent activity', processed: 'direct message processed', controls: 'Connection health and controls', pause: 'Pause', resume: 'Resume', paused: 'Connection is paused. Resume it to receive new messages.', remove: 'Remove connection', cancel: 'Cancel', asks: 'Remove this connection?',
+  activity: 'Recent activity', noActivity: 'No connection activity yet.', processed: 'direct message processed', controls: 'Connection health and controls', pause: 'Pause', resume: 'Resume', paused: 'Connection is paused. Resume it to receive new messages.', remove: 'Remove connection', cancel: 'Cancel', asks: 'Remove this connection?',
   invite: 'Invite people', copy: 'Copy invitation', copied: 'Invitation copied', close: 'Close', replay: 'Replay failed publication', queued: 'Publication queued for replay',
   whose: 'Link your external identity', confirm: 'Confirm identity', done2: 'Identity linked', back: 'Return to Slack', ask: 'Request access', asked: /^Access requested\./, gone: 'This identity link is unavailable',
 };
@@ -45,9 +47,16 @@ const later: Steps = async (x) => {
 // ---- its page
 const page = (x: X, tab: string) => x.go(`/apps/chat/${x.extra.id}/${tab}`);
 const state = async (x: X) => (await x.stored(`/api/chat-endpoints/${x.extra.id}`)).status;
+// What a person would miss first: the agent's own words have to come back to where she wrote. Twice, because the server once locked itself
+// while it wrote down that Slack had taken an answer, and every later one waited for good.
 const works: Steps = async (x) => {
+  const her = paula(x, x.extra), messages = async (what: string, status: string) => (await x.stored(`/api/chat-endpoints/${x.extra.id}/activity`)).filter((a: any) => a.kind === what && a.status === status).length;
   await page(x, 'activity');
-  await x.step('its last messages', async () => { await x.main.getByRole('heading', { name: NAME.activity }).waitFor(); await x.see(NAME.processed); });
+  await x.step('nothing yet', () => x.see(NAME.noActivity));
+  // the agent's whole run lies in between: on a crowded machine that took 44 seconds
+  for (const [n, words] of [[1, 'Are you there?'], [2, 'And still there?']] as const) await x.step(`answer ${n} reaches her in Slack`, async () => { await her.writes(words); await expect.poll(async () => (await her.reads()).filter((s) => s === `I read: ${words}`).length, { timeout: 90_000 }).toBe(1); await expect.poll(() => messages('delivery', 'processed')).toBe(n); });
+  await x.step('its last messages', async () => { await x.browser.reload(); await x.main.getByRole('heading', { name: NAME.activity }).waitFor(); await expect(x.main.getByText(NAME.processed, visible)).toHaveCount(2); });
+  expect(await messages('publication', 'failed')).toBe(0);
 };
 const invite: Steps = async (x) => {
   await page(x, 'access');
@@ -61,6 +70,14 @@ const pauseIt: Steps = async (x) => {
   await x.step('its controls', async () => { await x.main.getByText(NAME.controls, visible).click(); await expect(button(x.main, NAME.pause)).toBeVisible(); });
   await x.step('paused', async () => { await button(x.main, NAME.pause).click(); await x.see(NAME.paused); expect(await state(x)).toBe('paused'); });
   await x.step('resumed', async () => { await button(x.main, NAME.resume).click(); await expect(x.main.getByText(NAME.paused)).toHaveCount(0); await expect.poll(() => state(x)).toBe('active'); });
+};
+// a viewer sees the buttons all the same
+const mayNotTouch: Steps = async (x) => {
+  await page(x, 'activity');
+  await x.step('its controls', async () => { await x.main.getByText(NAME.controls, visible).click(); await expect(button(x.main, NAME.pause)).toBeVisible(); });
+  await x.step('pause: refused, and says why', async () => { await button(x.main, NAME.pause).click(); await readsWhy(x); await expect(x.main.getByText(NAME.paused)).toHaveCount(0); });
+  for (const action of ['pause', 'remove']) expect(await x.tries('POST', `/api/chat-endpoints/${x.extra.id}/setup`, { action })).toBe(403);
+  expect(await state(x)).toBe('active');
 };
 const replay: Steps = async (x) => {
   const last = async () => (await x.stored(`/api/chat-endpoints/${x.extra.id}/activity`)).find((a: any) => a.kind === 'publication' && /completed/.test(a.summary)).status;
@@ -99,28 +116,34 @@ const signedOutFirst: Steps = async (x) => {
 const stranger: Steps = async (x) => {
   const requests = async () => { const all = await x.stored(`/api/companies/${x.extra.elsewhere}/join-requests?status=pending_approval`); return (all.requests ?? all).filter((r: any) => JSON.stringify(r).includes(x.me.id)).length; };
   const her = paula({ ...x, company: { ...x.company, issuePrefix: x.extra.prefix } } as X, x.extra); await her.connects();
-  await x.out(await her.link());
+  const link = await her.link();
+  await x.out(link);
   await x.step('not a member', async () => { await heading(x, NAME.whose); await expect(button(x.screen, NAME.confirm)).toHaveCount(0); expect(await requests()).toBe(0); });
   await x.step('asked', async () => { await button(x.screen, NAME.ask).click(); await expect(x.screen.getByText(NAME.asked)).toBeVisible(); expect(await requests()).toBe(1); });
+  // past the page, too, somebody from outside can't take her account
+  expect(await x.tries('POST', '/api/chat-identity-links/confirm', { token: decodeURIComponent(link.split('token=')[1]) })).toBe(403); expect(await linkedTo(x)).toEqual([null]);
 };
 
 // ---- what the companies hold
 const settled = async ({ admin, world }: Make, id: string, wanted: (a: any) => boolean) => { for (const t0 = Date.now(); !(await admin.get(`/api/chat-endpoints/${id}/activity`)).some(wanted); await new Promise((go) => setTimeout(go, 200))) if (Date.now() - t0 > 90_000) throw new Error(`Slack in ${world.company.name} does not come to rest`); };
 const connected = (m: Make) => connectSlack(m, m.maker);
 const unlinked = (m: Make) => connectSlack(m);
-// Paula writes, and the agent takes it up; with a jammed channel, no answer reaches her. Here nothing waits for an answer that does: the
-// server can lock itself while it writes down that Slack took one, and then the next ones wait for good.
-const spoken = (jammed = false) => async (m: Make) => {
+const answering = async (m: Make) => {
+  const c = `/api/companies/${m.world.company.id}`, folder = path.join(m.state, 'folders', m.world.company.id); fs.mkdirSync(folder, { recursive: true });
+  const agent = await m.maker.post(`${c}/agents`, { name: 'Gamma', adapterType: 'pi_local', runner: 'legacy', adapterConfig: { command: path.join(import.meta.dirname, '../answers.mjs'), model: 'made-up/one', cwd: folder }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
+  return connected({ ...m, world: { ...m.world, agent } });
+};
+// Paula writes in a jammed channel: the agent takes it up, and no answer reaches her.
+const jammed = async (m: Make) => {
   await m.maker.patch(`/api/agents/${m.world.agent.id}`, { adapterConfig: { command: process.execPath, args: ['--version'], graceSec: 1 } });
   const e = await connected(m);
-  await paula(m.world, e).writes('Hello Alpha', jammed ? 'D0JAM00001' : undefined);
-  await settled(m, e.id, (a) => jammed ? a.kind === 'publication' && a.status === 'failed' && /completed/.test(a.summary) : a.kind === 'delivery' && a.status === 'processed');
+  await paula(m.world, e).writes('Hello Alpha', 'D0JAM00001');
+  await settled(m, e.id, (a) => a.kind === 'publication' && a.status === 'failed' && /completed/.test(a.summary));
   return e;
 };
 const elsewhere = async (m: Make) => {
   const company = await m.admin.post('/api/companies', { name: `${m.world.company.name} next door` });
   const agent = await m.admin.post(`/api/companies/${company.id}/agents`, { name: 'Gamma', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['--version'] }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
-  for (const t0 = Date.now(); (await m.admin.get(`/api/agents/${agent.id}`)).status !== 'idle'; await new Promise((go) => setTimeout(go, 100))) if (Date.now() - t0 > 60_000) throw new Error('the agent next door does not come up');
   return { ...await connectSlack({ ...m, maker: m.admin, world: { ...m.world, company, agent } }), elsewhere: company.id, prefix: company.issuePrefix };
 };
 
@@ -129,10 +152,10 @@ export default [
   { name: 'Slack: set it up', covers: SETUP, sizes, roles: { owner: setUp, operator: setUp } },
   { name: 'Slack: a wrong key', covers: SETUP, sizes, roles: { owner: wrongKey, operator: wrongKey } },
   { name: 'Slack: finish the set-up later', covers: SETUP, sizes, roles: { owner: later } },
-  { name: 'Slack: whether it works', covers: DETAIL, sizes, roles: { owner: works, operator: works }, prepare: spoken() },
+  { name: 'Slack: whether it works', covers: DETAIL, sizes, roles: { owner: works, operator: works }, prepare: answering },
   { name: 'Slack: invite people', covers: DETAIL, sizes, roles: { owner: invite }, prepare: connected },
-  { name: 'Slack: pause and resume', covers: DETAIL, sizes, roles: { owner: pauseIt, operator: pauseIt }, prepare: connected },
-  { name: 'Slack: send a failed message again', covers: DETAIL, sizes, roles: { owner: replay, operator: replay }, prepare: spoken(true) },
+  { name: 'Slack: pause and resume', covers: DETAIL, sizes, roles: { owner: pauseIt, operator: pauseIt, viewer: mayNotTouch }, prepare: connected },
+  { name: 'Slack: send a failed message again', covers: DETAIL, sizes, roles: { owner: replay, operator: replay }, prepare: jammed },
   { name: 'Slack: remove it', covers: DETAIL, sizes, roles: { owner: removeIt, operator: removeIt }, prepare: connected },
   { name: "Slack: it's my account", covers: IDENTITY, roles: { owner: confirm, operator: confirm, viewer: confirm }, prepare: unlinked },
   { name: "Slack: it's my account, sign in first", covers: [...IDENTITY, 'pages/Auth.tsx'], roles: { operator: signedOutFirst }, prepare: unlinked },

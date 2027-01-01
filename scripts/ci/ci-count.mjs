@@ -53,7 +53,7 @@ function disabledTests() {
 // The base gate and the trusted reader independently compute this exact line. A change to the gate itself runs full.
 export function browserPlan(pr) {
   if (!pr || pr.fullCi !== false || ![pr.base, pr.head].every(sha => /^[0-9a-f]{40}$/.test(sha))
-    || !Array.isArray(pr.files) || pr.files.some(changesGate)) return null;
+    || !Array.isArray(pr.files) || (pr.changedPaths ?? pr.files).some(changesGate)) return null;
   const files = pr.files.filter(file => BROWSER.test(file)).sort();
   return { base: pr.base, head: pr.head, shards: 'skip', journeys: files.length ? 'changed' : 'skip', files };
 }
@@ -74,12 +74,22 @@ function confirmedPlan(jobs, pr) {
 
 // Read the hosted fallback matrices beside the trusted reader,
 // not the workflow under test, the unscaled task matrix or the denominators of the jobs that survived.
-function expectedLanes(log, pr, selected, plan) {
+function workflowJobs() {
   const workflow = readFileSync(new URL('../../.github/workflows/fix-line-ci.yml', import.meta.url), 'utf8');
-  const blocks = workflow.split(/^  (?=\w+:$)/m);
+  return workflow.split(/^  (?=\w+:$)/m);
+}
+
+function saveJobName(blocks) {
+  const block = blocks.find(text => text.startsWith('save_runner_builds:'));
+  const name = /^    name: (.+)$/m.exec(block)?.[1];
+  if (!name) throw new Error('Missing job save_runner_builds');
+  return name;
+}
+
+function expectedLanes(blocks, log, pr, selected, plan) {
   const ids = ['general_tests', 'verify_paperclip_runner', 'verify_serialized_server', 'verify_runner_e2e_support', 'sandbox_provider_tests'];
   const lanes = ['policy', 'Build', 'Typecheck + Release Registry', 'Docker context integrity', 'Canary Dry Run'];
-  if (!pr) lanes.push('Save the Runner builds that the lanes read');
+  if (!pr) lanes.push(saveJobName(blocks));
   if (!plan) {
     const block = blocks.find(text => text.startsWith('e2e_shards:'));
     const shards = JSON.parse(/^        shard: (\[.+\])$/m.exec(block)?.[1] ?? '[]');
@@ -92,7 +102,7 @@ function expectedLanes(log, pr, selected, plan) {
   if (selected) {
     const totals = [...log.matchAll(/^Machines: (\d+) for the server and the workspaces, (\d+) for the Runner\.\r?$/gm)];
     if (!pr || totals.length !== 1) throw new Error('Missing or ambiguous selected job plan');
-    const runnerChanged = pr.files.some(file => /^packages\/(?:paperclip-runner|paperclip-eval-kernel|shared)\//.test(file));
+    const runnerChanged = (pr.changedPaths ?? pr.files).some(file => /^packages\/(?:paperclip-runner|paperclip-eval-kernel|shared)\//.test(file));
     const fixed = matrices({ server: 0, native: 0 }, runnerChanged);
     const server = Number(totals[0][1]) - fixed.near_general.length;
     const native = Number(totals[0][2]) - fixed.near_runner.length;
@@ -115,18 +125,20 @@ function expectedLanes(log, pr, selected, plan) {
 }
 
 // A selected file needs a result, not just a mention, an all-skipped row or another file in the same shard.
-function countServer(jobs, didRun, skipped, changed, verdict, pr, off, full, plan) {
+function countServer(jobs, didRun, skipped, changed, verdict, pr, off, full, plan, event) {
   const gate = jobs.find(job => GATE.test(job.name) && job.conclusion === 'success');
   const log = strip(gate?.log ?? '');
   const lines = [...log.matchAll(/^ci-count: server plan (.+)$/gm)];
   const announced = /^(\d+) server test files are near the change or always run; (\d+) wait for the landing/m.exec(log);
   const whole = /^The whole suite runs: .+/m.test(log);
   if (full) {
-    // The job loop reports stopped and unfinished jobs. Missing and skipped jobs are silent.
-    const present = new Set(jobs.filter(job => job.conclusion !== 'skipped' || verdict.verifiedSkippedJobIds.includes(job.id))
-      .map(job => job.name.replace(/^suite \/ /, '')));
     try {
-      const expected = expectedLanes(log, pr, Boolean(lines.length || announced), plan);
+      const blocks = workflowJobs();
+      verdict.verifiedSkippedJobIds = verifiedSkippedJobIds(jobs, pr, event, blocks);
+      // The job loop reports stopped and unfinished jobs. Missing and skipped jobs are silent.
+      const present = new Set(jobs.filter(job => job.conclusion !== 'skipped' || verdict.verifiedSkippedJobIds.includes(job.id))
+        .map(job => job.name.replace(/^suite \/ /, '')));
+      const expected = expectedLanes(blocks, log, pr, Boolean(lines.length || announced), plan);
       for (const lane of expected) {
         if (!present.has(lane)) verdict.unread.push(`${lane}: no finished job`);
       }
@@ -138,7 +150,7 @@ function countServer(jobs, didRun, skipped, changed, verdict, pr, off, full, pla
     if (announced || (pr && !whole)) verdict.unread.push('Missing server test inventory');
     return;
   }
-  if (whole || pr?.fullCi || pr?.files.some(changesGate)) {
+  if (whole || pr?.fullCi || (pr?.changedPaths ?? pr?.files)?.some(changesGate)) {
     verdict.unread.push('Unexpected server selection in a full run');
     return;
   }
@@ -445,16 +457,21 @@ export function checkKnown(known) {
 }
 
 // A skipped job has no log of its own. Require independent evidence from this same tested merge.
-function verifiedSkippedJobIds(jobs, pr) {
-  if (!pr || typeof pr.fullCi !== 'boolean' || ![pr.base, pr.head].every(sha => /^[a-f0-9]{40}$/.test(sha))
-    || !Array.isArray(pr.files) || pr.files.some(changesGate)) return [];
-
+function verifiedSkippedJobIds(jobs, pr, event, blocks) {
   // The CLI sees the reusable workflow prefix. The signer already removed it.
   if (jobs.some(job => job.name === 'suite / Full-suite plan')) {
     jobs = jobs.map(job => ({ ...job, name: job.name.replace(/^suite \/ /, '') }));
   }
   const unique = job => Number.isSafeInteger(job.id) && job.id > 0 && !job.logError && job.status === 'completed'
     && jobs.filter(other => other.id === job.id || other.name === job.name).length === 1;
+  const skippedIds = allowed => jobs.filter(job => job.conclusion === 'skipped' && !job.steps?.length
+    && allowed.has(job.name) && unique(job)).map(job => job.id);
+  // The counter also runs on dispatch. The cache writer only runs on a line push.
+  // Unknown events must still supply a finished save, never an inferred skip.
+  if (!pr) return event === 'workflow_dispatch' ? skippedIds(new Set([saveJobName(blocks)])) : [];
+  if ((event && event !== 'pull_request') || typeof pr.fullCi !== 'boolean'
+    || ![pr.base, pr.head].every(sha => /^[a-f0-9]{40}$/.test(sha)) || !Array.isArray(pr.files)) return [];
+
   function proof(name) {
     const job = jobs.find(row => row.name === name);
     if (!job || !unique(job) || job.conclusion !== 'success') return;
@@ -466,20 +483,25 @@ function verifiedSkippedJobIds(jobs, pr) {
 
   const gate = proof('Full-suite plan');
   if (!gate) return [];
-  // The line leaves the upstream selection plan empty and runs its own count only outside PRs.
-  const allowed = new Set(['Select Vitest files', 'Count of own reds', 'Save the Runner builds that the lanes read']);
+  // Workflow edits still require review. A release comparison on the same merge
+  // can justify Canary independently of the test selection.
+  const allowed = new Set();
+  if (!(pr.changedPaths ?? pr.files).some(changesGate)) {
+    allowed.add('Select Vitest files');
+    allowed.add('Count of own reds');
+    allowed.add(saveJobName(blocks));
+  }
   const release = proof('Check release inputs');
   if (release?.merge === gate.merge && /^No release inputs changed; skipping Canary Dry Run\.\r?$/m.test(release.log)) {
     allowed.add('Canary Dry Run');
   }
-  return jobs.filter(job => job.conclusion === 'skipped' && !job.steps?.length && allowed.has(job.name) && unique(job))
-    .map(job => job.id);
+  return skippedIds(allowed);
 }
 
 /**
- * @param {{ jobs: { id?: number, status?: string, steps?: unknown[], name: string, conclusion: string | null, log?: string, logError?: string }[], known: object, ownTests?: string[], dirs?: Record<string, string>, pr?: {base:string, head:string, files:string[], fullCi:boolean} }} input
+ * @param {{ jobs: { id?: number, status?: string, steps?: unknown[], name: string, conclusion: string | null, log?: string, logError?: string }[], known: object, ownTests?: string[], dirs?: Record<string, string>, pr?: {base:string, head:string, files:string[], changedPaths?:string[], fullCi:boolean}, event?:string }} input
  */
-export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
+export function judge({ jobs, known, ownTests = [], dirs = {}, pr, event }) {
   const standing = new Set((known.standing ?? []).filter(hasEvidence).map(failureKey).filter(Boolean));
   const review = new Set((known.standing ?? []).filter(row => row.reviewOnly).map(failureKey));
   const tracked = new Map([...(known.standing ?? []), ...(known.intermittent ?? [])]
@@ -489,9 +511,9 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
   const listed = new Set((known.standing ?? []).map(row => plain(row.title)));
   const open = new Set((known.open ?? []).map(failureKey));
   const openTitles = new Set((known.open ?? []).map(row => JSON.stringify([row.file, plain(row.title)])));
-  const touched = new Set([...ownTests, ...(pr?.files ?? [])]);
+  const touched = new Set([...ownTests, ...(pr?.changedPaths ?? pr?.files ?? [])]);
   const verdict = { own: [], unread: [], standing: 0, changed: [], chance: [], byDesign: [], notRun: [], titles: 0,
-    verifiedSkippedJobIds: verifiedSkippedJobIds(jobs, pr), open: [], cleared: [] };
+    verifiedSkippedJobIds: [], open: [], cleared: [] };
   const seen = new Map();
   const ran = new Set(), skipped = new Set(), browserPassed = new Set();
   const complete = new Map();
@@ -619,7 +641,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
       continue;
     }
     // A chance failure in a file the change itself edits is read by a person.
-    if (!failure.suite && !ownTests.includes(failure.file) && keys.every(key => key && chance.has(key))) {
+    if (!failure.suite && !touched.has(failure.file) && keys.every(key => key && chance.has(key))) {
       verdict.chance.push(failure);
       continue;
     }
@@ -631,7 +653,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
     const config = BROWSER.test(file) && file.endsWith('.config.ts');
     if (!(config ? finished.has(file.slice('tests/e2e/'.length)) : didRun(file))) verdict.notRun.push(file);
   }
-  countServer(jobs, file => ran.has(file), skipped, touched, verdict, pr, off, full, plan);
+  countServer(jobs, file => ran.has(file), skipped, touched, verdict, pr, off, full, plan, event);
   if (!verdict.unread.length) {
     const passed = new Set([...complete].filter(([, ok]) => ok).map(([file]) => file));
     for (const failure of seen.values()) passed.delete(failure.file);
@@ -684,8 +706,8 @@ async function jobLog(path) {
   }
 }
 
-export function learn({ jobs, known, dirs, run, base }) {
-  const learned = judge({ jobs, known: { ...known, standing: [], intermittent: [], byDesign: [], unhandled: [] }, dirs });
+export function learn({ jobs, known, dirs, run, base, event }) {
+  const learned = judge({ jobs, known: { ...known, standing: [], intermittent: [], byDesign: [], unhandled: [] }, dirs, event });
   const incomplete = [...learned.unread, ...learned.notRun];
   if (incomplete.length) throw new Error(`Not a whole run: ${incomplete.join('; ')}`);
   // Never turn a conditional exception into a permanent one on the next refresh.
@@ -734,17 +756,24 @@ async function main() {
   const listed = (await gh([`repos/${repo}/actions/runs/${run}/jobs?per_page=100`, '--paginate', '--jq', '.jobs[]|{id,name,conclusion,status,labels,steps:((.steps // [])|map(.number))}|@json']))
     .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((job) => isJob(job) && (!SELF.test(job.name) || job.conclusion != null));
   if (!listed.length) throw new Error('No workflow jobs found for run ' + run);
-  const files = values.pr ? (await gh([`repos/${repo}/pulls/${values.pr}/files?per_page=100`, '--paginate', '--jq', '.[]|select(.status!="removed")|.filename'])).trim().split('\n') : [];
+  const info = JSON.parse(await gh([`repos/${repo}/actions/runs/${run}`, '--jq', '{id,event,path,head_sha,pull_requests,referenced_workflows}']));
+  // Bind the dispatch exemption to the requested run, not the calling process's event.
+  const event = String(info.id) === run && !values.pr && info.path === '.github/workflows/fix-line-ci.yml'
+    ? info.event : undefined;
+  const changes = values.pr ? (await gh([`repos/${repo}/pulls/${values.pr}/files?per_page=100`, '--paginate',
+    '--jq', '.[]|{filename,status,previous_filename}|@json'])).trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+  const files = changes.filter(change => change.status !== 'removed').map(change => change.filename);
   const ownTests = files.filter(file => holdsTests(file) || BROWSER.test(file));
   let pr;
-  if (values.pr) {
-    const info = JSON.parse(await gh([`repos/${repo}/actions/runs/${run}`, '--jq', '{event,path,pull_requests,referenced_workflows}']));
+  if (values.pr && String(info.id) === run) {
     const match = info.pull_requests?.find(p => String(p.number) === values.pr && p.base.ref === values.line);
     if (info.event === 'pull_request' && info.path === '.github/workflows/count-start.yml' && match) {
       const live = JSON.parse(await gh([`repos/${repo}/pulls/${values.pr}`, '--jq', '{head:{sha:.head.sha},labels,changed_files}']));
       if (match.head.sha === live.head.sha) {
         const base = await testedBase(repo, values.pr, match.head.sha, info.referenced_workflows);
-        pr = { base, head: match.head.sha, files, fullCi: !base || live.changed_files >= 3000 || live.labels.some(label => label.name === 'full-ci') };
+        // The selector uses --no-renames: removals affect the lanes but do not require a file result.
+        const changedPaths = changes.flatMap(c => c.previous_filename ? [c.previous_filename, c.filename] : [c.filename]);
+        pr = { base, head: match.head.sha, files, changedPaths, fullCi: !base || live.changed_files >= 3000 || live.labels.some(label => label.name === 'full-ci') };
       }
     }
   }
@@ -756,14 +785,14 @@ async function main() {
     }));
   }
   if (values.learn) {
-    const { list, unnamed } = learn({ jobs: listed, known, dirs, run, base: values.base });
+    const { list, unnamed } = learn({ jobs: listed, known, dirs, run, base: values.base, event });
     writeFileSync(values.learn, JSON.stringify(list, null, 1) + '\n');
     console.log(`${list.standing.length} standing errors; jobs without a title: ${unnamed.map(row => row.job + ': ' + row.error).join(' | ') || 'none'}`);
     return;
   }
-  const verdict = judge({ jobs: listed, known, ownTests, dirs, pr });
+  const verdict = judge({ jobs: listed, known, ownTests, dirs, pr, event });
   // The status names the commit of the line that the run stands on, so that a reader sees whether the line has moved since.
-  const commit = (await gh([`repos/${repo}/actions/runs/${run}`, '--jq', '.head_sha'])).trim();
+  const commit = info.head_sha;
   // A run speaks only for a head that is part of the commit it tested; a late start can name another one.
   const head = values.pr ? process.env.HEAD_SHA || (await gh([`repos/${repo}/pulls/${values.pr}`, '--jq', '.head.sha'])).trim() : '';
   const held = head && (await gh([`repos/${repo}/compare/${head}...${commit}`, '--jq', '.merge_base_commit.sha'], 2).catch(() => '')).trim();
