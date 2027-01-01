@@ -19,6 +19,7 @@ import {
 import { createWakeQueue, type WakeQueueDeps } from "../modules/wake-queue/index.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { unansweredHandedInputs } from "../services/conversation-owed-input.js";
+import { carryHeldInput } from "../services/steered-wake-release.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { buildPaperclipWakePayload, mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -172,7 +173,7 @@ const support = await getEmbeddedPostgresTestSupport();
     "edit before original turn", "edit before answer", "edit before named answer", "edit before fresh answer",
     "edit during answer", "edit after answer", "unchanged save", "metadata only"])("a question before the steer: %s", async reply => {
     const revisedBeforeStart = reply === "edit before original turn";
-    // If the person answers before the original turn ends, KIWI runs first and ALPHA becomes editable before the answer runs.
+    // If the person answers before the original turn ends, KIWI runs first. ALPHA waits for the answer's turn: it isn't back in the queue.
     const beforeAnswer = reply.startsWith("edit before") && !revisedBeforeStart;
     const fresh = reply === "edit before fresh answer";
     const f = await ended({ status: beforeAnswer ? "running" : "succeeded", duringTool: true, noNote: true, revisedBeforeStart });
@@ -232,12 +233,10 @@ const support = await getEmbeddedPostgresTestSupport();
     const queued = () => db.select().from(heartbeatRuns).where(and(inChat, eq(heartbeatRuns.status, "queued")));
     const presented: string[] = [];
     const openingBodies: unknown[] = [];
-    const edit = async () => {
-      const path = `/api/issues/${issueId}/queued-comments`;
-      const { body: queue } = await request(app).get(path).expect(200);
-      expect(queue.entries[0]).toMatchObject({ comment: { id: alphaId, body: "ALPHA" }, canEdit: true });
-      await request(app).patch(`${path}/${alphaId}`).send({ queueId: queue.queueId, revision: queue.revision,
-        body: reply === "unchanged save" ? "ALPHA" : "ALPHA revised" }).expect(200);
+    // The model read ALPHA, so it isn't offered back as a queued message.
+    const notQueued = async () => {
+      const { body: queue } = await request(app).get(`/api/issues/${issueId}/queued-comments`).expect(200);
+      expect((queue.entries as Array<{ comment: { id: string } }>).map(entry => entry.comment.id)).not.toContain(alphaId);
     };
     let answers = 0;
     for (let turn = 0; turn < 3; turn++) {
@@ -250,16 +249,18 @@ const support = await getEmbeddedPostgresTestSupport();
       if (beforeAnswer && question) {
         expect(presented).toEqual([kiwiId]);
         expect(run.startedAt).toBeNull();
-        await edit();
+        await notQueued();
       }
       const [started] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
         .where(and(inChat, eq(heartbeatRuns.id, run.id))).returning();
+      // As the server does when the answer's turn starts: it takes what the asking turn held on the card.
+      if (question) expect(await carryHeldInput(db, { companyId, runId: run.id, cardId: card })).toEqual([alphaId]);
       await prepareConversationTurn(db, started!);
       const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId: run.id, contextSnapshot: { ...run.contextSnapshot, conversationMode: true } });
       if (!wake) throw new Error("missing promoted wake");
       presented.push(...wake.commentIds);
       openingBodies.push(...wake.comments.filter(c => c.id === alphaId).map(c => c.body));
-      if (turn === 1 && (reply === "edit after answer" || reply === "unchanged save")) await edit();
+      if (turn === 1 && (reply === "edit after answer" || reply === "unchanged save")) await notQueued();
       if (question) {
         answers++;
         if (reply === "edit during answer") await reviseOpening(f);
@@ -267,7 +268,9 @@ const support = await getEmbeddedPostgresTestSupport();
           chatDeliveryIntent: { mode: "interrupt", state: "pending", runId: run.id, revision: randomUUID() }, updatedAt: new Date(),
         }).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
           eq(issueComments.authorUserId, userId), eq(issueComments.id, alphaId)));
-        expect(wake.commentIds).toEqual(fresh ? [alphaId] : []);
+        // Answered after the turn ended, the answer's turn is given the message its question is bound to. Answered while it still ran,
+        // the model has it in this session: the turn is credited with it and isn't sent it again.
+        expect(wake.commentIds).toEqual(beforeAnswer ? [] : [alphaId]);
         if (reply === "refused" || reply === "stopped") {
           const [notice] = await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
             createdByRunId: run.id, body: reply === "refused" ? "The model refused the request." : "Stopped." }).returning();
@@ -291,8 +294,9 @@ const support = await getEmbeddedPostgresTestSupport();
     }
     expect(presented.filter(id => id === kiwiId)).toHaveLength(1);
     expect(answers).toBe(1);
-    if (reply.startsWith("edit")) expect(openingBodies).toEqual(revisedBeforeStart ? [] : ["ALPHA revised"]);
-    expect(presented.filter(id => id === alphaId)).toHaveLength(revisedBeforeStart || ["opening", "anonymous", "metadata only", "unchanged save"].includes(reply) ? 0 : 1);
+    // Whatever becomes of the answer's turn, ALPHA goes to the model no more than this once.
+    expect(openingBodies).toEqual(beforeAnswer ? [] : [revisedBeforeStart ? "ALPHA revised" : "ALPHA"]);
+    expect(presented.filter(id => id === alphaId)).toHaveLength(beforeAnswer ? 0 : 1);
     expect(await queued()).toHaveLength(0);
   }, 60_000);
 
@@ -467,7 +471,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(card);
     const inChat = chatRuns(companyId, agentId, issueId);
     const answerRun = (await db.select().from(heartbeatRuns).where(and(inChat, eq(heartbeatRuns.status, "queued"))))[0];
-    expect(answerRun?.contextSnapshot).toMatchObject({ interactionId: card, sourceCommentId: kiwiId, carriedQuestionCommentIds: [alphaId] });
+    expect(answerRun?.contextSnapshot).toMatchObject({ interactionId: card, sourceCommentId: kiwiId, carriedQuestionCommentIds: [alphaId, kiwiId] });
     const [started] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
       .where(and(inChat, eq(heartbeatRuns.id, answerRun!.id))).returning();
     await prepareConversationTurn(db, started!);

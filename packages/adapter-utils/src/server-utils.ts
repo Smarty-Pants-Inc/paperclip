@@ -873,6 +873,8 @@ type PaperclipWakePayload = {
   questionResponse: PaperclipWakeQuestionResponse | null;
   executionWorkspace: PaperclipWakeExecutionWorkspace | null;
   agentMessage: PaperclipWakeAgentMessage | null;
+  /** The agent's own card that held the person's messages in this wake, closed with no answer. */
+  heldInputCardClosed?: PaperclipWakeHeldInputCardClosed | null;
   annotationDeltas: PaperclipWakeAnnotationDelta[];
   childIssueSummaries: PaperclipWakeChildIssueSummary[];
   childIssueSummaryTruncated: boolean;
@@ -1902,6 +1904,7 @@ export function normalizePaperclipWakePayload(
     payload.executionWorkspace,
   );
   const agentMessage = normalizePaperclipWakeAgentMessage(payload.agentMessage);
+  const heldInputCardClosed = normalizePaperclipWakeHeldInputCardClosed(payload.heldInputCardClosed);
   const issue = normalizePaperclipWakeIssue(payload.issue);
   const skillTest =
     issue?.workMode === "skill_test" ||
@@ -1990,6 +1993,7 @@ export function normalizePaperclipWakePayload(
     questionResponse,
     executionWorkspace,
     agentMessage,
+    ...(heldInputCardClosed ? { heldInputCardClosed } : {}),
     childIssueSummaries,
     childIssueSummaryTruncated: asBoolean(
       payload.childIssueSummaryTruncated,
@@ -2369,6 +2373,25 @@ export function selectPaperclipPromptSections(
       assignmentMarkdown: options.assignmentMarkdown ?? taskContextNote,
     }),
   };
+}
+
+export interface PaperclipWakeHeldInputCardClosed {
+  kind: string | null;
+  closedHow: "dismissed" | "cancelled" | "skipped" | "withdrawn" | "declined";
+  /** The chat's own person closed it (not another member, an agent or the system). */
+  byPerson: boolean;
+  title: string | null;
+}
+
+const HELD_INPUT_CARD_CLOSED_HOW = new Set(["dismissed", "cancelled", "skipped", "withdrawn", "declined"]);
+
+function normalizePaperclipWakeHeldInputCardClosed(value: unknown): PaperclipWakeHeldInputCardClosed | null {
+  const card = parseObject(value);
+  const closedHow = asString(card.closedHow, "").trim();
+  if (!HELD_INPUT_CARD_CLOSED_HOW.has(closedHow)) return null;
+  const title = asString(card.title, "").trim();
+  return { kind: asString(card.kind, "").trim() || null, closedHow: closedHow as PaperclipWakeHeldInputCardClosed["closedHow"],
+    byPerson: card.byPerson === true, title: title ? title.slice(0, 200) : null };
 }
 
 // Runtime-only connector skills are supplied by the server after assignment resolution.
@@ -3020,6 +3043,25 @@ function renderPaperclipWakePromptBody(
   }
   if (normalized.missingCount > 0) {
     lines.push(`- omitted comments: ${normalized.missingCount}`);
+  }
+
+  if (normalized.heldInputCardClosed) {
+    const card = normalized.heldInputCardClosed;
+    // A question is a question card; a confirmation or a checkbox confirmation is a confirmation request.
+    const noun = card.kind === "ask_user_questions" ? "question card" : "confirmation request";
+    // Name the person only for a close the person made.
+    const how = !card.byPerson
+      ? `Your ${noun} was ${card.closedHow}${card.closedHow === "declined" ? "" : " before the person answered it"}.`
+      : card.closedHow === "dismissed" || card.closedHow === "skipped" ? `The person ${card.closedHow} your ${noun} without answering it.`
+      : `The person ${card.closedHow === "withdrawn" ? "withdrew" : card.closedHow} your ${noun}.`;
+    lines.push(
+      "",
+      "## Your card was closed",
+      "",
+      `${how} It no longer waits in front of the person${card.closedHow === "dismissed" ? ", and they can still answer it later" : ""}.`,
+      ...(card.title ? ["", "[the card's title, as you wrote it]", markdownFencedText(card.title), ""] : []),
+      "The messages below were held for your card and come to you now that it is closed.",
+    );
   }
 
   if (normalized.agentMessage) {

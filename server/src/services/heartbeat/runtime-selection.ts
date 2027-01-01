@@ -100,6 +100,8 @@ import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
 import { answersNotBrought, answersOnTheWay } from "../answers-not-brought.fork.js";
+import { carryHeldInput } from "../steered-wake-release.js";
+import { carryFallenAnswer } from "../fresh-continuation-retry-fold.js";
 import { EXTERNAL_CHAT_QUESTION_RESPONSE_KEY } from "../native-runtime/external-chat-question-response.js";
 import {
   materializeExternalChatQuestionResponseInput,
@@ -1031,21 +1033,33 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
               carriedQuestionCommentIds: context.carriedQuestionCommentIds })}::jsonb` }).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.id, run.id)));
           }
+          const interactionIds = [
+            ...new Set([
+              ...(interactionId ? [interactionId] : []),
+              ...(Array.isArray(context.interactionIds) ? context.interactionIds.filter(
+                (id): id is string => typeof id === "string",
+              ) : []),
+              ...(owed?.cardIds ?? []),
+            ]),
+          ];
+          // Ours: what the asking turn held on an answered card goes into the turn that brings the answer, and on into the retry of that turn.
+          // A retry that starts a new session keeps the card and drops the carried list: it names the run it retries.
+          const fallen = context.source === "native_status_decision" ? parseObject(context.nativeStatusRetry).sourceRunId : interactionId ? context.retryOfRunId : null;
+          if (typeof fallen === "string") {
+            const carried = await carryFallenAnswer(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id, sourceRunId: fallen });
+            if (carried) context.carriedQuestionCommentIds = carried;
+          }
+          for (const cardId of interactionIds) {
+            const carried = await carryHeldInput(db, { companyId: agent.companyId, runId: run.id, cardId });
+            if (carried.length) context.carriedQuestionCommentIds = carried;
+          }
           return materializeNativeInteractionResponses({
             db,
             companyId: agent.companyId,
             issueId: issueRef.id,
             runId: run.id,
             agentId: agent.id,
-            interactionIds: [
-              ...new Set([
-                ...(interactionId ? [interactionId] : []),
-                ...(Array.isArray(context.interactionIds) ? context.interactionIds.filter(
-                  (id): id is string => typeof id === "string",
-                ) : []),
-                ...(owed?.cardIds ?? []),
-              ]),
-            ],
+            interactionIds,
           });
         }),
       measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({

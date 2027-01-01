@@ -2739,6 +2739,8 @@ export async function buildPaperclipWakePayload(input: {
     return message;
   };
   const session = sessionMessage();
+  // The renderer checks the rest (normalizePaperclipWakeHeldInputCardClosed).
+  const closedCard = parseObject(input.contextSnapshot.heldInputCardClosed);
   const issueSummary =
     input.issueSummary ??
     (issueId
@@ -3288,6 +3290,8 @@ export async function buildPaperclipWakePayload(input: {
         }
       : null,
     agentMessage: session,
+    // The agent's own card that held the person's messages, closed with no answer (steered-wake-release.ts).
+    ...(closedCard.closedHow ? { heldInputCardClosed: { ...closedCard, title: maskForProvider(readNonEmptyString(closedCard.title) ?? "") } } : {}),
     childIssueSummaries: Array.isArray(
       input.contextSnapshot.childIssueSummaries,
     )
