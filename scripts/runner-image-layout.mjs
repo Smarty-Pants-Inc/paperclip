@@ -667,9 +667,10 @@ function compareExtractedPack(packRoot, extractedRoot, receipt, problems) {
  * that would be written outside the destination, and that refusal fails the
  * check.
  * @param {string} root
+ * @param {number} [idleMs] Maximum gap between chunks, or time for tar to exit after EOF.
  * @returns {Promise<{ problems: string[], tar: string | null }>}
  */
-export async function checkProviderPackArchives(root) {
+export async function checkProviderPackArchives(root, idleMs = 120_000) {
   /** @type {string[]} */
   const problems = [];
   const packRoot = resolveIn(root, RUNNER_IMAGE_PATHS.providerPack);
@@ -697,6 +698,7 @@ export async function checkProviderPackArchives(root) {
   if (problems.length > 0) return { problems, tar: null };
 
   const destination = mkdtempSync(path.join(tmpdir(), "paperclip-runner-image-archives-"));
+  let timer;
   try {
     const extraction = tarExtraction(destination);
     if (!extraction) {
@@ -719,29 +721,54 @@ export async function checkProviderPackArchives(root) {
     });
     /** @type {{ name: string, message: string } | null} */
     let undecodable = null;
+    const controller = new AbortController();
+    let source;
+    let ending = false;
+    timer = setTimeout(() => {
+      const limit = idleMs === 120_000 ? "two minutes" : `${idleMs} ms`;
+      const archive = path.basename(source.path);
+      const read = `${source.bytesRead} bytes read`;
+      problems.push(ending
+        ? `${extraction.tar} did not exit within ${limit} after input ended (transport archive ${archive}, ${read})`
+        : `transport archive ${archive} stalled for ${limit} after ${read}`);
+      // Interrupt both sides of the pipe, even if tar is stopped or stdin is full.
+      controller.abort();
+      child.stdin.destroy();
+      child.stderr.destroy();
+      child.kill("SIGKILL");
+    }, idleMs);
     for (const name of names) {
-      if (tarGone) break;
+      if (tarGone || controller.signal.aborted) break;
       // One decompressor for each archive: each is a zstd stream of its own,
       // and tar reads their tar streams one after the other.
       const decompress = createZstdDecompress();
-      const decoded = pipeline(createReadStream(path.join(archives, name)), decompress);
+      source = createReadStream(path.join(archives, name));
+      const decoded = pipeline(source, decompress, { signal: controller.signal });
       decoded.catch(() => {});
       try {
         for await (const chunk of decompress) {
-          if (tarGone) break;
+          if (tarGone || controller.signal.aborted) break;
+          timer.refresh();
           if (!child.stdin.write(chunk)) await Promise.race([once(child.stdin, "drain"), exited]);
         }
-        if (!tarGone) await decoded;
+        // Killing tar also releases this wait if decoding never reports completion.
+        if (!tarGone) await Promise.race([decoded, exited]);
       } catch (error) {
         // Once tar is gone its exit status is the finding, not the stream
         // that was cut off behind it.
-        if (!tarGone) undecodable = { name, message: error instanceof Error ? error.message : String(error) };
+        if (!tarGone && !controller.signal.aborted) undecodable = { name, message: error instanceof Error ? error.message : String(error) };
         break;
       }
     }
-    if (undecodable) child.kill();
-    child.stdin.end();
+    if (!controller.signal.aborted) {
+      if (undecodable) child.kill();
+      child.stdin.end();
+      ending = true;
+      timer.refresh();
+    }
     const status = await exited;
+    clearTimeout(timer);
+    if (controller.signal.aborted) return { problems, tar: extraction.tar };
     if (undecodable) {
       problems.push(`transport archive ${undecodable.name} is not a zstd archive (${undecodable.message})`);
     } else if (status !== 0) {
@@ -751,6 +778,7 @@ export async function checkProviderPackArchives(root) {
     }
     return { problems, tar: extraction.tar };
   } finally {
+    clearTimeout(timer);
     // An archive can carry a directory its owner cannot write to.
     spawnSync("chmod", ["-R", "u+rwX", destination]);
     rmSync(destination, { recursive: true, force: true });
