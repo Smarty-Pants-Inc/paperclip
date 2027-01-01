@@ -536,6 +536,9 @@ async function project(tx: Store, row: DeliveryRow, agentId: string | null) {
     triggerDetail: "system", reason: "issue_commented", idempotencyKey: `question-response:${row.interactionId}` });
 }
 
+/** Fork: for the answers whose own start fell (fallen-card-answer.fork.ts). */
+export const custodyParts = { cardScope, inCurrentConversationGeneration, nextGeneration, project };
+
 /** The run's provider has not accepted a turn: an answer that run's fallback carried is not yet with the agent. */
 const notAcceptedBy = (target: Target) => sql`not exists (select 1 from ${heartbeatRunEvents}
   where ${heartbeatRunEvents.companyId} = ${target.companyId} and ${heartbeatRunEvents.runId} = ${target.runId}
