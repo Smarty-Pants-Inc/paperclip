@@ -4506,11 +4506,15 @@ export class PaperclipRunnerToolAuthority {
   // Reads the whole list in the transaction that saves it, also when a receipt
   // is replayed.
   async #assertReadableBlockers(tx: Db, run: LockedMutationRun, blockerIds: string[]) {
-    if (!blockerIds.length) return;
+    const given = [...new Set(blockerIds)];
+    if (!given.length) return;
+    // PostgreSQL accepts a UUID in several spellings, so it does the matching.
+    const blockers = await tx.select({ issueId: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, this.binding.companyId), inArray(issues.id, given)));
     const decisions = await authorizationService(tx).decideReads(this.#privacyActor(run),
-      [...new Set(blockerIds)].map(issueId => ({ type: "issue", companyId: this.binding.companyId, issueId })),
+      blockers.map(({ issueId }) => ({ type: "issue", companyId: this.binding.companyId, issueId })),
       { requireExistingIssues: true });
-    if (decisions.some(decision => !decision.allowed)) {
+    if (blockers.length !== given.length || decisions.some(decision => !decision.allowed)) {
       throw unprocessable("Blocked-by issues must belong to the same company");
     }
   }

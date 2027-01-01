@@ -59,17 +59,6 @@ function missingTaskUuid(companyId: string, identifier: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
-/** These tools hand their references to PostgreSQL, which also reads a UUID without hyphens or in braces. */
-const POSTGRES_UUID_TOOLS: ReadonlySet<string> = new Set(["create_task", "set_dependencies"]);
-const POSTGRES_UUID_RE = /^(?:([0-9a-f]{8})-?([0-9a-f]{4})-?([0-9a-f]{4})-?([0-9a-f]{4})-?([0-9a-f]{12}))$/i;
-
-function withHyphens(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(withHyphens);
-  if (typeof value !== "string") return value;
-  const bare = value.startsWith("{") && value.endsWith("}") ? value.slice(1, -1) : value;
-  return POSTGRES_UUID_RE.exec(bare)?.slice(1).join("-") ?? value;
-}
-
 function collectLeafIdentifiers(
   target: Record<string, unknown>,
   fields: readonly LeafFieldSpec[],
@@ -131,21 +120,17 @@ function rewriteLeafFields(
  * Resolves short task numbers (such as `SMA-123`) in a task tool's arguments to
  * canonical issue UUIDs within `companyId` in a single batched lookup.
  *
- * Returns the arguments without querying the database when no argument
+ * Returns `rawArgs` untouched without querying the database when no argument
  * contains a short task number (so UUIDs and malformed inputs pay zero cost).
  */
 export async function resolveTaskToolArguments(
   db: Db,
   companyId: string,
   tool: string,
-  givenArgs: unknown,
+  rawArgs: unknown,
 ): Promise<unknown> {
   const fields = Object.hasOwn(TASK_REF_FIELDS, tool) ? TASK_REF_FIELDS[tool] : undefined;
-  if (!fields || !isRecord(givenArgs)) return givenArgs;
-  const rawArgs = { ...givenArgs };
-  if (POSTGRES_UUID_TOOLS.has(tool)) {
-    for (const { key } of fields) if (Object.hasOwn(rawArgs, key)) rawArgs[key] = withHyphens(rawArgs[key]);
-  }
+  if (!fields || !isRecord(rawArgs)) return rawArgs;
 
   const identifiers = new Set<string>();
   for (const field of fields) {
