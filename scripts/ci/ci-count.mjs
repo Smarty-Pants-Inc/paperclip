@@ -65,8 +65,28 @@ function confirmedPlan(jobs, pr) {
   return plan && lines[0] === PLAN + JSON.stringify(plan) ? plan : null;
 }
 
+// A whole run has no file inventory. Read the hosted fallback matrices beside the trusted reader,
+// not the workflow under test, the unscaled task matrix or the denominators of the jobs that survived.
+function fullServerLanes() {
+  const workflow = readFileSync(new URL('../../.github/workflows/fix-line-ci.yml', import.meta.url), 'utf8');
+  const blocks = workflow.split(/^  (?=\w+:$)/m);
+  const ids = ['general_tests', 'verify_paperclip_runner', 'verify_serialized_server', 'verify_runner_e2e_support', 'sandbox_provider_tests'];
+  return ids.flatMap(id => {
+    const block = blocks.find(text => text.startsWith(id + ':'));
+    const name = /^    name: (.+)$/m.exec(block)?.[1];
+    if (!name) throw new Error(`Missing job ${id}`);
+    if (id === 'sandbox_provider_tests') return [name];
+    const label = /\$\{\{ matrix\.(\w+) \}\}/.exec(name);
+    const hosted = /^      matrix: .*?needs\.gate\.outputs\.runner == 'ubuntu-latest' && '([^']+)'/m.exec(block);
+    if (!label || !hosted) throw new Error(`Missing hosted matrix for ${id}`);
+    const { include } = JSON.parse(hosted[1]);
+    if (!include?.length || include.some(row => !row[label[1]])) throw new Error(`Missing lanes for ${id}`);
+    return include.map(row => name.replace(label[0], row[label[1]]));
+  });
+}
+
 // A selected file needs a result, not just a mention, an all-skipped row or another file in the same shard.
-function countServer(jobs, didRun, skipped, changed, verdict, pr, off) {
+function countServer(jobs, didRun, skipped, changed, verdict, pr, off, full) {
   const gate = jobs.find(job => GATE.test(job.name) && job.conclusion === 'success');
   const log = strip(gate?.log ?? '');
   const lines = [...log.matchAll(/^ci-count: server plan (.+)$/gm)];
@@ -74,6 +94,15 @@ function countServer(jobs, didRun, skipped, changed, verdict, pr, off) {
   const whole = /^The whole suite runs: .+/m.test(log);
   if (!lines.length) {
     if (announced || (pr && !whole)) verdict.unread.push('Missing server test inventory');
+    if (full) {
+      // The job loop already reports cancelled and unfinished jobs. Only absent or skipped lanes are silent.
+      const present = new Set(jobs.filter(job => job.conclusion !== 'skipped').map(job => job.name.replace(/^suite \/ /, '')));
+      try {
+        for (const lane of fullServerLanes()) if (!present.has(lane)) verdict.unread.push(`${lane}: no finished job`);
+      } catch (error) {
+        verdict.unread.push(`Unreadable full server plan: ${error.message}`);
+      }
+    }
     return;
   }
   if (whole || pr?.fullCi || pr?.files.some(changesGate)) {
@@ -353,7 +382,9 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
       // Every error of the part has to be a known one: a second, new error must not hide behind the first.
       const fresh = errors.filter((line) => !row?.errors.some((text) => covers(errorShape(text), line)));
       if (row && errors.length && !fresh.length) continue;
-      const shown = fresh[0] ?? errors[0] ?? part.text.split('\n').find((line) => /^\s*\w*Error\b/.test(line))?.trim() ?? 'red without a test title';
+      // The Node policy script prints a list of violations, but only the exit code is annotated.
+      const violation = /^Node version policy check failed:\r?\n- (.+)$/m.exec(part.text)?.[1];
+      const shown = fresh[0] ?? errors[0] ?? violation ?? part.text.split('\n').find((line) => /^\s*\w*Error\b/.test(line))?.trim() ?? 'red without a test title';
       verdict.own.push({ title: `job ${job.name}${part.name ? `: ${part.name}` : ''}`, error: shown.slice(0, 300), job: job.name });
     }
   }
@@ -384,7 +415,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
     const config = BROWSER.test(file) && file.endsWith('.config.ts');
     if (!(config ? finished.has(file.slice('tests/e2e/'.length)) : didRun(file))) verdict.notRun.push(file);
   }
-  countServer(jobs, file => ran.has(file), skipped, new Set([...ownTests, ...(pr?.files ?? [])]), verdict, pr, off);
+  countServer(jobs, file => ran.has(file), skipped, new Set([...ownTests, ...(pr?.files ?? [])]), verdict, pr, off, full);
   verdict.state = verdict.unread.length ? 'pending' : verdict.own.length || verdict.notRun.length ? 'failure' : 'success';
   return verdict;
 }
