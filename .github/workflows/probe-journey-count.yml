@@ -1,0 +1,79 @@
+name: Probe missing journeys after known failures
+on:
+  push:
+    branches: [probe/empty-journey-count]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.nvmrc
+            /package.json
+            /.github/workflows/fix-line-ci.yml
+            /scripts/ci-profile/*
+            /scripts/ci/ci-count.mjs
+            /scripts/ci/known-reds.json
+            /tests/e2e/native-configs.json
+            /tests/e2e/playwright.config.ts
+            /tests/e2e/fork-journeys.playwright.config.ts
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Fetch the empty shard, baseline failures and completed own-server log
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in 164492523504 164440152626 164440152646 164360640672; do
+            gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/$id.log"
+          done
+      - name: Run the workflow's list guard with no journeys and check the count
+        env:
+          E2E_TELEMETRY_DISABLED: '1'
+          DO_NOT_TRACK: '1'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tools" --ignore-scripts --no-audit --no-fund @playwright/test@1.62.1 yaml@2.9.1
+          ln -s "$RUNNER_TEMP/tools/node_modules" node_modules
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { spawnSync } from 'node:child_process';
+          import { parse } from 'yaml';
+          import { judge, readFailures } from './scripts/ci/ci-count.mjs';
+          const step = parse(readFileSync('.github/workflows/fix-line-ci.yml', 'utf8')).jobs.e2e_shards.steps.find(s => s.name === 'Run e2e tests').run;
+          const fn = step.split('\n').find(s => s.includes('ended()'));
+          const guard = step.slice(step.indexOf('journeys="'), step.indexOf('code=0; FORK_JOURNEYS_RUN=parallel'));
+          const bash = script => spawnSync('bash', ['-eo', 'pipefail', '-c', fn + '\nshard=13; count=16\n' + script], {encoding:'utf8'});
+          const list = bash(guard.split(' | grep')[0]);
+          console.log(list.stdout);
+          assert.equal(list.status, 0, list.stderr);
+          assert.match(list.stdout, /Total: 0 tests/);
+          const check = bash(guard);
+          console.log(check.stdout);
+          assert.equal(check.status, 1);
+          assert.match(check.stdout, /ci-count: journeys ended with 1/);
+          const log = id => readFileSync(process.env.RUNNER_TEMP + '/' + id + '.log', 'utf8');
+          const known = JSON.parse(readFileSync('scripts/ci/known-reds.json'));
+          known.standing = [164440152626,164440152646].flatMap(id => readFailures(log(id)));
+          const count = text => judge({known, jobs:[
+            {name:'e2e shard (13/16)', conclusion:'failure', log:text},
+            {name:'fork journeys (own server) / e2e native', conclusion:'success', log:log(164360640672)}
+          ]});
+          const original = log(164492523504);
+          const before = count(original);
+          const after = count(original.replace(/^(.*ci-count: specs ended with 1\r?\n)/m, '$1' + check.stdout));
+          console.log('Original:', before.state, before.standing, 'standing failures');
+          console.log('With list result:', after.state, after.own.map(x => x.title + ': ' + x.error));
+          assert.equal(before.state, 'success');
+          assert.equal(before.standing, 5);
+          assert.equal(after.state, 'failure');
+          assert.deepEqual(after.own.map(x => x.title), ['job e2e shard (13/16): journeys']);
+          NODE
