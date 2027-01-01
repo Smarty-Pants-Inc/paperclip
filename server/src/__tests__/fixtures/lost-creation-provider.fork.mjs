@@ -24,8 +24,9 @@ runWorker(definePlugin({
     appendFileSync(path.join(stateDir, "asked.jsonl"), `${JSON.stringify({ id, companyId: params.companyId, runId })}\n`);
     const box = readJson(boxPath(id), null);
     if (box) {
-      return { providerLeaseId: id, state: "unknown", creationCleanup: { providerLeaseId: box.providerLeaseId ?? id, observedProviderLeaseId: id,
-        companyId: box.companyId, environmentId: box.environmentId, runId: box.runId, attemptId: box.attemptId ?? id,
+      // A provider may name a found sandbox without knowing its state.
+      return { providerLeaseId: id, state: "unknown", creationCleanup: { providerLeaseId: id, observedProviderLeaseId: id,
+        companyId: box.companyId, environmentId: box.environmentId, runId: box.runId, attemptId: id,
         accountFingerprint: "a".repeat(64), labels: { "paperclip-acquire": id } } };
     }
     const { withoutBox } = control();
