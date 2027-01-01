@@ -27,7 +27,12 @@ env:
 
 jobs:
   compare:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push'
+    # By hand only from here, so that no branch brings its own version of this file. The script refuses every run that isn't
+    # a full run of the line.
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' ||
+      github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -140,16 +145,26 @@ jobs:
         machine: ${{ fromJSON(needs.narrow.outputs.machines) }}
     steps: *alone
 
+  # Only here can a comment be due: something new was repeated, and nobody asked for a look without comments.
   tell:
+    name: tell
     needs: [compare, narrow, alone]
-    if: always() && needs.compare.result == 'success'
+    if: >-
+      always() && needs.compare.result == 'success' && needs.compare.outputs.machines != '[]' &&
+      (github.event_name == 'workflow_run' || inputs.comment)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       actions: read
       contents: read
       pull-requests: write # the comment on the pull request
-    steps:
+    # One at a time, and nobody in line is dropped: each looks first whether the one before has told the same case.
+    concurrency:
+      group: line-reds-tell
+      queue: max
+    env:
+      DRY_RUN: false
+    steps: &tell
       - *node
       - *line
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -157,7 +172,6 @@ jobs:
           name: ${{ needs.narrow.result == 'success' && 'line-reds-narrowed' || 'line-reds-compared' }}
       - env:
           GH_TOKEN: ${{ github.token }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && !inputs.comment }}
         run: |
           args=(--watch "$GITHUB_RUN_ID" --line "$LINE" --state state.json --report report.json)
           if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
@@ -169,3 +183,19 @@ jobs:
           path: report.json
           if-no-files-found: ignore
           retention-days: 90
+
+  # The same without the right to write: nothing new to repeat, only the age to check, or a start by hand without comments.
+  look:
+    name: tell
+    needs: [compare, narrow, alone]
+    if: >-
+      always() && needs.compare.result == 'success' && (needs.compare.outputs.machines == '[]' ||
+      github.event_name == 'workflow_dispatch' && !inputs.comment)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    env:
+      DRY_RUN: true
+    steps: *tell
