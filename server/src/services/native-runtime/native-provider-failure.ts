@@ -5,6 +5,8 @@ import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAu
 const ANTIGRAVITY_MODEL_UNAVAILABLE_CODE = "antigravity_model_unavailable";
 
 export const PROVIDER_POLICY_REFUSAL = "provider_policy_refusal";
+export const PROVIDER_POLICY_REFUSAL_ACTION =
+  "The AI provider refused this work. Write on the task what to change, or choose another model and then write. The task goes on from there.";
 
 /** OpenAI's own sentence for a request it stopped. */
 const OPENAI_FLAG = /^\s*(?:Error: )?(?:cyber_policy: )?This content was flagged for possible cybersecurity risk\./;
