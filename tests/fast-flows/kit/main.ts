@@ -21,9 +21,9 @@ const processors = () => { const a = /^cpu +(.*)/.exec(fs.readFileSync('/proc/st
 export async function main({ dir, product, flows: where, sources, times: timesFile }: Setup, argv: string[]): Promise<number> {
   const { positionals: [command, ...args], values } = parseArgs({ args: argv, allowPositionals: true, options: {
     only: { type: 'string', default: '.' }, machines: { type: 'string', default: '1' }, workers: { type: 'string' }, copies: { type: 'string', default: '1' }, times: { type: 'string', default: '1' },
-    run: { type: 'string', default: '' }, share: { type: 'string', default: '1' }, tag: { type: 'string' }, measure: { type: 'boolean' } } });
+    known: { type: 'string' }, run: { type: 'string', default: '' }, share: { type: 'string', default: '1' }, tag: { type: 'string' }, measure: { type: 'boolean' } } });
   const whole = (s: string) => { if (!/^[1-9]\d{0,5}$/.test(s)) throw Error(`a whole number above zero is needed, not "${s}"`); return Number(s); };
-  if (command === 'sum') return sum(args[0], args[1], values.run);
+  if (command === 'sum') return sum(args[0], args[1], values.run, values.known);
 
   let interrupted = '', end = () => {};
   for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { interrupted ||= s; end(); });

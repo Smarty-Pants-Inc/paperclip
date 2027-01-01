@@ -2,7 +2,8 @@ name: Fast flows
 
 # What people do in the app, in a real browser against the real server: every flow in tests/fast-flows, with every role and window
 # size. One machine builds the app and starts it once; up to 50 workers take shares
-# before the time is taken; the last one gives the verdict. For now it only reports: no merge waits for it.
+# before the time is taken; the last one gives the verdict. When Fast flows is required, a red verdict or an undelivered
+# package stops the merge. Apply count-again to run this head afresh, including on a draft.
 
 # Keep this report outside Count start: its reader must not count a red here as a suite failure.
 run-name: Fast flows ${{ github.event.pull_request.number || github.sha }}
@@ -12,7 +13,7 @@ on:
     branches: [future-line]
   pull_request:
     types: [ready_for_review, labeled, synchronize]
-    branches: [future-line, test/fast-user-flows]
+    branches: [future-line]
 
 permissions:
   contents: read
@@ -21,7 +22,7 @@ permissions:
 concurrency:
   # A new head cancels its predecessor even if it goes back to draft. Unrelated labels do not.
   group: fast-flows-${{ github.event.pull_request.number || github.run_id }}${{ github.event.action == 'labeled' && github.event.label.name != 'count-again' && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'ready_for_review' }}
 
 env:
   E2E_TELEMETRY_DISABLED: "1"
@@ -42,7 +43,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
-      skip: ${{ steps.earlier.outputs.skip || steps.choice.outputs.skip }}
+      skip: ${{ steps.choice.outputs.skip }}
+      earlier: ${{ steps.choice.outputs.earlier }}
     steps:
       - name: One report per ready head unless explicitly requested again
         id: earlier
@@ -58,40 +60,56 @@ jobs:
             -f head_sha="$HEAD_SHA" -f per_page=100 --jq '
               .workflow_runs[] | select(.path == ".github/workflows/fast-flows.yml"
               and .display_title == "Fast flows " + env.NUMBER and .id < (env.GITHUB_RUN_ID | tonumber)
-              and .conclusion != "skipped") | [.id, .conclusion] | @tsv' | sort -rn)"
+              and .event == "pull_request" and .conclusion != "skipped") | [.id, .conclusion] | @tsv' | sort -rn)"
           # Ignore empty reports. Do not reach past a cancelled or failed attempt for an older result.
           while read -r id result; do
             [[ "$result" == success || "$result" == failure ]] || break
             verdict="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" | jq -r '
               def finished: .status == "completed" and (.conclusion == "success" or .conclusion == "failure");
-              # A missing package left no verdict to reuse on this head.
-              select(all(.[].jobs[].steps[]?; .name != "Record an undelivered package" or .conclusion != "failure"))
+              # Only original runs have a plan and results. Never reach past an undelivered package.
+              select(all(.[].jobs[] | select(.name | startswith("Flows ")); .conclusion == "success"))
               | .[].jobs[] | select(.name == "Fast flows" and finished)
               | select(any(.steps[]?; finished and (.name == "Score flow results" or (.name | contains("tests/fast-flows/kit/sum.ts")))))
               | "[\(.conclusion)](\(.html_url))"')"
             if [[ -n "$verdict" ]]; then
-              echo "Nothing to run, because this head has a verdict: $verdict. Use count-again for a new run." | tee -a "$GITHUB_STEP_SUMMARY"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
+              gh run download "$id" -R "$GITHUB_REPOSITORY" -n plan -D "$RUNNER_TEMP/previous"
+              [[ -f "$RUNNER_TEMP/previous/base.json" ]] || break
+              base=$(jq -er 'select(.branch == env.GITHUB_BASE_REF and .head == env.HEAD_SHA)
+                | .base | select(test("^[a-f0-9]{40}$"))' "$RUNNER_TEMP/previous/base.json") || break
+              echo "Previous result: $verdict on $base. Checking the base before reuse." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "base=$base" >> "$GITHUB_OUTPUT"
+              echo "run=$id" >> "$GITHUB_OUTPUT"
               break
             fi
             [[ "$result" == success ]] || break
           done <<< "$earlier"
       # Only the merge's first parent supplies the program. Never run code from the change to decide what to omit.
       - name: Read the merge and the base rules
-        if: github.event_name == 'pull_request' && steps.earlier.outputs.skip != 'true'
+        if: github.event_name == 'pull_request'
         id: choice
         continue-on-error: true
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          EARLIER_BASE: ${{ steps.earlier.outputs.base }}
+          CANDIDATE: ${{ steps.earlier.outputs.run }}
+          CURRENT_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           git init -q --bare .
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          git fetch -q --no-tags --filter=blob:none --depth=2 origin "$GITHUB_SHA"
-          git archive "$GITHUB_SHA^1" .github/scripts | tar -x -C "$RUNNER_TEMP"
-          node "$RUNNER_TEMP/.github/scripts/fast-flows.mjs"
+          depth=2
+          if [[ -n "$CANDIDATE" && "$EARLIER_BASE" != "$CURRENT_BASE" ]]; then depth=32; fi
+          git fetch -q --no-tags --filter=blob:none --depth="$depth" origin "$GITHUB_SHA"
+          [[ "$(git rev-parse "$GITHUB_SHA^2")" == "$PR_HEAD" ]]
+          if [[ -n "$CANDIDATE" && "$(git rev-parse "$GITHUB_SHA^1")" == "$EARLIER_BASE" ]]; then
+            echo "Same head and base. Score the earlier results." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "earlier=$CANDIDATE" >> "$GITHUB_OUTPUT"
+          else
+            git archive "$GITHUB_SHA^1" .github/scripts | tar -x -C "$RUNNER_TEMP"
+            node "$RUNNER_TEMP/.github/scripts/fast-flows.mjs"
+          fi
       - name: Full run
-        if: steps.earlier.outputs.skip != 'true' && steps.choice.outcome != 'success'
+        if: steps.choice.outcome != 'success'
         run: |
           echo "All flows: a landing or no reliable comparison with the base." | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -101,7 +119,7 @@ jobs:
       matrix:
         stage: ["start once"]
     needs: scope
-    if: needs.scope.outputs.skip != 'true'
+    if: needs.scope.outputs.skip != 'true' && !needs.scope.outputs.earlier
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -148,10 +166,18 @@ jobs:
           path: ${{ runner.temp }}/package.tar.zst
           compression-level: 0
           retention-days: 1
+      - name: Record the tested merge parents with the plan
+        if: github.event_name == 'pull_request'
+        run: |
+          # Read the actual parents even in a shallow checkout. The base in the PR API can move later.
+          git cat-file -p "$GITHUB_SHA" | awk '/^$/{exit} /^parent /{print $2}' |
+            jq -Rse 'split("\n") | select(length == 3) | {branch: env.GITHUB_BASE_REF, base: .[0], head: .[1]}' > "$STATE/base.json"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: plan
-          path: ${{ env.STATE }}/plan.json
+          path: |
+            ${{ env.STATE }}/plan.json
+            ${{ env.STATE }}/base.json
           retention-days: 14
 
   flows:
@@ -221,8 +247,19 @@ jobs:
         shell: bash
         run: zstd -dc -T0 "$RUNNER_TEMP/$PACKAGE_DIR/package.tar.zst" | tar -x -C /
       - name: The flows
+        id: share
         working-directory: tests/fast-flows
-        run: node run.ts share "$STATE" "$RUNNER_TEMP/results" --run "${{ needs.prepare.outputs.run }}" --share "${{ matrix.share }}" --measure
+        env:
+          RUN: ${{ needs.prepare.outputs.run }}
+          SHARE: ${{ matrix.share }}
+        run: |
+          # A complete red report goes to the scorer. A worker fault still fails this job.
+          node run.ts share "$STATE" "$RUNNER_TEMP/results" --run "$RUN" --share "$SHARE" --measure || {
+            status=$?
+            [[ $status == 1 ]] || exit "$status"
+            jq -e '.exit == 1 and .errors == [] and any(.results[]; .ok == false)' "$RUNNER_TEMP/results/share-$SHARE.result.json"
+            echo "red=true" >> "$GITHUB_OUTPUT"
+          }
       # the pictures of red flows only: a green one's are the same as the last time
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
@@ -231,7 +268,7 @@ jobs:
           path: ${{ runner.temp }}/results/*.result.json
           retention-days: 14
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        if: failure()
+        if: failure() || steps.share.outputs.red == 'true'
         with:
           name: red-${{ matrix.share }}
           path: |
@@ -242,31 +279,105 @@ jobs:
 
   verdict:
     # As in fork-journeys.yml, GitHub expands the matrix name only when this job runs.
-    # An unrelated label or a duplicate ready event must not replace the last real Fast flows check.
+    # Draft skips and unrelated labels must never publish a skipped check called Fast flows.
     name: Fast ${{ matrix.result }}
     strategy:
       matrix:
         result: [flows]
-    needs: [prepare, flows]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    needs: [scope, prepare, flows]
+    if: ${{ !cancelled() && needs.scope.result != 'skipped' }}
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Require a decision or a build
+        if: needs.scope.result != 'success' || (needs.scope.outputs.skip != 'true' && !needs.scope.outputs.earlier && needs.prepare.result != 'success')
+        run: |
+          echo "Fast flows could not select or prepare the run. Use count-again." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 2
           sparse-checkout: tests/fast-flows
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Read the scorer and known reds from the line
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          file=tests/fast-flows/known-reds.json
+          base=HEAD
+          if [[ -n "$NUMBER" ]]; then
+            [[ "$(git rev-parse HEAD^2)" == "$PR_HEAD" ]]
+            base=HEAD^1
+          fi
+          # Never import modules from the PR checkout. The first landing uses the old, strict scorer.
+          mkdir "$RUNNER_TEMP/scorer"
+          git show "$base:tests/fast-flows/kit/sum.ts" > "$RUNNER_TEMP/scorer/sum.ts"
+          git show "HEAD:$file" > "$RUNNER_TEMP/proposed.json"
+          tree=$(git ls-tree "$base" -- "$file")
+          if [[ -z "$tree" && -n "$NUMBER" ]]; then
+            jq -es '. == [[]]' "$RUNNER_TEMP/proposed.json"
+            echo '[]' > "$RUNNER_TEMP/known.json"
+          else
+            git show "$base:tests/fast-flows/kit/known.ts" > "$RUNNER_TEMP/scorer/known.ts"
+            git show "$base:$file" > "$RUNNER_TEMP/known.json"
+          fi
+          if ! jq -es 'length == 2 and (.[1] - .[0] == [])' "$RUNNER_TEMP/known.json" "$RUNNER_TEMP/proposed.json"; then
+            [[ "$(git diff --no-renames --name-only "$base" HEAD)" == "$file" ]] || {
+              echo 'Add known reds in a separate change to the list alone.'; exit 1;
+            }
+            # The combined status returns the latest state of each context. Never use the merge or a previous head.
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$PR_HEAD/status?per_page=100" |
+              jq -e 'all(.[]; .sha == env.PR_HEAD) and
+                any(.[].statuses[]; .context == "review" and .state == "success")' || {
+              echo 'This head needs a successful review status. Verify the failure and its open, assigned fix, then apply count-again.'
+              exit 1
+            }
+          fi
+      - name: Validate the proposed list
+        working-directory: ${{ runner.temp }}/scorer
+        run: |
+          if [[ -f known.ts ]]; then
+            node -e 'import("./known.ts").then(m => m.readKnown(process.argv[1]))' "$RUNNER_TEMP/proposed.json"
+          fi
+      - name: No app changes
+        if: needs.scope.outputs.skip == 'true'
+        run: echo "No flows needed. See Which flows to run for the comparison." | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        if: needs.scope.outputs.skip != 'true'
         with:
           name: plan
           path: ${{ runner.temp }}/plan
+          github-token: ${{ needs.scope.outputs.earlier && github.token || '' }}
+          run-id: ${{ needs.scope.outputs.earlier || github.run_id }}
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        if: needs.scope.outputs.skip != 'true'
         with:
           pattern: result-*
           path: ${{ runner.temp }}/results
-      - name: Score flow results
-        run: node -e 'import("./tests/fast-flows/kit/sum.ts").then((m) => process.exit(m.sum(...process.argv.slice(1))))' "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/results" "${{ needs.prepare.outputs.run }}"
+          github-token: ${{ needs.scope.outputs.earlier && github.token || '' }}
+          run-id: ${{ needs.scope.outputs.earlier || github.run_id }}
+      - name: ${{ needs.scope.outputs.earlier && 'Rescore earlier results' || 'Score flow results' }}
+        if: needs.scope.outputs.skip != 'true'
+        env:
+          RUN: ${{ needs.prepare.outputs.run }}
+          EARLIER: ${{ needs.scope.outputs.earlier }}
+        run: |
+          cd "$RUNNER_TEMP/scorer"
+          plan="$RUNNER_TEMP/plan/plan.json"
+          if [[ -n "$EARLIER" ]]; then RUN=$(jq -er .run "$plan"); fi
+          node -e 'import("./sum.ts").then(m => process.exit(m.sum(...process.argv.slice(1))))' \
+            "$plan" "$RUNNER_TEMP/results" "$RUN" "$RUNNER_TEMP/known.json"
+      - name: Require successful workers
+        if: needs.scope.outputs.skip != 'true' && !needs.scope.outputs.earlier && needs.flows.result != 'success'
+        run: exit 1

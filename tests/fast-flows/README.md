@@ -11,6 +11,7 @@ A flow does what a person does in the app, in a real browser against the real se
 | `answers.mjs` | the agent that answers in Slack |
 | `plugins/` | two made-up plug-ins, for the pages of a plug-in |
 | `times.json` | measured seconds, for even shares |
+| `known-reds.json` | temporary exceptions for failures reproduced on the line |
 
 ## Run
 
@@ -40,10 +41,17 @@ machine creates its own administrator, signs out after setup and signs back in t
 no accounts or sessions. Only the number of worlds is carried forward between rounds of `try`. Each machine runs a few flows
 to warm up, and then the time is taken.
 
-The workflow reports once per ready head alongside Count start, or again with the `count-again` label (also on drafts).
-A new head stops the previous report. **Which flows to run** uses the base revision's rules and explains when only docs,
-CI or unrelated tests changed. Uncertain changes run everything. A pull request uses 50 workers. Each landing gets its
-own full run with 50 workers.
+When **Fast flows** is required, a failed check stops the merge. A skipped draft job does not post that check.
+On readiness, **Which flows to run** uses the base revision's rules. If only docs, unrelated tests or other non-inputs
+changed, **Fast flows** passes with a reason. Uncertain changes run everything. A new head stops the previous run.
+Each landing gets its own full run with 50 workers.
+
+A ready head can reuse its browser results on the same target branch. The plan records the head and base commits.
+If the base moved, every intervening landing must be outside the app and flow runner. Missing history or an
+uncertain comparison means a new run. The verdict always uses the current base's scorer and list.
+To start again, apply the `count-again` label, even on a draft. If still present, remove it first.
+This also starts Count. Use it for **NOT RUN** (exit 2): a worker never got its package, so the check fails and there
+is no complete result to reuse.
 
 ```sh
 node run.ts make /tmp/state --machines 150                      # prints RUN and the run's number
@@ -51,7 +59,9 @@ node run.ts share /tmp/state /tmp/out --run ID --share 7
 node run.ts sum /tmp/state/plan.json /tmp/out --run ID          # the verdict
 ```
 
-`sum` is green only when every flow of the plan came once, from this run, green and with its pictures. Its exit code counts.
+Every planned flow must arrive exactly once from this run. Green flows must have their pictures. A new red, a warm-up
+failure or a broken delivery fails the check (exit 1). To apply a list locally add `--known known-reds.json` to `sum`.
+Without it, every red counts.
 
 `node run.ts list` shows every flow, `node run.ts shares 100 190` how long each machine would need, and `node run.ts times /tmp/out`
 takes the seconds out of results into `times.json`. A flow without a time counts as an average one. Take them from GitHub's machines:
@@ -97,6 +107,23 @@ RED task: comment | viewer | phone | step 3 refused, and says why
 ```
 
 A red flow never runs twice. Every picture lies under `.e2e/`, the server's log beside the result.
+
+## A failure on the line
+
+First reproduce the same failure on the target branch and open a fix with an owner. Propose only a change to
+`known-reds.json`, a JSON array. The reviewer verifies the failed run and that the fix is open and assigned.
+An addition needs the `review` commit status to be `success` on the exact pull request head. A mark on an earlier
+commit does not count. Apply `count-again` after review. Keep names of people, tracking references
+and private details out of the file. Remove the entry as soon as the fix closes or loses its owner.
+
+Each entry has seven strings: `flow`, `role`, `size`, `step` (the whole label, including its number), `errorPrefix`
+(the distinctive, literal beginning of the message), `entered` and `expires`. Use UTC dates (`YYYY-MM-DD`).
+The exception ends at the **start** of `expires`, one to seven days after `entered`. Invalid, future or expired
+entries fail the check. Do not renew an entry to extend that period.
+
+Only the merge's first parent supplies exceptions for a pull request. The proposed list is checked, not applied.
+A matching failure is **KNOWN**, not counted as a green flow. Another step or error is still red.
+**GREEN AGAIN** means remove the entry. A list-only change checks the list without running the app.
 
 ## Not covered
 
