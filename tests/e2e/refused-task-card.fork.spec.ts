@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { expect, test, type APIResponse, type Locator, type Page, type Route } from "@playwright/test";
 import {
   agents, closeRegisteredClients, companies, companyMemberships, completionContracts, createDb,
@@ -133,6 +135,32 @@ async function runFlow(page: Page, width: number, companyId: string, due: number
     };
   };
   await run({ page, badge, companyId, due, isRead, reads, readAgain, hears });
+}
+
+/** More failed runs than the History shows at once. */
+async function seedOlderRuns(companyId: string) {
+  await withDb(async (db) => {
+    const task = (await db.select().from(issues)).find((issue) => issue.companyId === companyId && issue.title === "Prepare the weekly report");
+    await db.insert(heartbeatRuns).values(Array.from({ length: 105 }, (_, index) => ({ companyId, agentId: task!.createdByAgentId!, status: "failed",
+      scopeKind: "issue", issueId: task!.id, contextSnapshot: { issueId: task!.id }, finishedAt: new Date(Date.now() - (index + 1) * MINUTE_MS) })));
+  });
+}
+
+/** A way to the real server that keeps its replies to some GETs back. They hold a connection of the browser, as a slow
+ * server's do. A reply that Playwright holds doesn't. */
+async function holdReplies(server: string, held: (url: URL) => boolean) {
+  let count = 0;
+  const way = http.createServer((request, response) => {
+    const url = new URL(request.url!, server);
+    if (held(url)) { count += 1; return; }
+    request.pipe(http.request(url, { method: request.method, headers: request.headers }, (reply) => {
+      response.writeHead(reply.statusCode!, reply.headers);
+      reply.pipe(response);
+    }).on("error", () => response.destroy()));
+  });
+  await new Promise<void>((resolve) => { way.listen(0, "127.0.0.1", resolve); });
+  return { origin: `http://127.0.0.1:${(way.address() as AddressInfo).port}`, count: () => count,
+    close: () => { way.closeAllConnections(); way.close(); } };
 }
 
 let companiesTaken = 0;
@@ -275,12 +303,33 @@ flow("the Inbox receives it when it was opened just before the hour and its very
   await arrives(Date.now());
 });
 
+flow("the Inbox receives it when its number never gets an answer again and its own first read is lost", { path: "issues", endsInInbox: true, movableClock: true }, async ({ page, companyId, due, hears, readAgain }) => {
+  const path = `/api/companies/${companyId}/attention`;
+  const arrives = await hears();
+  let numbers = 0, lists = 0;
+  await page.route((url) => url.pathname === path + "/summary", () => { numbers += 1; });
+  await readAgain();
+  await expect.poll(() => numbers).toBe(1);
+  await page.route((url) => url.pathname === path, async (route) => {
+    lists += 1;
+    if (lists > 1) await route.continue();
+  });
+  // The number's spare read is already on its way when the list needs one.
+  await page.clock.runFor(18_000);
+  await expect.poll(() => numbers).toBe(2);
+  await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
+  await expect.poll(() => lists).toBe(1);
+  await until(due);
+  await page.clock.runFor(19_000);
+  await arrives(Date.now());
+});
+
 // Keep the two replies in transit independently. The count starts on Tasks;
 // after navigation the Inbox must make progress on its own list.
 for (const beforeHour of [false, true]) {
   flow(beforeHour ? "a list from before the hour arrives after the new number"
     : "the first healthy list is only five seconds old when the number is seventeen seconds late",
-  { path: "issues", endsInInbox: true, movableClock: true }, async ({ page, companyId, due, hears, readAgain, badge }) => {
+  { path: "issues", endsInInbox: true, movableClock: true, dueInMs: beforeHour ? 15_000 : 8_000 }, async ({ page, companyId, due, hears, readAgain, badge }) => {
     const arrives = await hears();
     const path = `/api/companies/${companyId}/attention`;
     let number: Route | undefined;
@@ -337,12 +386,32 @@ flow("the Inbox receives it when each of its reads takes longer than three minut
   await arrives(Date.now());
 });
 
+flow("older runs arrive while the Inbox and its number have had no answer for a minute", { path: "issues", endsInInbox: false, movableClock: true }, async ({ page, companyId, isRead }) => {
+  await seedOlderRuns(companyId);
+  const { origin, pathname } = new URL(page.url());
+  const way = await holdReplies(origin, isRead);
+  try {
+    await page.goto(way.origin + pathname);
+    await page.getByRole("link", { name: /^Inbox\b/ }).filter({ visible: true }).first().click();
+    await expect.poll(way.count).toBe(2);
+    await page.locator('a[href*="folder=history"]').filter({ visible: true }).first().click();
+    const rows = page.locator(".inbox-run-table tbody tr");
+    const older = page.getByRole("button", { name: "Show older runs" });
+    await expect(older).toBeVisible();
+    const shown = await rows.count();
+    for (const pause of [18_000, 35_000, 35_000]) {
+      await page.clock.runFor(pause);
+      await expect.poll(way.count, "another try").toBeGreaterThan(2);
+    }
+    await older.click();
+    await expect.poll(() => rows.count()).toBeGreaterThan(shown);
+  } finally {
+    way.close();
+  }
+});
+
 flow("older runs that the person asks for stay when another read joins a lost one", { dueInMs: 15_000, endsInInbox: false, movableClock: true }, async ({ page, companyId, due, isRead, hears }) => {
-  await withDb(async (db) => {
-    const task = (await db.select().from(issues)).find((issue) => issue.companyId === companyId && issue.title === "Prepare the weekly report");
-    await db.insert(heartbeatRuns).values(Array.from({ length: 105 }, (_, index) => ({ companyId, agentId: task!.createdByAgentId!, status: "failed",
-      scopeKind: "issue", issueId: task!.id, contextSnapshot: { issueId: task!.id }, finishedAt: new Date(Date.now() - (index + 1) * MINUTE_MS) })));
-  });
+  await seedOlderRuns(companyId);
   await page.goto(`${page.url()}?folder=history`);
   const rows = page.locator(".inbox-run-table tbody tr");
   const older = page.getByRole("button", { name: "Show older runs" });
