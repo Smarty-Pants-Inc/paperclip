@@ -245,6 +245,7 @@ import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
 import { besideNewPackLimitMs, isKeptSandbox, packCheckLimitMs, packReplacementLimitMs } from "./new-pack-in-kept-sandbox.fork.js";
+import { deleteLastPacksWhileOpen, linkReadyPackScript, type LastPacks } from "./provider-pack-place.fork.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
@@ -22322,11 +22323,13 @@ export async function prepareRemoteProviderPackOnTarget(input: {
             command: "sh",
             args: [
               "-c",
-              `umask 077; mkdir -p '${escapedParent}' && rm -rf '${escapedTarget}' && ln -s '${escapedSource}' '${escapedTarget}'`,
+              // Fork: in a sandbox the last pack only gets another name here.
+              remoteTarget.transport === "sandbox" ? linkReadyPackScript(preinstalledProviderPack, stagedRemoteProviderPackRoot)
+              : `umask 077; mkdir -p '${escapedParent}' && rm -rf '${escapedTarget}' && ln -s '${escapedSource}' '${escapedTarget}'`,
             ],
             cwd: remoteTarget.remoteCwd,
             bypassSession: true,
-            timeoutMs: 10_000,
+            timeoutMs: besideNewPackLimitMs(isKeptSandbox(remoteTarget)), // Fork
           }));
           if (linked.exitCode !== 0 || linked.timedOut) {
             throw providerPackIncompatible("link_failed", "preinstalled provider pack could not be linked");
@@ -22366,6 +22369,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
         trace: input.trace,
         replacementLimitMs: packReplacementLimitMs(remoteTarget), // Fork
         probeLimitMs: besideNewPackLimitMs(isKeptSandbox(remoteTarget)), // Fork
+        besideLast: remoteTarget.transport === "sandbox", // Fork
         verifyDirectory: async (sourceRoot) => { await verifyRemoteProviderPackManifest(sourceRoot); },
         stageDirectory: (sourceRoot) => stageRemoteRunnerDirectory({
           target: remoteTarget,
@@ -26169,6 +26173,8 @@ async function createRunnerdBackendWithinSessionClaim(
   let runtimeBundlesProbeSkippable = sandboxLeaseAcquisition?.outcome === "created";
   // Fork: this start put a new pack into a kept sandbox, so its disk is busy. It ends with the launch of the Runner.
   let newPackInKeptSandbox = false;
+  // Fork: this start put the pack in place, so the one before it may still lie beside it.
+  let lastPacks: LastPacks | null = null;
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
   let restoringLastSavedTurn = false;
@@ -26387,6 +26393,8 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       activeRemoteProviderPackRoot = prepared.root;
       newPackInKeptSandbox = prepared.source === "uploaded" && isKeptSandbox(remoteTarget); // Fork
+      lastPacks = prepared.source !== "staged" && isKeptSandbox(remoteTarget)
+        ? { runner: remoteCommandRunner, cwd: remoteTarget.remoteCwd, target: stagedRemoteProviderPackRoot } : null; // Fork
       providerPackVerified = true;
     }
     remotePrepared = true;
@@ -29252,6 +29260,8 @@ async function createRunnerdBackendWithinSessionClaim(
   }
   sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
   const recordAdmittedProviderPack = async (session: NativeSession, identity: Parameters<NativeSessionBackend["openSession"]>[0]["identity"], retained: boolean) => {
+    if (lastPacks) deleteLastPacksWhileOpen(lastPacks, session); // Fork: the conversation is open, so what this start put aside may go.
+    lastPacks = null;
     if (retained && remoteTarget && requiresRemoteProviderPack) {
       const sourceRunId = input.remoteWarmRecovery?.identity.runId ?? durableIdentity?.runId;
       if (typeof sourceRunId === "string" && sourceRunId) {

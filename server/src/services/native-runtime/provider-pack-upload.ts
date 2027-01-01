@@ -9,6 +9,7 @@ import { resolveProviderPackUploadSource } from "./retained-provider-pack-source
 import { providerPackExtractionProbe } from "./provider-pack-extraction.js";
 import { retryFailedProviderPackExtraction, stalePackDeleteFailed } from "./provider-pack-extraction-retry.fork.js";
 import { providerPackLayersArgument } from "./provider-pack-layers.js";
+import { layPackBeside } from "./provider-pack-place.fork.js";
 
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -31,6 +32,8 @@ export async function uploadVerifiedProviderPack(input: {
   replacementLimitMs?: number;
   /** Fork: how long the look for tar and zstd between the two may take. */
   probeLimitMs?: number;
+  /** Fork: lay the new pack beside the last one instead of deleting that one first. Set in a sandbox. */
+  besideLast?: boolean;
   verifyDirectory: (root: string) => void | Promise<void>;
   stageDirectory: (root: string) => Promise<void>;
   /** True when `targetPath` already holds a verified core pack for `expectedDigest` and can be supplemented in place. */
@@ -97,6 +100,15 @@ export async function uploadVerifiedProviderPack(input: {
   }
   // Fork: tar fails when a woken sandbox's restored disk takes its place meanwhile, so the whole replacement gets another try.
   await retryFailedProviderPackExtraction({ targetPath: input.targetPath, signal: input.signal, replace: async () => {
+  // Fork: not for a provider whose assets are added to the pack in its place.
+  if (input.besideLast && archive && input.runner.syncIn && !requiredAssets?.length && await layPackBeside({
+    runner: input.runner, cwd: input.cwd, targetPath: input.targetPath, signal: input.signal, trace: input.trace,
+    archiveBytes: "kind" in archive ? archive.files.reduce((sum, file) => sum + file.archive.bytes, archive.overlay.bytes) : archive.bytes,
+    deleteLimitMs: input.replacementLimitMs ?? 120_000, shortLimitMs: input.probeLimitMs ?? 10_000,
+    stage: path => measure("provider_pack.upload", () => stageProviderPackArchive({ archive, runner: input.runner, targetPath: path,
+      reuseRoots: input.reuseRoots, trace: input.trace, provider: input.provider, manifest: input.manifest,
+      replacementLimitMs: input.replacementLimitMs, probeLimitMs: input.probeLimitMs })),
+  })) return;
   const cleared = await measure("provider_pack.clear_stale", () => input.runner.execute({
     command: "sh", args: ["-c", `rm -rf -- ${quote(input.targetPath)}`],
     // Smarty seam: a multi-gigabyte old pack on a busy sandbox can outlast 10 s (the reason for e1e16dd3, reverted).
