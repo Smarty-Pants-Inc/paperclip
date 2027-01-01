@@ -233,25 +233,29 @@ describe("Paperclip's own documents", () => {
     expect(listed.find((d: any) => d.key === "plan").smart).toBeUndefined();
   });
 
-  it("the ordinary way of writing leaves a Smart alone", async () => {
+  it("a whole text that a person saves from another program goes onto the page; an older version can't be brought back yet", async () => {
     const id = await newSmart("Untouched");
     const doc = await ada.ok("GET", `/api/issues/${task}/documents/untouched`);
     expect([doc.id, doc.smart, doc.body]).toEqual([id, true, ""]);
-    const put = await ben.ask("PUT", `/api/issues/${task}/documents/untouched`, { title: "x", format: "markdown", body: "x", baseRevisionId: doc.latestRevisionId });
-    expect([put.status, put.body.error]).toEqual([409, "This document is a Smart. Open it to change it."]);
+    const put = await ben.ask("PUT", `/api/issues/${task}/documents/untouched`, { title: "Untouched", format: "markdown", body: "From Ben\n", baseRevisionId: doc.latestRevisionId });
+    expect([put.status, put.body.body, put.body.latestRevisionNumber]).toEqual([200, "From Ben\n", 2]);
+    const page = (await ada.open(id)).page.getMap("blocks").toJSON() as Record<string, any>;
+    expect(Object.values(page).map((b) => b["prop:text"]).filter(Boolean)).toEqual(["From Ben"]);
     expect((await ben.ask("POST", `/api/issues/${task}/documents/untouched/revisions/${doc.latestRevisionId}/restore`, {})).status).toBe(409);
   });
 
-  it("agents can't open one, and are told where to save instead", async () => {
-    const id = await newSmart("Not for agents yet");
+  it("agents can't open one in the editor, but write in it as in any document of the task", async () => {
+    const id = await newSmart("Also for agents");
     const agent = await ada.ok("POST", `/api/companies/${company}/agents`, { name: "Scout", adapterType: "process", adapterConfig: { command: "true" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } });
     const { token } = await ada.ok("POST", `/api/agents/${agent.id}/keys`, { name: "made-up" });
     const ask = (method: string, route: string, body?: object) => fetch(`${server.origin}${route}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: body && JSON.stringify(body) });
     const may = await ask("GET", `/api/smarts/${id}/may`);
     expect([may.status, (await may.json()).code]).toEqual([403, "people-only"]);
-    const doc = await ada.ok("GET", `/api/issues/${task}/documents/not-for-agents-yet`);
-    const put = await ask("PUT", `/api/issues/${task}/documents/not-for-agents-yet`, { title: "x", format: "markdown", body: "x", baseRevisionId: doc.latestRevisionId });
-    expect([put.status, (await put.json()).error]).toEqual([409, "This document is a Smart. Agents can't change it yet. Save your text under another key."]);
+    const doc = await ada.ok("GET", `/api/issues/${task}/documents/also-for-agents`);
+    const put = await ask("PUT", `/api/issues/${task}/documents/also-for-agents`, { title: "Also for agents", format: "markdown", body: "From Scout\n", baseRevisionId: doc.latestRevisionId });
+    expect([put.status, (await put.json()).body]).toEqual([200, "From Scout\n"]);
+    const page = (await ada.open(id)).page.getMap("blocks").toJSON() as Record<string, any>;
+    expect(Object.values(page).map((b) => b["prop:text"]).filter(Boolean)).toEqual(["From Scout"]);
   });
 
   it("a picture is an attachment of the task, and only of this task", async () => {
@@ -642,10 +646,12 @@ describe("when something is in the way", () => {
   it("another process has taken the right to write: the next save is refused, though nobody was told", async () => {
     const id = await newSmart("Taken over");
     const w = await ada.open(id);
+    const old = server.process()!.pid;
     await w.type("Before");
     await sql((db) => db.query("update smart_writer set holder = gen_random_uuid(), fence = fence + 1, expires_at = clock_timestamp() + interval '2 seconds'"));
     expect((await w.type("Too late")).t).not.toBe("ack");
     await w.gone();
+    await until("the old process has ended", () => server.process()?.pid !== old);
     await server.smartsAre("ready");
     expect((await ada.open(id)).text()).toBe("Before\n");
   }, 60_000);

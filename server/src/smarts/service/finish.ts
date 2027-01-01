@@ -12,8 +12,7 @@
 // what isn't finished then is found in the log. Nothing is looked at while there
 // is nothing unfinished.
 import { kindOf } from "./kind-of.ts";
-import { NoRoom } from "./own.ts";
-import { BlockTooLarge } from "./sections.ts";
+import { PageTooLarge } from "./page-host.ts";
 import { DocumentClosed, type SmartStore } from "./store.ts";
 import { textOf } from "./text.ts";
 
@@ -37,7 +36,7 @@ export class Finisher {
   private readonly unfinished = new Map<string, Unfinished>();
   /** Connections that broke after their person had typed, or perhaps had, by document. */
   private readonly lost = new Map<string, Set<{ userId: string }>>();
-  private readonly turns = new Map<string, Promise<Outcome>>();
+  private readonly turns = new Map<string, Promise<void>>();
   private over = false;
 
   /**
@@ -107,11 +106,17 @@ export class Finisher {
     u.timer.unref();
   }
 
-  /** Makes a version of what is saved once `before` is done. One after the other for each document. */
+  /** Makes a version of what is saved once `before` is done. */
   finish(documentId: string, before = () => this.settled(documentId)): Promise<Outcome> {
-    const mine = (this.turns.get(documentId) ?? Promise.resolve()).then(() => this.finishNow(documentId, before));
-    this.turns.set(documentId, mine);
-    void mine.then(() => this.turns.get(documentId) === mine && this.turns.delete(documentId));
+    return this.inTurn(documentId, () => this.finishNow(documentId, before));
+  }
+
+  /** Versions of one document are made one after the other, an agent's too: each has to know of the one before. */
+  inTurn<T>(documentId: string, make: () => Promise<T>): Promise<T> {
+    const mine = (this.turns.get(documentId) ?? Promise.resolve()).then(make);
+    const over = mine.then(() => undefined, () => undefined);
+    this.turns.set(documentId, over);
+    void over.then(() => this.turns.get(documentId) === over && this.turns.delete(documentId));
     return mine;
   }
 
@@ -123,7 +128,7 @@ export class Finisher {
       await before();
       const made = await this.withRight(async () => {
         if (!(await this.store.hasUnfinished(documentId, this.page))) return false;
-        return textOf(this.store, documentId, this.page, (text) => this.store.saveVersion(documentId, this.page, text));
+        return this.store.saveVersion(documentId, this.page, await textOf(this.store, documentId, this.page));
       });
       this.lost.delete(documentId);
       if (made) this.tell();
@@ -132,7 +137,7 @@ export class Finisher {
       // Locked meanwhile: its draft stays as it is until it's unlocked and somebody types again. Deleted: there is nothing left to do.
       if (err instanceof DocumentClosed) return "not now";
       console.error("[smarts] a finished version was not made:", kindOf(err));
-      if (err instanceof BlockTooLarge || err instanceof NoRoom) return "never"; // it won't get smaller by waiting
+      if (err instanceof PageTooLarge) return "never"; // it won't get smaller by waiting
       const again = this.unfinished.get(documentId) ?? u ?? { first: Date.now(), last: Date.now(), timer: null };
       this.unfinished.set(documentId, again);
       if (again.timer) clearTimeout(again.timer);

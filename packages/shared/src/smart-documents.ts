@@ -25,6 +25,6 @@ export type OpenSmart = {
   may: SmartRights;
 };
 
-export type SmartRefusalCode = "signed-out" | "not-found" | "people-only" | "smarts-off" | "starting" | "failed" | "no-file" | "no-version";
+export type SmartRefusalCode = "signed-out" | "not-found" | "people-only" | "smarts-off" | "starting" | "failed" | "no-file" | "no-version" | "not-in-editor";
 /** Every refusal of these addresses: `error` is in words for a person. */
 export type SmartRefusal = { code: SmartRefusalCode | SmartReadOnlyCode; error: string };

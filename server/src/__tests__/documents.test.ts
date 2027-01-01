@@ -36,6 +36,7 @@ describe("document creation conflicts", () => {
       select: () => ({
         from: () => ({
           where: () => Promise.resolve([{ id: "issue-1", companyId: "company-1" }]),
+          innerJoin: () => ({ where: () => Promise.resolve([]) }), // it isn't open in the editor
         }),
       }),
       transaction: vi.fn().mockRejectedValue(error),

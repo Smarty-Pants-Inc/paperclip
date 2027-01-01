@@ -149,6 +149,21 @@ let recordBytes = 0;
 export function records(more: number) {
   recordBytes += more;
 }
+/** The thread for whole pages (page-host.ts) while it has nothing to do: how to end it. A document that needs its room comes first. */
+let spare: (() => Promise<void>) | null = null;
+export const spareThread = (end: (() => Promise<void>) | null) => void (spare = end);
+/**
+ * Room for that thread: null if there is none. It is asked of what is really in use, because every other thread is counted
+ * with its limit and rarely comes near it. As long as it is there it is counted in full.
+ */
+export function aside(mb: number): (() => void) | null {
+  if (process.memoryUsage.rss() / MB + mb > CEILING_MB) return null;
+  records(mb * MB);
+  return () => {
+    records(-mb * MB);
+    callLine();
+  };
+}
 /** Whole documents on their way out: one buffer each, however many people it goes to. */
 const documents = { bytes: 0, queue: [] as { bytes: number; go: () => void }[] };
 
@@ -345,7 +360,11 @@ export function place(tenant: Tenant, mb: number, loadBytes = 0): Promise<DocHos
     // Folding takes time, and others go on meanwhile: work it out again after each round.
     for (let round = 0; round < 10; round++) {
       const next = planFor(tenant, mb, loadBytes);
-      if (!next) return null;
+      if (!next) {
+        if (!spare) return null;
+        await spare();
+        continue;
+      }
       if (next.fold.length) {
         for (const t of next.fold) if (t.idle()) await t.fold();
         continue;

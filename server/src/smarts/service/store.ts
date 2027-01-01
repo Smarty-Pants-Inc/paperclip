@@ -23,7 +23,9 @@ export type StoredUpdate = {
   documentId: string;
   docId: string;
   update: Uint8Array;
-  actorUserId: string;
+  /** Who made it: a person or an agent. Neither, if a plugin did. */
+  actorUserId: string | null;
+  actorAgentId?: string | null;
   connectionId: string;
   opId: string;
   yjsClientIds: number[];
@@ -72,6 +74,51 @@ export class DocumentClosed extends Error {
   }
 }
 
+/** Thrown by what is saved together with an agent's edit (`commit`): it may not be saved, and nothing was stored. */
+export class NotOnThis extends Error {
+  readonly why: "outdated" | "waiting" | "being-made";
+  constructor(why: "outdated" | "waiting" | "being-made") {
+    super(`an agent's text was not saved: ${why}`);
+    this.why = why;
+  }
+}
+
+/** What a whole text is saved with (agent.ts): as a finished version of its own, together with the edit that puts it on the page. */
+export type AgentVersion = {
+  id: string;
+  documentId: string;
+  /** Neither: a plugin's. */
+  agentId: string | null;
+  userId: string | null;
+  runId: string | null;
+  callId: string | null;
+  title: string;
+  body: string;
+  state: Uint8Array;
+  /** The revision it was made from, which has to be the newest. */
+  baseRevisionId: string;
+  /** This text is that revision already: somebody saved it while nobody could write in the document. */
+  isRevision?: true;
+  /** There was nothing on the page, so its first content is saved with this. */
+  first: boolean;
+};
+
+/** Where a document stands: its newest revision, and the page it was made from, if that is known. */
+export type Newest = {
+  locked: boolean;
+  revisionId: string;
+  title: string;
+  body: string;
+  byUserId: string | null;
+  byAgentId: string | null;
+  /** The page as it was when that revision was made; null if the text was saved in another way. */
+  state: Uint8Array | null;
+  /** Then: the page of the last revision that has one, or null. */
+  before: Uint8Array | null;
+  /** A finished version that isn't a revision yet. */
+  waiting: boolean;
+};
+
 /** What a base holds, where the database doesn't say. */
 type Holds = { sv: Buffer; deletes: Buffer };
 
@@ -84,10 +131,11 @@ export class SmartStore {
   /** The right to write (write-right.ts). Every save proves it in its own transaction. */
   readonly right: WriteRight;
 
-  constructor(connectionString: string) {
+  /** `listenUrl`: for the one connection that hears the database's messages. It may not lead through a pooler. */
+  constructor(connectionString: string, listenUrl: string) {
     // Each document's save holds one connection until it is on disk.
     this.pool = new pg.Pool({ connectionString, max: CONNECTIONS, application_name: "paperclip-smarts" });
-    this.right = new WriteRight(this.pool);
+    this.right = new WriteRight(this.pool, listenUrl);
     // An idle client whose server went away emits here; without a listener the
     // process would exit. The next query opens a new connection.
     this.pool.on("error", (err) => console.error("[smarts] idle database client error:", kindOf(err)));
@@ -244,15 +292,15 @@ export class SmartStore {
    */
   async editsAfter(documentId: string, docIds: string[], seq: number, through: number): Promise<{ seq: number; docId: string; update: Buffer; by: string; connectionId: string }[]> {
     metrics.dbReads += 1;
-    const res = await this.pool.query<{ seq: string; part: string; update: Buffer; actor_user_id: string; connection_id: string }>(
-      `select seq, part, update, actor_user_id, connection_id from (
+    const res = await this.pool.query<{ seq: string; part: string; update: Buffer; by: string; connection_id: string }>(
+      `select seq, part, update, coalesce(actor_user_id, 'agent:' || actor_agent_id, '') as by, connection_id from (
          select *, sum(byte_size) over (order by seq) - byte_size as before from (
-           select seq, part, update, actor_user_id, connection_id, byte_size from smart_updates
+           select seq, part, update, actor_user_id, actor_agent_id, connection_id, byte_size from smart_updates
             where document_id = $1 and part = any($2::text[]) and seq > $3 and seq <= $4 order by seq limit 500) page) sized
        where before < 262144 order by seq`,
       [documentId, docIds, seq, through],
     );
-    return res.rows.map((r) => ({ seq: Number(r.seq), docId: r.part, update: r.update, by: r.actor_user_id, connectionId: r.connection_id }));
+    return res.rows.map((r) => ({ seq: Number(r.seq), docId: r.part, update: r.update, by: r.by, connectionId: r.connection_id }));
   }
 
   /**
@@ -260,12 +308,13 @@ export class SmartStore {
    * committed sequence number, or `duplicate: true` when the same bytes were
    * already stored for that document. Throws if the transaction does not commit.
    * `withdrawn` is asked last thing before COMMIT is sent: true rolls it all back.
+   * `version`: saved in the same transaction.
    */
-  async commit(batch: StoredUpdate[], withdrawn: () => boolean = () => false): Promise<CommittedUpdate[]> {
+  async commit(batch: StoredUpdate[], withdrawn: () => boolean = () => false, version?: AgentVersion): Promise<CommittedUpdate[]> {
     if (batch.length === 0) return [];
     const doubt = { backend: null as number | null };
     try {
-      return await this.commitOnce(batch, withdrawn, doubt);
+      return await this.commitOnce(batch, withdrawn, doubt, version);
     } catch (err) {
       // Its connection is given back by now: finding out takes another one, and all of them may have failed at once.
       if (doubt.backend !== null) await this.settled(doubt.backend);
@@ -273,7 +322,7 @@ export class SmartStore {
     }
   }
 
-  private async commitOnce(batch: StoredUpdate[], withdrawn: () => boolean, doubt: { backend: number | null }): Promise<CommittedUpdate[]> {
+  private async commitOnce(batch: StoredUpdate[], withdrawn: () => boolean, doubt: { backend: number | null }, version?: AgentVersion): Promise<CommittedUpdate[]> {
     const client = await this.pool.connect();
     const started = performance.now();
     // Its connection may end under it. The query in progress says so as well, but without a listener the process would exit.
@@ -287,14 +336,15 @@ export class SmartStore {
       for (const u of batch) {
         const sha = createHash("sha256").update(u.update).digest();
         const res = await client.query<{ seq: string }>(
-          `insert into smart_updates (document_id, part, update, sha256, actor_user_id, connection_id, op_id, yjs_client_ids, byte_size)
-           values ($1, $2, $3, $4, $5, $6, $7, $8::numeric[], $9)
+          `insert into smart_updates (document_id, part, update, sha256, actor_user_id, actor_agent_id, connection_id, op_id, yjs_client_ids, byte_size)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9::numeric[], $10)
            on conflict (document_id, part, sha256) do nothing
            returning seq`,
-          [u.documentId, u.docId, Buffer.from(u.update), sha, u.actorUserId, u.connectionId, u.opId, u.yjsClientIds.map(String), u.update.byteLength],
+          [u.documentId, u.docId, Buffer.from(u.update), sha, u.actorUserId, u.actorAgentId ?? null, u.connectionId, u.opId, u.yjsClientIds.map(String), u.update.byteLength],
         );
         out.push({ ...u, seq: res.rows[0]?.seq ?? null, duplicate: res.rows.length === 0 });
       }
+      if (version) await this.withVersion(client, version, out);
       if (withdrawn()) throw new CommitWithdrawn("withdrawn before it was committed");
       asked = true;
       await client.query("commit");
@@ -304,7 +354,7 @@ export class SmartStore {
     } catch (err) {
       await client.query("rollback").catch(() => undefined);
       if (err instanceof RightLost) this.right.lost(err.message);
-      if (!(err instanceof CommitWithdrawn || err instanceof DocumentClosed)) metrics.commitFailures += 1;
+      if (!(err instanceof CommitWithdrawn || err instanceof DocumentClosed || err instanceof NotOnThis)) metrics.commitFailures += 1;
       const answered = err instanceof pg.DatabaseError && err.severity === "ERROR";
       if (asked && !answered) doubt.backend = (client as unknown as { processID: number }).processID;
       throw err;
@@ -457,14 +507,16 @@ export class SmartStore {
     return Boolean(rowCount);
   }
 
-  /** The address of each picture that agents can open too: the task's attachment that holds it. */
-  async pictures(documentId: string): Promise<(key: string) => string> {
+  /** The address of each picture that agents can open too, by the editor's name for it: the task's attachment that holds it. */
+  async pictures(documentId: string): Promise<[key: string, address: string][]> {
     const { rows } = await this.pool.query<{ key: string; id: string }>("select key, attachment_id as id from smart_files where document_id = $1", [documentId]);
-    const attachments = new Map(rows.map((r) => [r.key, `/api/attachments/${r.id}/content`]));
-    return (key) => attachments.get(key) ?? "";
+    return rows.map((r) => [r.key, `/api/attachments/${r.id}/content`]);
   }
 
-  /** Keeps a finished version until Paperclip's server has saved its text. False if another one was made of these edits already. */
+  /**
+   * Keeps a finished version until Paperclip's server has saved its text. False if another one was made of these edits already.
+   * It is that of whoever typed last. A text that somebody sent whole (agent.ts, TEXT_EDIT) was finished as it came.
+   */
   async saveVersion(documentId: string, docId: string, text: { title: string; body: string; state: Uint8Array; seq: string }): Promise<boolean> {
     const client = await this.pool.connect();
     try {
@@ -472,7 +524,7 @@ export class SmartStore {
       await this.mayWrite(client, documentId);
       const made = await client.query(
         `insert into smart_versions (document_id, upto_seq, title, body, state, by_user_id)
-         select $1, $2, $3, $4, $5, (select actor_user_id from smart_updates where document_id = $1 and part = $6 and seq <= $2 and actor_user_id is not null order by seq desc limit 1)
+         select $1, $2, $3, $4, $5, (select actor_user_id from smart_updates where document_id = $1 and part = $6 and seq <= $2 and actor_user_id is not null order by op_id like 'text:%', seq desc limit 1)
          on conflict (document_id, upto_seq) where by_agent_id is null do nothing`,
         [documentId, text.seq, text.title, text.body, Buffer.from(text.state.buffer, text.state.byteOffset, text.state.byteLength), docId],
       );
@@ -488,9 +540,79 @@ export class SmartStore {
     }
   }
 
+  // ---- agents' texts (agent.ts) ----
+
+  /** The version that this very call has made already, if it was sent before. */
+  async versionOfCall(documentId: string, callId: string): Promise<string | null> {
+    const { rows } = await this.pool.query<{ id: string }>("select id from smart_versions where document_id = $1 and call_id = $2", [documentId, callId]);
+    return rows[0]?.id ?? null;
+  }
+
+  async hasVersion(id: string): Promise<boolean> {
+    return Boolean((await this.pool.query("select 1 from smart_versions where id = $1", [id])).rowCount);
+  }
+
+  /** The newest revision wasn't made from this page: its text was saved in another way. */
+  async hasOtherText(documentId: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      `select 1 from documents d where d.id = $1 and not exists (select 1 from smart_versions v where v.document_id = d.id and v.revision_id = d.latest_revision_id)
+          and (d.latest_body <> '' or exists (select 1 from smart_versions v where v.document_id = d.id and v.revision_id is not null))`,
+      [documentId],
+    );
+    return Boolean(rowCount);
+  }
+
+  async newest(documentId: string): Promise<Newest | null> {
+    const { rows } = await this.pool.query<{ locked: boolean; revision_id: string; title: string | null; body: string; by_user_id: string | null; by_agent_id: string | null; state: Buffer | null; before: Buffer | null; waiting: boolean }>(
+      `select d.locked_at is not null as locked, d.latest_revision_id as revision_id, d.title, d.latest_body as body, d.updated_by_user_id as by_user_id, d.updated_by_agent_id as by_agent_id, v.state,
+              case when v.state is null then (select p.state from smart_versions p join document_revisions r on r.id = p.revision_id where p.document_id = d.id order by r.revision_number desc limit 1) end as before,
+              exists (select 1 from smart_versions w where w.document_id = d.id and w.revision_id is null) as waiting
+         from documents d join smart_documents s on s.document_id = d.id
+         left join lateral (select state from smart_versions where document_id = d.id and revision_id = d.latest_revision_id order by upto_seq desc limit 1) v on true
+        where d.id = $1`,
+      [documentId],
+    );
+    const r = rows[0];
+    return r ? { locked: r.locked, revisionId: r.revision_id, title: r.title ?? "", body: r.body, byUserId: r.by_user_id, byAgentId: r.by_agent_id, state: r.state, before: r.before, waiting: r.waiting } : null;
+  }
+
+  /** In the transaction that saves an agent's edit: its text as a finished version, if it was made from the newest one. */
+  private async withVersion(client: pg.PoolClient, v: AgentVersion, saved: CommittedUpdate[]) {
+    // `mayWrite` keeps the document's row until this ends, so no revision can come in between.
+    const { rows: [d] } = await client.query<{ revision_id: string; waiting: boolean }>(
+      "select latest_revision_id as revision_id, exists (select 1 from smart_versions w where w.document_id = d.id and w.revision_id is null) as waiting from documents d where id = $1",
+      [v.documentId],
+    );
+    if (d.waiting) throw new NotOnThis("waiting");
+    if (d.revision_id !== v.baseRevisionId) throw new NotOnThis("outdated");
+    if (v.first) {
+      // Somebody may be making the first content in their browser at this moment.
+      const mine = await client.query("update smart_documents set seed_state = 'done', seed_connection_id = null where document_id = $1 and seed_state is null", [v.documentId]);
+      if (mine.rowCount === 0) throw new NotOnThis("being-made");
+    }
+    const page = saved.find((e) => e.docId === "page")!;
+    // What people have typed before it and not finished is still to be finished. If there is nothing, all of the page is in this version.
+    const all = await client.query(
+      `update smart_documents s set finished_seq = $2 where document_id = $1 and finished_seq < $2
+          and not exists (select 1 from smart_updates u where u.document_id = $1 and u.part = $3 and u.seq > s.finished_seq and u.seq < $2)`,
+      [v.documentId, page.seq, page.docId],
+    );
+    // Then people's next version may end with this very edit too, and two that aren't an agent's can't end with the same one.
+    const upto = v.agentId || all.rowCount ? page.seq! : String(BigInt(page.seq!) - 1n);
+    await client.query(
+      `insert into smart_versions (id, document_id, upto_seq, title, body, state, by_user_id, by_agent_id, by_run_id, call_id, revision_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [v.id, v.documentId, upto, v.title, v.isRevision ? null : v.body, Buffer.from(v.state.buffer, v.state.byteOffset, v.state.byteLength), v.userId, v.agentId, v.runId, v.callId, v.isRevision ? v.baseRevisionId : null],
+    );
+  }
+
   /** The names of people, as Paperclip has them now. */
   async namesOf(userIds: string[]): Promise<Record<string, string>> {
     const res = await this.pool.query<{ id: string; name: string }>('select id, name from "user" where id = any($1::text[])', [userIds]);
+    return Object.fromEntries(res.rows.map((r) => [r.id, r.name]));
+  }
+
+  async namesOfAgents(agentIds: string[]): Promise<Record<string, string>> {
+    const res = await this.pool.query<{ id: string; name: string }>("select id, name from agents where id = any($1::uuid[])", [agentIds]);
     return Object.fromEntries(res.rows.map((r) => [r.id, r.name]));
   }
 }

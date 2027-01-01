@@ -2567,6 +2567,7 @@ export interface WorkerToHostMethods {
       title?: string;
       format?: string;
       changeSummary?: string;
+      baseRevisionId?: string;
     },
     result: IssueDocument,
   ];

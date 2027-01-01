@@ -5,9 +5,12 @@ import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { documentRevisions, documents, issueDocuments, issues, smartDocuments } from "@paperclipai/db";
-import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
+import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema, type IssueThreadInteraction } from "@paperclipai/shared";
+import { askForVersion, callIdOf, inSmartTurn, justOpened, versionOfCall } from "../smarts/agent-writes.js";
 import { smartsAsSwitched } from "../smarts/documents.js";
-import { assertNotSmart } from "../smarts/not-smart.js";
+import { assertNotSmart, isLiveSmart } from "../smarts/not-smart.js";
+import { saveVersion, saveWaiting } from "../smarts/versions.js";
+import { logger } from "../middleware/logger.js";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
@@ -18,6 +21,7 @@ import {
   resolveDocumentWriteSourceTrust,
 } from "./document-source-trust.js";
 import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta.js";
+import { buildLowTrustSourceTrust } from "./source-trust.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
@@ -124,6 +128,31 @@ export const issueDocumentSelect = {
   updatedAt: documents.updatedAt,
   smart: sql<boolean>`exists (select 1 from ${smartDocuments} where ${smartDocuments.documentId} = ${documents.id})`,
 };
+
+export type UpsertedDocument = {
+  created: boolean;
+  document: Omit<ReturnType<typeof mapIssueDocumentRow>, "body" | "smart" | "latestRevisionId"> & { body: string; latestRevisionId: string };
+  /** The document was locked, so an agent's text became another one. */
+  redirectedFromLockedDocument?: { id: string; key: string };
+  /** Of a Smart (smarts/versions.ts): the approvals of the old text, which ended together with it; not there if that is still to be done. With `logged`, the log has them too. */
+  lapsed?: IssueThreadInteraction[];
+  /** Of a Smart: the activity log has this write already. */
+  logged?: true;
+};
+
+const atOnce = <T>(_db: Db, _doc: unknown, write: () => Promise<T>) => write();
+
+async function smartAsItIs(tx: Db, documentId: string): Promise<UpsertedDocument> {
+  const [row] = await tx.select(issueDocumentSelect).from(issueDocuments).innerJoin(documents, eq(issueDocuments.documentId, documents.id)).where(eq(documents.id, documentId));
+  if (!row?.latestRevisionId) throw notFound("Document not found");
+  const { smart: _smart, ...document } = mapIssueDocumentRow(row, true);
+  return { created: false, document: { ...document, body: row.latestBody, latestRevisionId: row.latestRevisionId }, logged: true };
+}
+
+/** The page of a Smart has this version. Now it becomes a revision, unless it's one already. */
+async function smartSaved(tx: Db, documentId: string, versionId: string, issueId: string, more: Parameters<typeof saveVersion>[3]): Promise<UpsertedDocument> {
+  return await saveVersion(tx, versionId, issueId, more, logger) ?? smartAsItIs(tx, documentId);
+}
 
 export function documentService(db: Db) {
   const filterSystemDocuments = <T extends { key: string }>(rows: T[], includeSystem: boolean) =>
@@ -352,6 +381,7 @@ export function documentService(db: Db) {
       }));
     },
 
+    /** `logged` in the result: the activity log has this write already; it's a Smart's (smarts/agent-writes.ts). */
     upsertIssueDocument: async (input: {
       issueId: string;
       key: string;
@@ -365,8 +395,11 @@ export function documentService(db: Db) {
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
-    }, options: { initialTaskCreation?: boolean; /** The finished version of a Smart that this text is (smarts/not-smart.ts). */ finishedSmart?: string } = {}) => {
+    }, options: { initialTaskCreation?: boolean; /** The finished version of a Smart that this text is (smarts/not-smart.ts). */ finishedSmart?: string; /** An agent brings back this older version of a Smart. */ restored?: { id: string; number: number } } = {}): Promise<UpsertedDocument> => {
       const key = normalizeDocumentKey(input.key);
+      // People write in a Smart in the editor. A whole text, such as an agent's, is put onto the page by the documents' process.
+      const wholeText = !options.finishedSmart;
+      return (wholeText ? inSmartTurn : atOnce)(db, { issueId: input.issueId, key }, async (): Promise<UpsertedDocument> => {
       const issue = await db
         .select({
           id: issues.id,
@@ -385,6 +418,7 @@ export function documentService(db: Db) {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           return await db.transaction(async (tx) => {
+          const write = async (): Promise<UpsertedDocument> => {
           await notifyStatusCardIssueChange(tx, issue.companyId);
           const now = new Date();
           const existing = await tx
@@ -418,7 +452,17 @@ export function documentService(db: Db) {
             ))
             .then((rows) => rows[0] ?? null);
 
-          await assertAgentInteraction(tx, {
+          const smart = existing && wholeText && await isLiveSmart(tx as unknown as Db, existing.id) ? existing : null;
+          const call = smart && input.baseRevisionId ? {
+            documentId: smart.id, agentId: input.createdByAgentId ?? null, userId: input.createdByUserId ?? null, baseRevisionId: input.baseRevisionId, title: input.title ?? (options.restored ? "" : smart.title) ?? "", body: input.body,
+          } : null;
+          const callId = call && callIdOf(call);
+          // The page has this very text already, and only the answer was lost: then nothing can refuse it any more.
+          const before = call && await versionOfCall(tx, call.documentId, callId!);
+          if (before) return smartSaved(tx as unknown as Db, call.documentId, before.id, issue.id, { changeSummary: input.changeSummary, restored: options.restored, ...(input.sourceTrust === undefined ? {} : { sourceTrust: input.sourceTrust }) });
+
+          // A finished version was asked about before the page got it.
+          if (!options.finishedSmart) await assertAgentInteraction(tx, {
             companyId: issue.companyId, actorAgentId: input.createdByAgentId,
             operation: options.initialTaskCreation && !existing ? "mention" : "edit", issueId: issue.id,
             texts: [
@@ -434,10 +478,14 @@ export function documentService(db: Db) {
             createdByAgentId: input.createdByAgentId,
             createdByRunId: input.createdByRunId,
             explicitSourceTrust: input.sourceTrust,
+          }).catch((err) => {
+            // The page has this text already. Whoever wrote it may have lost the right since: then nobody vouches for it.
+            if (options.finishedSmart) return { createdByRunId: null, sourceTrust: buildLowTrustSourceTrust({ issueId: issue.id, runId: null, agentId: input.createdByAgentId ?? null }) };
+            throw err;
           });
 
           if (existing) {
-            await assertNotSmart(tx, existing.id, Boolean(input.createdByAgentId), options.finishedSmart ? { versionId: options.finishedSmart, text: input } : undefined);
+            if (!smart) await assertNotSmart(tx as unknown as Db, existing.id, options.finishedSmart ? { versionId: options.finishedSmart, text: input } : undefined);
             if (existing.lockedAt) {
               if (input.lockedDocumentStrategy === "create_new_document") {
                 const issueDocumentKeys = await tx
@@ -548,6 +596,16 @@ export function documentService(db: Db) {
               });
             }
 
+            if (smart) {
+              // Nothing is new in it: a new revision would only cancel an approval that waits for this one.
+              if (input.body === smart.latestBody && call!.title === (smart.title ?? "")) return { ...await smartAsItIs(tx as unknown as Db, smart.id), logged: true as const };
+              // From here on nobody may take the right away again, or lock the document, until this is through.
+              await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issue.id)).for("no key update");
+              const asked = await askForVersion(tx as unknown as Db, smart.id, { ...call!, callId: callId!, runId: createdByRunId });
+              if ("locked" in asked) return write();
+              return smartSaved(tx as unknown as Db, smart.id, asked.versionId, issue.id, { changeSummary: input.changeSummary, sourceTrust: resolvedSourceTrust ?? null, restored: options.restored });
+            }
+
             await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
             const nextRevisionNumber = existing.latestRevisionNumber + 1;
             const [revision] = await tx
@@ -581,6 +639,8 @@ export function documentService(db: Db) {
                 updatedAt: now,
               })
               .where(eq(documents.id, existing.id));
+            // Somebody may have opened it in the editor since it was read above. Its row is ours now, so nobody can from here on.
+            if (!options.finishedSmart && await isLiveSmart(tx as unknown as Db, existing.id)) throw justOpened();
 
             await tx
               .update(issueDocuments)
@@ -699,6 +759,8 @@ export function documentService(db: Db) {
               updatedAt: document.updatedAt,
             },
           };
+          };
+          return write();
           });
         } catch (error) {
           if (isUniqueViolation(error, "issue_documents_company_issue_key_uq")) {
@@ -712,6 +774,7 @@ export function documentService(db: Db) {
       }
 
       throw conflict("Unable to choose a new document key for locked document", { key });
+      });
     },
 
     /**
@@ -795,6 +858,8 @@ export function documentService(db: Db) {
       createdByRunId?: string | null;
     }) => {
       const key = normalizeDocumentKey(input.key);
+      const restored = input.createdByAgentId ? await restoreOnSmart(db, { ...input, key, createdByAgentId: input.createdByAgentId }) : null;
+      if (restored) return restored;
       return db.transaction(async (tx) => {
         const [existing, issue] = await Promise.all([
           tx
@@ -816,7 +881,7 @@ export function documentService(db: Db) {
         ]);
 
         if (!existing || !issue) throw notFound("Document not found");
-        await assertNotSmart(tx, existing.id, Boolean(input.createdByAgentId));
+        await assertNotSmart(tx as unknown as Db, existing.id);
         if (existing.lockedAt) {
           throw conflict("Document is locked", {
             key: existing.key,
@@ -908,6 +973,7 @@ export function documentService(db: Db) {
             updatedAt: now,
           })
           .where(eq(documents.id, existing.id));
+        if (await isLiveSmart(tx as unknown as Db, existing.id)) throw justOpened();
 
         await tx
           .update(issueDocuments)
@@ -961,6 +1027,12 @@ export function documentService(db: Db) {
             changed: false as const,
             document: mapIssueDocumentRow(existing, true),
           };
+        }
+        // What an agent has been told is saved is in the locked version.
+        if (existing.smart && await isLiveSmart(tx as unknown as Db, existing.id)) {
+          await saveWaiting(tx as unknown as Db, existing.id, existing.issueId, logger);
+          const [now] = await tx.select(issueDocumentSelect).from(issueDocuments).innerJoin(documents, eq(issueDocuments.documentId, documents.id)).where(eq(documents.id, existing.id));
+          if (now) Object.assign(existing, now);
         }
 
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
@@ -1080,4 +1152,26 @@ export function documentService(db: Db) {
       });
     },
   };
+}
+
+/** An agent brings back an older version of a Smart: that is a whole text like any other of its. Null if this isn't one. */
+async function restoreOnSmart(db: Db, input: { issueId: string; key: string; revisionId: string; createdByAgentId: string; createdByRunId?: string | null }) {
+  const [existing] = await db.select(issueDocumentSelect).from(issueDocuments).innerJoin(documents, eq(issueDocuments.documentId, documents.id))
+    .where(and(eq(issueDocuments.issueId, input.issueId), eq(issueDocuments.key, input.key)));
+  if (!existing?.smart || !(await isLiveSmart(db, existing.id))) return null;
+  if (existing.lockedAt) throw conflict("Document is locked", { key: existing.key, documentId: existing.id, lockedAt: existing.lockedAt });
+  if (existing.latestRevisionId === input.revisionId) throw conflict("Selected revision is already the latest revision", { currentRevisionId: existing.latestRevisionId });
+  const [row] = await db.select().from(documentRevisions).where(and(eq(documentRevisions.id, input.revisionId), eq(documentRevisions.documentId, existing.id)));
+  if (!row) throw notFound("Document revision not found");
+  const body = await db.transaction(async (tx) => (await reconstructDocumentRevisionBodiesInTx(tx as unknown as Db, existing.id, [row])).get(row.id) ?? row.body);
+  const [issue] = await db.select({ id: issues.id, companyId: issues.companyId, projectId: issues.projectId, executionPolicy: issues.executionPolicy }).from(issues).where(eq(issues.id, input.issueId));
+  if (!issue) throw notFound("Document not found");
+  const { sourceTrust } = await resolveDocumentRestoreSourceTrust({
+    db, issue, restoringAgentId: input.createdByAgentId, restoringRunId: input.createdByRunId, originalRevisionAgentId: row.createdByAgentId, originalRevisionRunId: row.createdByRunId,
+  });
+  const written = await documentService(db).upsertIssueDocument({
+    issueId: input.issueId, key: input.key, title: row.title, format: row.format, body, baseRevisionId: existing.latestRevisionId, sourceTrust,
+    changeSummary: `Restored from revision ${row.revisionNumber}`, createdByAgentId: input.createdByAgentId, createdByRunId: input.createdByRunId,
+  }, { restored: { id: row.id, number: row.revisionNumber } });
+  return { ...written, restoredFromRevisionId: row.id, restoredFromRevisionNumber: row.revisionNumber };
 }

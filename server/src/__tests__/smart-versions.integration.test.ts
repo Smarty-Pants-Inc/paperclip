@@ -605,17 +605,29 @@ describe("a finished version", () => {
     expect([latest, copy.getMap("blocks").toJSON()]).toEqual([true, a.page.getMap("blocks").toJSON()]);
   });
 
-  it("goes on top of a text that a server on an older build saved beside the draft, which stays in the history", async () => {
+  it("has a text in it that a server on an older build saved beside the draft: it comes onto the page when somebody opens it", async () => {
     const { id, key } = await newSmart("Beside");
     // As such a server would: it doesn't know that this is a Smart.
-    const [row] = await sql("with r as (insert into document_revisions (company_id, document_id, revision_number, title, format, body) values ($1, $2, 2, 'Beside', 'markdown', 'From an old server') returning id) select id from r", [company, id]);
-    await sql("update documents set latest_body = 'From an old server', latest_revision_id = $2, latest_revision_number = 2 where id = $1", [id, row.id]);
+    const [row] = await sql("with r as (insert into document_revisions (company_id, document_id, revision_number, title, format, body, created_by_user_id) values ($1, $2, 2, 'Beside', 'markdown', 'From an old server', $3) returning id) select id from r", [company, id, ben.id]);
+    await sql("update documents set latest_body = 'From an old server', latest_revision_id = $2, latest_revision_number = 2, updated_by_user_id = $3 where id = $1", [id, row.id, ben.id]);
     const a = await ada.open(id);
+    expect([...a.page.getMap("blocks").values()].map((b) => String((b as Y.Map<any>).get("prop:text") ?? "")).filter(Boolean)).toEqual(["From an old server"]);
+    await line(a, "From the draft");
+    await go(a);
+    await reads(key, "From an old server\n\nFrom the draft");
+    const all = await revisions(key);
+    expect(all.map((r) => [r.revisionNumber, r.body, r.createdByUserId])).toEqual([[3, "From an old server\n\nFrom the draft", ada.id], [2, "From an old server", ben.id], [1, "", ada.id]]);
+  });
+
+  it("goes on top of a text that such a server saved while somebody had it open; that one stays in the history", async () => {
+    const { id, key } = await newSmart("Meanwhile");
+    const a = await ada.open(id);
+    const [row] = await sql("with r as (insert into document_revisions (company_id, document_id, revision_number, title, format, body) values ($1, $2, 2, 'Meanwhile', 'markdown', 'From an old server') returning id) select id from r", [company, id]);
+    await sql("update documents set latest_body = 'From an old server', latest_revision_id = $2, latest_revision_number = 2 where id = $1", [id, row.id]);
     await line(a, "From the draft");
     await go(a);
     await reads(key, "From the draft\n");
-    const all = await revisions(key);
-    expect(all.map((r) => [r.revisionNumber, r.body, r.changeSummary])).toEqual([
+    expect((await revisions(key)).map((r) => [r.revisionNumber, r.body, r.changeSummary])).toEqual([
       [3, "From the draft\n", "Replaces version 2, which was saved outside the editor."], [2, "From an old server", null], [1, "", null]]);
   });
 
@@ -665,10 +677,10 @@ describe("a finished version", () => {
     await line(a, "Sell *all* of it");
     await line(a, "Call Mira", { flavour: "affine:list", "prop:type": "todo", "prop:checked": true });
     await line(a, "Book a room", { flavour: "affine:list", "prop:type": "todo", "prop:checked": false });
-    await line(a, "const a = 1;", { flavour: "affine:code", "prop:language": "js" });
+    await line(a, "const a = 1;", { flavour: "affine:code", "prop:language": "javascript" });
     await line(a, "", { flavour: "affine:image", "prop:sourceId": "hash", "prop:caption": "A dot" });
     await go(a);
-    await reads(key, `# Goals\n\nSell \\*all\\* of it\n\n- [x] Call Mira\n- [ ] Book a room\n\n\`\`\`js\nconst a = 1;\n\`\`\`\n\n![A dot](/api/attachments/${attachment}/content)\n`);
+    await reads(key, `# Goals\n\nSell \\*all\\* of it\n\n- [x] Call Mira\n- [ ] Book a room\n\n\`\`\`javascript\nconst a = 1;\n\`\`\`\n\n![A dot](/api/attachments/${attachment}/content)\n`);
   });
 
   it("of a page too large to be read whole is the same text", async () => {

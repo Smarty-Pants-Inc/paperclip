@@ -418,6 +418,7 @@ import {
 import { decideIssueAccess as decideIssueAccessWith, type DecidedIssue } from "./issue-access.js";
 import { smartsAsSwitched } from "../smarts/documents.js";
 import type { SmartsSupervisor } from "../smarts/supervisor.js";
+import type { UpsertedDocument } from "../services/documents.js";
 import { assertFinished, createSmartVersionSaver, NotFinished } from "../smarts/versions.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -13764,7 +13765,7 @@ export function issueRoutes(
           nextBody: doc.body,
         });
 
-    await logActivity(db, {
+    if (!result.logged) await logActivity(db, {
       companyId: issue.companyId,
       actorType: actor.actorType,
       actorId: actor.actorId,
@@ -13836,7 +13837,7 @@ export function issueRoutes(
           userId: actor.actorType === "user" ? actor.actorId : null,
         },
       );
-      await logExpiredRequestConfirmations({
+      if (!(result.logged && lapsed)) await logExpiredRequestConfirmations({
         issue,
         interactions: expiredInteractions,
         actor,
@@ -13874,7 +13875,7 @@ export function issueRoutes(
     return opts.smarts ? opts.smarts.whileFinished(doc.id, lock) : lock(false);
   }
 
-  opts.smarts?.saveVersionsBy(createSmartVersionSaver(db, async ({ issueId, userId }, write) => {
+  opts.smarts?.saveVersionsBy(createSmartVersionSaver(db, async ({ issueId, userId, agentId, runId }, write) => {
     const issue = await svc.getById(issueId);
     if (!issue) return;
     const referenceSummaryBefore = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
@@ -13882,7 +13883,9 @@ export function issueRoutes(
     if (!result) return;
     await afterIssueDocumentWrite({
       issue, result, referenceSummaryBefore, lapsed: result.lapsed,
-      actor: { actorType: "user", actorId: userId, sessionId: null, agentId: null, runId: null, agentApiKeyId: null, actorSource: "session" },
+      actor: agentId
+        ? { actorType: "agent", actorId: agentId, agentId, runId, agentApiKeyId: null, actorSource: "agent_jwt" }
+        : { actorType: "user", actorId: userId ?? "", sessionId: null, agentId: null, runId: null, agentApiKeyId: null, actorSource: "session" },
     });
   }, logger));
 
@@ -13935,7 +13938,7 @@ export function issueRoutes(
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
       });
-      await afterIssueDocumentWrite({ issue, actor, result, referenceSummaryBefore });
+      await afterIssueDocumentWrite({ issue, actor, result, referenceSummaryBefore, lapsed: result.lapsed });
       const doc = result.document;
 
       res.status(result.created ? 201 : 200).json(doc);
@@ -14151,7 +14154,7 @@ export function issueRoutes(
           nextBody: result.document.body,
         });
 
-      await logActivity(db, {
+      if (!("logged" in result)) await logActivity(db, {
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -14206,7 +14209,9 @@ export function issueRoutes(
         });
       }
 
-      const expiredInteractions = await issueThreadInteractionService(
+      // Those of a Smart ended together with its old text, and the log has them (smarts/versions.ts).
+      const { lapsed } = result as Pick<UpsertedDocument, "lapsed">;
+      const expiredInteractions = lapsed ?? await issueThreadInteractionService(
         db,
       ).expireStaleRequestConfirmationsForIssueDocument(
         issue,
@@ -14221,7 +14226,7 @@ export function issueRoutes(
           userId: actor.actorType === "user" ? actor.actorId : null,
         },
       );
-      await logExpiredRequestConfirmations({
+      if (!lapsed) await logExpiredRequestConfirmations({
         issue,
         interactions: expiredInteractions,
         actor,

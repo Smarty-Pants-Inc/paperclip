@@ -194,6 +194,7 @@ import { setupLiveEventsWebSocketServer } from "./realtime/live-events-ws.js";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { trustedWebSocketUpgradeOrigin } from "./middleware/board-mutation-guard.js";
 import { INSTANCE_SETTINGS_CHANGED_TOPIC, invalidateInstanceSettingsCache } from "./services/instance-settings-cache.js";
+import { agentTextsComeHere } from "./smarts/agent-writes.js";
 import { setupSmartsPassthrough } from "./smarts/passthrough.js";
 import { createSmartsSupervisor, runsSmartsHere } from "./smarts/supervisor.js";
 import { registerCrossProcessLiveEvents } from "./realtime/cross-process-live-events.js";
@@ -1105,8 +1106,10 @@ async function startServerWithDatabaseTeardown(
   await finishServerReplacements().catch((err) => { logger.warn({ err }, "could not complete the replacement of a Git repository"); });
   const smarts = runsSmartsHere(config.deploymentMode) ? createSmartsSupervisor({
     databaseUrl: activeDatabaseConnectionString,
+    listenUrl: process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString,
     paperclipUrl: resolveLocalRuntimeApiUrl,
-    isOn: async () => (await instanceSettingsService(db as any).getExperimental()).enableSmarts,
+    // Read anew: it is looked at when something has changed, and the settings kept in memory may be 2 seconds old.
+    isOn: async () => (await instanceSettingsService(db as any).getExperimentalReadOnly()).enableSmarts,
     log: logger,
   }) : undefined;
   const app = await createApp(db as any, {
@@ -1302,6 +1305,7 @@ async function startServerWithDatabaseTeardown(
   }));
   startupListenerBound = true;
   if (smarts) {
+    agentTextsComeHere(smarts);
     // Smarts never keep Paperclip from starting. Without this, a switch turned in another server is noticed when somebody opens one.
     try {
       subscribeDatabaseWork(db as any, INSTANCE_SETTINGS_CHANGED_TOPIC, () => {

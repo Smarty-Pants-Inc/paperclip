@@ -166,6 +166,7 @@ import { CAPABILITY_CANONICAL_OPERATIONS, CAPABILITY_SEMANTIC_TOOL_CATALOG, pars
 import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
 import { documentService } from "../documents.js";
+import { inSmartTurn } from "../../smarts/agent-writes.js";
 import { issueService } from "../issues.js";
 import { assertAgentChatAddressee, issueThreadInteractionService } from "../issue-thread-interactions.js"; // Fork: the chat addressee rule.
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
@@ -3676,7 +3677,12 @@ export class PaperclipRunnerToolAuthority {
     return result;
   }
 
-  async #writeDocument(input: Record<string, unknown>, recovering = false): Promise<unknown> {
+  /** A document that is open in the editor needs its turn before a transaction begins (smarts/agent-writes.ts). */
+  #writeDocument(input: Record<string, unknown>, recovering = false): Promise<unknown> {
+    return inSmartTurn(this.db, { issueId: this.binding.issueId, key: requiredString(input.key) }, () => this.#writeDocumentNow(input, recovering));
+  }
+
+  async #writeDocumentNow(input: Record<string, unknown>, recovering: boolean): Promise<unknown> {
     const idempotencyKey = requiredString(input.idempotencyKey);
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("write_document", idempotencyKey, input, async (tx, context) => {
@@ -3703,7 +3709,7 @@ export class PaperclipRunnerToolAuthority {
         createdByRunId: this.binding.runId,
         sourceTrust,
       });
-      const activity = await persistActivity(tx, {
+      const activity = write.logged ? null : await persistActivity(tx, {
         companyId: this.binding.companyId,
         actorType: "agent",
         actorId: this.binding.agentId,
@@ -3722,7 +3728,7 @@ export class PaperclipRunnerToolAuthority {
           source: "paperclip_runner_protocol",
         },
       });
-      publication = activity.publication;
+      publication = activity?.publication ?? null;
       const [target] = await tx.select({ identifier: issues.identifier, issuePrefix: companies.issuePrefix })
         .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
         .where(and(eq(issues.id, this.binding.issueId), eq(issues.companyId, this.binding.companyId)));

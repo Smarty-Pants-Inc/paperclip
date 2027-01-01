@@ -1364,11 +1364,14 @@ export interface PluginIssueDocumentsClient {
    * Create or update a document on an issue.
    *
    * If a document with the given key already exists, it is updated and a new
-   * revision is created. If it does not exist, it is created.
+   * revision is created. For that, `baseRevisionId` has to be the document's
+   * `latestRevisionId` as `get()` returned it. Otherwise the call is rejected, so
+   * that it does not overwrite a change that the plugin has not read. If the
+   * document does not exist, it is created.
    *
    * Requires the `issue.documents.write` capability.
    *
-   * @param input - Document data including issueId, key, body, and optional title/format/changeSummary
+   * @param input - Document data including issueId, key, body, and optional title/format/changeSummary/baseRevisionId
    */
   upsert(input: {
     issueId: string;
@@ -1378,6 +1381,7 @@ export interface PluginIssueDocumentsClient {
     title?: string;
     format?: string;
     changeSummary?: string;
+    baseRevisionId?: string;
   }): Promise<IssueDocument>;
 
   /**

@@ -25,6 +25,8 @@ const MEMORY_MB = 512;
 const STOP_MS = 5_000;
 /** Whoever locks a document waits this long for its draft to be finished. */
 const FINISH_MS = 3_000;
+/** A little after the server that an agent runs in has had its time to save its version (versions.ts). */
+const LEFT_BEHIND_MS = 10_500;
 /** After it ended by itself: again after this long, then twice as long, up to the last. */
 const AGAIN_MS = 1_000;
 const AGAIN_MAX_MS = 30_000;
@@ -47,7 +49,7 @@ export function databaseUrlForService(url: string): string {
   return /[?&]sslmode=/.test(url) && !/[?&]uselibpqcompat=/.test(url) ? `${url}&uselibpqcompat=true` : url;
 }
 
-export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUrl: () => string; isOn: () => Promise<boolean>; log: Log }) {
+export function createSmartsSupervisor(input: { databaseUrl: string; listenUrl: string; paperclipUrl: () => string; isOn: () => Promise<boolean>; log: Log }) {
   const { log } = input;
   let child: ChildProcess | null = null;
   let address: SmartsAddress | null = null;
@@ -58,6 +60,13 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
   let again: NodeJS.Timeout | null = null;
   let turn: Promise<void> = Promise.resolve();
   let saveVersions: () => Promise<void> = async () => undefined;
+  let leftBehind: NodeJS.Timeout | null = null;
+  /** Once, after the newest: then every version of an agent's that isn't saved by now was left behind. */
+  const saveLeftBehind = () => {
+    if (leftBehind) clearTimeout(leftBehind);
+    leftBehind = setTimeout(() => void saveVersions(), LEFT_BEHIND_MS);
+    leftBehind.unref();
+  };
   const asked = new Map<number, (never: boolean) => void>();
   let lastAsked = 0;
 
@@ -97,6 +106,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
       if (child !== started) return;
       if (msg.t === "listening") address = { port: msg.port, secret };
       if (msg.t === "version" || msg.t === "ready") void saveVersions();
+      if (msg.t === "agent-version" || msg.t === "ready") saveLeftBehind();
       if (msg.t === "finished") asked.get(msg.id)?.(msg.never);
       if (msg.t === "failed") log.error({ why: msg.why }, "Smarts could not start");
       if (msg.t !== "ready") return;
@@ -126,7 +136,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
       log.error({ err }, "the documents' process did not start");
       if (started.pid === undefined) end(null, null);
     });
-    const msg: ToService = { t: "start", databaseUrl: databaseUrlForService(input.databaseUrl), paperclipUrl, secret };
+    const msg: ToService = { t: "start", databaseUrl: databaseUrlForService(input.databaseUrl), listenUrl: databaseUrlForService(input.listenUrl), paperclipUrl, secret };
     started.send(msg, () => undefined);
   }
 

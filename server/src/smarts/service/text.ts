@@ -1,42 +1,28 @@
 // The page of a Smart as it is saved now: its title, its text as Markdown, and
-// the whole of it as one Yjs update. What it takes comes out of the share for
-// such work (own.ts): a page that fits is put together whole, a larger one is
-// read a section at a time (sections.ts).
-import * as Y from "yjs";
-
+// the whole of it as one Yjs update. A thread of its own reads it (page-thread.ts).
 import * as memory from "./memory.ts";
-import { largeToMarkdown, toMarkdown } from "./markdown.ts";
-import * as own from "./own.ts";
+import { withPageThread } from "./page-host.ts";
+import type { TextOf } from "./page-thread.ts";
 import type { SmartStore } from "./store.ts";
 
-export type Text = { title: string; body: string; state: Uint8Array; seq: string };
+export type Text = TextOf & { seq: string };
 
-/** `use` has the text for as long as it is counted. Throws BlockTooLarge for a page with a single block that is too large. */
-export async function textOf<T>(store: SmartStore, documentId: string, docId: string, use: (text: Text) => Promise<T>): Promise<T> {
+/** Everything stored of one part of a document, to be put together elsewhere, and its last edit. */
+export async function storedOf(store: SmartStore, documentId: string, docId: string): Promise<{ updates: Uint8Array[]; seq: string }> {
+  const { snapshot, updates, lastSeq } = await memory.largeRead(() => store.load(documentId, docId));
+  return { updates: [...(snapshot ? [snapshot] : []), ...updates], seq: lastSeq };
+}
+
+export async function bytesOf(store: SmartStore, documentId: string, docId: string): Promise<number> {
   const size = (await store.sizes(documentId)).find((d) => d.docId === docId);
-  const bytes = (size?.snapshotBytes ?? 0) + (size?.tailBytes ?? 0);
-  const options = { picture: await store.pictures(documentId) };
-  const stored = async () => {
-    const { snapshot, updates, lastSeq } = await store.load(documentId, docId);
-    const all = [...(snapshot ? [snapshot] : []), ...updates];
-    return { state: all.length === 1 ? all[0] : Y.mergeUpdates(all), seq: lastSeq };
-  };
-  if (own.heapOf(bytes) <= own.ONE)
-    return own.during(own.heapOf(bytes), async () => {
-      const { state, seq } = await stored();
-      const doc = new Y.Doc();
-      Y.applyUpdate(doc, state);
-      const text = toMarkdown(doc, options);
-      doc.destroy();
-      return use({ ...text, state, seq });
-    });
-  return own.during(own.ONE, async () => {
-    const release = await memory.buffers(3 * bytes);
-    try {
-      const { state, seq } = await stored();
-      return await use({ ...(await largeToMarkdown(state, options)), state, seq });
-    } finally {
-      release();
-    }
+  return (size?.snapshotBytes ?? 0) + (size?.tailBytes ?? 0);
+}
+
+/** Rejects with PageTooLarge if the page takes more memory than there is for it. */
+export async function textOf(store: SmartStore, documentId: string, docId: string): Promise<Text> {
+  return withPageThread(await bytesOf(store, documentId, docId), async (ask) => {
+    const pictures = await store.pictures(documentId);
+    const { updates, seq } = await storedOf(store, documentId, docId);
+    return { ...(await ask<TextOf>({ op: "text", page: updates, pictures })), seq };
   });
 }
