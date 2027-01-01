@@ -3191,6 +3191,8 @@
     "server/src/services/native-runtime/native-failed-writer-save.fork.integration.test.ts": 15463,
     "server/src/services/native-runtime/native-gone-owner-waiter.fork.integration.test.ts": 14677,
     "server/src/services/native-runtime/native-harness-compressed-backup.fork.integration.test.ts": 22000,
+    "server/src/services/native-runtime/native-harness-backup-packing.fork.integration.test.ts": 60000,
+    "server/src/services/native-runtime/packed-save-in-new-sandbox.fork.integration.test.ts": 30000,
     "server/src/services/native-runtime/native-harness-backup-custody.fork.integration.test.ts": 13375,
     "server/src/services/native-runtime/native-harness-backup-seal.fork.integration.test.ts": 8858,
     "server/src/services/native-runtime/native-held-turn-steering.fork.integration.test.ts": 16568,

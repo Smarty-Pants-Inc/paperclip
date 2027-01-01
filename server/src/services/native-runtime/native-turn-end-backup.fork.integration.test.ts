@@ -208,14 +208,17 @@ describeEmbeddedPostgres("one session backup a run", () => {
     expect((await warmSession({ since: await switchedOn() })).after).toHaveLength(1);
   }, 120_000);
 
-  it.each([["", false], [" when the provider maps file modes", true]])("keeps the turn's backup when nothing changed%s", async (_, mapped) => {
-    const session = await warmSession({ since: await switchedOn(), mapped });
+  it.each([["", false, "none"], [" when the provider maps file modes", true, "none"], [" when saves are packed", false, "zstd"]])("keeps the turn's backup when nothing changed%s", async (_, mapped, encoding) => {
+    const since = await switchedOn();
+    vi.stubEnv("PAPERCLIP_HARNESS_BACKUP_ENCODING", encoding);
+    const session = await warmSession({ since, mapped }).finally(() => vi.stubEnv("PAPERCLIP_HARNESS_BACKUP_ENCODING", undefined));
     expect(session.after).toHaveLength(1);
     const [kept] = session.after;
     expect(kept).toMatchObject({ id: session.turnEnd.id, status: "current", manifestSha256: session.turnEnd.manifestSha256,
       createdAt: session.turnEnd.createdAt });
     const { close, ...reference } = kept!.reference as Record<string, unknown>;
     expect(reference).toEqual(session.turnEnd.reference);
+    expect(reference.encoding).toBe(encoding === "zstd" ? "zstd" : undefined);
     expect(close).toMatchObject({ at: expect.any(String), folderSha256: expect.stringMatching(/^[0-9a-f]{64}$/), versionId: expect.any(String) });
     const note = (close as { journal: { sha256: string; lastControllerCommandSeq: number; compactedThroughControllerSeq: number;
       processedCommands: Record<string, { commandType: string }>; processedCommandFingerprints: Record<string, string> } }).journal;
