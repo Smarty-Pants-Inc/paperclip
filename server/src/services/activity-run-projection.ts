@@ -8,6 +8,7 @@ import {
   workspaceRestoreFailureCodesSql,
 } from "@paperclipai/db";
 import { RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
+import { textAsUuid } from "../database-id-filter.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import type { ExecutionProjectionRunInput } from "./execution-projection.js";
 import { automaticSuccessorRunId } from "./live-run-projection-columns.js";
@@ -123,6 +124,7 @@ function summarizedResultBundle(viewerUserId: string | null) {
               then jsonb_strip_nulls(jsonb_build_object(
                 'provider', r."providerFailure" ->> 'provider',
                 'retryability', r."providerFailure" ->> 'retryability')) end,
+            'providerFailureCategory', r."providerFailure" ->> 'category',
             'finalResponseRecorded', case when jsonb_typeof(r."finalResponseRecorded") = 'boolean'
               then r."finalResponseRecorded" end,
             'billingType', coalesce(r."billingType", r."billing_type"),
@@ -286,6 +288,9 @@ const summarizedContextBundle = sql<ActivityRunContextBundle | null>`
   end
 `.as("_ctxBundle");
 
+/** Fork: the run this one retries. A next try that waited behind another run has it only in its context. */
+const retriedRunId = sql<string | null>`coalesce(${heartbeatRuns.retryOfRunId}, ${textAsUuid(sql`${heartbeatRuns.contextSnapshot} #>> '{nativeStatusRetry,sourceRunId}'`)})`;
+
 export function activityRunProjectionRestColumns(viewerUserId: string | null) {
   return {
     runtimeMode: heartbeatRuns.runtimeMode,
@@ -307,7 +312,11 @@ export function activityRunProjectionRestColumns(viewerUserId: string | null) {
     _resultBundle: summarizedResultBundle(viewerUserId),
     _ctxBundle: summarizedContextBundle,
     logBytes: heartbeatRuns.logBytes,
-    retryOfRunId: heartbeatRuns.retryOfRunId,
+    retryOfRunId: retriedRunId,
+    // Fork: what the run this one retries fell over, when it did fall. A compact task page doesn't hold that run.
+    retryOfFailure: sql<string | null>`(select coalesce(fallen.result_json #>> '{providerFailure,category}', 'unknown')
+      from heartbeat_runs fallen where fallen.company_id = heartbeat_runs.company_id and fallen.id = ${retriedRunId}
+        and fallen.status in ('failed', 'timed_out', 'interrupted'))`,
     scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
     scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
     scheduledRetryReason: heartbeatRuns.scheduledRetryReason,

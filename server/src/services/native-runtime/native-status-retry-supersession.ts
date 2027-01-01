@@ -1,6 +1,6 @@
 import { agentWakeupRequests, heartbeatRuns, personStopReceipts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql, gte } from "drizzle-orm";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 import { personStopOutcome } from "../person-stop-result.js";
@@ -38,6 +38,20 @@ export async function retireNativeStatusRetriesContinuedBy(db: Db, input: {
   await notifyChatInboundWakeNotices(db, { companyId: input.companyId });
   await db.update(agentWakeupRequests).set({ status: "cancelled", error: "native_status_retry_superseded",
     finishedAt: new Date(), updatedAt: new Date() }).where(pending);
+}
+
+/**
+ * Fork: of these failed runs, those whose next try is saved and not sent yet. They are no failure yet: no notice, no
+ * Retry, nothing in the Inbox. A wake that sits longer than two minutes hides nothing.
+ */
+export async function runsWithSavedNextTry(db: Pick<Db, "select">, companyId: string, runIds: string[]) {
+  if (!runIds.length) return new Set<string>();
+  const source = sql<string>`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeStatusRetry,sourceRunId}'`;
+  const rows = await db.select({ runId: source }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+    // Literal, so a partial index of the waiting wakes serves it.
+    sql`${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution', 'claimed')`,
+    gte(agentWakeupRequests.requestedAt, new Date(Date.now() - 2 * 60_000)), inArray(source, runIds)));
+  return new Set(rows.map(row => row.runId));
 }
 
 export function nativeStatusRetryIntents(db: Pick<Db, "select">, input: {

@@ -2052,7 +2052,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       return merged.size ? [...merged.values()] : rows.find(row => row.nativeAnswerCompletions)?.nativeAnswerCompletions;
     };
     // Observed runs already in the recent window join without a by-ID read.
-    const observedSet = new Set(observedRunIds);
+    // Fork: nor does the try before a known one: without it, a request's first try looks as if nobody had tried again.
+    const observedSet = new Set([...observedRunIds, ...knownRecentRuns.flatMap(run => run.retryOfRunId ?? [])]);
     const additional = [
       ...(includeCommentRuns ? knownRecentRuns.filter(run => observedSet.has(run.runId)) : []),
       ...(includeCommentRuns ? commentRuns.data : []),

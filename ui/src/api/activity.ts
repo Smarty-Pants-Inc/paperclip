@@ -38,6 +38,10 @@ export interface RunForIssue {
   resultJson: Record<string, unknown> | null;
   logBytes?: number | null;
   retryOfRunId?: string | null;
+  /** Fork: the failure category of the fallen run this one retries, "unknown" when none was named. */
+  retryOfFailure?: string | null;
+  /** Fork: this failed run's next try is saved and has no run yet. */
+  nextTrySaved?: boolean;
   scheduledRetryAt?: string | null;
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: string | null;

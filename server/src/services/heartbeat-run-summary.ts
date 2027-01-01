@@ -2,6 +2,7 @@ import type {
   RunPresentationDecision,
   RunPresentationSource,
 } from "@paperclipai/shared";
+import { isFallenTurnFiller } from "@paperclipai/shared/run-failure-cause";
 import { redactNativeReplyText } from "../redaction.js";
 
 export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
@@ -387,7 +388,7 @@ function readAcceptedSemanticSummary(
     // durable interaction card remains the user-facing surface.
     if (candidate.reportedWorkDisposition === "yielded" && !allowYielded) continue;
     const summary = readCommentText(candidate.summary);
-    if (summary) return summary;
+    if (summary && !isFallenTurnFiller(summary, candidate)) return summary;
   }
   return null;
 }
@@ -698,7 +699,8 @@ function chooseHeartbeatRunResponse(input: {
       readCommentText(resultJson.summary) ??
       readCommentText(resultJson.result) ??
       readCommentText(resultJson.message);
-    if (allowCompatibility && legacyText && !NARRATION_OPENERS.test(legacyText.trimStart())) {
+    if (allowCompatibility && legacyText && !NARRATION_OPENERS.test(legacyText.trimStart())
+      && !semanticResultCandidates(resultJson).some(candidate => isFallenTurnFiller(legacyText, candidate))) {
       return {
         text: legacyText,
         decision: decision("adapter_final_response", {

@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { runsWithSavedNextTry } from "../services/native-runtime/native-status-retry-supersession.js";
 import type { SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -122,7 +123,10 @@ export async function handleListCompanyHeartbeatRuns(
     ...(boardReadCondition ? { boardReadCondition } : {}),
   };
 
-  const recentRuns = await deps.heartbeat.list(companyId, agentId, limit, listOptions);
+  const listed = await deps.heartbeat.list(companyId, agentId, limit, listOptions);
+  // Fork: the Inbox leaves out a failed run whose next try is saved.
+  const nextTrySaved = await runsWithSavedNextTry(deps.db, companyId, listed.filter((run) => run.status === "failed").map((run) => run.id));
+  const recentRuns = listed.map((run) => nextTrySaved.has(run.id) ? { ...run, nextTrySaved: true } : run);
   const runs = latestFailuresOnly ? latestFailedRunsByAgent(recentRuns) : recentRuns;
   const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
   if (runs.length === 0) {
