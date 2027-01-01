@@ -1,6 +1,8 @@
-// Loaded into the server that the flows run against, before anything else. No call leaves this machine, whichever way it takes: names on
-// the internet can't be looked up. Calls to Slack go to the made-up one in product.ts. So the flows show that the app's own pages do
-// what they should; whether the real Slack plays along is shown elsewhere, with the real one.
+// Loaded into the server that the flows run against, before anything else. The server's own process can't look up a name on the internet
+// or call an address there, so its calls stay on this machine. The browser is kept in by kit/main.ts. Not kept in: a plug-in, which is a
+// process of its own, and any program that isn't Node; the made-up plug-ins here call nobody.
+// Calls to Slack go to the made-up one in product.ts. So the flows show that the app's own pages do what they should; whether the real
+// Slack plays along is shown elsewhere, with the real one.
 import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
