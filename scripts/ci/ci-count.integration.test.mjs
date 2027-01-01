@@ -30,7 +30,7 @@ const gate = (files = [], server = 'The whole suite runs: package.json.') => ({ 
 // Job names from a hosted run, independent of the reader's source of expected lanes.
 const numbered = (n, name) => Array.from({ length: n }, (_, i) => name(`${i + 1}/${n}`));
 const fullLanes = [
-  ...[...numbered(8, n => `server (${n})`), 'chat (1/1)', 'workspaces-a (1/1)', 'workspaces-b (1/1)', 'workspaces-c']
+  ...[...numbered(12, n => `server (${n})`), 'chat (1/1)', 'workspaces-a (1/1)', 'workspaces-b (1/1)', 'workspaces-c']
     .map(label => `General tests (${label})`),
   ...['static checks', 'rust', ...numbered(3, n => `vitest package (${n})`), ...numbered(18, n => `vitest native server (${n})`)]
     .map(label => `Verify Paperclip Runner (${label})`),
