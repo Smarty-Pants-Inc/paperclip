@@ -7,6 +7,7 @@ import {
   companyMemberships,
   heartbeatRuns,
   issueComments,
+  issueThreadInteractions,
   issues,
   principalPermissionGrants,
 } from "@paperclipai/db";
@@ -137,7 +138,7 @@ describe.skipIf(!support.supported)("cross-issue write cap: acts on others' work
       };
     };
 
-    return { f, db, ordinary, peerA, peerB, addTask, lowTrustActor, comment, updateTask, capRows };
+    return { f, db, ordinary, peerA, peerB, addTask, lowTrustActor, call, comment, updateTask, capRows };
   }
 
   /** Spends `count` counted writes: comments round-robin over `targets`, each answered 201. */
@@ -451,4 +452,68 @@ describe.skipIf(!support.supported)("cross-issue write cap: acts on others' work
       expectCapRefusal(await w.comment(actor, targets[1]!.id, "One more"), 5);
     }
   }, 120_000);
+
+  /** The run has already made `count` counted writes. */
+  async function alreadySpent(w: Awaited<ReturnType<typeof world>>, actor: Actor, targetId: string, count: number) {
+    await w.db.insert(activityLog).values(Array.from({ length: count }, () => ({
+      companyId: w.f.companyId, actorType: "agent" as const, actorId: actor.agentId, agentId: actor.agentId, runId: actor.runId,
+      action: OBSERVED, entityType: "issue", entityId: targetId,
+    })));
+  }
+
+  it.each([["ordinary", 60], ["low-trust", 20]] as const)(
+    "three writes at the same moment for the last two slots of the %s agent: two land, the third is refused and saves nothing", async (trust, cap) => {
+      const w = await world();
+      const actor = trust === "ordinary" ? w.ordinary : await w.lowTrustActor();
+      const noted = await w.addTask({ assigneeAgentId: w.peerA.id });
+      const edited = await w.addTask({ assigneeAgentId: w.peerA.id });
+      const asked = await w.addTask({ assigneeAgentId: w.peerB.id });
+      await alreadySpent(w, actor, noted.id, cap - 2);
+      const [card] = await w.db.insert(issueThreadInteractions).values({ companyId: w.f.companyId, issueId: asked.id,
+        kind: "request_confirmation", status: "pending", resolverPolicy: "anyone", effectiveResolverPolicy: "anyone",
+        createdByAgentId: w.peerB.id, payload: { version: 1, prompt: "Proceed?" } }).returning();
+
+      // An ordinary agent comments, edits and answers a card. A low-trust agent can only comment on a colleague's task.
+      const answers = await Promise.all(trust === "ordinary" ? [
+        w.comment(actor, noted.id, "A note"),
+        w.updateTask(actor, edited.id, { title: "A new title" }),
+        w.call(actor, "POST", `/issues/${asked.id}/interactions/${card!.id}/reject`, { reason: "Not now" }),
+      ] : [noted, edited, asked].map((task) => w.comment(actor, task.id, "A note")));
+      const refused = answers.filter((answer) => answer.status === 429);
+      expect(refused, JSON.stringify(answers.map((answer) => [answer.status, answer.body?.error]))).toHaveLength(1);
+      expectCapRefusal(refused[0]!, cap);
+      const landed = answers.map((answer) => answer.status === 200 || answer.status === 201);
+      expect(landed.filter(Boolean)).toHaveLength(2);
+
+      const rows = await w.capRows(actor.runId);
+      expect(rows.observed).toHaveLength(cap);
+      expect(rows.rejected).toHaveLength(1);
+      // What is saved is what the agent was told.
+      const hasNote = async (issueId: string) => (await w.db.select().from(issueComments)
+        .where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, actor.agentId)))).length === 1;
+      const [afterEdit] = await w.db.select().from(issues).where(eq(issues.id, edited.id));
+      const [afterCard] = await w.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.id));
+      expect(trust === "ordinary"
+        ? [await hasNote(noted.id), afterEdit!.title === "A new title", afterCard!.status === "rejected"]
+        : [await hasNote(noted.id), await hasNote(edited.id), await hasNote(asked.id)]).toEqual(landed);
+    }, 120_000);
+
+  it("an edit with a comment takes the last slot whole; the next one is refused and changes neither the task nor its thread", async () => {
+    const w = await world();
+    const target = await w.addTask({ assigneeAgentId: w.peerA.id });
+    await alreadySpent(w, w.ordinary, target.id, 59);
+
+    const last = await w.updateTask(w.ordinary, target.id, { title: "Last edit", comment: "Last note" });
+    expect(last.status, JSON.stringify(last.body)).toBe(200);
+    expectCapRefusal(await w.updateTask(w.ordinary, target.id, { title: "One too many", comment: "One note too many" }), 60);
+
+    const [stored] = await w.db.select().from(issues).where(eq(issues.id, target.id));
+    expect(stored!.title).toBe("Last edit");
+    const notes = await w.db.select().from(issueComments).where(eq(issueComments.issueId, target.id));
+    expect(notes.map((note) => note.body)).toEqual(["Last note"]);
+    const rows = await w.capRows(w.ordinary.runId);
+    expect(rows.observed).toHaveLength(60);
+    expect(rows.rejected.map((row) => row.details)).toMatchObject([{ kind: "update", withComment: true, count: 61, cap: 60 }]);
+    expect(rows.all.filter((row) => row.action === "issue.updated")).toHaveLength(1);
+  }, 60_000);
 });
