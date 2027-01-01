@@ -47,7 +47,7 @@ function seedDeviceSettings() {
 }
 
 const ownKeys = (storage: Storage) => Object.keys(storage).filter(key =>
-  key !== BROWSER_DATA_OWNER_KEY && key !== STAGED_FILES_PENDING_DELETE_KEY && !key.startsWith("paperclip:query-cache") && !DEVICE_KEYS.includes(key));
+  !key.startsWith(BROWSER_DATA_OWNER_KEY) && key !== STAGED_FILES_PENDING_DELETE_KEY && !key.startsWith("paperclip:query-cache") && !DEVICE_KEYS.includes(key));
 const accountKeys = () => [...ownKeys(localStorage), ...ownKeys(sessionStorage)];
 const savedPageKeys = () => Object.keys(localStorage)
   .filter(key => key.startsWith(QUERY_CACHE_PREFIX) && key !== QUERY_CACHE_ACTIVE);

@@ -9,6 +9,7 @@ import { CloudSignIn } from "@/components/CloudSignIn";
 import { clearCloudSignInAttempt } from "@/lib/cloud-sign-in";
 import { tenantSignInReturnPath } from "@/lib/cloudLinks";
 import { queryKeys } from "../lib/queryKeys";
+import { signedOutNotice } from "../lib/account-browser-data";
 import { getRememberedInvitePath } from "../lib/invite-memory";
 import { Button } from "@/components/ui/button";
 import { AsciiArtAnimation } from "@/components/AsciiArtAnimation";
@@ -112,6 +113,8 @@ export function AuthPage() {
     return <CloudSignIn cloud={healthQuery.data.cloud} returnTo={nextPath} />;
   }
 
+  const notice = signedOutNotice();
+
   return (
     <div className="fixed inset-0 flex bg-background">
       <div className="absolute top-4 right-4 z-10">
@@ -124,6 +127,12 @@ export function AuthPage() {
             <PaperclipLockup className="h-5 w-auto" />
           </div>
 
+          {notice ? (
+            <div role="status" className="mb-6 space-y-2 rounded-md border border-border bg-muted p-3 text-sm">
+              <p>You were signed out. Text you hadn't sent wasn't kept.</p>
+              {notice === "kept" ? <p>The message you were sending is kept until you sign in again.</p> : null}
+            </div>
+          ) : null}
           <h1 className="text-xl font-semibold">
             {mode === "sign_in" ? "Sign in to Paperclip" : "Create your Paperclip account"}
           </h1>
