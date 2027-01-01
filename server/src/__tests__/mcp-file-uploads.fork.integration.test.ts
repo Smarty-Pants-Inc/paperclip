@@ -9,7 +9,8 @@ import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { readFileSync } from "node:fs";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { guardedRemoteHttpFetch } from "../services/remote-http-fetch.js";
-import { execFileSync, execFile } from "node:child_process";
+import { execFileSync, execFile, fork } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -313,7 +314,7 @@ const support = await getEmbeddedPostgresTestSupport();
     };
     /** The same run goes on with a server process that knows nothing but the database. */
     const restart = (create: typeof createToolGatewayService) => { Object.assign(gateway, create(db, { toolActionSigningSecret })); };
-    return { ...binding, connectionId, workspaceRoot, find, use, gateway, restart, projectId: fixture.project.id };
+    return { ...binding, connectionId, workspaceRoot, find, use, gateway, restart, toolActionSigningSecret, projectId: fixture.project.id };
   }
 
   /** Every row of every table, as text. */
@@ -680,7 +681,8 @@ const support = await getEmbeddedPostgresTestSupport();
   type Outcome = "refused" | "store" | "stop-before" | "deadline-before" | "stop" | "deadline" | "lost" |
     "rpc" | "action" | "broken" | "blocked" | "save" | "interrupted" |
     "http-400" | "http-401" | "http-403" | "http-503" | "broken-offer" | "size-change" | "expired" | "unsigned" |
-    "corrected" | "ask-while-waiting";
+    "corrected" | "ask-while-waiting" | "paused" | "unlisted" | "lapsed" | "mark-refused" | "crash-before" | "crash-after-answer" |
+    "receipt-lost" | "receipt-active" | "receipt-error" | "receipt-refused";
   type Repeat = "same" | "continuation" | "later" | "reordered" | "restart" | "together" | "handover" | "policy" | "policy-now" | "overlap" | "answers" | "retry-state";
   type Trace = { way: Way; outcome: Outcome; repeat: Repeat; question: boolean };
   const traces: Trace[] = [];
@@ -701,6 +703,18 @@ const support = await getEmbeddedPostgresTestSupport();
       row(status);
       row(status, "same", true);
       row(status, "retry-state");
+    }
+    for (const refusal of ["paused", "unlisted", "lapsed", "mark-refused"] as const) {
+      row(refusal);
+      row(refusal, "same", true);
+      row(refusal, "retry-state");
+    }
+    row("paused", "handover");
+    row("crash-before", "restart");
+    row("crash-before", "restart", true);
+    row("crash-after-answer", "restart", true);
+    if (way !== "allowed") {
+      for (const later of ["receipt-lost", "receipt-active", "receipt-error", "receipt-refused"] as const) row(later, "handover");
     }
     row("broken-offer");
     row("corrected");
@@ -774,7 +788,7 @@ const support = await getEmbeddedPostgresTestSupport();
     if (approved) expect(await first()).toMatch(/approval_required/);
     const [card] = await cards();
     const start = () => approved ? approve(card!) : first();
-    if (question) {
+    if (question && outcome !== "crash-after-answer") {
       app.behaviour.afterQuestion = true;
       await start();
       await answerQuestion(issueId);
@@ -788,6 +802,165 @@ const support = await getEmbeddedPostgresTestSupport();
       expect.soft(pending).toBeDefined();
       return pending ? approve(pending) : reply;
     };
+    const disableConnection = "update tool_connections set enabled=false where company_id=new.company_id and id=new.connection_id;";
+    const restore = async () => {
+      await db.update(toolConnections).set({ enabled: true }).where(eq(toolConnections.id, connectionId));
+      await db.update(toolCatalogEntries).set({ status: "active" }).where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "save_clip")));
+      await db.update(connectionGrants).set({ status: "active" }).where(eq(connectionGrants.connectionId, connectionId));
+      await toolAccessService(db).refreshCatalog(connectionId);
+    };
+    // Force the change precisely between the execution claim and the real dispatch lookup.
+    async function withTransition<T>(body: string, call: () => Promise<T>, marking = false) {
+      const when = marking ? "new.policy_explanation->>'mcpFileAction'='unknown'" : "new.status='executing'";
+      await db.execute(sql.raw(`create function file_transition() returns trigger language plpgsql as $$ begin
+        if new.company_id='${companyId}' and ${when} then ${body} end if;
+        return new; end $$`));
+      await db.execute(sql.raw(`create trigger file_transition after update of ${marking ? "policy_explanation" : "status"}
+        on tool_invocations for each row execute function file_transition()`));
+      try { return await call(); }
+      finally {
+        await db.execute(sql`drop trigger file_transition on tool_invocations`);
+        await db.execute(sql`drop function file_transition()`);
+      }
+    }
+    if (outcome === "paused" || outcome === "unlisted" || outcome === "lapsed" || outcome === "mark-refused") {
+      const retry = repeat === "retry-state";
+      if (retry) {
+        app.behaviour.triesAgain = true;
+        expect(await start()).toMatch(/retry it to continue/i);
+      }
+      const event = {
+        paused: disableConnection,
+        unlisted: "update tool_catalog_entries set status='disabled' where company_id=new.company_id and id=new.catalog_entry_id;",
+        lapsed: "update connection_grants set status='needs_reauthorization' where company_id=new.company_id and connection_id=new.connection_id;",
+        "mark-refused": "raise exception 'cannot save dispatch';",
+      }[outcome];
+      const reason = { paused: "mcp_remote_connection_disabled", unlisted: "tool_not_found",
+        lapsed: "organization_authorization_required", "mark-refused": "mcp_file_dispatch_not_saved" }[outcome];
+      const result = await withTransition(event, () => retry && approved ? fresh() : question && approved ? approve(card!, true) : start(),
+        outcome === "mark-refused");
+      expect.soft(result).toMatch(/disabled|not found|authorization is required|did not run/i);
+      expect.soft(result).not.toMatch(/may have run/i);
+      const [held] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.issueId, issueId), eq(toolInvocations.errorCode, reason)));
+      expect.soft(held?.policyExplanation?.mcpFileAction).toBe("not_run");
+      expect.soft(app.ran).toHaveLength(0);
+      expect.soft(app.calls).toHaveLength(question || retry ? 2 : outcome === "mark-refused" ? 1 : 0);
+      await restore();
+      const again = repeat === "handover" ? () => later(true) : first;
+      expect.soft(await (approved ? fresh(again) : again())).toBe("success");
+      expect.soft(await cards()).toHaveLength(approved ? (retry ? 3 : 2) : 0);
+      expect.soft(app.ran).toEqual([sha256(clip)]);
+      if (question) {
+        const [round] = await db.select().from(toolMcpElicitations).where(eq(toolMcpElicitations.issueId, issueId));
+        expect(round?.status).toBe("sent");
+      }
+      return;
+    }
+    if (outcome.startsWith("receipt-")) {
+      expect(await start()).toBe("success");
+      await allowNewWrites(companyId, connectionId);
+      const active = Promise.withResolvers<void>();
+      if (outcome === "receipt-active") app.behaviour.onRepeat = () => active.resolve();
+      if (outcome === "receipt-lost") app.behaviour.dropsTheAnswer = true;
+      if (outcome === "receipt-error") app.behaviour.replies = { error: { code: -32603, message: "Second caller detail" } };
+      if (outcome === "receipt-refused") app.behaviour.storeRefuses = true;
+      const second = later(true);
+      if (outcome === "receipt-active") await Promise.race([active.promise, second]);
+      else await second;
+      const back = await later(false);
+      if (outcome === "receipt-refused") {
+        expect(await second).toMatch(/did not run/i);
+        expect(back).toBe("success");
+        expect(app.ran).toHaveLength(1);
+      } else {
+        expect(await second).toMatch(/may have run/i);
+        if (outcome === "receipt-error") expect(await second).toContain("Second caller detail");
+        expect.soft(back).toMatch(/NOT sent again.*may have run/i);
+        expect(back).not.toContain("Second caller detail");
+        expect(app.ran).toEqual([sha256(clip), sha256(clip)]);
+      }
+      expect(await cards()).toHaveLength(1);
+      return;
+    }
+    if (outcome === "crash-before" || outcome === "crash-after-answer") {
+      const after = outcome === "crash-after-answer";
+      const [record] = await db.select().from(toolInvocations).where(eq(toolInvocations.issueId, issueId));
+      if (way === "agent" && (!question || after)) {
+        await db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: "board-user", resolvedAt: new Date() })
+          .where(eq(issueThreadInteractions.id, card!.interactionId!));
+      }
+      // Run the same sources even on a test machine with no built Runner package.
+      const config = join(run.workspaceRoot, "worker.json");
+      const runner = fileURLToPath(new URL("../../../packages/paperclip-runner/src/index.ts", import.meta.url));
+      await writeFile(config, JSON.stringify({ compilerOptions: { paths: {
+        "@paperclipai/paperclip-runner": [runner], "@paperclipai/paperclip-runner/live": [runner],
+      } } }));
+      const child = fork(fileURLToPath(new URL("./fixtures/mcp-file-dispatch.ts", import.meta.url)), [], {
+        execArgv: ["--import", fileURLToPath(new URL("../../node_modules/tsx/dist/loader.mjs", import.meta.url))],
+        env: { ...process.env, TSX_TSCONFIG_PATH: config }, stdio: ["ignore", "ignore", "ignore", "ipc"],
+      });
+      const exited = new Promise<NodeJS.Signals | null>(resolve => child.once("exit", (_, signal) => resolve(signal)));
+      const notified = Promise.withResolvers<void>();
+      const listener = await db.$client.listen("file_call_started", id => { if (id === companyId) notified.resolve(); });
+      const crash = () => { if (child.pid && child.exitCode == null && child.signalCode == null) process.kill(child.pid, "SIGKILL"); };
+      const send = () => child.send({
+        connectionString: temp.connectionString, toolActionSigningSecret: run.toolActionSigningSecret, workspaceRoot: run.workspaceRoot,
+        binding: { companyId, issueId, agentId: run.agentId, runId: run.runId }, args, answering: question && !after,
+        approval: approved ? { id: card!.id, tool: record!.toolName, server: way === "server" } : undefined,
+      });
+      try {
+        const reply = new Promise<string>(resolve => child.once("message", (m: { result: string }) => resolve(m.result)));
+        if (after) {
+          // Keep the upload session in the dying worker. Only kill it once the app acted on the answer.
+          app.behaviour.afterQuestion = true;
+          send();
+          expect(await Promise.race([reply, exited])).toMatch(/returned|elicitation_required/);
+          await answerQuestion(issueId);
+          app.behaviour.afterQuestion = false;
+          app.behaviour.onRepeat = crash;
+          child.send("answer");
+        } else {
+          // The notification is delivered on commit. Block answer collection (or the first
+          // offer) until the process is gone: there is no timing window to guess at.
+          app.behaviour.onOffer = async () => { await exited; };
+          await withTransition("perform pg_notify('file_call_started', new.company_id::text);", async () => {
+            await db.transaction(async tx => {
+              if (question) await tx.select().from(toolMcpElicitations).where(eq(toolMcpElicitations.issueId, issueId)).for("update");
+              send();
+              expect(await Promise.race([notified.promise.then(() => "started"), reply, exited])).toBe("started");
+              crash();
+              await exited;
+            });
+          });
+        }
+        expect(await exited).toBe("SIGKILL");
+      } finally {
+        if (child.exitCode == null && child.signalCode == null) { crash(); await exited; }
+        await listener.unlisten();
+        app.behaviour.onOffer = undefined;
+        app.behaviour.onRepeat = undefined;
+      }
+      const [dead] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.issueId, issueId), eq(toolInvocations.status, "executing")));
+      expect.soft(dead?.policyExplanation?.mcpFileAction).toBe(after ? "unknown" : "not_run");
+      expect(app.ran.length).toBe(after ? 1 : 0);
+      // Advance the real review sweep and the abandoned direct claim past their grace periods.
+      await db.update(toolInvocations).set({ updatedAt: new Date(Date.now() - 601_000), startedAt: new Date(Date.now() - 601_000) })
+        .where(eq(toolInvocations.id, dead!.id));
+      await gateway.settleInterruptedActionReviews(new Date(Date.now() + 601_000));
+      if (after) {
+        // Even a refusal before opening the saved state must not reclassify the interrupted send.
+        const held = await withTransition(disableConnection, first);
+        await restore();
+        expect.soft(held).toMatch(/may have run/i);
+        expect.soft(await later(true)).toMatch(/NOT sent again.*may have run/i);
+        expect(await cards()).toHaveLength(Number(approved));
+      } else {
+        expect.soft(await (approved ? fresh() : first())).toBe("success");
+        expect.soft(await cards()).toHaveLength(approved ? 2 : 0);
+      }
+      expect(app.ran).toEqual([sha256(clip)]);
+      return;
+    }
     if (outcome.startsWith("http-") || outcome === "ask-while-waiting") {
       const retry = repeat === "retry-state";
       if (retry) {
