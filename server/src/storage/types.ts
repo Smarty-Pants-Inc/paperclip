@@ -59,6 +59,11 @@ export interface DeleteObjectInput {
   signal?: AbortSignal;
   /** Remove every version and delete marker of this exact key before returning. */
   allVersions?: boolean;
+  /**
+   * A person asked for this deletion. The object is hidden first, and its requests say so, because a gateway in front of
+   * the store may erase only what a person deleted and hide the rest.
+   */
+  deletedByPerson?: boolean;
 }
 
 export interface GetObjectResult {
@@ -150,7 +155,7 @@ export interface StorageService {
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
   headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "versionId" | "storeSum">): Promise<HeadObjectResult>;
-  deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
+  deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions" | "deletedByPerson">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
   presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;
   presignGetObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;
