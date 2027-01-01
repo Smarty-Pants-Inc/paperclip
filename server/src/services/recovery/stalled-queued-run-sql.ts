@@ -1,7 +1,7 @@
 import { sql, type SQLWrapper } from "drizzle-orm";
 import { OLDEST_DISPATCH_SHARE, QUEUED_RUN_AGING_MS } from "../heartbeat/queued-run-dispatch-order.js";
 import { askedByPersonSql, personOriginRunSql } from "../heartbeat/queued-run-line.js";
-import { cutOffSql, runSlotShare } from "../heartbeat/run-slot-priority.js";
+import { cutOffSql, runSlotShare, waitsSinceSql } from "../heartbeat/run-slot-priority.js";
 import { stalledRunServerLimitClause } from "../heartbeat/stalled-queued-run.js";
 
 /**
@@ -28,8 +28,8 @@ function personWaitingRunSql(alias: string) {
 }
 
 /** While places go by priority, a start of its agent that goes before a run by the order itself does not pass it over: one
- * of a higher priority, or of the same one that goes on with a turn a lost machine or this server cut off. A replacement would
- * lose the time it has waited. */
+ * of a higher priority, or of the same one that goes on with a turn a lost machine or this server cut off, or with a longer
+ * wait. It's the order of `lineUpForSlots`. A replacement would lose the time it has waited. */
 function startedBeforeByOrderSql(run: StalledRunColumns) {
   if (runSlotShare() === null) {
     return sql`and not (${personWaitingRunSql("started")} and not exists (select 1 from heartbeat_runs waiting
@@ -39,9 +39,10 @@ function startedBeforeByOrderSql(run: StalledRunColumns) {
     case when ${alias}.context_snapshot->>'issueId' ~* '${UUID_TEXT}' then (${alias}.context_snapshot->>'issueId')::uuid end)`);
   const rank = (alias: string, source: string) => {
     const id = sql.raw(`${alias}.id`), companyId = sql.raw(`${source}.company_id`), at = aliasedRun(source);
-    return sql`case when ${askedByPersonSql(companyId, sql.raw(`${source}.id`))} then 0
+    return sql`row(case when ${askedByPersonSql(companyId, sql.raw(`${source}.id`))} then 0
       else case ${sql.raw(`${alias}.priority`)} when 'critical' then 1 when 'high' then 2 when 'low' then 4 else 3 end
-        - case when ${cutOffSql(at, id, sql`and before.created_at < ${at.createdAt}`)} then 0.5 else 0 end end`;
+        - case when ${cutOffSql(at, id, sql`and before.created_at < ${at.createdAt}`)} then 0.5 else 0 end end,
+      ${waitsSinceSql({ ...at, startedAt: sql.raw(`${source}.started_at`) }, id)})`;
   };
   return sql`and not exists (select 1 from heartbeat_runs waits
     left join issues own on own.company_id = waits.company_id and own.id = ${task("waits")}
