@@ -538,11 +538,6 @@ async function promoteDeferredWake(
   ) {
     const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id,
       wakeId: workingCandidate.id, actorId: workingCandidate.requestedByActorId, payload: workingCandidate.payload });
-    if (owed === "overtaken") {
-      await ports.transaction.leaveOvertakenConfirmation?.({ companyId: run.companyId, issueId: currentIssue.id, wakeId: workingCandidate.id,
-        agentId: workingCandidate.agentId, interactionId: String(workingCandidate.payload.interactionId), now: input.now });
-      return null;
-    }
     // Fork: on a task that waits for another one, the answer to its agent's own question is heard as well, and the task goes on waiting.
     // Also when the person's message that started the turn that asked would open the task: it would be opened as ready for work.
     if (owed === "while_blocked") { shouldReopen = true; reopenForAnswer = "blocked"; }

@@ -117,8 +117,10 @@ export function queuedInteractionSummary(interaction: {
 export const CLOSED_BY_PERSON = "Task closed by the person";
 export const CANCELLED_BY_PERSON = "Task cancelled by the person";
 export const NEW_CONVERSATION = "The person began a new conversation";
-/** The person wrote after the yes, and the task was then completed. It isn't opened against that later word. */
-export const OVERTAKEN_BY_PERSON = "The person wrote after this yes, and the task was then completed";
+/** Why a yes's own start doesn't go: the Plan has changed, or the person who gave the yes has pressed Stop or written since. */
+const OLDER_PLAN = "The Plan has a newer revision than the one that was approved; the new one needs a new approval";
+const STOPPED_BY_GIVER = "The person pressed Stop after this approval; it waits for that person's next step";
+const WRITTEN_OVER = "The person wrote after this approval, and a turn has answered; it waits for that person's next step";
 
 // Only a person's wake-bearing confirmation delegates work. Tool reviews
 // already executed; questions, declines and passive decisions keep their receipts.
@@ -161,10 +163,9 @@ export function confirmationHadItsTurn(companyId: string, issueId: string, excep
 const ownStart = (companyId: string, issueId: string) => sql`own_start.company_id = ${companyId} AND own_start.payload->>'issueId' = ${issueId}
   AND own_start.payload->>'mutation' = 'interaction' AND own_start.payload->>'interactionId' = issue_thread_interactions.id::text
   AND own_start.payload->>'interactionStatus' = 'accepted'`;
-/** The start failed, was called off by Done, by a later message before Done or by a Stop, or fell away by itself in the agent's line when the task
- * was Done. */
+/** The start failed, was called off by Done, a later word or a newer Plan, or fell away by itself in the agent's line when the task was Done. */
 const startFell = sql`(own_start.status = 'failed' OR own_turn.status IN ('failed', 'timed_out', 'interrupted')
-  OR own_start.status = 'cancelled' AND own_start.error IN (${CLOSED_BY_PERSON}, ${OVERTAKEN_BY_PERSON})
+  OR own_start.status = 'cancelled' AND own_start.error IN (${CLOSED_BY_PERSON}, ${OLDER_PLAN}, ${STOPPED_BY_GIVER}, ${WRITTEN_OVER})
   OR own_start.status = 'skipped' AND (own_turn.error_code = 'issue_terminal_status' AND own_start.error LIKE '%terminal status (done)%'
     OR own_turn.error_code = 'confirmation_start_ended'))`;
 /** A card's start fell. `heard`: with a turn after it that left no record of cards (an earlier version's, or another adapter's) and so has
@@ -222,8 +223,23 @@ export function confirmationStoppedByGiver(companyId: string, issueId: string) {
       CASE WHEN stopped.result_json->>'cancelledByUserId' = ${giver} THEN coalesce((stopped.result_json#>>'{cancellation,recordedAt}')::timestamptz, stopped.finished_at) END
     ) > issue_thread_interactions.resolved_at)`;
 }
-/** The person who gave the yes has written since. `waits`: that message still waits for its turn, which takes the yes along. `heard`: a turn that didn't
- * have the yes has ended well after it. So it can have changed or replaced the work already, and the yes may not come after it by itself. */
+/** The run was given the message: it opened with it, or the message went into its turn. */
+const gotMessage = (run: SQL) => sql`(coalesce(${run}.context_snapshot->>'wakeCommentId' = said.id::text, false) OR coalesce(${run}.context_snapshot->'wakeCommentIds' ? said.id::text, false)
+  OR coalesce(${run}.context_snapshot#>'{firstTurnQueuedInput,commentIds}' ? said.id::text, false) OR coalesce(${run}.result_json->'queuedSteeringAcknowledgements' ? said.id::text, false))`;
+/** What the person who gave this yes wrote after it, and what only a turn that failed was given. The yes's own start takes it along: without it, that
+ * turn would act on the yes without its person's last word. */
+export async function laterWordsOwed(db: Pick<Db, "select">, input: { companyId: string; issueId: string; interactionId: string }): Promise<string[]> {
+  const { companyId, issueId, interactionId } = input;
+  const rows = await db.select({ id: sql<string>`said.id::text` }).from(issueThreadInteractions).innerJoin(sql`issue_comments said`, sql`said.company_id = ${companyId} AND said.issue_id = ${issueId}
+    AND ${fromPerson} AND said.author_user_id = issue_thread_interactions.resolved_by_user_id AND said.created_at > issue_thread_interactions.resolved_at`).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId), sql`issue_thread_interactions.id::text = ${interactionId}`, wakeBearingConfirmation,
+    sql`EXISTS (SELECT 1 FROM heartbeat_runs fell WHERE fell.company_id = ${companyId} AND fell.context_snapshot->>'issueId' = ${issueId} AND fell.status IN ('failed', 'timed_out', 'interrupted') AND ${gotMessage(sql`fell`)})`,
+    sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs taken WHERE taken.company_id = ${companyId} AND taken.context_snapshot->>'issueId' = ${issueId} AND taken.status IN ('queued', 'running', 'scheduled_retry', 'succeeded') AND ${gotMessage(sql`taken`)})`,
+  )).orderBy(sql`said.created_at`);
+  return rows.map(row => row.id);
+}
+/** The person who gave the yes has written since. `waits`: that message still waits for its turn, which takes the yes along. `heard`: a turn that got
+ * the message, but not the yes, has ended well. So it can have changed or replaced the work already, and the yes may not come after it by itself. */
 export function confirmationWrittenOver(companyId: string, issueId: string, how: "waits" | "heard") {
   return sql<boolean>`EXISTS (SELECT 1 FROM issue_comments said WHERE said.company_id = ${companyId} AND said.issue_id = ${issueId} AND ${fromPerson}
     AND said.author_user_id = issue_thread_interactions.resolved_by_user_id AND said.created_at > issue_thread_interactions.resolved_at AND ${how === "waits"
@@ -232,8 +248,7 @@ export function confirmationWrittenOver(companyId: string, issueId: string, how:
           AND (waiting.payload->>'commentId' = said.id::text OR coalesce(waiting.payload->'wakeCommentIds' ? said.id::text, false)
             OR coalesce(waiting.payload#>'{_paperclipWakeContext,wakeCommentIds}' ? said.id::text, false)))`
       : sql`EXISTS (SELECT 1 FROM heartbeat_runs hearing WHERE hearing.company_id = ${companyId} AND hearing.context_snapshot->>'issueId' = ${issueId} AND hearing.status = 'succeeded'
-          AND hearing.finished_at > said.created_at AND hearing.context_snapshot->>'contextCompactionRequestId' IS NULL AND hearing.context_snapshot->>'goalControlRequestId' IS NULL
-          AND hearing.context_snapshot->'resumeSessionGoalHeartbeat' IS DISTINCT FROM 'true'::jsonb AND NOT ${namesCard(sql`hearing`)})`})`;
+          AND hearing.finished_at > said.created_at AND ${gotMessage(sql`hearing`)} AND NOT ${namesCard(sql`hearing`)})`})`;
 }
 
 /** When a person last wrote on the task, stopped a turn of it or closed it. */
@@ -331,22 +346,22 @@ export function confirmationIsReadable(card: Pick<InteractionRow, "kind" | "resu
   return result.success && result.data.outcome === "accepted";
 }
 
-/** Why the yes's own start may not go any more, if so, and what the task tells the person. Asked at each of its starts, also a repeated one, but not
- * for one that a person orders by Retry. */
-export async function confirmationStartEnded(db: Pick<Db, "select">, run: { id: string; companyId: string }, context: Record<string, unknown>) {
+/** Why the yes's own start may not go any more, if so, and what the task tells the person. Asked of its waiting request (without a run) and at each
+ * of its starts, also a repeated one, but not for one that a person orders by Retry. */
+export async function confirmationStartEnded(db: Pick<Db, "select">, run: { id?: string; companyId: string }, context: Record<string, unknown>) {
   const { issueId, interactionId } = context;
   if (typeof issueId !== "string" || typeof interactionId !== "string" || context.interactionStatus !== "accepted"
     || !["issue.interaction.accept", "issue.interaction_continuation_recovery"].includes(String(context.source))) return null;
   const [card] = await db.select({ older: confirmationOfOlderPlan, past: confirmationHadItsTurn(run.companyId, issueId, run.id),
     stopped: confirmationStoppedByGiver(run.companyId, issueId), heard: confirmationWrittenOver(run.companyId, issueId, "heard"), waits: confirmationWrittenOver(run.companyId, issueId, "waits") }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.id, interactionId), wakeBearingConfirmation));
-  return card?.older ? { reason: "Cancelled because the Plan has a newer revision than the one that was approved; the new one needs a new approval",
+  return card?.older ? { reason: OLDER_PLAN,
       line: "Your yes wasn't carried out: the Plan has changed since. The new version needs a new yes." }
     : card?.past ? { reason: "Cancelled because the approved work has had its turn, or a person has called it off", line: null }
     : card?.waits ? { reason: "Cancelled because the person wrote after this approval; that message's turn takes it along", line: null }
-    : card?.stopped ? { reason: "Cancelled because the person pressed Stop after this approval; it waits for that person's next step",
+    : card?.stopped ? { reason: STOPPED_BY_GIVER,
       line: "Your yes waits: you pressed Stop after it. Write here if it should go on." }
-    : card?.heard ? { reason: "Cancelled because the person wrote after this approval, and another turn has answered since; it waits for that person's next step",
+    : card?.heard ? { reason: WRITTEN_OVER,
       line: "Your yes waits: you have written something since. Write here if it should still be done." } : null;
 }
 

@@ -82,7 +82,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
-import { OVERTAKEN_BY_PERSON, confirmationOfOlderPlan, confirmationStoppedByGiver, confirmationWrittenOver, hasConsumedInteractionResponse, readQueuedInteractionResponse, tellConfirmationEnded } from "../../../services/queued-interaction-response.js";
+import { confirmationStartEnded, laterWordsOwed, hasConsumedInteractionResponse, readQueuedInteractionResponse, tellConfirmationEnded } from "../../../services/queued-interaction-response.js";
 import { answerGoesOnWhileBlocked } from "../../../services/question-answer-reopens.fork.js";
 import { heardBlockedQuestion, scopeWaitingAnswer, turnThatHeardAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
@@ -450,6 +450,20 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         if (row.payload?.[HANDED_ON_FOR] && !row.payload.queuedCommentInterrupt && !await worksOnTheirAccess(tx, issueId, row)) {
           await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId, reason: NOT_ON_THEIR_ACCESS, now: new Date() });
           continue;
+        }
+        // A yes that its person's later word or a newer Plan has overtaken ends here, before it becomes a turn: what waits behind it goes on.
+        const overtaken = row.payload?.mutation === "interaction" && !row.payload.queuedCommentInterrupt
+          ? await confirmationStartEnded(tx, { companyId }, parseObject(row.payload[DEFERRED_WAKE_CONTEXT_KEY])) : null;
+        if (overtaken?.line) {
+          if (await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId, reason: overtaken.reason, now: new Date() }))
+            await tellConfirmationEnded(tx as unknown as Db, { companyId, issueId, interactionId: String(row.payload?.interactionId), line: overtaken.line });
+          continue;
+        }
+        const later = row.payload?.mutation === "interaction" && row.payload.interactionStatus === "accepted" && !row.payload.queuedCommentInterrupt
+          ? await laterWordsOwed(tx, { companyId, issueId, interactionId: String(row.payload.interactionId) }) : [];
+        if (later.length) {
+          row.payload = withQueuedCommentIdsInWakePayload(row.payload, later);
+          await tx.update(agentWakeupRequests).set({ payload: row.payload, updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.companyId, companyId)));
         }
         // Fork: a refused assignment can be newer than the stopped review.
         // The reservation belongs to the task, not the run releasing its queue.
@@ -825,10 +839,6 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
       const confirmation = payload.interactionStatus === "accepted" && ["request_confirmation", "request_checkbox_confirmation"].includes(response.source.interactionKind);
       if (confirmation) {
-        const [card] = await tx.select({ older: confirmationOfOlderPlan, overtaken: sql<boolean>`(${confirmationWrittenOver(companyId, issueId, "heard")} OR ${confirmationStoppedByGiver(companyId, issueId)})` }).from(issueThreadInteractions)
-          .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.id, response.source.interactionId)));
-        if (card?.older) return null;
-        if (card?.overtaken) return "overtaken";
         // The system line is also the once-only receipt. Read it under the same
         // issue lock as the promotion, even if a later run has since failed.
         const [prior] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -959,12 +969,6 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // Match answer-continuation admission without reclaiming a terminal run.
       const updated = await issuesSvc.checkout(issueId, agentId, ["in_review"], null);
       return toIssueSnapshot(updated as unknown as IssueRow);
-    },
-
-    async leaveOvertakenConfirmation({ companyId, issueId, wakeId, agentId, interactionId, now }) {
-      if (!await this.cancelDeferredWake({ companyId, wakeId, agentId, reason: OVERTAKEN_BY_PERSON, now })) return;
-      await tellConfirmationEnded(tx, { companyId, issueId, interactionId,
-        line: "Your yes wasn't carried out: you wrote or pressed Stop after it, and the task was then completed. Write here if it should still be done." });
     },
 
     async reopenIssue({ companyId, issueId, status = "todo", confirmationId }) {

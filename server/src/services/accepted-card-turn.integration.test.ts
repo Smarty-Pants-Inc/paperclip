@@ -97,6 +97,12 @@ describe("a confirmation has one executing turn", () => {
       await db.update(issues).set({ executionRunId: null, executionLockedAt: null,
         ...(how === "closed" ? { status: "done", completedAt: new Date() } : {}) }).where(eq(issues.id, issueId));
     }
+    /** Her message goes into the turn that works: that turn has it, and no other one gets it. */
+    const joins = async (body: string) => {
+      const said = await t.say(body);
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ queuedSteeringAcknowledgements: { [said.id]: { status: "acknowledged" } } })}::jsonb` }).where(eq(heartbeatRuns.id, busy!.id));
+      return said;
+    };
     const notes = () => db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, reopened)));
     const lines = async () => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system")))).map(one => one.body);
     const status = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status;
@@ -121,7 +127,7 @@ describe("a confirmation has one executing turn", () => {
     /** The yes is older than the sweep's two minutes. */
     const age = (id: string) => db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '4 minutes'`, resolvedAt: sql`now() - interval '3 minutes'` }).where(eq(issueThreadInteractions.id, id));
     const sweep = async () => { await t.heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId }); await t.drain(); };
-    return { ...t, fall, other, age, sweep, page, path, decide, list, settle, message, notes, lines, status, live: busy!.id };
+    return { ...t, fall, other, age, sweep, page, path, decide, list, settle, message, joins, notes, lines, status, live: busy!.id };
   }
 
   for (const chat of [false, true]) {
@@ -460,13 +466,13 @@ describe("a confirmation has one executing turn", () => {
   it("her later message went into the turn that worked, and that turn finishes the task: it isn't opened again, one line says so, and her next message brings the yes", async () => {
     const t = await scenario(false, 1, true);
     const card = await t.decide();
-    await t.say("Forget it. Please close this.");
+    await t.joins("Forget it. Please close this.");
     await t.settle("closed");
     await t.heartbeat.resumeQueuedRuns();
     await t.heartbeat.drainActiveRunExecutions();
     expect(await t.status()).toBe("done");
     expect(await t.notes()).toHaveLength(0);
-    expect(await t.lines()).toEqual([expect.stringContaining("you wrote or pressed Stop after it")]);
+    expect(await t.lines()).toEqual([expect.stringContaining("you have written something since")]);
     const before = (await t.turns()).length;
     await t.db.update(issues).set({ status: "todo", completedAt: null }).where(eq(issues.id, t.issueId));
     await t.message();
@@ -479,7 +485,7 @@ describe("a confirmation has one executing turn", () => {
     for (const next of ["message", "Retry"]) {
       const t = await scenario(false, 1, true);
       const card = await t.decide();
-      await t.say("I'd rather have something else: only March, please.");
+      await t.joins("I'd rather have something else: only March, please.");
       await t.settle("listed");
       const before = (await t.turns()).length;
       await t.drain();
@@ -496,6 +502,64 @@ describe("a confirmation has one executing turn", () => {
       if (next === "message") { await t.drain(); expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1); }
     }
   }, 180_000);
+
+  it.each(["task", "chat"])("%s: her yes and a later message wait, and that message's turn gets no computer: both come once, without a new word from her", async surface => {
+    const t = await scenario(surface === "chat", 1, true);
+    const card = await t.decide();
+    const before = (await t.turns()).length;
+    await t.message();
+    let falls = 1;
+    t.hooks.beforeSelection = async () => { if (falls-- > 0) throw new Error("The sandbox didn't come up"); };
+    await t.settle("listed");
+    await t.drain();
+    for (let n = 0; n < 3; n++) {
+      await t.db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 1_000) }).where(and(eq(heartbeatRuns.agentId, t.agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+      await t.heartbeat.promoteDueScheduledRetries();
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+      await t.drain();
+      await t.age(card.id);
+      await t.sweep();
+    }
+    const turns = (await t.turns()).slice(before);
+    expect(turns.filter(turn => turn.text.includes("And check June.") && turn.text.includes(check))).toHaveLength(1);
+    expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it("the turn in front saves a new revision of the Plan and finishes the task: the older yes opens nothing, and one line says so", async () => {
+    const t = await scenario(false, 1, true);
+    const plan = await approvedPlan(t);
+    await documentService(t.db).upsertIssueDocument({ issueId: t.issueId, key: "plan", format: "markdown", body: "File only March.", baseRevisionId: plan.revision, createdByAgentId: t.agentId });
+    await t.settle("closed");
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+    expect([await t.status(), await t.notes()]).toEqual(["done", []]);
+    expect(await t.lines()).toEqual([expect.stringContaining("The new version needs a new yes.")]);
+  }, 120_000);
+
+  it("her yes's start fell, another member writes, that turn gets no computer either, and the task is in review: the server repeats that turn, without her yes, and her next message brings the yes", async () => {
+    const status = "in_review";
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    const blair = await t.other("Check April.");
+    await t.fall();
+    await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
+    await t.age(card.id);
+    for (let n = 0; n < 2; n++) {
+      await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      await t.db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 1_000) }).where(and(eq(heartbeatRuns.agentId, t.agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+      await t.heartbeat.promoteDueScheduledRetries();
+      await t.drain();
+      await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
+    }
+    expect((await t.turns()).filter(turn => turn.text.includes("Check April."))).not.toHaveLength(0);
+    expect((await t.runs()).filter(run => run.status === "succeeded" && run.responsibleUserId === blair)).not.toHaveLength(0);
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toEqual([]);
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
 
   it.each(["its start waits", "its start fell", "its start fell and she writes", "its next try is due"])("a newer revision of the Plan needs a new yes: %s, and the older one starts nothing", async when => {
     const t = await scenario(false, 1, true);
@@ -602,7 +666,7 @@ describe("a confirmation has one executing turn", () => {
     const brought = (await t.runs()).filter(run => run.status === "succeeded" && ((run.contextSnapshot?.confirmationTurns as { bring?: string[] } | undefined)?.bring ?? []).includes(card.id));
     expect(brought).toEqual([]);
     expect((await t.turns()).filter(turn => turn.text.includes(check))).toEqual([]);
-    expect(await t.lines()).toEqual([expect.stringContaining("you wrote or pressed Stop after it")]);
+    expect(await t.lines()).toEqual([expect.stringContaining("you have written something since")]);
   }, 120_000);
 
   it.each(["a card", "a Plan"])("%s from more than a week ago: no turn takes the yes along, not with her own message either", async kind => {
