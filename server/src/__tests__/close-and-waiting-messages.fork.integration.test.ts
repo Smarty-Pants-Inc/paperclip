@@ -9,13 +9,14 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, chatConversations, chatMessageLinks, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions,
+import { agents, agentWakeupRequests, channels, chatConversations, chatMessageLinks, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions,
   principalPermissionGrants } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { agentmailMessageSchema } from "../services/agentmail-api.js";
 import { emailChannelService } from "../services/email-channels.js";
+import { dispatchManagedChannelPool } from "../services/headless-managed-pool.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { createReassignmentStop } from "../services/heartbeat/runtime-execution.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -488,6 +489,21 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
     expect({ status: closed.status, code: closed.body.details?.code }).toEqual({ status: 409, code: EITHER });
     expect((await t.task()).status).toBe("in_progress");
     expect(await t.heard(hers)).toBe(true);
+  }, 60_000);
+
+  it.each(["done", "cancelled"] as const)("a message waits on a task that stands in line for the next free agent of its channel: %s is refused, and the task is still taken up", async status => {
+    const [line] = await t.db.insert(channels).values({ companyId: t.companyId, path: `line-${randomUUID()}`, createdByUserId: "local-board",
+      queueConfig: { managedPool: { agentId: t.worker, maxConcurrency: 1 } } }).returning();
+    await set({ channelId: line!.id, assigneeAgentId: null, status: "todo" });
+    await t.db.update(issues).set({ channelId: line!.id }).where(eq(issues.id, t.y));
+    expect((await request(t.asPerson()).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." })).status).toBe(201);
+    const next = () => dispatchManagedChannelPool(t.db, t.companyId, line!.id, { heartbeat: t.heartbeat });
+    expect((await next()).dispatchedIssueIds, "its agent has no free place yet").toEqual([]);
+    await isRefused(() => byY({ status }));
+    await t.yIsOver();
+    expect((await next()).dispatchedIssueIds).toEqual([t.x]);
+    expect(await t.task()).toMatchObject({ status: "todo", assigneeAgentId: t.worker });
+    await expect.poll(async () => (await t.wakesOf()).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
   }, 60_000);
 
   it("an agent that has no run is asked as well", async () => {

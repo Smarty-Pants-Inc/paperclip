@@ -114,21 +114,24 @@ const personsWords = ({ companyId, id }: Task) => and(or(personAuthorSql(company
 
 /**
  * What a person sent a moment ago and no start names yet: a message or a card. A run that was at work then has taken the message in, or it waits behind that
- * run. On a task without an agent nothing starts for it: whoever gets the task reads it there. Only a message from a chat or a mailbox has an agent of its own.
+ * run. On a task without an agent nothing starts for it, unless the task stands in a channel: there an agent still takes it up, by itself or from the
+ * channel's pool, and reads the message then. A message from a chat or a mailbox has an agent of its own.
  */
 async function justSent(db: Db, task: Task): Promise<"answer" | "message" | null> {
   const { companyId, id: issueId } = task, card = issueThreadInteractions;
+  const [inLine] = task.assigneeAgentId ? [] : await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), isNotNull(issues.channelId)));
+  const reachesAnAgent = Boolean(task.assigneeAgentId || inLine);
   const unnamed = (id: SQL) => sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}
     and ${agentWakeupRequests.payload}->>'issueId' = ${issueId} and strpos(${agentWakeupRequests.payload}::text, ${id}::text) > 0)`;
   // The answer to a question is delivered by a record of its own. Another card's answer has none.
   const delivery = (status: SQL) => sql`exists (select 1 from ${issueQuestionResponseDeliveries} sent where sent.interaction_id = ${card.id} and ${status})`;
-  const [answer] = !task.assigneeAgentId ? [] : await db.select({ by: card.resolvedByUserId }).from(card).where(and(eq(card.companyId, companyId), eq(card.issueId, issueId), isNotNull(card.resolvedByUserId),
+  const [answer] = !reachesAnAgent ? [] : await db.select({ by: card.resolvedByUserId }).from(card).where(and(eq(card.companyId, companyId), eq(card.issueId, issueId), isNotNull(card.resolvedByUserId),
     or(delivery(sql`sent.status in ('pending', 'delivering')`),
       and(sql`not ${delivery(sql`true`)}`, gt(card.resolvedAt, JUST_NOW), unnamed(sql`${card.id}`),
         or(eq(card.continuationPolicy, "wake_assignee"), and(eq(card.continuationPolicy, "wake_assignee_on_accept"), eq(card.status, "accepted"))))))).limit(1);
   if (answer?.by) return "answer";
   const [message] = await db.select({ by: issueComments.authorType }).from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-    gt(issueComments.createdAt, JUST_NOW), personsWords(task), task.assigneeAgentId ? undefined : cameByChannel, unnamed(sql`${issueComments.id}`),
+    gt(issueComments.createdAt, JUST_NOW), personsWords(task), reachesAnAgent ? undefined : cameByChannel, unnamed(sql`${issueComments.id}`),
     sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId} and ${runsOfTask(task)} and ${heartbeatRuns.startedAt} <= ${issueComments.createdAt}
       and coalesce(${heartbeatRuns.finishedAt}, now()) >= ${issueComments.createdAt})`)).limit(1);
   return message?.by ? "message" : null;
