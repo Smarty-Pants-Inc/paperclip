@@ -11,7 +11,7 @@ import { readTaskRetryIntent, retireTaskRetriesContinuedBy, taskRetryMutationAll
 import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from "./stopped-accepted-confirmation.js";
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence, suspendedByCleanDrain } from "./native-runtime/native-restart-recovery.js";
-import { personStopOutcome } from "./person-stop-result.js";
+import { personStopOutcome, turnEndedByPerson } from "./person-stop-result.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeStop, recordedStopRequest } from "./acknowledged-native-stop.js";
 import { keepStalledConversation, RUN_STALLED_CODE, stalledStopUnderWay, stallHoldEndedBefore, stoppedAsStalled } from "./native-runtime/kept-restart-source.fork.js";
 import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
@@ -632,8 +632,9 @@ export async function admitExplicitNativeContinuation(input: {
       }
       if (!historicalAdapter && agent.adapterType === "paperclip_runner") return refused("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
     }
+    // Fork: a click that found the run already fallen names no run of its own. The run names the click's queue then (recordFallenInterrupt).
     const interruptedByThisClick = queuedInterrupt &&
-      interruptIntent?.targetRunId === run.id && run.resultJson?.operatorInterrupted === true &&
+      (interruptIntent?.targetRunId ?? run.id) === run.id && run.resultJson?.operatorInterrupted === true &&
       run.resultJson?.interruptionSource === "issue_comment_interrupt" && run.resultJson?.interruptedIssueId === issueId &&
       run.resultJson?.interruptedByActorType === "user" && run.resultJson?.interruptedByActorId === actorId &&
       run.resultJson?.queuedCommentInterruptQueueId === input.queuedCommentInterruptId;
@@ -1326,7 +1327,7 @@ async function canRenewNativeRetirementFallback(db: Db, parent: typeof heartbeat
       !Array.isArray(leaseIds) || !leaseIds.length || new Set(leaseIds).size !== leaseIds.length ||
       !leaseIds.every(id => typeof id === "string" && id.length > 0) ||
       parent.runnerProfileJson?.nativeWorkspaceSync != null || result?.firstTurnDispatchCommitted ||
-      personStopOutcome(result) || result?.personStopHeld != null || result?.startupCancellation != null ||
+      turnEndedByPerson(result) || result?.personStopHeld != null || result?.startupCancellation != null ||
       result?.retirementRetryStop != null || result?.executionCancellation != null ||
       result?.cancelledByActorType === "user" || recordedUserStop(parent)) return false;
   const { busy, coordinator } = await lockSourceCoordinator(db, parent.companyId, parent.id);

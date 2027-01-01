@@ -36,6 +36,22 @@ export async function tryLockNativeWorkspaceFinalization(tx: Db, input: { compan
   return tryAcquireAdvisoryLockOnHandle(tx, nativeWorkspaceFinalizationLockKey(input.companyId, input.runId));
 }
 
+/**
+ * A server can fall after it has saved a finished run's files and before it takes its mark off. The save is complete, so nobody waits for that server: the mark
+ * goes. The lock shows that nobody is at work on this save. A save that is not complete stays with its owner until that one is proven gone.
+ */
+export async function releaseOwnerOfFinishedSave(db: Db, input: { companyId: string; runId: string }): Promise<void> {
+  await db.transaction(async tx => {
+    if (!await tryLockNativeWorkspaceFinalization(tx as unknown as Db, input)) return;
+    await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - ${OWNER_KEY}` }).where(and(
+      eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.status, "succeeded"),
+      sql`${heartbeatRuns.runnerProfileJson}->>${OWNER_KEY} is not null`,
+      sql`exists (select 1 from ${workspaceOperations} where ${workspaceOperations.companyId} = ${heartbeatRuns.companyId}
+        and ${workspaceOperations.heartbeatRunId} = ${heartbeatRuns.id} and ${workspaceOperations.issueId} = ${heartbeatRuns.nativeIssueId}
+        and ${workspaceOperations.phase} = 'workspace_finalize' and ${workspaceOperations.status} = 'succeeded')`));
+  });
+}
+
 const activeOwnerTokens = new Set<string>();
 const activeRunOwners = new Map<string, { token: string; db: Db }>();
 // Positive same-boot evidence, retained only when durable cleanup could not be

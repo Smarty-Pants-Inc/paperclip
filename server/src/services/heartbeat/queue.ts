@@ -1,3 +1,4 @@
+import { INTERRUPTED_RUN_END_SENDS_WITHIN_MS, interruptedRunEndUnseen } from "../operator-interrupt.js";
 import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
 import { wakeOfNoUnknownAnswer } from "../answer-delivery-states.fork.js";
 import { messageWaitForPersonDecision, PERSON_BLOCK_WAIT } from "../native-runtime/person-block.fork.js";
@@ -508,6 +509,9 @@ const deferredScopedProbeStatements = preparedStatements<"request" | "company_re
     .prepare(`heartbeat_deferred_scoped_probe_${shape}`),
 );
 
+/** The pass that asks goes by its own clock, this by the database's: hence 1 s of room. */
+const interruptedRunEndedLongEnough = sql`${interruptedRunEndUnseen} <= extract(epoch from now()) * 1000 - ${sql.raw(String(INTERRUPTED_RUN_END_SENDS_WITHIN_MS - 1_000))}`;
+
 const deferredPendingInterruptsStatements = preparedStatements<DeferredScopeShape, any, Db>((db, shape) =>
   db
     .select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
@@ -519,7 +523,7 @@ const deferredPendingInterruptsStatements = preparedStatements<DeferredScopeShap
       sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
       sql`${companies.status} = 'active'`,
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
-      lte(agentWakeupRequests.updatedAt, columnPlaceholder("staleBefore", agentWakeupRequests.updatedAt)),
+      or(lte(agentWakeupRequests.updatedAt, columnPlaceholder("staleBefore", agentWakeupRequests.updatedAt)), interruptedRunEndedLongEnough),
       shape[2] === "t" ? gte(agentWakeupRequests.requestedAt, columnPlaceholder("cutoff", agentWakeupRequests.requestedAt)) : undefined,
     ))
     .orderBy(asc(agentWakeupRequests.updatedAt))
@@ -940,7 +944,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
     options?: { errorCode?: string; resultJson?: Record<string, unknown>; expectedStatus?: "running"; finishRecordedStop?: boolean }) => Promise<unknown>;
   cancelActiveForAgentInternal: (agentId: string, reason: string) => Promise<unknown>;
   resumeExecutionWaitComments: (scope?: DeferredReceiptRecoveryOptions) => Promise<unknown>;
-  resumeQueuedCommentInterrupt: (companyId: string, queueId: string) => Promise<unknown>;
+  resumeQueuedCommentInterrupt: (companyId: string, queueId: string) => Promise<number | void>;
   resumeSavedLegacyComments: (companyId: string, queueId: string) => Promise<unknown>;
   formatIssueIdentifierLink: (identifier: string | null, fallback: string) => string;
 }
@@ -3639,7 +3643,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
               eq(companies.status, "active"),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
-              lte(agentWakeupRequests.updatedAt, staleBefore),
+              or(lte(agentWakeupRequests.updatedAt, staleBefore), interruptedRunEndedLongEnough),
               cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     for (const wake of pendingInterrupts) {
@@ -3651,10 +3655,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.status, "deferred_issue_execution"),
         ));
       }
-      await resumeQueuedCommentInterrupt(wake.companyId, wake.id).catch(err => {
+      const again = await resumeQueuedCommentInterrupt(wake.companyId, wake.id).catch(err => {
         scope.onError?.(err);
         logger.warn({ err, queueId: wake.id }, "failed to resume interrupted comment queue");
       });
+      if (again) scope.onDeferredDeadline?.(again);
     }
     // Work-intent outbox: a message refused by a pause waits for the pause to
     // lift, not behind the run. Lifting the pause is the operator's explicit

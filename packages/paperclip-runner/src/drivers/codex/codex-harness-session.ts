@@ -496,7 +496,7 @@ export class CodexHarnessSession
     }
   }
 
-  async interrupt(input: { turnId?: string; reason?: string }): Promise<void> {
+  async interrupt(input: { turnId?: string; reason?: string; endsWithinMs?: number }): Promise<void> {
     this.requireCapability("interruption");
     if (this.turnStartPending && this.activeTurnId === null) {
       this.interruptQueued = true;
@@ -530,15 +530,16 @@ export class CodexHarnessSession
     }
     const turnId = input.turnId ?? this.activeTurnId;
     this.requireActiveTurn(turnId, "interruption");
-    await this.#sendInterrupt(turnId, input.reason);
+    await this.#sendInterrupt(turnId, input.reason, input.endsWithinMs);
   }
 
-  async #sendInterrupt(turnId: string, reason?: string): Promise<void> {
+  async #sendInterrupt(turnId: string, reason?: string, endsWithinMs?: number): Promise<void> {
     try {
       await this.transport.request("turn/interrupt", {
         threadId: this.opened.threadId,
         turnId,
         ...(reason ? { reason: boundedText(reason) } : {}),
+        ...(endsWithinMs ? { endsWithinMs } : {}),
       });
       if (this.activeTurnId !== turnId) {
         throw new HarnessOperationAlreadyTerminalError("interruption");

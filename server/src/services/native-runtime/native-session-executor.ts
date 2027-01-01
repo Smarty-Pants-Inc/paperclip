@@ -483,7 +483,7 @@ import {
   type NativeToolExecutionTargetKind,
   savedPiInputInCurrentMode,
 } from "./native-session-resume.js";
-import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
+import { NATIVE_RESUME_CANDIDATE_WINDOW, stoppedAsStalled } from "./kept-restart-source.fork.js";
 import { lookingForRunnerState, stateNotRead } from "./runner-state-gone.fork.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
@@ -15191,7 +15191,8 @@ export async function closeHeldNativeTurn(runId: string): Promise<boolean> {
 /** A person's Stop ends the live turn only: the stock turn interrupt, never cancel (seam 0233). */
 export async function interruptNativeTurn(input: { runId: string; reason: string; timeoutMs?: number; onlyIfHeldIdle?: boolean; expectedTurnId?: string;
   /** Fork: the watchdog's own interrupt of a stalled turn, which it follows up itself. The wait for a person's Stop begins only with that Stop. */
-  forStall?: boolean }): Promise<{ turnId: string } | "no_turn" | null> {
+  forStall?: boolean;
+  /** Fork: an Interrupt's message waits for this turn, so the Runner ends it itself after this time. */ endsWithinMs?: number }): Promise<{ turnId: string } | "no_turn" | null> {
   const active = activeNativeSessions.get(input.runId);
   if (!active || active.cancelRequested || !active.session.interrupt) return active ? null : "no_turn";
   const activityVersion = active.holdActivityVersion;
@@ -15212,7 +15213,7 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
   let timeout: ReturnType<typeof setTimeout> | null = null;
   try {
     await Promise.race([
-      Promise.resolve().then(() => active.session.interrupt!({ turnId, reason: input.reason })).catch(error => {
+      Promise.resolve().then(() => active.session.interrupt!({ turnId, reason: input.reason, ...(input.endsWithinMs ? { endsWithinMs: input.endsWithinMs } : {}) })).catch(error => {
         if (input.onlyIfHeldIdle && active.providerKind === "pi_rpc" && rejectedTurnControl(active, error)) {
           active.holdInterruptSent = false;
           active.holdCloseRequested = false;
@@ -15252,12 +15253,13 @@ function awaitStoppedTurn(runId: string, active: ActiveNativeSession, turnId: st
 
 /** `claim` records the attempt as sent, under the caller's ownership fence,
  * only once this session is attached; false means another owner holds it. */
-export async function interruptAttachedPersonTurn(runId: string, expectedTurnId: string, claim: () => Promise<boolean>) {
+export async function interruptAttachedPersonTurn(runId: string, expectedTurnId: string, claim: () => Promise<{ endsWithinMs?: number } | null>) {
   const active = activeNativeSessions.get(runId);
   if (!active) return undefined;
   if (active.providerKind !== "pi_rpc") return null;
-  if (!await claim()) return undefined;
-  return interruptNativeTurn({ runId, reason: "person_stop", expectedTurnId });
+  const claimed = await claim();
+  if (!claimed) return undefined;
+  return interruptNativeTurn({ runId, reason: "person_stop", expectedTurnId, ...claimed });
 }
 
 type RunOfCompany = { companyId: string; runId: string };
@@ -20774,6 +20776,8 @@ async function executePaperclipNativeSessionAttempt(
                 const leftOpen = takenOverRunAttached(input.execution.binding.runId); // Fork
                 if (input.restartRecovery) void awaitAcceptanceLeftOpen(input.db, input.execution.binding, leftOpen).catch(error =>
                   logger.warn({ ...errorForLog(error), runId: input.execution.binding.runId }, "could not settle a steered message left unconfirmed"));
+                if (input.restartRecovery) void import("../pause-turn-before-cancel.js").then(({ passOnInterruptLeftOpen }) => passOnInterruptLeftOpen(input.db, input.execution.binding)).catch(error =>
+                  logger.warn({ ...errorForLog(error), runId: input.execution.binding.runId }, "could not pass on an Interrupt that an earlier server left open"));
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 const stopBeforeProviderTurn = startup?.stopRequested === true && startup.sessionPublished !== true
                   && startup.providerWorkMayPrecede !== true;
@@ -22156,6 +22160,20 @@ async function executePaperclipNativeSessionAttempt(
                 lifecyclePolicy.mode === "warm" && !nativeRunsDetachingForRestart.has(runId)) {
               await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true);
             }
+          });
+          // Fork: the Runner died while its run was being cancelled, so this executor ends with a failure and not with the cancel. It is done with
+          // the run all the same. Nobody else gives its claim back, and the task's next message waited behind it for good. With the cancel's receipt
+          // the run is settled as after any other cancel; the proof that the process has stopped is still asked for before the message starts.
+          // Not a run that the watchdog stopped as stalled: the watchdog closes that one itself, with its hold (stalled-turn.fork.ts, settleStalledHold).
+          if (failure === noFailureSettlement && !ownershipUnverified && !nativeRunsDetachingForRestart.has(runId)) await boundedExecutionCleanup(async () => {
+            await nativeCancellationsInFlight.get(runId)?.catch(() => undefined);
+            const [cancelled] = await input.db.select().from(heartbeatRuns).where(and(boundFailureRun, eq(heartbeatRuns.status, "cancelled")));
+            if (!cancelled || stoppedAsStalled(cancelled)) return;
+            await writeExecutionControl(input.db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], tx => tx.update(nativeRunFinalizations).set({
+              ...(hasAcknowledgedNativeRunStopReceipt(cancelled) ? { phase: "terminal_failure" as const, failureCode: "native_retry_cancelled",
+                nextAttemptAt: null, controlDeadlineAt: null, recoveryState: null } : {}),
+              leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date(),
+            }).where(and(failureCoordinatorOwner, isNull(nativeRunFinalizations.resultId))), { companyId, runId });
           });
           throw failure === noFailureSettlement ? error : failure;
         }

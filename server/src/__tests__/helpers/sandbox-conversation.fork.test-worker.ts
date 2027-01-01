@@ -3,13 +3,15 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { and, asc, eq } from "drizzle-orm";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations, provisionProcessWorkClaims, type Db } from "@paperclipai/db";
 import { redactSensitiveText } from "../../redaction.js";
 import type { WarmNativeSessionCloseResult } from "../../services/native-runtime/native-session-executor.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 
 type Run = { id: string; status: string; errorCode: string | null };
 export type Controller = {
+  /** What a server does first when it starts: it takes up the runs of the one before it. */
+  recover(): Promise<void>;
   wake(): Promise<Run>;
   /** The task is done, and what the board's route then does with its sandboxes. */
   finish(): Promise<void>;
@@ -131,6 +133,7 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
       await heartbeat.resumeQueuedRuns();
     },
+    recover: async () => { await heartbeat.recoverNativeRunsAfterRestart(new Date()); },
     reset: async () => { await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }); },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),
     async work() {

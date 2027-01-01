@@ -864,6 +864,7 @@ export interface HarnessSession {
   interrupt?(input: {
     turnId?: string;
     reason?: string;
+    endsWithinMs?: number;
     signal?: AbortSignal;
   }): Promise<void>;
   settleCancelledTurn?(input: { turnId: string; reason: string }): Promise<CancelledTurnSettlement | null>;

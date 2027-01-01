@@ -8,6 +8,7 @@ import { processExists } from "../controller-process-identity.js";
 import { assignmentWakePayloadSql, nativeStatusWakeNotHeldByCompanyPauseSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
+import { INTERRUPTED_RUN_END_SENDS_WITHIN_MS, interruptedRunEndUnseen } from "../operator-interrupt.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; immediate: boolean; operatorRetry?: boolean; forced?: boolean; gateCleared?: boolean };
@@ -15,6 +16,10 @@ type NativeIntentOptions = DeferredExecutionScope & {
   onDeferredDeadline(at: number): void;
   onError(error: unknown): void;
 };
+
+/** A saved wait is looked at every 30 s, an Interrupt's also soon after the end of its run. */
+const nextLook = (updatedAt: Date, runEndUnseen: number | null) =>
+  Math.min(updatedAt.getTime() + 30_000, runEndUnseen === null ? Infinity : runEndUnseen + INTERRUPTED_RUN_END_SENDS_WITHIN_MS);
 
 /** A start on hold that this many tries in a row left as it was is tried less often. */
 const VAIN_TRIES = 3;
@@ -145,6 +150,7 @@ export function registerDeferredReceiptWork(
                   and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`
             : sql<boolean>`false`,
           queuedCommentInterrupt: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
+          runEndUnseen: kind === "deferred" ? sql<number | null>`${interruptedRunEndUnseen}` : sql<null>`null`,
         };
         const eligible = and(
           scope ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
@@ -196,7 +202,7 @@ export function registerDeferredReceiptWork(
             : kind === "native" && row.error ? row.updatedAt.getTime() + 30_000
             : kind === "deferred" && !gateCleared && row.delayed && !row.interruptedLegacy
               && !(!row.queuedCommentInterrupt && expeditedSinceLastUpdate(row.executionWait, row.updatedAt))
-              ? Math.max(row.updatedAt.getTime() + 30_000, chatRetryAt || 0)
+              ? Math.max(nextLook(row.updatedAt, row.runEndUnseen), chatRetryAt || 0)
             : Number.isFinite(chatRetryAt) ? chatRetryAt
             : null;
           const immediate = deadline === null || deadline <= now;
@@ -206,7 +212,7 @@ export function registerDeferredReceiptWork(
       },
       check: async entry => {
         if (!enabled) return null;
-        let state: string | null = null;
+        let state: string | null = null, regular: number | null = null;
         if (kind !== "task_chat") {
           const [current] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
             updatedAt: agentWakeupRequests.updatedAt, claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
@@ -220,6 +226,7 @@ export function registerDeferredReceiptWork(
                     and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`
               : sql<boolean>`false`,
             held: kind === "deferred" ? heldStartState : sql<null>`null`,
+            runEndUnseen: kind === "deferred" ? sql<number | null>`${interruptedRunEndUnseen}` : sql<null>`null`,
           }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, entry.companyId),
             eq(agentWakeupRequests.id, entry.id), kind === "native" ? nativeStatusWakeNotHeldByCompanyPauseSql : notStopHeldAnswer));
           if (!current || current.status !== "deferred_issue_execution") vain.delete(memoryKey(entry));
@@ -232,9 +239,12 @@ export function registerDeferredReceiptWork(
               : kind === "deferred" && !entry.gateCleared && current.status === "deferred_issue_execution" && !current.interruptedLegacy
                 && (current.payload?.queuedCommentInterrupt
                   || (current.payload?.executionWait && !expeditedSinceLastUpdate(current.payload.executionWait, current.updatedAt)))
-                ? current.updatedAt.getTime() + 30_000 : null;
+                ? nextLook(current.updatedAt, current.runEndUnseen) : null;
           const due = chatRetryAt === null ? delayedDue : Math.max(delayedDue ?? 0, chatRetryAt);
           if (due !== null && due > Date.now()) return { ...entry, dueAt: due, immediate: false };
+          // A look out of turn, which can come too early for an Interrupt, must not use up the one that is due.
+          if (kind === "deferred" && entry.gateCleared && current.status === "deferred_issue_execution" && current.payload?.queuedCommentInterrupt)
+            regular = nextLook(current.updatedAt, current.runEndUnseen);
           const mayStillWork = ([id, version, , pid, group]: LastRun) => version !== null
             && (owner.worksOn?.(id) || pid !== null && processExists(pid) || group !== null && processExists(-group));
           state = current.held && !current.held[1]?.some(mayStillWork) ? JSON.stringify(current.held) : null;
@@ -263,6 +273,7 @@ export function registerDeferredReceiptWork(
           vain.set(memoryKey(entry), { state, tries, until: tries < VAIN_TRIES ? 0
             : Date.now() + VAIN_TRY_PAUSES_MS[Math.min(tries - VAIN_TRIES, VAIN_TRY_PAUSES_MS.length - 1)]! });
         }
+        if (next === null && regular !== null && regular > Date.now()) next = regular;
         return next === null ? null : { ...entry, dueAt: next, immediate: false, forced: false, gateCleared: false };
       },
     }, canRun);

@@ -16,6 +16,7 @@ import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { answerCustody } from "./question-response-delivery.js";
+import { interruptKeys } from "./person-stop-result.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -148,6 +149,21 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
       : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id)); }
   await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(jsonb_set(${heartbeatRuns.resultJson}, '{personStop}',
     (${heartbeatRuns.resultJson}->'personStop') || ${mergePersonStopReturned(mine)}), ${heartbeatRuns.resultJson})` }).where(eq(heartbeatRuns.id, runId));
+}
+
+/** A Stop on a run that fell and waits to be taken up again, after an Interrupt: as on a live run, it takes the Interrupt's place and its messages back. */
+export async function takeBackInterruptOfFallenRun(db: Db, fallen: Pick<Run, "id" | "companyId" | "agentId" | "nativeIssueId">, { userId, pressedAt }: PersonStop) {
+  const issueId = fallen.nativeIssueId;
+  if (!issueId || !userId) return;
+  await db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, fallen.companyId))).for("no key update");
+    const lockedWakeIds = await lockQueuedStopWakes(tx, { companyId: fallen.companyId, agentId: fallen.agentId, issueId });
+    const [stopped] = await tx.update(heartbeatRuns).set({ resultJson: sql`(${heartbeatRuns.resultJson} - ${interruptKeys})
+      || jsonb_build_object('personStop', ${JSON.stringify({ requestedAt: pressedAt, userId })}::jsonb)` }).where(and(eq(heartbeatRuns.id, fallen.id),
+      eq(heartbeatRuns.companyId, fallen.companyId), eq(heartbeatRuns.status, "failed"), sql`${heartbeatRuns.resultJson}->>'queuedCommentInterruptQueueId' is not null`,
+      sql`${heartbeatRuns.resultJson}->'cancelledByActorType' is null`)).returning({ id: heartbeatRuns.id });
+    if (stopped) await returnQueuedStopInput(tx, { id: fallen.id, companyId: fallen.companyId, agentId: fallen.agentId, issueId }, { userId, pressedAt }, { lockedWakeIds });
+  });
 }
 
 /** The caller holds the issue then the run. Record a board Stop on the original Task Retry
@@ -345,6 +361,43 @@ export async function returnSteeredToOwnReceipt(tx: Parameters<Parameters<Db["tr
   return receipt.id;
 }
 
+/**
+ * An Interrupt ends the turn to send its queue. The steered messages Pi hands back unused go out with that queue, in the order they were written, each
+ * still its author's own. Returns null when the queue no longer waits (the person took it back, or pressed Stop after the Interrupt): the hand-back then
+ * follows Stop's rules. Otherwise the ids that queue now holds; a queue that takes no other message (a card's answer, a channel's receipt) holds none.
+ * The caller holds the issue and the run.
+ */
+async function joinInterruptQueue(tx: Tx, input: { companyId: string; agentId: string; issueId: string; queueId: unknown;
+  returned: { id: string; typed: boolean; createdAt: Date }[]; joined: Record<string, unknown> }): Promise<Set<string> | null> {
+  const { queueId, companyId, agentId, issueId } = input;
+  if (typeof queueId !== "string" || !isUuidLike(queueId)) return null;
+  // A replay after the queue went out finds what the first hand-back joined to it.
+  const before = new Set(input.returned.filter(comment => input.joined[comment.id] === queueId).map(comment => comment.id));
+  const [queue] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, queueId),
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`)).for("update");
+  if (!queue) return before.size ? before : null;
+  const waiting = queuedCommentIdsFromWakePayload(queue.payload);
+  if (!waiting.length || queue.idempotencyKey?.startsWith("chat-inbound:")) return new Set();
+  const delivered = await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId, commentIds: input.returned.map(comment => comment.id) });
+  const steers = input.returned.filter(comment => comment.typed && !delivered.has(comment.id) && !waiting.includes(comment.id));
+  if (steers.length) {
+    const written = new Map((await tx.select({ id: issueComments.id, at: issueComments.createdAt }).from(issueComments)
+      .where(and(inArray(issueComments.id, waiting), eq(issueComments.companyId, companyId)))).map(row => [row.id, row.at.getTime()]));
+    // The queue keeps its own order, a person's reorder included: each steer goes before the first message written after it.
+    const ids = [...waiting];
+    for (const steer of steers) {
+      written.set(steer.id, steer.createdAt.getTime());
+      const at = ids.findIndex(id => (written.get(id) ?? 0) > steer.createdAt.getTime());
+      ids.splice(at < 0 ? ids.length : at, 0, steer.id);
+    }
+    await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(queue.payload, ids), updatedAt: new Date() })
+      .where(and(eq(agentWakeupRequests.id, queue.id), eq(agentWakeupRequests.companyId, companyId)));
+  }
+  return new Set([...waiting, ...steers.map(steer => steer.id)]);
+}
+
 /** A provider's clear_queue receipt cannot move the person's click cutoff. */
 export async function settleProviderReturnedStopInput(db: Db, run: Run, returnedIds: string[]) {
   const issueId = run.nativeIssueId ?? run.issueId ?? asRecord(run.contextSnapshot)?.issueId;
@@ -364,10 +417,13 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     const stalled = !paused && typeof stop?.requestedAt !== "string" && typeof asRecord(current?.resultJson?.stallTurnStop)?.turnId === "string";
     if (!current || (typeof stop?.requestedAt !== "string" && !paused && !stalled)) return;
     const ids = [...new Set(returnedIds.filter(isUuidLike))];
-    const comments = ids.length ? await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId, typed: typedInPaperclip(),
+    const handedBack = ids.length ? await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId, typed: typedInPaperclip(), createdAt: issueComments.createdAt,
       beforePress: paused || stalled ? sql<boolean>`false` : sql<boolean>`${issueComments.createdAt} <= ${stop?.requestedAt}::timestamptz` }).from(issueComments).where(and(inArray(issueComments.id, ids),
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "user"),
       isNull(issueComments.deletedAt))) : [];
+    const sent = paused || !stop?.sendsQueue ? null : await joinInterruptQueue(tx, { companyId: run.companyId, agentId: run.agentId, issueId,
+      queueId: asRecord(stop.sendsQueue)?.queueId, returned: handedBack, joined: asRecord(current.resultJson?.personStopReadmitted) ?? {} });
+    const comments = handedBack.filter(comment => !sent?.has(comment.id));
     // A task Pause (a subtree pause hold) ends the turn with Stop's interrupt. Unlike a Stop, nothing goes
     // back to the input box: every person message Pi hands back is held on the run and sent with the
     // Resume's restart of this work (issue-tree-resume.ts), so nobody has to send it again. While the hold
@@ -391,7 +447,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       }
       return;
     }
-    const eligible = new Set(comments.filter(comment => comment.beforePress && comment.typed && comment.authorUserId === stop?.userId)
+    const eligible = new Set(comments.filter(comment => !sent && comment.beforePress && comment.typed && comment.authorUserId === stop?.userId)
       .map(comment => comment.id));
     const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
     // Fork: the interrupt of a stalled turn can have saved these messages for the next run just before this Stop. They
@@ -421,6 +477,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     const carriers = stalled ? await withoutEarlierRuns(tx, run, wakes) : wakes;
     const readmittedKey = paused ? "pauseReturnedReadmitted" : stalled ? "stallReturnedReadmitted" : "personStopReadmitted";
     const readmitted = { ...(asRecord(current.resultJson?.[readmittedKey]) ?? {}) };
+    for (const comment of handedBack) if (sent?.has(comment.id)) readmitted[comment.id] = asRecord(stop?.sendsQueue)?.queueId;
     const releases = { ...(asRecord(current.resultJson?.steeredWakeReleases) ?? {}) };
     const acknowledgements = asRecord(current.resultJson?.queuedSteeringAcknowledgements) ?? {};
     const pauseReturned: typeof comments = [];

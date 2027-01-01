@@ -1,5 +1,9 @@
 [
   "server/src/__tests__/agy-launch-record.fork.integration.test.ts",
+  "server/src/services/native-runtime/interrupt-across-restart.fork.integration.test.ts",
+  "server/src/services/native-runtime/interrupt-sends-queue.fork.integration.test.ts",
+  "server/src/services/native-runtime/interrupt-sends-queue.part-2.fork.integration.test.ts",
+  "server/src/services/native-runtime/interrupt-sends-queue.part-3.fork.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts",
   "server/src/services/native-runtime/native-adopted-runner-exit-continuation.fork.integration.test.ts",

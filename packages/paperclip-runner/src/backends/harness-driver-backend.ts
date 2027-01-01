@@ -884,7 +884,7 @@ class HarnessNativeSession implements NativeSession {
     return this.#withProtocolIntegrity(() => this.#session.steer!(input));
   }
 
-  interrupt(input: { turnId?: string; reason?: string }) {
+  interrupt(input: { turnId?: string; reason?: string; endsWithinMs?: number }) {
     if (this.#session.interrupt === undefined)
       throw new Error("interruption is unavailable");
     if (input.reason !== "person_stop" || this.#betweenTurns) return this.#session.interrupt(input);

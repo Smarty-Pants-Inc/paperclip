@@ -1880,6 +1880,27 @@ child.on('exit', code => process.exit(code ?? 0));
       expect((await t.read(id)).resultJson?.queuedSteeringAcknowledgements ?? {}).not.toHaveProperty(steered.id);
   });
 
+  for (const same of [true, false]) scenario(`a message that Pi gave back to the stall's interrupt goes out once when ${same ? "its author" : "another person"} then interrupts to send theirs`, async () => {
+    const t = await task(), who = same ? t.avery : t.blake;
+    // The provider takes its time to end the interrupted turn, so the person's Interrupt lands in between.
+    const run = await t.openTurn(t.avery, "Check April too.", ["--interrupt-terminal-delay-ms", "6000"]);
+    const steered = await t.comment(t.avery, "And May.");
+    await t.handBack([steered.id]);
+    await t.quiet(run, 31);
+    await t.workers();
+    expect((await t.read(run)).resultJson).toMatchObject({ stallTurnStop: { interrupt: { state: "acknowledged" } } });
+    const waiting = await t.comment(who, "And June.");
+    const queue = (await request(t.app).get(`/api/issues/${t.issueId}/queued-comments`).set("x-person", who)).body;
+    const pressed = await request(t.app).post(`/api/issues/${t.issueId}/queued-comments/interrupt`).set("x-person", who)
+      .send({ queueId: queue.queueId, revision: queue.revision, targetRunId: run });
+    expect(pressed.status, JSON.stringify([queue, pressed.body])).toBeLessThan(300);
+    await Promise.all(t.working);
+    for (let i = 0; i < 3; i++) { await t.workers(); await t.drain(); }
+    // The press found the turn that the watchdog was ending, and named its queue on it.
+    expect(await t.read(run)).toMatchObject({ status: "succeeded", resultJson: { stallTurnStop: { turnId: expect.any(String) }, personStop: { sendsQueue: { queueId: queue.queueId } } } });
+    for (const message of [steered, waiting]) expect(await t.delivered(message.id), message.body).toHaveLength(1);
+  });
+
   for (const hangs of [false, true]) scenario(`a person's answer that Pi gave back unread goes with the next run, ${hangs ? "once their message opens the held task" : "which starts by itself"}`, async () => {
     const t = await task();
     const [card] = await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.issueId, createdByAgentId: t.agentId, kind: "ask_user_questions",

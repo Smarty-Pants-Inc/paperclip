@@ -1,5 +1,5 @@
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
-import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, queueInterruptedBy } from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
 import {
@@ -631,7 +631,8 @@ async function promoteDeferredWake(
       taskKey: promotedTaskKey,
     }));
 
-  const responsibleUserId = await resolveResponsibleUserForQueuedRun(ports.host, {
+  // Interrupted messages run for who pressed, not for who wrote them: explicitOperatorRunIdentity says the same when the run starts.
+  const responsibleUserId = queueInterruptedBy(workingCandidate.payload) ?? await resolveResponsibleUserForQueuedRun(ports.host, {
     companyId: invokableAgent.companyId,
     contextSnapshot: promotedContextSnapshot,
     issue: currentIssue,

@@ -296,9 +296,40 @@ turn that accepts steering. Wake-queue locks the task and receipt for the click,
 then locks and rereads the run after the provider acknowledges delivery. It
 records the acknowledgement and removes the queued entry in one transaction.
 If steering is unavailable or unsupported, the composer offers Interrupt.
-Interrupt records the board user's intent,
-requests cancellation, and delivers the saved queue through normal admission after
-the previous execution stops. Preparation and cleanup can keep messages queued;
+Interrupt records the board user's intent
+and delivers the saved queue through normal admission after the previous execution
+stops. A live Pi turn ends as at the person's Stop (`pause-turn-before-cancel.ts`):
+the run finishes through its result and keeps its session, and steered messages that
+Pi had not used join the saved queue. The interrupt names the time by which the turn
+must have ended, 26 seconds, and the Runner keeps it with its own state, so a restart
+of the server does not lose it. If Pi's driver gives no answer within 8 seconds, or
+the turn is still open at that time, the Runner reads what the driver had written,
+stops it, and ends the turn as at a Stop; it hands back the steered messages itself.
+The next run starts Pi again in the same session. The run records the click as its own
+kind of press, not as a Stop: it holds no message back and waits for nobody, until a
+later Stop takes its place. Every other run is cancelled. So is a Pi run whose Runner
+refuses the interrupt, whose turn has not started 10 seconds after the click, or
+whose turn has not ended 30 seconds after it. That last limit is left for a Runner
+that does not keep the time. The pass over saved queues checks it and names its own
+next look, so it also survives a restart of a server that has nothing else to do.
+Only the server that holds the run applies it: another one cannot tell a server that
+was killed from one at work.
+A Runner that starts from the saved state of one that died after the interrupt ends
+the turn at once in the same way.
+A run whose Runner died is not cancelled: it
+ends or is taken up again, and its end delivers the queue. A sandbox does not take up a
+run whose Runner died in a turn. There the click takes the run's own retry back, and
+the queue goes out at once, in a new conversation that is given the task's messages. If the press finds a
+failed turn awaiting recovery, the queue and the run record the click in one
+transaction so an automatic retry cannot race the queue between those writes.
+The 30 seconds start again with the first event the new owner hears.
+A server can be killed after the interrupted run has ended and before the queue is
+sent. The pass over saved queues therefore looks at such a queue 5 seconds after that
+end instead of 30 seconds after the click, and an extra look never uses up the one
+that is due. If the files are already saved, it also takes off the mark that the
+killed server left on that save. If the server is killed while it saves the files,
+the next server first waits until the killed one is proven gone, up to two minutes.
+Preparation and cleanup can keep messages queued;
 the action does not bypass Stop confirmation or execution gates.
 
 Run retrieval and session state are in `server/src/services/heartbeat/run-state.ts`.

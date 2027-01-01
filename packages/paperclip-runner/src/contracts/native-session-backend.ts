@@ -316,7 +316,8 @@ export interface NativeSession {
     message: NativeUserMessage;
     correlationId?: string;
   }): Promise<void>;
-  interrupt?(input: { turnId?: string; reason?: string }): Promise<void>;
+  /** `endsWithinMs`: a turn that is still open after this time is ended by the Runner, as after a person's stop. The Runner keeps the time, so a restart of the server does not lose it. */
+  interrupt?(input: { turnId?: string; reason?: string; endsWithinMs?: number }): Promise<void>;
   /** Revoke publication synchronously while the control plane journals a wait.
    * Does not interrupt the provider; cancel owns the subsequent passive cleanup. */
   revokeTurnPublication?(): void;

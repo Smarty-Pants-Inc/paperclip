@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
-import { expect, onTestFinished } from "vitest";
+import { expect, onTestFinished, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
   issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt,
@@ -22,6 +22,9 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { buildLowTrustSourceTrust } from "../source-trust.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { activeNativeExecutionRunIds } from "./native-active-runs.js";
+import { deliverOwnedPersonStops } from "./native-person-stop-delivery.js";
+import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Shown = { id: string; authorType: string; body: string; bodyTruncated?: boolean; note?: string };
@@ -51,7 +54,7 @@ describeEmbeddedPostgres("a long task's kept conversation is told only what is n
     const agentId = randomUUID(), helper = randomUUID(), issueId = randomUUID(), avery = randomUUID(), blake = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "provider-proxy"), report = join(root, "reply.json");
     const turnLog = join(root, "turns"), refuseResume = join(root, "refuse-resume");
-    const crashOnResume = join(root, "crash-on-resume"), failTurns = join(root, "fail-turns"), holdTurn = join(root, "hold-turn");
+    const crashOnResume = join(root, "crash-on-resume"), failTurns = join(root, "fail-turns"), holdTurn = join(root, "hold-turn"), refuseSteers = join(root, "refuse-steers"), refuseStops = join(root, "refuse-stops");
     await mkdir(root);
     await writeFile(turnLog, "");
     await writeFile(proxy, `#!${process.execPath}
@@ -97,6 +100,11 @@ createInterface({input:child.stdout}).on('line', line => {
 });
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
+  // Pi cannot take a message in at the moment: it stays queued behind the turn.
+  if (method === 'turn/steer' && existsSync(${JSON.stringify(refuseSteers)})) {
+    process.stdout.write(JSON.stringify({ id, error: { code: -32600, message: 'pi_steer_not_delivered: the message waits for the next turn' } })+'\\n');
+    return;
+  }
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'thread/start') writeFileSync(count, String(threads() + 1));
   if (method === 'thread/resume' && existsSync(${JSON.stringify(crashOnResume)})) die(${JSON.stringify(crashOnResume)});
@@ -108,6 +116,11 @@ createInterface({input:process.stdin}).on('line', line => {
     return;
   }
   if (method === 'turn/start' && existsSync(${JSON.stringify(holdTurn)})) { rmSync(${JSON.stringify(holdTurn)}); held = []; }
+  // Pi refuses a person's Stop: the run has to be cancelled.
+  if (method === 'turn/interrupt' && params.reason === 'person_stop' && existsSync(${JSON.stringify(refuseStops)})) {
+    process.stdout.write(JSON.stringify({ id, error: { code: -32000, message: 'Pi stop refers to a stale, starting or inactive turn' } })+'\\n');
+    return;
+  }
   if (method === 'turn/interrupt' && held) {
     const end = held.find(frame => frame.method === 'turn/completed');
     held = undefined;
@@ -284,9 +297,9 @@ child.on('exit', code => process.exit(code ?? 0));
     /** The server that recorded this run's opening knew no more than what the opening carried whole. */
     const asOlderServer = (runId: string) => db.update(heartbeatRuns).set({
       runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'nativeOpeningHistory'` }).where(eq(heartbeatRuns.id, runId));
-    return { db, heartbeat, companyId, agentId, issueId, avery, blake, helper, old, gates, stop, runs, turns, drain, say, wake, send, ids, asOlderServer, readAsTold,
+    return { db, heartbeat, companyId, agentId, issueId, avery, blake, helper, old, gates, stop, http, runs, turns, drain, say, wake, send, ids, asOlderServer, readAsTold,
       refuseNextResume: () => writeFile(refuseResume, ""), crashNextResume: () => writeFile(crashOnResume, ""),
-      holdNextTurn: () => writeFile(holdTurn, ""),
+      holdNextTurn: () => writeFile(holdTurn, ""), refuseSteers: () => writeFile(refuseSteers, ""), refuseStops: () => writeFile(refuseStops, ""),
       failTurns: (on: boolean) => on ? writeFile(failTurns, "") : rm(failTurns), keepDirectory };
   }
 
@@ -905,7 +918,7 @@ child.on('exit', code => process.exit(code ?? 0));
   }, 300_000);
 
   /** This message starts a turn, and the person presses Stop while the agent works on it. Returns the turn and how its run ended. */
-  async function stopInTurn(t: Awaited<ReturnType<typeof task>>, commentId: string) {
+  async function stopInTurn(t: Awaited<ReturnType<typeof task>>, commentId: string, press = t.stop) {
     const before = (await t.turns()).length;
     await t.holdNextTurn();
     // The wake can work on the turn before it returns: the Stop comes beside it.
@@ -916,7 +929,7 @@ child.on('exit', code => process.exit(code ?? 0));
       return (await t.turns()).length > before && (await t.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
         .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.started")))).length > 0;
     }, 60_000);
-    expect(await t.stop(runId)).toBe(200);
+    expect(await press(runId)).toBe(200);
     await working;
     return { turn: (await t.turns())[before]!, status: (await t.runs()).find(({ id }) => id === runId)!.status };
   }
@@ -954,6 +967,65 @@ child.on('exit', code => process.exit(code ?? 0));
     const last = await t.send("And August.");
     expect(t.ids(last.turn)).toEqual([last.comment.id]);
   }, 300_000);
+
+  // An Interrupt ends the turn as a Stop does, to send the message that waits behind it. The work goes on: nothing says that a person stopped it.
+  // A Stop after the Interrupt is a Stop, whether it takes that message back or the run has to be cancelled for it.
+  realProcessIt.each(["no Stop follows", "a Stop follows", "a Stop follows and the run is cancelled"] as const)(
+    "says that a person stopped the turn a queued message broke off only after a Stop: %s", async how => {
+      const stops = how !== "no Stop follows", cancelled = how === "a Stop follows and the run is cancelled";
+      const t = await task({ provider: "pi_rpc", history: 6 });
+      await t.keepDirectory();
+      await t.refuseSteers();
+      const first = await t.send("Please check April.");
+      const big: Array<typeof issueComments.$inferSelect> = [];
+      for (let index = 0; index < 4; index += 1) big.push(await t.say(`Table ${index}: ${"t".repeat(100_000)} END OF TABLE ${index}`));
+      const print = await t.say("Print all four tables."), before = (await t.turns()).length;
+      let owner: ReturnType<typeof setInterval> | undefined;
+      try {
+        const { status } = await stopInTurn(t, print.id, async runId => {
+          const next = await t.say("One more thing: put them in one file.");
+          await t.wake(next.id);
+          let queue: Record<string, any> = {};
+          await waitForCondition("the message queued behind the turn", async () => {
+            queue = (await t.http(`/api/issues/${t.issueId}/queued-comments`)).body;
+            return queue.targetRunId === runId && Boolean(queue.queueId);
+          }, 20_000);
+          const interrupt = () => t.http(`/api/issues/${t.issueId}/queued-comments/interrupt`, { method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ queueId: queue.queueId, revision: queue.revision, targetRunId: runId }) }).then(answer => answer.status);
+          if (!cancelled) {
+            const pressed = interrupt();
+            if (stops) expect(await t.stop(runId)).toBe(200);
+            return pressed;
+          }
+          // With several servers both presses share one interrupt of the turn. Pi refuses it, so the server that owns the run cancels it, for the last press.
+          await t.refuseStops();
+          vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+          const presses = (count: number) => waitForCondition(`${count} presses saved`, async () =>
+            ((await t.runs()).find(run => run.id === runId)!.resultJson?.personStopPresses as unknown[] | undefined)?.length === count, 10_000);
+          const pressed = interrupt();
+          await presses(1);
+          const stopped = t.stop(runId);
+          await presses(2);
+          let delivering = false;
+          owner = setInterval(() => {
+            if (delivering) return;
+            delivering = true;
+            void (async () => deliverOwnedPersonStops(t.db, [...activeNativeExecutionRunIds], (await currentNativeControllerIdentity()).bootId,
+              new AbortController().signal, t.heartbeat))().finally(() => { delivering = false; });
+          }, 100);
+          expect(await stopped).toBe(200);
+          return pressed;
+        });
+        expect(status).toBe(cancelled ? "cancelled" : "succeeded");
+      } finally { clearInterval(owner); vi.unstubAllEnvs(); }
+      if (stops) await t.send("And May.");
+      await waitForCondition("the next turn", async () => { await t.heartbeat.resumeQueuedRuns(); return (await t.turns()).length > before + 1; }, 60_000);
+      await t.drain();
+      const next = (await t.turns())[before + 1]!, again = [...big, print].filter(({ id }) => next.text.includes(id)).map(({ id }) => id);
+      expect(next.thread, "one kept conversation").toBe(first.turn.thread);
+      expect(again.length, "messages that come again").toBeGreaterThan(0);
+      expect(saysOfEarlierTurn(next, IN_STOPPED_TURN)).toEqual(stops ? again : []);
+    }, 300_000);
 
   // The Stop holds for these messages at this revision, whatever becomes of the turns after it: the newest turn that carried
   // them was cut, and that is the weaker word.
