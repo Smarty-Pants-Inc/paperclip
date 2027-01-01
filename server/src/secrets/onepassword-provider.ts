@@ -42,7 +42,7 @@ export const ONEPASSWORD_REFUSALS = {
   companyScopeOnly: "1Password secrets are company secrets only.",
   serviceTagged: "This 1Password item is tagged as a service's own key and cannot be linked.",
   relink: "A 1Password secret keeps the field it was linked to. Link another field as another secret.",
-  nothingToRotate: "A 1Password secret has nothing to rotate in Paperclip: it reads the field's latest value from 1Password on every use.",
+  nothingToRotate: "A 1Password secret has nothing to rotate in Paperclip: change the field's value in 1Password, and Paperclip reads it from there.",
   listByCompany: "A 1Password vault is listed for import through its company's secret service.",
 } as const;
 
@@ -166,7 +166,8 @@ export interface OnePasswordStoredReference {
  * fails too, so a run never gets an empty value that counts as success.
  *
  * With `PAPERCLIP_SECRETS_ONEPASSWORD_KEEP_SECONDS`, a secret's value may come from an earlier read (`kept-values.ts`)
- * and each reference is read by itself. Every check here runs at every use all the same.
+ * and each reference is read by itself. The server's own checks run at every use all the same; a change or a refusal at
+ * 1Password arrives with the next read.
  */
 export async function resolveOnePasswordReferences(input: {
   companyId: string;

@@ -10,10 +10,11 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agents, companyMemberships, companySecrets, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
+import { agents, companyMemberships, companySecretBindings, companySecrets, companySecretVersions, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { secretService } from "../services/secrets.js";
 import { startOnePasswordStandIn, useOnePasswordStandIn } from "./helpers/onepassword-stand-in.fork.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
@@ -272,6 +273,46 @@ describe("1Password values kept in the server's memory", () => {
     expect(onePassword.reads()).toHaveLength(1);
   }, 120_000);
 
+  it.each([
+    { name: "a run of a switched-off secret", stop: "off" as const, use: "run" as const },
+    { name: "the agent's own read of a switched-off secret", stop: "off" as const, use: "read" as const },
+    { name: "a connection's check of a switched-off secret", stop: "off" as const, use: "check" as const },
+    { name: "a check of several switched-off secrets", stop: "off" as const, use: "checks" as const },
+    { name: "the removal of a secret", stop: "removed" as const, use: null },
+  ])("the value leaves the memory with $name", async ({ stop, use }) => {
+    const f = await linked("made-up-stopped");
+    const agent = await processAgent(f, f.secret);
+    process.env[KEEP] = "3600";
+    const [row] = await server.db.select().from(companySecrets).where(eq(companySecrets.id, f.secret.id));
+    const versions = await server.db.select().from(companySecretVersions).where(eq(companySecretVersions.secretId, f.secret.id));
+    const bindings = await server.db.select().from(companySecretBindings).where(eq(companySecretBindings.secretId, f.secret.id));
+    /** Puts the secret's rows back as they were, so a value that is still in memory would be used again without a read. */
+    const asItWas = async () => {
+      await server.db.insert(companySecrets).values(row!).onConflictDoUpdate({ target: companySecrets.id, set: { status: row!.status, updatedAt: row!.updatedAt } });
+      await server.db.insert(companySecretVersions).values(versions).onConflictDoNothing();
+      await server.db.insert(companySecretBindings).values(bindings).onConflictDoNothing();
+    };
+    expect(await f.use()).toEqual(served("made-up-stopped"));
+    // The probe itself: switched off and back with no use in between, the value is still there.
+    await f.board("PATCH", `/secrets/${f.secret.id}`, { status: "disabled" });
+    await asItWas();
+    expect(await f.use()).toEqual(served("made-up-stopped"));
+    expect(onePassword.reads()).toHaveLength(1);
+
+    if (stop === "off") await f.board("PATCH", `/secrets/${f.secret.id}`, { status: "disabled" });
+    else await f.board("DELETE", `/secrets/${f.secret.id}`);
+    if (use === "run") expect(await agent.run()).toMatchObject({ status: "failed" });
+    if (use === "read") expect(await f.use()).toEqual(refused(403));
+    if (use === "check") await expect(secretService(server.db).resolveSecretVersionIdentity(f.companyId, f.secret.id, "latest")).rejects.toThrow("not active");
+    if (use === "checks") {
+      expect(await secretService(server.db).resolveSecretVersionIdentities(f.companyId, [{ secretId: f.secret.id, version: "latest" }])).toMatchObject([{ ok: false }]);
+    }
+    expect(onePassword.reads()).toEqual([]);
+    await asItWas();
+    expect(await f.use()).toEqual(served("made-up-stopped"));
+    expect(onePassword.reads()).toHaveLength(1);
+  }, 60_000);
+
   it("a secret that was switched off and on is read anew by every server process, also by one that had no use in between", async () => {
     const f = await linked("made-up-old");
     process.env[KEEP] = "3600";
@@ -323,6 +364,29 @@ describe("1Password values kept in the server's memory", () => {
     await left.board("PATCH", `/secret-provider-configs/${left.vault.id}`, { status: "disabled" });
     expect((await Promise.all(uses.map(({ use }) => use()))).map((reply) => reply.status)).toEqual([503, 503, 503, 503, 200, 200, 200, 200]);
     expect(onePassword.reads()).toEqual([]);
+  }, 60_000);
+
+  it("a read that takes longer than the set time is shared too, and its value isn't used after it", async () => {
+    onePassword.set(OTHER_ITEM, { password: "made-up-beside" });
+    const f = await linked("made-up-slow");
+    const beside = await f.link("password", OTHER_ITEM);
+    await f.bind(f.secret, beside);
+    onePassword.reads();
+    process.env[KEEP] = "1";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+    const release = onePassword.hold(ITEM);
+    const uses = [f.use()];
+    // Another secret's use has come all the way back from 1Password: by then the use before it waits for its answer.
+    await f.useOf(beside);
+    vi.setSystemTime(start + 2_000);
+    uses.push(f.use());
+    await f.useOf(beside);
+    release();
+    expect(await Promise.all(uses)).toEqual([served("made-up-slow"), served("made-up-slow")]);
+    expect(onePassword.reads().filter((itemId) => itemId === ITEM)).toHaveLength(1);
+    expect(await f.use()).toEqual(served("made-up-slow"));
+    expect(onePassword.reads()).toHaveLength(1);
   }, 60_000);
 
   it("twenty uses at once share one read, also one that fails, and the hourly ceiling counts reads only", async () => {

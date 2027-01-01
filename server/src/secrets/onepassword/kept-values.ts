@@ -2,7 +2,8 @@
  * Values read from 1Password, kept for a set time so that each use of a secret is not a new read. Off unless the server sets
  * `PAPERCLIP_SECRETS_ONEPASSWORD_KEEP_SECONDS`. They are held only here, in this server process's memory.
  *
- * Only the read is saved: the caller makes every check of a use before it asks for a value here, and checks what it gets.
+ * Only the read is saved: the caller makes the server's own checks at every use, before it asks for a value here. What
+ * 1Password itself would say now (a changed or blank field, an archived item, access taken away) is known at the next read.
  */
 export const ONEPASSWORD_KEEP_SECONDS_ENV = "PAPERCLIP_SECRETS_ONEPASSWORD_KEEP_SECONDS";
 export const ONEPASSWORD_KEEP_SECONDS_MAX = 3_600;
@@ -24,7 +25,8 @@ interface KeptRead {
   startedAt: number;
   /** Shared by uses at the same moment, also when it fails. */
   value: Promise<unknown>;
-  expiry: NodeJS.Timeout;
+  /** Drops the value when its time is over and nobody asks for it again. Not set while the read runs. */
+  expiry?: NodeJS.Timeout;
 }
 
 /** By secret id, in the order in which the reads started. */
@@ -43,7 +45,7 @@ function drop(secretId: string, entry: KeptRead | undefined): void {
   kept.delete(secretId);
 }
 
-/** Drops a secret's value, once a use of it was refused. */
+/** Drops a secret's value, once a use of it was refused or the secret was removed. */
 export function dropKeptOnePasswordValue(secretId: string): void {
   const key = secretId.toLowerCase();
   drop(key, kept.get(key));
@@ -54,9 +56,9 @@ function sameSecret(a: OnePasswordKeptSecret, b: OnePasswordKeptSecret): boolean
 }
 
 /**
- * The secret's value from `read`, or from an earlier read that started less than `keepSeconds` ago. Using a value does not
- * make its time longer. A read that fails, or whose result is not `good`, is shared by the uses that wait for it and then
- * dropped.
+ * The secret's value from `read`, from a read that still runs, or from one that started less than `keepSeconds` ago. Using
+ * a value does not make its time longer. A read that fails, or whose result is not `good`, is shared by the uses that wait
+ * for it and then dropped.
  */
 export function keptOnePasswordValue<T>(
   secret: OnePasswordKeptSecret, keepSeconds: number, read: () => Promise<T>, good: (value: T) => boolean,
@@ -65,15 +67,19 @@ export function keptOnePasswordValue<T>(
   const key = secret.secretId.toLowerCase();
   const now = Date.now();
   const earlier = kept.get(key);
-  if (earlier && sameSecret(earlier.secret, secret) && now >= earlier.startedAt && now - earlier.startedAt < keepMs) {
+  if (earlier && sameSecret(earlier.secret, secret)
+    && (!earlier.expiry || (now >= earlier.startedAt && now - earlier.startedAt < keepMs))) {
     return earlier.value as Promise<T>;
   }
   drop(key, earlier);
   const value = read();
-  // The value also leaves the memory when its time is over and nobody asks for it again.
-  const entry: KeptRead = { secret, startedAt: now, value, expiry: setTimeout(() => kept.delete(key), keepMs).unref() };
+  const entry: KeptRead = { secret, startedAt: now, value };
   kept.set(key, entry);
-  value.then((result) => { if (!good(result)) drop(key, entry); }, () => drop(key, entry));
+  value.then((result) => {
+    const leftMs = Math.min(keepMs, now + keepMs - Date.now());
+    if (!good(result) || leftMs <= 0) drop(key, entry);
+    else if (kept.get(key) === entry) entry.expiry = setTimeout(() => drop(key, entry), leftMs).unref();
+  }, () => drop(key, entry));
   if (kept.size > ONEPASSWORD_KEPT_VALUES_MAX) {
     const [oldest] = kept.keys();
     dropKeptOnePasswordValue(oldest!);

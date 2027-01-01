@@ -1226,7 +1226,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
     ...await githubReviewOpening(),
   };
-  // A setup that holds a value read from 1Password is never kept for warm turns, so every turn reads 1Password again.
+  // A setup that holds a value read from 1Password is never kept for warm turns, so every turn resolves that value again.
   const holdsOnePasswordValue = secretManifest.some((entry) => entry.provider === "onepassword");
   const canStoreWarmCache = Boolean(
     effectiveWarmEligible &&

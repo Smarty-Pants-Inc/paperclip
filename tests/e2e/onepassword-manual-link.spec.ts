@@ -97,6 +97,8 @@ async function linkAndExpectServerRefusal(page: Page, dialog: Locator, company: 
   const field = dialog.getByLabel(`Existing secret in ${VAULT_OPTION}`);
   await expect(field).toBeVisible();
   await expect(dialog.getByLabel("Value", { exact: true })).toHaveCount(0);
+  // The form says when a change in 1Password arrives, also on a server that keeps values for a time.
+  await expect(field).toHaveAccessibleDescription(/A change there arrives with the next use, or within an hour if this server keeps values/);
   await field.fill(REFERENCE);
   const response = page.waitForResponse((candidate) =>
     candidate.request().method() === "POST" && new URL(candidate.url()).pathname === `/api/companies/${company.id}/secrets`);

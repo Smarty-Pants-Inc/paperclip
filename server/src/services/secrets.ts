@@ -2832,6 +2832,7 @@ function createSecretService(db: Db | DbTransaction) {
   ): Promise<{ version: number; identityEpoch: number }> {
     const loaded = await getSecretWithVersion(secretId, version);
     const secret = loaded?.secret ?? null;
+    if (secret?.status !== "active") dropKeptOnePasswordValue(secretId);
     if (!secret) throw notFound("Secret not found");
     if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
     if (secret.provider === ONEPASSWORD_PROVIDER_ID) {
@@ -2892,6 +2893,7 @@ function createSecretService(db: Db | DbTransaction) {
     return items.map((item) => {
       try {
         const secret = secretsById.get(normalizeUuidKey(item.secretId)) ?? null;
+        if (secret?.status !== "active") dropKeptOnePasswordValue(item.secretId);
         if (!secret) throw notFound("Secret not found");
         if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
         if (secret.provider === ONEPASSWORD_PROVIDER_ID && item.version !== "latest") {
@@ -4743,6 +4745,8 @@ function createSecretService(db: Db | DbTransaction) {
   async function removeSecretUnlocked(preCheckSecret: CompanySecretRow, options: RemoveSecretOptions = {}) {
     const claimed = await claimSecretRemoval(preCheckSecret, options);
     if (!claimed) return null;
+    // The removal takes the secret's bindings along, so no later use would drop its kept value.
+    dropKeptOnePasswordValue(claimed.secret.id);
     await finishSecretRemoval(claimed.secret, options);
     return { ...claimed.secret, removedRuntimeBindings: claimed.removedRuntimeBindings };
   }
@@ -5344,6 +5348,8 @@ function createSecretService(db: Db | DbTransaction) {
 
     const bindingsByKey = new Map(bindingRows.map((row) => [`${normalizeUuidKey(row.secretId)}\0${row.configPath}`, row]));
     const secretsById = new Map(referencedSecretRows.map((row) => [normalizeUuidKey(row.id), row]));
+    // A run is refused for a switched-off secret here, before any secret is resolved, so its kept value is dropped here.
+    for (const row of referencedSecretRows) if (row.status !== "active") dropKeptOnePasswordValue(row.id);
     // A bound company secret that is disabled is as unavailable as a missing binding; it is reported as secret_inactive.
     const missingEntries = unavailableCompanyRefs(companyId, secretRefs.map((entry) => ({
       entry,

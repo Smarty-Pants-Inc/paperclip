@@ -467,16 +467,22 @@ turns.
 
 **Keeping values.** Without `PAPERCLIP_SECRETS_ONEPASSWORD_KEEP_SECONDS`, nothing is
 kept. With it, a value that was read is used again until that many seconds have
-passed since the read, and uses at the same moment share one read.
+passed since the read, and uses at the same moment share one read. Whoever runs the
+server chooses the time.
 
-- **The price:** a value that is changed in 1Password goes on being used for up to
-  that time. To have it read at once, disable the secret in Paperclip and make it
-  active again: every server process then reads it anew at its next use.
-- Only the read is saved. Every check above runs at every use, and every use has its
-  access record. A refused item, a provider vault that is turned off and a disabled
-  or removed secret are refused at once, whatever is still in memory. A resolution
-  refused for one of these reasons also drops the value; otherwise it leaves the
-  memory when its time is over.
+- **The price:** while a value is kept, a change or a refusal at 1Password arrives
+  only when its time is over. That holds for a new value, and also for a field that
+  was removed or made blank, an archived item, and access that was taken away from
+  the service account.
+- **If you can't wait,** disable the secret in Paperclip. Its next use is refused at
+  once in every server process. Made active again, it is read anew by each of them.
+- The server's own checks run at every use, and every use has its access record: the
+  provider's readiness, the company's vault, the refused items, the binding, the
+  secret's state and `latest` only. A refusal by one of these does not wait.
+- A use that is refused because the item is refused, the provider vault is off or the
+  secret is disabled also drops the value from that process's memory. Removing a
+  secret drops it in the process that removes it. Everywhere else, a value that
+  nobody can use any more leaves the memory when its time is over.
 - When the time is over, the value is read anew. If 1Password does not answer then,
   the use fails; the old value is not served. Failures and blank fields are never
   kept.
