@@ -33,7 +33,7 @@ if (fixture) {
 const server = base.webServer as Exclude<typeof base.webServer, unknown[] | undefined>;
 export default defineConfig({
   ...base,
-  testMatch: ["chat-recovered-answer-length.fork.journey.ts", "chat-report-reopened.fork.journey.ts", "agent-chat-runner-reply-permalink.fork.journey.ts", "chat-new-session-reason.fork.journey.ts"],
+  testMatch: ["chat-report-reopened.fork.journey.ts", "agent-chat-runner-reply-permalink.fork.journey.ts", "chat-new-session-reason.fork.journey.ts"],
   timeout: 180_000,
   webServer: {
     ...server,

@@ -7,9 +7,8 @@ import { json, send } from "./agent-chat.shared";
 test.setTimeout(240_000);
 // The views below film their own pages; this films the last test's.
 test.use({ video: "on" });
-// Needs real runnerd and the deterministic Codex provider:
-// --config tests/e2e/playwright-runner-native.config.ts with PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY.
-test.skip(!process.env.PAPERCLIP_STOP_FAKE_CODEX, "Set PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY for real runnerd.");
+// The generic journey job has no native runner. Never fall through to an installed provider.
+test.skip(!process.env.RECOVERED_REPLY_FIXTURE, "Use tests/e2e/playwright-recovered-reply.config.ts with real runnerd.");
 
 const ENDING = 340_011;
 const REPLY = "Codex completed the fake turn.";
@@ -96,7 +95,8 @@ async function prepare(page: Page, surface: "chat" | "task") {
     const [run] = await sql`select id from heartbeat_runs where company_id = ${company.id}::uuid and status = 'running'`;
     await rowLock`begin`;
     // The recovery step starts with this row.
-    await rowLock`select 1 from native_run_finalizations where run_id = ${run.id} for update`;
+    await rowLock`select 1 from native_run_finalizations
+      where company_id = ${company.id}::uuid and run_id = ${run.id} for update`;
     await turnLock`begin`;
     await turnLock`lock table issue_documents in access exclusive mode`;
     return run.id as string;
@@ -110,13 +110,14 @@ async function prepare(page: Page, surface: "chat" | "task") {
   const letTurnSave = () => turnLock`commit`;
   const wakeSettledAt = async (runId: string) => {
     const read = async () => (await sql`select w.status, w.updated_at from agent_wakeup_requests w
-      join heartbeat_runs r on r.wakeup_request_id = w.id where r.id = ${runId}`)[0];
+      join heartbeat_runs r on r.wakeup_request_id = w.id and r.company_id = w.company_id
+      where r.company_id = ${company.id}::uuid and r.id = ${runId}`)[0];
     await expect.poll(async () => (await read()).status, WAIT).toBe("completed");
     return new Date((await read()).updated_at).getTime();
   };
   const turnSaved = async (runId: string) => {
     await expect.poll(async () => Number((await sql`select count(*) n from heartbeat_run_events
-      where run_id = ${runId} and event_type = 'run.presentation.resolved'`)[0].n), WAIT).toBe(1);
+      where company_id = ${company.id}::uuid and run_id = ${runId} and event_type = 'run.presentation.resolved'`)[0].n), WAIT).toBe(1);
     await idle();
   };
   const close = async () => {
@@ -131,7 +132,7 @@ async function prepare(page: Page, surface: "chat" | "task") {
     } }));
   };
   const agentKey = async () => (await json(await request.post(`/api/agents/${agent.id}/keys`, { data: { name: "test" } }))).token as string;
-  return { agentKey, sql, issueLock, issue: () => issue, route, first, replies, announcements, waiters, idle,
+  return { companyId: company.id, agentKey, sql, issueLock, issue: () => issue, route, first, replies, announcements, waiters, idle,
     startSecondTurn, holdEnding, endRun, wakeSettledAt, letRecoverySave, letTurnSave, turnSaved, close };
 }
 
@@ -266,6 +267,7 @@ for (const view of VIEWS) {
 
         await page.reload();
         await expect(footer(page, reply.id)).toContainText("Worked for", WAIT);
+        await expect(footer(page, turn.first.id)).toContainText("Worked for", WAIT);
         await shot("d-reloaded");
 
         if (view.name === "desktop-chat") {
@@ -279,7 +281,7 @@ for (const view of VIEWS) {
           expect((await turn.replies()).map((comment) => comment.id)).not.toContain(reply.id);
           expect.soft(await turn.announcements(reply.id), "announcements of the deleted answer").toBe(1);
           expect(Number((await turn.sql`select count(*) n from issue_comments
-            where created_by_run_id = ${runId}`)[0].n)).toBe(1);
+            where company_id = ${turn.companyId}::uuid and created_by_run_id = ${runId}`)[0].n)).toBe(1);
         }
       } finally {
         await turn.close();
@@ -407,7 +409,7 @@ test("a waiting turn's report that the agent already wrote as a note is announce
     }));
     await turn.letRecoverySave();
     await expect.poll(async () => (await turn.sql`select result_json->'presentationDecision'->>'commentId' as id
-      from heartbeat_runs where id = ${runId}`)[0].id, WAIT).toBe(note.id);
+      from heartbeat_runs where company_id = ${turn.companyId}::uuid and id = ${runId}`)[0].id, WAIT).toBe(note.id);
     await turn.letTurnSave();
     await turn.turnSaved(runId);
     expect(await turn.replies(null)).toHaveLength(2);
@@ -430,7 +432,8 @@ test("an answer that both save at the same moment is announced once", async ({ p
     await turn.endRun();
     // Both have to lock the task to save. The recovery step stands in line first.
     await turn.issueLock`begin`;
-    await turn.issueLock`select 1 from issues where id = ${turn.issue().id} for no key update`;
+    await turn.issueLock`select 1 from issues
+      where company_id = ${turn.companyId}::uuid and id = ${turn.issue().id} for no key update`;
     await turn.letRecoverySave();
     await expect.poll(() => inLine("%from \"issues\"%"), WAIT).toBeGreaterThan(0);
     await turn.letTurnSave();
@@ -442,7 +445,8 @@ test("an answer that both save at the same moment is announced once", async ({ p
 
     const replies = await turn.replies();
     expect(replies).toHaveLength(2);
-    const [run] = await turn.sql`select result_json->'presentationDecision' as decision from heartbeat_runs where id = ${runId}`;
+    const [run] = await turn.sql`select result_json->'presentationDecision' as decision from heartbeat_runs
+      where company_id = ${turn.companyId}::uuid and id = ${runId}`;
     // The turn went its own way to save: it had not seen the recovery step's answer when it chose to.
     expect(run.decision.reasonCodes).toContain("resolved_response_materialized");
     expect(run.decision.commentId).toBe(replies[1].id);
@@ -468,7 +472,7 @@ async function steerSecondMessage(page: Page, turn: Awaited<ReturnType<typeof pr
   const { queueId, revision, targetRunId, entries } = await read();
   const commentId = entries[0].comment.id;
   const [opening] = await turn.sql`select payload #>> '{prpEvent,turnId}' as turn_id from heartbeat_run_events
-    where run_id = ${targetRunId} and event_type = 'turn.started' order by seq limit 1`;
+    where company_id = ${turn.companyId}::uuid and run_id = ${targetRunId} and event_type = 'turn.started' order by seq limit 1`;
   const edited = await json(await page.request.patch(`${url}/${commentId}`, { data: {
     queueId, revision, body: `${body} EMOJI-REPLY-TO:${opening.turn_id}:input:${commentId}`,
   } }));
@@ -514,19 +518,27 @@ for (const kind of ["chat", "monitor", "steered"] as const) {
         await expect.poll(async () => (await turn.replies(null)).slice(1).map(c => c.body),
           { message: "answers committed by recovery", timeout: 30_000 }).toEqual(expected);
         const answers = (await turn.replies(null)).slice(1);
+        const savedTimes = new Map<string, string>();
         const checkAnswers = async () => {
           for (const answer of answers) {
             const shown = page.locator(`#comment-${answer.id}`);
             await expect(shown).toContainText(answer.body, WAIT);
             await expect(shown).toBeVisible();
-            if (kind === "chat") await expect(footer(page, answer.id)).toContainText("Worked for", WAIT);
+            if (kind !== "monitor") {
+              const label = footer(page, answer.id).getByTestId("task-chat-answer-end-state");
+              await expect(label).toContainText("Worked for", WAIT);
+              const elapsed = await label.innerText();
+              if (!savedTimes.has(answer.id)) savedTimes.set(answer.id, elapsed);
+              expect(elapsed).toBe(savedTimes.get(answer.id));
+            }
             expect(await turn.announcements(answer.id)).toBe(1);
           }
         };
         await checkAnswers();
         for (const answer of answers) {
           await expect.poll(() => reads.announced.has(answer.id), WAIT).toBe(true);
-          const [entry] = await turn.sql`select details from activity_log where run_id = ${runId}
+          const [entry] = await turn.sql`select details from activity_log
+            where company_id = ${turn.companyId}::uuid and run_id = ${runId}
             and action = 'issue.comment_added' and details->>'commentId' = ${answer.id}`;
           expect(entry.details).toEqual({ commentId: answer.id, authorizationReason: "internal_agent_write",
             source: "run_presentation_resolver", presentationSource: kind === "monitor" ? "semantic_result_summary" : "final_agent_message" });
@@ -539,6 +551,7 @@ for (const kind of ["chat", "monitor", "steered"] as const) {
         await page.reload();
         await checkAnswers();
         expect(await turn.replies(null)).toHaveLength(1 + expected.length);
+        if (savedTimes.size) console.log("DURATIONS", name, [...savedTimes.values()]);
         await shot("c-reloaded");
       } catch (error) {
         await shot("failure");

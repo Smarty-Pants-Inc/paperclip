@@ -7,6 +7,11 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-recovered-reply.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
       "config": "playwright-runner-native.config.ts",
       "mode": "strict",
       "native": true
