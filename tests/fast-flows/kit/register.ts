@@ -2,7 +2,7 @@
 // window size and step.
 import { test } from '@e2e-dev/web';
 import { OPEN, OTHER } from './names.ts';
-import { atRest, watch } from './rest.ts';
+import { anew, atRest, images, still, watch } from './rest.ts';
 import type { Flow, Made, Product, Stage, Unit } from './types.ts';
 
 // As a press on a link does: the page stays, only the address changes.
@@ -31,14 +31,19 @@ export function register<W, X>(product: Product<W, X>, flows: Map<string, Flow<X
       });
       here = true;
     };
-    const step = async (what: string, act: () => Promise<unknown>) => {
+    const step = async (what: string, act: () => Promise<unknown>, chance?: string) => {
       n += 1;
       await test.step(`${n} ${what}`, async () => {
         await act();
         if (!here) throw new Error('this step is on no page: the flow has not gone anywhere yet');
+        // off the page with the mouse: what it lights up would hang on half a pixel, and on when the browser notices
+        await browser.mouse.move(0, 0);
         await until(atRest, product.rest);
+        await browser.evaluate(still, { moving: product.moving, hidden: [product.passing, chance].filter(Boolean).join() });
+        await browser.evaluate(anew);
         await app.screenshot(`${n} ${what}`);
-        if (product.other) { await browser.evaluate(product.other); await app.screenshot(`${n} ${what}, ${OTHER}`); await browser.evaluate(product.other); }
+        if (product.other) { await browser.evaluate(product.other); await until(images, null); await app.screenshot(`${n} ${what}, ${OTHER}`); await browser.evaluate(product.other); }
+        await browser.evaluate(still);
       });
     };
     const kit: Stage = { app, screen, browser, role: unit.role, size: unit.size, person: unit.person, go, step };

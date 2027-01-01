@@ -1,6 +1,6 @@
 // The window for a new task, from everywhere.
 import { expect } from 'e2e';
-import { button, dialog, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { LOOKS, RECENT, button, dialog, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
 const NAME = { open: /^New [Tt]ask$/, window: 'New task', key: 'c', create: 'Create task', words: 'editable markdown', assignee: 'Select assignee', project: /Project|Onboarding/, nobody: 'No assignee' };
 const COVERS = ['components/NewIssueDialog.tsx'];
@@ -37,7 +37,7 @@ const chosen: Steps = async (x) => {
     await button(form(x), NAME.project).first().click(); await x.screen.getByRole('option', { name: new RegExp(x.project.name) }).or(button(x.screen, x.project.name)).first().click();
     await expect(form(x)).toContainText('Beta'); await expect(form(x)).toContainText(x.project.name);
   });
-  await x.step('made with both', async () => { await button(form(x), NAME.create).click(); await closed(x); await expect.poll(async () => { const t = await made(x); return [t?.assigneeAgentId, t?.projectId]; }).toEqual([x.extra.beta.id, x.project.id]); });
+  await x.step('made with both', async () => { await button(form(x), NAME.create).click(); await closed(x); await expect.poll(async () => { const t = await made(x); return [t?.assigneeAgentId, t?.projectId]; }).toEqual([x.extra.beta.id, x.project.id]); }, RECENT);
 };
 const forNobody: Steps = async (x) => {
   await x.go('/issues?view=all');
@@ -55,9 +55,9 @@ const withFile: Steps = async (x) => {
     await x.browser.locator('[role=dialog] input[type=file]').first().setInputFiles({ name: 'badges.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\n%%EOF\n') });
     await expect(form(x)).toContainText('badges.pdf');
   });
-  await x.step('made', async () => { await button(form(x), NAME.create).click(); await closed(x); await expect.poll(async () => { const t = await made(x); return t ? (await x.stored(`/api/issues/${t.id}/attachments`)).map((a: any) => a.originalFilename ?? a.filename) : []; }).toEqual(['badges.pdf']); });
+  await x.step('made', async () => { await button(form(x), NAME.create).click(); await closed(x); await expect.poll(async () => { const t = await made(x); return t ? (await x.stored(`/api/issues/${t.id}/attachments`)).map((a: any) => a.originalFilename ?? a.filename) : []; }).toEqual(['badges.pdf']); }, RECENT);
 };
-const beta = async ({ maker, world }: Make) => ({ beta: await maker.post(`/api/companies/${world.company.id}/agents`, { name: 'Beta', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['-e', ''], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }) });
+const beta = async ({ maker, world }: Make) => ({ beta: await maker.post(`/api/companies/${world.company.id}/agents`, { name: 'Beta', appearance: LOOKS, adapterType: 'process', adapterConfig: { command: process.execPath, args: ['-e', ''], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }) });
 
 export default [
   { name: 'new task: the same window from everywhere', covers: [...COVERS, 'components/Layout.tsx'], roles: { owner: everywhere, operator: everywhere, viewer: everywhere } },

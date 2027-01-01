@@ -41,7 +41,8 @@ const approvalRefused: Steps = async (x) => {
   await x.step('off after a reload, too', async () => { await x.browser.reload(); await expect(approval(x)).not.toBeChecked(); });
 };
 
-// A long walk: every page by its link.
+// A long walk: every page by its link. "Access" lists all people and companies of the server, those of other flows, too.
+const EVERYBODY = 'main .grid';
 const walk: Steps = async (x) => {
   const menu = x.screen.getByRole('navigation', { name: NAME.menu });
   await x.go('/company/settings');
@@ -49,7 +50,7 @@ const walk: Steps = async (x) => {
   for (const [name, url, words] of NAME.pages) await x.step(name, async () => {
     await menu.getByRole('link', { name, exact: true }).first().click(); await x.browser.waitForURL(url);
     await expect(x.main).toContainText(words); await expect(x.main).not.toContainText(/something went wrong|page not found/i);
-  });
+  }, name === 'Access' ? EVERYBODY : undefined);
 };
 
 export default [

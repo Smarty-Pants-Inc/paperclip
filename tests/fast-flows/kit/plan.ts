@@ -1,14 +1,22 @@
 // Which flows run on which machine.
+import { createHash } from 'node:crypto';
 import type { Flow, Share, Times, Unit } from './types.ts';
 
+// Three letters from a flow's name. No Z: flows search for "zzz" where nothing is to be found, and the search also takes names that are only like it.
+const abc = 'BCDEFGHIJKLMNOPQRSTUVWXY';
+export const lettersOf = (id: string) => [...createHash('sha256').update(id).digest().subarray(0, 3)].map((b) => abc[b % abc.length]).join('');
+
 export function unitsOf(flows: Map<string, Flow<any>>, sizes: string[], only: RegExp, copies: number): Unit[] {
-  const out: Unit[] = [], seen = new Set<string>();
+  const out: Unit[] = [], seen = new Set<string>(), taken = new Set<string>();
   for (let copy = 1; copy <= copies; copy++) for (const f of flows.values()) for (const role of Object.keys(f.roles)) for (const size of f.sizes ?? sizes) {
     const id = `${f.name} | ${role} | ${size}${copy > 1 ? ` | ${copy}` : ''}`;
-    if (!only.test(id)) continue;
     if (seen.has(id)) throw Error('duplicate id: ' + id);
     seen.add(id);
-    out.push({ id, flow: f.name, role, size, person: `${role}-${out.length + 1}` });
+    let letters = lettersOf(id);
+    for (let k = 1; taken.has(letters); k++) letters = lettersOf(`${id} ${k}`);
+    taken.add(letters);
+    if (!only.test(id)) continue;
+    out.push({ id, flow: f.name, role, size, person: `${role}-${letters.toLowerCase()}`, letters });
   }
   if (!out.length) throw Error('no flow selected');
   return out;

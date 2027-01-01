@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect } from 'e2e';
-import { SLACK, button, connectSlack, dialog, pasted, paula, readsWhy, signIn, signedOut, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { SLACK, LOOKS, button, connectSlack, dialog, pasted, paula, readsWhy, signIn, signedOut, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
 const NAME = {
   choose: 'Choose an active agent', select: (agent: string) => `Select ${agent}`, next: 'Continue', token: 'App configuration access token', advanced: 'Advanced', own: 'Use an existing app', key: 'Bot User OAuth Token', secret: 'Signing Secret', connect: 'Connect Slack app',
@@ -47,6 +47,8 @@ const later: Steps = async (x) => {
 // ---- its page
 const page = (x: X, tab: string) => x.go(`/apps/chat/${x.extra.id}/${tab}`);
 const state = async (x: X) => (await x.stored(`/api/chat-endpoints/${x.extra.id}`)).status;
+// The list of what went to and fro: the server does several things side by side, so their order is chance.
+const LIST = 'main :has(+ nav[aria-label="Activity pagination"]),main nav[aria-label="Activity pagination"]';
 // What a person would miss first: the agent's own words have to come back to where she wrote. Twice, because the server once locked itself
 // while it wrote down that Slack had taken an answer, and every later one waited for good.
 const works: Steps = async (x) => {
@@ -54,8 +56,8 @@ const works: Steps = async (x) => {
   await page(x, 'activity');
   await x.step('nothing yet', () => x.see(NAME.noActivity));
   // the agent's whole run lies in between: on a crowded machine that took 44 seconds
-  for (const [n, words] of [[1, 'Are you there?'], [2, 'And still there?']] as const) await x.step(`answer ${n} reaches her in Slack`, async () => { await her.writes(words); await expect.poll(async () => (await her.reads()).filter((s) => s === `I read: ${words}`).length, { timeout: 90_000 }).toBe(1); await expect.poll(() => messages('delivery', 'processed')).toBe(n); });
-  await x.step('its last messages', async () => { await x.browser.reload(); await x.main.getByRole('heading', { name: NAME.activity }).waitFor(); await expect(x.main.getByText(NAME.processed, visible)).toHaveCount(2); });
+  for (const [n, words] of [[1, 'Are you there?'], [2, 'And still there?']] as const) await x.step(`answer ${n} reaches her in Slack`, async () => { await her.writes(words); await expect.poll(async () => (await her.reads()).filter((s) => s === `I read: ${words}`).length, { timeout: 90_000 }).toBe(1); await expect.poll(() => messages('delivery', 'processed')).toBe(n); }, LIST);
+  await x.step('its last messages', async () => { await x.browser.reload(); await x.main.getByRole('heading', { name: NAME.activity }).waitFor(); await expect(x.main.getByText(NAME.processed, visible)).toHaveCount(2); }, LIST);
   expect(await messages('publication', 'failed')).toBe(0);
 };
 const invite: Steps = async (x) => {
@@ -82,9 +84,9 @@ const mayNotTouch: Steps = async (x) => {
 const replay: Steps = async (x) => {
   const last = async () => (await x.stored(`/api/chat-endpoints/${x.extra.id}/activity`)).find((a: any) => a.kind === 'publication' && /completed/.test(a.summary)).status;
   await page(x, 'activity');
-  await x.step('failed', async () => { await expect(button(x.main, NAME.replay).first()).toBeVisible(); expect(await last()).toBe('failed'); });
+  await x.step('failed', async () => { await expect(button(x.main, NAME.replay).first()).toBeVisible(); expect(await last()).toBe('failed'); }, LIST);
   await paula(x, x.extra).clearsTheJam();
-  await x.step('sent again', async () => { await button(x.main, NAME.replay).first().click(); await expect(x.screen.getByText(NAME.queued, visible).first()).toBeVisible(); await expect.poll(last).toBe('published'); });
+  await x.step('sent again', async () => { await button(x.main, NAME.replay).first().click(); await expect(x.screen.getByText(NAME.queued, visible).first()).toBeVisible(); await expect.poll(last).toBe('published'); }, LIST);
 };
 const removeIt: Steps = async (x) => {
   const ask = x.screen.getByRole('alertdialog', { name: NAME.asks });
@@ -130,7 +132,7 @@ const connected = (m: Make) => connectSlack(m, m.maker);
 const unlinked = (m: Make) => connectSlack(m);
 const answering = async (m: Make) => {
   const c = `/api/companies/${m.world.company.id}`, folder = path.join(m.state, 'folders', m.world.company.id); fs.mkdirSync(folder, { recursive: true });
-  const agent = await m.maker.post(`${c}/agents`, { name: 'Gamma', adapterType: 'pi_local', runner: 'legacy', adapterConfig: { command: path.join(import.meta.dirname, '../answers.mjs'), model: 'made-up/one', cwd: folder }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
+  const agent = await m.maker.post(`${c}/agents`, { name: 'Gamma', appearance: LOOKS, adapterType: 'pi_local', runner: 'legacy', adapterConfig: { command: path.join(import.meta.dirname, '../answers.mjs'), model: 'made-up/one', cwd: folder }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
   return connected({ ...m, world: { ...m.world, agent } });
 };
 // Paula writes in a jammed channel: the agent takes it up, and no answer reaches her.
@@ -143,7 +145,7 @@ const jammed = async (m: Make) => {
 };
 const elsewhere = async (m: Make) => {
   const company = await m.admin.post('/api/companies', { name: `${m.world.company.name} next door` });
-  const agent = await m.admin.post(`/api/companies/${company.id}/agents`, { name: 'Gamma', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['--version'] }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
+  const agent = await m.admin.post(`/api/companies/${company.id}/agents`, { name: 'Gamma', appearance: LOOKS, adapterType: 'process', adapterConfig: { command: process.execPath, args: ['--version'] }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
   return { ...await connectSlack({ ...m, maker: m.admin, world: { ...m.world, company, agent } }), elsewhere: company.id, prefix: company.issuePrefix };
 };
 

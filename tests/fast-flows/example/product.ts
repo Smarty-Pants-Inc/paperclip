@@ -16,6 +16,7 @@ export const product: Product<Board, Shopper> = {
   root: import.meta.dirname, base,
   sizes: { computer: { width: 1024, height: 700 }, phone: { width: 390, height: 844 } },
   rest: { main: 'main', loading: '^Loading', placeholders: '[aria-busy=true]', menu: 'nav', window: 'dialog[open]', closeNote: '[data-dismiss]', bare: '(?!)' },
+  moving: [], passing: '[data-dismiss]',
   start: (state, how) => startBoard(state, port, how.fresh ? '' : process.env.DEMO),
   async make(_state, units, _flows, taken) {
     const made: Made<Board> = { base, people: {}, worlds: {} };
