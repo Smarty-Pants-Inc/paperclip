@@ -13,6 +13,12 @@ const get = async (path, ...flags) => (await exec('gh', ['api', ...flags, 'repos
   { maxBuffer: 1 << 28, encoding: 'utf8' })).stdout;
 const pages = async path => JSON.parse(await get(path + '?per_page=100', '--paginate', '--slurp'));
 
+function emptyPlan() {
+  // The signer checks why the matrix did not run, not just the job status.
+  console.log('COUNT no Vitest files to repeat');
+  return 'No Vitest files to repeat.';
+}
+
 async function plan() {
   const pull = JSON.parse(await get('pulls/' + PR));
   if (pull.state !== 'open' || pull.head.repo?.full_name !== repo || pull.head.sha !== head ||
@@ -35,7 +41,7 @@ async function plan() {
   const completed = records.flatMap(p => p.jobs).filter(job => job.status === 'completed' &&
     ['success', 'failure'].includes(job.conclusion) && job.name.startsWith('suite / ') &&
     !job.name.startsWith(repeatPrefix));
-  if (!completed.some(job => job.conclusion === 'failure')) return 'No failed jobs to repeat.';
+  if (!completed.some(job => job.conclusion === 'failure')) return emptyPlan();
   const jobs = [];
   for (let i = 0; i < completed.length; i += 6) {
     jobs.push(...await Promise.all(completed.slice(i, i + 6).map(async job => {
@@ -50,7 +56,7 @@ async function plan() {
   if (!Array.isArray(verdict.verifiedSkippedJobIds) || !Array.isArray(verdict.open)) return 'Waiting for the combined reader.';
   const paths = planFiles(verdict.own);
   if (paths.length > 40) return 'Over 40 files. No repeats; investigate the count.';
-  if (!paths.length) return 'No Vitest files to repeat.';
+  if (!paths.length) return emptyPlan();
   const matrix = { group: batches(paths), target: [{ side: 'merge', sha: merge }, { side: 'base', sha: base }] };
   appendFileSync(GITHUB_OUTPUT, 'matrix=' + JSON.stringify(matrix) + '\n');
   return `Repeating ${paths.length} files twice at ${merge} and twice at ${base}. Reader: ${line}.`;

@@ -27,7 +27,9 @@ if repeat:
 else:
     root = Path.cwd() / "source"
     root.mkdir()
-child_env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "PNPM_HOME") if k in os.environ}
+# Some cases run only on a hosted machine and ask for the last two.
+child_env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "PNPM_HOME", "GITHUB_ACTIONS", "RUNNER_TEMP")
+             if k in os.environ}
 child_env.update(CI="true", NO_COLOR="1", MAX_WORKERS="2", PAPERCLIP_CI_NATIVE_RUNNER_LANE="1",
                  DO_NOT_TRACK="1", E2E_TELEMETRY_DISABLED="1")
 tail = collections.deque(maxlen=200)
@@ -137,9 +139,10 @@ def test():
             raise RuntimeError("Wrong repeat checkout or file count")
         validate(sha)
         print("COUNT checkout " + sha, flush=True)
-        child_env.update(GITHUB_ACTIONS="true", RUNNER_TEMP=os.environ["RUNNER_TEMP"], PAPERCLIP_VITEST_RETRY="0")
-        if "RUSTUP_TOOLCHAIN" in os.environ:
-            child_env["RUSTUP_TOOLCHAIN"] = os.environ["RUSTUP_TOOLCHAIN"]
+        child_env["PAPERCLIP_VITEST_RETRY"] = "0"
+        for name in ("RUSTUP_TOOLCHAIN", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+            if name in os.environ:
+                child_env[name] = os.environ[name]
     else:
         checkout()
     install()
@@ -148,6 +151,7 @@ def test():
         for task in ("ensure:eval-build-deps", "build:rust"):
             require("pnpm", "--filter", "@paperclipai/paperclip-runner", "run", task)
 
+    total = skipped = 0
     with tempfile.TemporaryDirectory() as tmp:
         for index, path in enumerate(files):
             if repeat:
@@ -179,11 +183,15 @@ def test():
                             and report_data.get("numPassedTests") == sum(t["status"] == "passed" for t in tests))
                 print("COUNT end " + str(len(tests) if complete else -1), flush=True)
                 continue
+            total += len(tests)
+            skipped += sum(t["status"] == "skipped" for t in tests)
             failed = [t["fullName"] for t in tests if t["status"] == "failed"]
             if failed:
                 failures.extend(f"{path}: {name}" for name in failed)
             elif code or not any(t["status"] == "passed" for t in tests):
                 failures.append(f"{path}: Vitest failed or no tests ran")
+    if skipped:
+        notes.append(f"{skipped} of {total} tests skipped")
     return "Failed" if failures else "Passed"
 
 

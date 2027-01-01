@@ -25,7 +25,7 @@ export async function reader(line) {
     [json(resolve(line, path)).name, path.replace(/\/?package\.json$/, '')]).filter(([name]) => name));
   // A line-side intermittent record is not an approval from master. Let
   // the planner and signer see those failures as candidates for repeats.
-  return { counter, known: { ...known, intermittent: [] }, dirs };
+  return { counter, known: { ...known, intermittent: (known.intermittent ?? []).filter(row => row.reviewOnly) }, dirs };
 }
 
 // The run's PR entry identifies the line and head, but its base SHA can move.
