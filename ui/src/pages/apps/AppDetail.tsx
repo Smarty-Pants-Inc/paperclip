@@ -915,6 +915,9 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       {grantsQuery.data?.capabilities.canConfigure === true && <DangerZone
         appName={appName}
         ownAppName={ownAppName}
+        connection={connection}
+        applicationMetadata={application?.metadata}
+        removalOnly
         removing={disconnectRemote.isPending}
         onRemove={() => disconnectRemote.mutate()}
       />}

@@ -132,4 +132,44 @@ for (const [device, viewport] of [["computer", { width: 1280, height: 900 }], ["
       await app.close();
     }
   });
+
+  test(`on a ${device}, an old connection that can only be removed asks nobody to connect it again, and speaks of a key only if it has one`, async ({ page, request }) => {
+    await page.setViewportSize(viewport);
+    const app = await startApp();
+    try {
+      const company = await json(await request.post("/api/companies", { data: { name: `Retired words ${device} ${Date.now()}` } }));
+      const secret = await json(await request.post(`/api/companies/${company.id}/secrets`, {
+        data: { name: "Old key", key: `old_key_${device}_${Date.now()}`, provider: "local_encrypted", value: "synthetic-old-key" },
+      }));
+      for (const [name, keyed] of [["Old calendar", false], ["Old mailbox", true]] as const) {
+        // Composio's first connector. Paperclip no longer makes such records, so the page gets one that was saved before.
+        const old = await json(await request.post(`/api/companies/${company.id}/tools/connections`, {
+          data: { name, transport: "mcp_remote", authKind: keyed ? "api_key" : "none", status: "active", enabled: true,
+            config: { url: `${app.url}?app=composio-${keyed}`, provider: "composio" },
+            ...(keyed ? {
+              credentialRefs: [{ name: "credentials.authorization", secretId: secret.id, placement: "header", key: "Authorization", prefix: "Bearer " }],
+              credentialSecretRefs: [{ secretId: secret.id, configPath: "credentials.authorization", versionSelector: "latest" }],
+            } : {}) },
+        }));
+        const left = keyed ? ` A key or sign-in from ${name} can still work there until you change or end it at ${name}.` : "";
+
+        const dialog = await openRemoval(page, company.issuePrefix, old.applicationId);
+        await expect(dialog.getByText(/^Agents lose access immediately\./)).toHaveText(`Agents lose access immediately.${left}`);
+
+        await page.goto(`/${company.issuePrefix}/apps/${old.id}`);
+        await expect(page.getByText("Connection retired")).toBeVisible();
+        await page.getByRole("button", { name: "Danger zone" }).click();
+        await expect(page.getByText(/^Agents lose access immediately\./)).toHaveText(`Agents lose access immediately.${left}`);
+        // Nothing but the removal: no pause, no other key, no new sign-in.
+        await expect(page.getByRole("switch", { name: "Pause connection" })).toHaveCount(0);
+        await expect(page.getByRole("button", { name: /^(Replace|Reconnect)/ })).toHaveCount(0);
+        await page.getByRole("button", { name: "Remove app" }).click();
+        await page.getByRole("button", { name: "Yes, remove it" }).click();
+        await expect(page.getByText(/^The connection was removed and agents can no longer use it\./)).toHaveText(`The connection was removed and agents can no longer use it.${left}`);
+        expect((await json(await request.get(`/api/tool-connections/${old.id}`))).status).toBe("archived");
+      }
+    } finally {
+      await app.close();
+    }
+  });
 }

@@ -27,7 +27,7 @@ import { connectionTransportLabel } from "@/lib/connection-transport-label";
 import { Link } from "@/lib/router";
 import type { AppDetailSectionProps } from "./types";
 import { RevokeGrantDialog } from "./IdentitiesSection";
-import { connectAgainNotice, connectionNeedsNoKey, googleContentDeletionNotice, keyStillWorksNotice, removalLeavesKey } from "@/features/connections/googleAccessRemoval";
+import { connectAgainAfterRemoval, googleContentDeletionNotice, keyStillWorksNotice, removalLeavesKey } from "@/features/connections/googleAccessRemoval";
 import { oauthStartFailureMessage } from "@/features/connections/oauthFailureMessages";
 import { describeError } from "@/api/errors";
 import { useGoogleWorkspaceServiceGate } from "@/features/connections/GoogleWorkspaceServices";
@@ -489,6 +489,7 @@ export function DangerZone({
   ownAppName = appName,
   applicationMetadata,
   connection,
+  removalOnly = false,
   galleryEntry = null,
   removing,
   onRemove,
@@ -511,6 +512,8 @@ export function DangerZone({
   /** The server goes by it too when it ends a Google sign-in. */
   applicationMetadata?: unknown;
   connection?: ToolConnection;
+  /** For a retired connection: it can be removed, but not paused, given another key or signed in to again. */
+  removalOnly?: boolean;
   galleryEntry?: AppDefinition | null;
   removing: boolean;
   onRemove: () => void;
@@ -533,10 +536,11 @@ export function DangerZone({
   const paused = connection
     ? connection.enabled === false || connection.status === "disabled"
     : false;
+  const manageable = removalOnly ? undefined : connection;
   const methodUnavailable = connection ? connectionMethodUnavailable(connection, galleryEntry) : false;
   const googleWorkspace = isGoogleWorkspaceConnectionConfig(connection?.config, connection?.transportConfig);
   const deletionNotice = googleContentDeletionNotice(connection?.contentDeletionDisabled);
-  const needsNoKey = connectionNeedsNoKey(connection);
+  const connectAgain = connectAgainAfterRemoval(connection);
 
   return (
     <Collapsible
@@ -562,7 +566,7 @@ export function DangerZone({
 
         <CollapsibleContent>
           <div className="mt-3 divide-y divide-border border-t border-border">
-            {connection && onToggleConnection ? (
+            {manageable && onToggleConnection ? (
               <div className="flex items-center justify-between gap-4 py-4">
                 <h2 className="text-sm font-medium text-foreground">Pause connection</h2>
                 <ToggleSwitch
@@ -575,10 +579,10 @@ export function DangerZone({
               </div>
             ) : null}
 
-            {connection && !methodUnavailable && connection.authKind !== "oauth" ? (
+            {manageable && !methodUnavailable && manageable.authKind !== "oauth" ? (
               <div className="py-4">
                 <KeySection
-                  connection={connection}
+                  connection={manageable}
                   galleryEntry={galleryEntry}
                   onReplaced={onReplaced ?? (() => undefined)}
                   canReplace={canReplaceCredential}
@@ -587,7 +591,7 @@ export function DangerZone({
               </div>
             ) : null}
 
-            {connection?.authKind === "oauth" && !methodUnavailable && (onReconnectIdentity || !canReplaceCredential) ? (
+            {manageable?.authKind === "oauth" && !methodUnavailable && (onReconnectIdentity || !canReplaceCredential) ? (
               <div className="flex flex-wrap items-center justify-between gap-3 py-4">
                 <div>
                   <p className="text-sm font-medium text-foreground">Reconnect</p>
@@ -635,7 +639,7 @@ export function DangerZone({
               <div>
                 <p className="text-sm font-medium text-foreground">Remove this app</p>
                 <p className="text-xs text-muted-foreground">
-                  {`Agents lose access immediately.${removalLeavesKey(connection, applicationMetadata) ? ` ${keyStillWorksNotice(ownAppName)}` : ""} ${connectAgainNotice(needsNoKey)}`}
+                  {`Agents lose access immediately.${removalLeavesKey(connection, applicationMetadata) ? ` ${keyStillWorksNotice(ownAppName)}` : ""}${connectAgain ? ` ${connectAgain}` : ""}`}
                 </p>
                 {googleWorkspace ? <p className="text-xs text-muted-foreground">{deletionNotice}</p> : null}
               </div>

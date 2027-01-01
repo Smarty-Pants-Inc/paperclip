@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { connectionRemovalToast, connectAgainNotice, connectionNeedsNoKey, googleContentDeletionNotice, keyStillWorksNotice, removalLeavesKey } from "@/features/connections/googleAccessRemoval";
+import { connectionRemovalToast, connectAgainAfterRemoval, googleContentDeletionNotice, keyStillWorksNotice, removalLeavesKey } from "@/features/connections/googleAccessRemoval";
 import { AGGREGATOR_NAMES, aggregatorManagementUrl, isAppAggregator, type AggregatorAppSnapshot, type AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps";
 import type { CatalogSource } from "./CatalogSourceFilters";
 import { ConnectorsToolbar } from "./ConnectorsToolbar";
@@ -278,7 +278,7 @@ type ConnectionRemovalTarget = {
   poolRevision?: number;
   googleWorkspace?: boolean;
   contentDeletionDisabled?: boolean;
-  needsNoKey?: boolean;
+  connectAgain?: string | null;
   leavesKey?: boolean;
 } & ({ kind: "chat"; provider: ChatProvider } | { kind?: undefined });
 
@@ -1397,7 +1397,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
                 : connectionToRemove &&
                     connectionToRemove.remainingConnectionCount > 0
                   ? `Agents lose access through this connection immediately.${connectionToRemove.leavesKey ? ` ${keyStillWorksNotice(connectionToRemove.providerName)}` : ""} Agents can still use ${connectionToRemove.providerName} through ${connectionToRemove.remainingConnectionCount} other active ${connectionToRemove.remainingConnectionCount === 1 ? "connection" : "connections"}.`
-                  : `Agents lose access immediately.${connectionToRemove?.leavesKey ? ` ${keyStillWorksNotice(connectionToRemove.providerName)}` : ""} ${connectAgainNotice(connectionToRemove?.needsNoKey === true)}`}
+                  : `Agents lose access immediately.${connectionToRemove?.leavesKey ? ` ${keyStillWorksNotice(connectionToRemove.providerName)}` : ""}${connectionToRemove?.connectAgain ? ` ${connectionToRemove.connectAgain}` : ""}`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {connectionToRemove?.googleWorkspace ? (
@@ -1619,7 +1619,7 @@ export function ConnectorCard({
                       contentDeletionDisabled: connection.contentDeletionDisabled,
                       googleWorkspace: isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig,
                         row.applications.find((application) => application.id === connection.applicationId)?.metadata),
-                      needsNoKey: connectionNeedsNoKey(connection),
+                      connectAgain: connectAgainAfterRemoval(connection),
                       leavesKey: removalLeavesKey(connection,
                         row.applications.find((application) => application.id === connection.applicationId)?.metadata),
                       accountName,

@@ -1,5 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { connectionRemovalToast, connectAgainNotice, connectionNeedsNoKey, googleContentDeletionNotice, keyStillWorksNotice, removalLeavesKey } from "@/features/connections/googleAccessRemoval";
+import { connectionRemovalToast, connectAgainAfterRemoval, googleContentDeletionNotice, keyStillWorksNotice, removalLeavesKey } from "@/features/connections/googleAccessRemoval";
 import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
 import { isGoogleWorkspaceConnectionConfig, isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
@@ -136,7 +136,7 @@ export function Connections() {
     remainingConnectionCount: number;
     googleWorkspace: boolean;
     contentDeletionDisabled?: boolean;
-    needsNoKey: boolean;
+    connectAgain: string | null;
     leavesKey: boolean;
   } | null>(null);
 
@@ -202,7 +202,7 @@ export function Connections() {
       id: string;
       appName: string;
       remainingConnectionCount: number;
-      needsNoKey: boolean;
+      connectAgain: string | null;
       leavesKey: boolean;
     }) =>
       toolsApi.archiveConnection(target.id),
@@ -213,7 +213,7 @@ export function Connections() {
       const body = target.remainingConnectionCount > 0
         ? `${target.appName} still has ${target.remainingConnectionCount} active ${target.remainingConnectionCount === 1 ? "connection" : "connections"} available to agents.`
         : `${target.appName} is no longer available to agents.`;
-      const reconnect = target.remainingConnectionCount > 0 ? undefined : connectAgainNotice(target.needsNoKey);
+      const reconnect = target.remainingConnectionCount > 0 ? undefined : target.connectAgain;
       pushToast(connectionRemovalToast({ title: "Connection deleted", body, appName: target.leavesKey ? target.appName : undefined, reconnect, providerAccess: removed?.removal?.providerAccess, signInRemoval: removed?.removal?.signInRemoval }));
       setConnectionToDelete(null);
     },
@@ -538,7 +538,7 @@ export function Connections() {
                                   googleWorkspace: isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig, application.metadata),
                                   contentDeletionDisabled: connection.contentDeletionDisabled,
                                   leavesKey: removalLeavesKey(connection, application.metadata),
-                                  needsNoKey: connectionNeedsNoKey(connection),
+                                  connectAgain: connectAgainAfterRemoval(connection),
                                 });
                               }}
                             >
@@ -576,7 +576,7 @@ export function Connections() {
             <AlertDialogDescription>
               {connectionToDelete && connectionToDelete.remainingConnectionCount > 0
                 ? `Agents lose access through this connection immediately.${connectionToDelete.leavesKey ? ` ${keyStillWorksNotice(connectionToDelete.appName)}` : ""} Agents can still use ${connectionToDelete.appName} through ${connectionToDelete.remainingConnectionCount} other active ${connectionToDelete.remainingConnectionCount === 1 ? "connection" : "connections"}.`
-                : `Agents lose access immediately.${connectionToDelete?.leavesKey ? ` ${keyStillWorksNotice(connectionToDelete.appName)}` : ""} ${connectAgainNotice(connectionToDelete?.needsNoKey === true)}`}
+                : `Agents lose access immediately.${connectionToDelete?.leavesKey ? ` ${keyStillWorksNotice(connectionToDelete.appName)}` : ""}${connectionToDelete?.connectAgain ? ` ${connectionToDelete.connectAgain}` : ""}`}
               {connectionToDelete?.googleWorkspace ? ` ${googleContentDeletionNotice(connectionToDelete.contentDeletionDisabled)}` : null}
             </AlertDialogDescription>
           </AlertDialogHeader>

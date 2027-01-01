@@ -1,4 +1,4 @@
-import { isGoogleWorkspaceConnectionConfig, isGoogleWorkspaceConnectorProfileId, isGoogleWorkspaceSourceTemplateKey, type AiSignInRemoval, type ManagedGoogleAccessRemoval, type ToolConnection } from "@paperclipai/shared";
+import { isRetiredComposioConnection, isGoogleWorkspaceConnectionConfig, isGoogleWorkspaceConnectorProfileId, isGoogleWorkspaceSourceTemplateKey, type AiSignInRemoval, type ManagedGoogleAccessRemoval, type ToolConnection } from "@paperclipai/shared";
 import type { ToastAction, ToastInput, ToastTone } from "../../context/ToastContext";
 
 export const GOOGLE_THIRD_PARTY_ACCESS_URL = "https://myaccount.google.com/connections";
@@ -89,6 +89,13 @@ export function connectAgainNotice(needsNoKey: boolean): string {
   return needsNoKey ? "You can connect it again later." : "To connect it again later, sign in or enter a key again.";
 }
 
+/** The same for a saved connection. A retired one can only be removed, so nothing is said about connecting it again. */
+export function connectAgainAfterRemoval(
+  connection: (Parameters<typeof connectionNeedsNoKey>[0] & Pick<ToolConnection, "transport" | "config">) | undefined,
+): string | null {
+  return connection && isRetiredComposioConnection(connection) ? null : connectAgainNotice(connectionNeedsNoKey(connection));
+}
+
 /**
  * Whether removing the connection also ends Paperclip's access at Google. It does for a
  * Google sign-in, through Paperclip's own connector or with another OAuth client. A pasted
@@ -134,7 +141,7 @@ export function connectionRemovalToast(input: {
   /** The app to name in the sentence about its key. Left out for chat channels, connection pools and where the removal leaves no key (`removalLeavesKey`). */
   appName?: string;
   /** Follows that sentence: how to connect again. */
-  reconnect?: string;
+  reconnect?: string | null;
   providerAccess: ManagedGoogleAccessRemoval | null | undefined;
   signInRemoval?: AiSignInRemoval | null;
 }): ToastInput {
