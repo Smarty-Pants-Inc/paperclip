@@ -8,7 +8,7 @@ import base from "./playwright.config";
 // inside every e2e shard. The fork-parallel project runs with --shard=i/n; the fork-serial project
 // runs alone on one worker, because its specs change instance-wide state.
 const SERIAL = ["for-you-blocked-zero-count.fork.journey.ts", "admin-sets-primary.fork.journey.ts", "seen-card.fork.journey.ts",
-  "project-tasks-paged.fork.journey.ts", "project-tasks-whole-view.fork.journey.ts"];
+  "organization-menu-other-servers.fork.journey.ts", "project-tasks-paged.fork.journey.ts", "project-tasks-whole-view.fork.journey.ts"];
 const workers = Number.parseInt(process.env.PAPERCLIP_E2E_WORKERS ?? "", 10)
   || Math.max(1, Math.min(4, Math.floor(os.availableParallelism() / 2)));
 const chromium = base.projects?.[0] ?? {};
