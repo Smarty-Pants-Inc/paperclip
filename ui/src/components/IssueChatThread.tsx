@@ -613,6 +613,8 @@ interface IssueChatThreadProps {
   blockerAttention?: IssueBlockerAttention | null;
   /** Children and blockers stalled on the board (`stalledDependencies` on the issue). */
   stalledDependencies?: IssueBlockerStalledWakeContext[];
+  /** Fork: the task waits for a computer and goes on by itself. */
+  waitsForSetup?: boolean;
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   scheduledRetry?: IssueScheduledRetry | null;
   recoveryAction?: IssueRecoveryAction | null;
@@ -5880,6 +5882,7 @@ export function IssueChatThread({
   liveIssueIds,
   blockerAttention = null,
   stalledDependencies,
+  waitsForSetup,
   successfulRunHandoff = null,
   scheduledRetry = null,
   recoveryAction = null,
@@ -6850,6 +6853,7 @@ export function IssueChatThread({
                     <IssueBlockedNotice
                       issueId={issueId}
                       issueStatus={issueStatus}
+                      waitsForSetup={waitsForSetup}
                       blockers={unresolvedBlockers}
                       allBlockers={blockedBy}
                       liveIssueIds={liveIssueIds}

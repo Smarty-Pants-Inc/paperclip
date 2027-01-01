@@ -149,7 +149,7 @@ import {
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
-import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitOf, setupWaitText } from "../setup-wait.fork.js";
+import { readSetupWait, setupWaitEvidence, setupWaitOf, setupWaitRecord } from "../setup-wait.fork.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
@@ -3318,7 +3318,7 @@ export function recoveryService(
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const setupWait = recoveryCause === "stranded_assigned_issue" && input.latestRun?.agentId === input.issue.assigneeAgentId
-      ? await setupWaitOf(database as Db, { companyId: input.issue.companyId, issueId: input.issue.id }, input.latestRun) : null;
+      ? await setupWaitOf(database as Db, { companyId: input.issue.companyId, issueId: input.issue.id }, input.latestRun?.id) : null;
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
@@ -3358,7 +3358,7 @@ export function recoveryService(
         ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
-        : setupWait ? setupWaitText(setupWaitCard(setupWait))
+        : setupWait ? setupWaitRecord(setupWait).message
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -4932,16 +4932,17 @@ export function recoveryService(
     return updated;
   }
 
-  /** Fork: the notice of the run that this run continued, when both ended before any work and nobody pressed Retry between. */
+  /** Fork: the notice of the run that this run continued, when both ended before any work and nobody pressed Retry between. The stranded
+   * sweep can look at the same failed run a second time, just before the next try starts: that is still the same notice. */
   async function renewWaitingNotice(tx: DbTransaction, issue: Pick<RecoveryIssue, "id" | "companyId">,
     run: NonNullable<LatestIssueRun>, notice: StrandedRecoveryEscalationNotice) {
     const context = parseObject(run.contextSnapshot);
-    const previousRunId = readNonEmptyString(context.previousRunId);
-    if (!previousRunId || context.wakeReason === "task_retry" || context.explicitUserContinuation) return false;
+    const previousRunId = context.wakeReason === "task_retry" || context.explicitUserContinuation ? null : readNonEmptyString(context.previousRunId);
+    const noticeOf = (runId: string) => sql`${issueComments.metadata}->>'sourceRunId' = ${runId}`;
     const renewed = await tx.update(issueComments).set({ body: notice.body, presentation: notice.presentation,
       metadata: notice.metadata, updatedAt: new Date() }).where(and(
       eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "system"),
-      isNull(issueComments.deletedAt), sql`${issueComments.metadata}->>'sourceRunId' = ${previousRunId}`,
+      isNull(issueComments.deletedAt), or(noticeOf(run.id), previousRunId ? noticeOf(previousRunId) : undefined),
       sql`${issueComments.presentation}->>'title' = ${notice.presentation.title ?? null}`)).returning({ id: issueComments.id });
     return renewed.length > 0;
   }
@@ -5075,14 +5076,14 @@ export function recoveryService(
     const failureStage = input.latestRun?.errorCode === "native_session_interrupted"
       ? await readRunFailureStage(tx, input.issue.companyId, input.latestRun.id) : undefined;
     const versionFailure = isClaudeCodeVersionFailure(input.latestRun) ? describeClaudeCodeVersionFailure(input.latestRun) : null;
-    // Fork: say that the task goes on by itself when the sweep continues this hold.
+    // Fork: a run that could not be set up. The notice stays in the thread, so it promises nothing.
     const setupWait = readSetupWait(recoveryAction.evidence);
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
       seed: refused
         ? { title: "Assignment refused", tone: "danger", body: recoveryAction.nextAction, nextAction: recoveryAction.nextAction }
         : versionFailure
         ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
-        : setupWait && retryOffered ? buildWaitingForSetupNoticeSeed(setupWaitCard(setupWait))
+        : setupWait && retryOffered ? buildWaitingForSetupNoticeSeed(setupWaitRecord(setupWait))
         : input.notice ?? (recoveryCause === "configuration_incomplete"
           ? buildConfigurationIncompleteRecoveryNoticeSeed(readConfigurationIncompletePayload(input.latestRun))
           : undefined),

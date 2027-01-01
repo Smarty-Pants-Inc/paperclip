@@ -25,6 +25,7 @@ import { issuesApi } from "../api/issues";
 import { taskRetryNotStartedReason } from "../hooks/useTaskRetry";
 import { agentsApi } from "../api/agents";
 import { heartbeatsApi } from "../api/heartbeats";
+import { agentErrorsToAnswer, waitsForSetup } from "../lib/inbox-setup-waits.fork";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { companyAgentsQuery } from "../lib/company-agents-query";
 import { companyLabelsQuery } from "../lib/company-labels-query";
@@ -1517,14 +1518,16 @@ function StreamlinedInbox({
   );
   const showTaskTimestamp = visibleIssueColumnSet.has("updated") && availableIssueColumnSet.has("updated");
 
+  const latestFailedRuns = useMemo(() => getLatestFailedRunsByAgent(heartbeatRuns ?? []), [heartbeatRuns]);
   const candidateFailedRuns = useMemo(
     () =>
-      getLatestFailedRunsByAgent(heartbeatRuns ?? []).filter((run) => {
+      latestFailedRuns.filter((run) => {
         const issueId = readIssueIdFromRun(run);
         return (!issueId || knownFailureContextIds.has(issueId) || !!contextIssuesError)
-          && issueById.get(issueId ?? "")?.interruption?.state !== "resolved";
+          && issueById.get(issueId ?? "")?.interruption?.state !== "resolved"
+          && !waitsForSetup(issueById.get(issueId ?? ""));
       }),
-    [heartbeatRuns, issueById, knownFailureContextIds, contextIssuesError],
+    [latestFailedRuns, issueById, knownFailureContextIds, contextIssuesError],
   );
   const failedRuns = useMemo(
     () =>
@@ -2631,10 +2634,12 @@ function StreamlinedInbox({
   const hasRunFailures = failedRuns.length > 0;
   const showCompanyAlerts = shouldShowCompanyAlerts(tab) && showAlertsCategory
     && countActiveIssueFilters(issueFilters) === 0;
+  const agentErrors = useMemo(() => agentErrorsToAnswer(dashboard?.agents.error ?? 0, latestFailedRuns,
+    (run) => issueById.get(readIssueIdFromRun(run) ?? ""), agents), [dashboard?.agents.error, latestFailedRuns, issueById, agents]);
   const showAggregateAgentError =
     showCompanyAlerts &&
     !!dashboard &&
-    dashboard.agents.error > 0 &&
+    agentErrors > 0 &&
     !hasRunFailures &&
     !dismissedAlerts.has("alert:agent-errors");
   const showBudgetAlert =
@@ -3703,8 +3708,8 @@ function StreamlinedInbox({
                   >
                     <AlertTriangle className={uiStyle("h-4 w-4 shrink-0 text-red-600 dark:text-red-400", "h-4 w-4 shrink-0 text-destructive")} />
                     <span className="text-sm">
-                      <span className="font-medium">{dashboard!.agents.error}</span>{" "}
-                      {dashboard!.agents.error === 1 ? "agent has" : "agents have"} errors
+                      <span className="font-medium">{agentErrors}</span>{" "}
+                      {agentErrors === 1 ? "agent has" : "agents have"} errors
                     </span>
                   </Link>
                   <button

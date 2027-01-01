@@ -157,9 +157,15 @@ export function sidebarBadgeService(db: Db) {
         (row) => !isSidebarBadgeItemDismissed(dismissals, `approval:${row.id}`, row.updatedAt),
       ).length;
 
-      const failures = candidates.filter(
+      const undismissed = candidates.filter(
         (row) => !isSidebarBadgeItemDismissed(dismissals, `run:${row.id}`, row.createdAt),
       );
+      // Fork: a failed run whose task only waits for a computer asks nobody, as on the Inbox page.
+      const waitingIssueIds = undismissed.flatMap((row) => row.issueId ? [row.issueId] : []);
+      const setupWaits = waitingIssueIds.length
+        ? await (await import("./recovery/quiet-setup-wait.fork.js")).setupWaitsOf(db, companyId, waitingIssueIds)
+        : null;
+      const failures = undismissed.filter((row) => !(row.issueId && setupWaits?.get(row.issueId)?.quiet));
       const failedRuns =
         failures.length === 0
           ? 0

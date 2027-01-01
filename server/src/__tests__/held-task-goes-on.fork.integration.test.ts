@@ -8,7 +8,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
+  heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -27,7 +27,10 @@ import { requestTaskRetry } from "../services/task-retry.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
+import { recoveryService } from "../services/recovery/service.js";
+import { buildNoRunningExecutionNoticeSeed } from "../services/recovery/stranded-notice.js";
 import { currentAiBlockedTaskRecovery } from "../services/satisfied-connection-intents.js";
+import { sidebarBadgeService } from "../services/sidebar-badges.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
@@ -69,7 +72,7 @@ describe("a task on hold after a failed setup", () => {
   }, 60_000);
 
   async function fixture() {
-    const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID(), issueId = randomUUID();
+    const companyId = randomUUID(), agentId = randomUUID(), otherAgentId = randomUUID(), issueId = randomUUID(), parentId = randomUUID(), blockedId = randomUUID();
     const prefix = `HL${String.fromCharCode(65 + companyCount++)}`;
     await db.insert(companies).values({ id: companyId, name: "Held task", issuePrefix: prefix, defaultResponsibleUserId: userId,
       defaultDecisionOwnerUserId: userId });
@@ -79,8 +82,12 @@ describe("a task on hold after a failed setup", () => {
       status: "idle", adapterType: "process",
       adapterConfig: { command: process.execPath, args: ["-e", "console.log('task-turn')"], cwd: process.cwd() },
       runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } })));
-    await db.insert(issues).values({ id: issueId, companyId, identifier: `${prefix}-1`, issueNumber: 1, title: "Ship the notes",
+    // The person looks after the task's parent, and after another task that waits for it.
+    await db.insert(issues).values([{ id: parentId, title: "April release" }, { id: blockedId, title: "Tell the customers" }].map((issue, index) => ({
+      ...issue, companyId, identifier: `${prefix}-${index + 2}`, issueNumber: index + 2, status: "todo", assigneeUserId: userId, responsibleUserId: userId })));
+    await db.insert(issues).values({ id: issueId, companyId, parentId, identifier: `${prefix}-1`, issueNumber: 1, title: "Ship the notes",
       status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
+    await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: blockedId, type: "blocks" });
 
     let contracts = 0;
     // The machine provider: it has none to give until the test says so.
@@ -250,8 +257,26 @@ describe("a task on hold after a failed setup", () => {
       const counts = await attentionService(db).list(companyId, { userId, view: "all", all: true, allowUnscopedAll: true, summaryOnly: true });
       return { state: card?.state, canRetry: card?.canRetry, setupWait: card?.setupWait, holdText: hold?.nextAction,
         asks: feed.items.filter(item => item.sourceKind === "recovery_action").length,
-        askedFor: feed.items.filter(item => item.sourceKind === "recovery_action").map(item => item.subject.title), counted: counts.countsBySourceKind.recovery_action,
+        askedFor: feed.items.filter(item => item.sourceKind === "recovery_action").map(item => item.subject.title),
+        counted: counts.countsBySourceKind.recovery_action + counts.countsBySourceKind.agent_error_alert,
         agentErrors: feed.items.filter(item => item.sourceKind === "agent_error_alert").length };
+    };
+    /** What Classic shows: the sidebar's count of failed runs, and the texts on the task's page and on the page of a task that waits for it. */
+    const classic = async () => {
+      const page = async (id: string) => {
+        const response = await request(app()).get(`/api/issues/${id}`);
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+        return response.body;
+      };
+      const [own, parent, blocked] = [await page(issueId), await page(parentId), await page(blockedId)];
+      const { failedRuns } = await sidebarBadgeService(db).get(companyId, { currentUserId: userId });
+      const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system")));
+      return { failedRuns, nextAction: own.activeRecoveryAction?.nextAction,
+        parentAsks: parent.stalledDependencies.map((entry: { recoveryAction: { nextAction: string } }) => entry.recoveryAction.nextAction),
+        blockerNeedsRecovery: blocked.blockedBy.filter((blocker: { activeRecoveryAction: unknown }) => blocker.activeRecoveryAction).length,
+        // Everything that was written down once and is read later.
+        saved: JSON.stringify([notices, (await db.select({ nextAction: issueRecoveryActions.nextAction }).from(issueRecoveryActions)
+          .where(eq(issueRecoveryActions.sourceIssueId, issueId)))]) };
     };
     /** A person presses the card's button, and the run starts on the server that knows the machines. */
     const retry = async () => {
@@ -262,7 +287,7 @@ describe("a task on hold after a failed setup", () => {
       await heartbeat.resumeQueuedRuns();
       await heartbeat.drainActiveRunExecutions();
     };
-    return { shown, retry, companyId, agentId, otherAgentId, issueId, machines, heartbeat, patch, patchAsAgent, finishedRun, reassess, task, runs, continuations,
+    return { shown, classic, retry, companyId, agentId, otherAgentId, issueId, machines, heartbeat, patch, patchAsAgent, finishedRun, reassess, task, runs, continuations,
       failSetup, sweep, age, later, blockedRecords, asAgent, closeHoldAsBlocked, closeHoldAsManager };
   }
   const HOLD = "system:issue.updated", REPEAT = "system:issue.status_decision_recorded";
@@ -383,7 +408,8 @@ describe("a task on hold after a failed setup", () => {
     const f = await fixture();
     await f.failSetup("Please add the April prices.");
     const message = "This run couldn’t get a computer yet. Your message is saved, and the agent starts automatically as soon as there is one.";
-    const waiting = { state: "failed", canRetry: true, setupWait: { state: "waiting", title: "Waiting for a computer", message }, holdText: message, asks: 0, askedFor: [], counted: 0, agentErrors: 0 };
+    const waiting = { state: "failed", canRetry: true, setupWait: { state: "waiting", title: "Waiting for a computer", message },
+      holdText: "This run couldn’t get a computer, so no agent work started. Your message is saved.", asks: 0, askedFor: [], counted: 0, agentErrors: 0 };
     expect.soft(await f.shown()).toEqual(waiting);
     await f.retry();
     expect((await f.runs()).map(run => run.errorCode)).toEqual(["setup_failed", "setup_failed"]);
@@ -393,13 +419,36 @@ describe("a task on hold after a failed setup", () => {
     expect((await f.continuations()).map(run => run.status)).toEqual(["succeeded"]);
   }, 120_000);
 
+  it("stays the same quiet wait when the stranded sweep looks just before the next try starts", async () => {
+    const f = await fixture();
+    await f.failSetup("Please add the April prices.");
+    const before = await f.shown();
+    // The assigned-work sweep has lifted the block and is about to start the next run.
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    await f.heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+    expect((await f.task()).status).toBe("blocked");
+    expect.soft(await f.shown()).toEqual(before);
+    expect.soft(await f.classic()).toMatchObject({ failedRuns: 0, parentAsks: [], blockerNeedsRecovery: 0 });
+    expect.soft((await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system")))).map(notice => notice.presentation?.title))
+      .toEqual(["No computer for this run"]);
+    // The next run gets a computer and fails at its work. The hold is still open, and nothing of the wait is left on it.
+    const [lost] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, status: "failed",
+      errorCode: "process_lost", error: "The agent's process ended", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: f.issueId, taskId: f.issueId },
+      resultJson: { executionRecovery: { kind: "provider_turn", providerWorkStarted: true } } }).returning();
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    await recoveryService(db, { enqueueWakeup: f.heartbeat.wakeup }).escalateStrandedAssignedIssue({ issue: await f.task(),
+      previousStatus: "in_progress", latestRun: lost!, notice: buildNoRunningExecutionNoticeSeed({ status: "in_progress" }) });
+    expect(await f.shown()).toMatchObject({ setupWait: undefined, asks: 1, holdText: "This attempt could not be finished. Press Retry to start it again from the saved work." });
+  }, 120_000);
+
   it("says that it waits to start when the workspace could not be set up", async () => {
     const f = await fixture();
     Object.assign(f.machines, { available: true, workspace: false });
     await f.failSetup("Please add the April prices.");
     const message = "This task’s workspace couldn’t be set up yet, so no work has started. Your message is saved, and Paperclip tries again automatically.";
     expect.soft(await f.shown()).toEqual({ state: "failed", canRetry: true, setupWait: { state: "waiting", title: "Waiting to start", message },
-      holdText: message, asks: 0, askedFor: [], counted: 0, agentErrors: 0 });
+      holdText: "This task’s workspace couldn’t be set up for this run, so no agent work started. Your message is saved.", asks: 0, askedFor: [], counted: 0, agentErrors: 0 });
     // Another failure of the same agent still asks for a person.
     await db.update(agents).set({ status: "error", errorReason: "The agent's own command was not found" }).where(eq(agents.id, f.agentId));
     expect.soft((await f.shown()).agentErrors).toBe(1);
@@ -412,6 +461,7 @@ describe("a task on hold after a failed setup", () => {
     const f = await heldTask();
     expect((await f.shown()).setupWait?.message).toBe("This run couldn’t get a computer yet. The agent starts automatically as soon as there is one.");
     await f.patch({ status: "blocked" });
+    expect(await f.shown()).toMatchObject({ asks: 1, counted: 1, agentErrors: 0 });
     expect((await f.shown()).setupWait).toEqual({ state: "blocked", title: "This task is blocked", message: "Nothing starts until it’s unblocked." });
     // Unlike the sweep, the person's own Retry starts the work: so the card keeps its button.
     f.machines.available = true;
@@ -422,24 +472,40 @@ describe("a task on hold after a failed setup", () => {
     expect((await f.runs()).at(-1)?.status).toBe("succeeded");
   }, 120_000);
 
+  const LEFT = "This run couldn’t get a computer, and Paperclip isn’t trying again by itself. Your message is saved. Look at the task to decide how it goes on.";
+
+  // The agent records the same error as its failed run. A different message would be an independent alert.
+  async function providerRefusal(f: Held, reason: string) {
+    const error = `Reusable sandbox lease "box-1" could not be resumed (cause=${reason}); the lease was preserved and no replacement was created.`;
+    await db.update(heartbeatRuns).set({ errorCode: "reusable_sandbox_resume_failed", error })
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.errorCode, "setup_failed")));
+    await db.update(agents).set({ errorReason: error }).where(eq(agents.id, f.agentId));
+  }
+
   it.each([
     { who: "its agent is paused", act: (f: Held) => db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId)),
       undo: (f: Held) => db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId)) },
-    { who: "its agent is terminated", act: (f: Held) => db.update(agents).set({ status: "terminated" }).where(eq(agents.id, f.agentId)) },
+    { who: "its agent is terminated", counts: 0, // The sidebar never counts the runs of a terminated agent.
+      act: (f: Held) => db.update(agents).set({ status: "terminated" }).where(eq(agents.id, f.agentId)) },
     { who: "the block is older than a week", act: (f: Held) => f.age(8 * 24 * 60) },
-    { who: "the agent blocked it with a reason", act: (f: Held) => f.patchAsAgent({ status: "blocked", comment: "Waiting for the new price list." }) },
-    { who: "the provider answers with a plain 403", act: (f: Held) => db.update(heartbeatRuns).set({ errorCode: "reusable_sandbox_resume_failed",
-      error: 'Reusable sandbox lease "box-1" could not be resumed (cause=provider_error status=403); the lease was preserved and no replacement was created.' })
-      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.errorCode, "setup_failed"))) },
-  ] as Array<{ who: string; act: (f: Held) => Promise<unknown>; undo?: (f: Held) => Promise<unknown> }>)(
-    "asks a person, in the list and in the counts, when nobody tries again because $who", async ({ act, undo }) => {
+    { who: "the agent blocked it with a reason", counts: 0, // The agent's newest run, which wrote the reason, did not fail.
+      act: (f: Held) => f.patchAsAgent({ status: "blocked", comment: "Waiting for the new price list." }) },
+    { who: "the provider answers with a plain 403", act: (f: Held) => providerRefusal(f, "provider_error status=403") },
+  ] as Array<{ who: string; act: (f: Held) => Promise<unknown>; undo?: (f: Held) => Promise<unknown>; counts?: number }>)(
+    "asks a person, in the list and in the counts, when nobody tries again because $who", async ({ act, undo, counts = 1 }) => {
     const f = await fixture();
     await f.failSetup("Please add the April prices.");
     expect.soft(await f.shown()).toMatchObject({ asks: 0, counted: 0, setupWait: { state: "waiting" } });
+    const quiet = await f.classic();
+    expect.soft(quiet).toMatchObject({ failedRuns: 0, parentAsks: [], blockerNeedsRecovery: 0 });
+    // Nothing that was written down promises a start: it is still there when the agent is paused.
+    expect.soft(quiet.saved).toContain("couldn’t get a computer");
+    expect.soft(quiet.saved).not.toMatch(/automatically|by itself|as soon as|waiting for/i);
     await act(f);
-    const left = await f.shown();
-    expect.soft(left).toMatchObject({ asks: 1, counted: 1 });
-    expect.soft(left.askedFor).toEqual(["This run couldn’t get a computer, and Paperclip isn’t trying again by itself. Your message is saved. Look at the task to decide how it goes on."]);
+    const left = await f.shown(), asked = await f.classic();
+    expect.soft(asked).toMatchObject({ failedRuns: counts, nextAction: LEFT, parentAsks: [LEFT], blockerNeedsRecovery: 1 });
+    expect.soft(left).toMatchObject({ asks: 1, counted: 1, agentErrors: 0 });
+    expect.soft(left.askedFor).toEqual([LEFT]);
     // Nor does the task itself promise that it goes on.
     expect.soft(left.setupWait?.state).not.toBe("waiting");
     f.machines.available = true;
@@ -448,6 +514,7 @@ describe("a task on hold after a failed setup", () => {
     if (!undo) return;
     await undo(f);
     expect.soft(await f.shown()).toMatchObject({ asks: 0, counted: 0, setupWait: { state: "waiting" } });
+    expect.soft(await f.classic()).toMatchObject({ failedRuns: 0, parentAsks: [], blockerNeedsRecovery: 0 });
     await f.sweep();
     expect((await f.continuations()).map(run => run.status)).toEqual(["succeeded"]);
   }, 120_000);
@@ -456,10 +523,21 @@ describe("a task on hold after a failed setup", () => {
     const f = await fixture();
     const run = await f.failSetup();
     const scope = { companyId: f.companyId, issueId: f.issueId };
-    expect(await setupWaitOf(db, scope, run)).toMatchObject({ missing: "computer" });
-    const refused = (cause: string) => ({ ...run, errorCode: "reusable_sandbox_resume_failed", error: `Reusable sandbox lease "box-1" could not be resumed (cause=${cause}); the lease was preserved and no replacement was created.` });
-    expect(await setupWaitOf(db, scope, refused("provider_unavailable status=503"))).toMatchObject({ missing: expect.any(String) });
-    expect(await setupWaitOf(db, scope, refused("provider_error status=403"))).toBeNull();
+    expect(await setupWaitOf(db, scope, run.id)).toMatchObject({ missing: "computer" });
+    await providerRefusal(f, "provider_unavailable status=503");
+    expect(await setupWaitOf(db, scope, run.id)).toMatchObject({ missing: expect.any(String) });
+    await db.update(heartbeatRuns).set({ error: "The lease could not be resumed (cause=provider_error status=403)" }).where(eq(heartbeatRuns.id, run.id));
+    expect(await setupWaitOf(db, scope, run.id)).toBeNull();
+  }, 120_000);
+
+  it("keeps waiting after a temporary 503 rather than a plain 403 from the provider", async () => {
+    const f = await fixture();
+    await f.failSetup();
+    await providerRefusal(f, "provider_unavailable status=503");
+    expect(await f.shown()).toMatchObject({ asks: 0, counted: 0, setupWait: { state: "waiting" } });
+    f.machines.available = true;
+    await f.sweep();
+    expect((await f.continuations()).map(item => item.status)).toEqual(["succeeded"]);
   }, 120_000);
 
   it("still shows the agent's error when another run failed with the same words", async () => {
@@ -470,7 +548,7 @@ describe("a task on hold after a failed setup", () => {
     expect((await f.shown()).agentErrors).toBe(0);
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed", errorCode: "adapter_failed",
       error: waiting.error, startedAt: new Date(), finishedAt: new Date() });
-    expect(await f.shown()).toMatchObject({ asks: 0, agentErrors: 1 });
+    expect(await f.shown()).toMatchObject({ asks: 0, agentErrors: 1, counted: 1 });
   }, 120_000);
 
   it("leaves a block that a person makes between the sweep's decision and the start of the run", async () => {
@@ -497,10 +575,11 @@ describe("a task on hold after a failed setup", () => {
       await f.later(90);
     }
     expect((await f.continuations()).map(run => run.errorCode)).toEqual(Array(12).fill("setup_failed"));
-    // One notice for the whole wait. It says that the task goes on by itself, and it names the latest try.
+    // One notice for the whole wait. It says what happened, stays true whatever comes next, and names the latest try.
     const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
-    expect(notices.map(notice => notice.presentation?.title)).toEqual(["Waiting for a computer"]);
-    expect(notices[0]!.body).toContain("starts automatically as soon as there is one");
+    expect(notices[0]!.authorType).toBe("system");
+    expect(notices.map(notice => notice.presentation?.title)).toEqual(["No computer for this run"]);
+    expect(notices[0]!.body).toBe("This run couldn’t get a computer, so no agent work started.");
     expect(notices[0]!.metadata?.sourceRunId).toBe((await f.runs()).at(-1)!.id);
     expect(notices[0]!.updatedAt.getTime()).toBeGreaterThan(notices[0]!.createdAt.getTime());
     f.machines.available = true;
@@ -520,7 +599,7 @@ describe("a task on hold after a failed setup", () => {
     }
     expect(hours).toBeGreaterThan(24);
     expect(await activeHolds()).toMatchObject([{ cause: "fresh_continuation_limit_reached", ownerType: "board" }]);
-    expect.soft(await f.shown()).toMatchObject({ asks: 1, counted: 1, canRetry: true, setupWait: { state: "stopped", title: "Still no computer after 2 days",
+    expect.soft(await f.shown()).toMatchObject({ asks: 1, counted: 1, agentErrors: 0, canRetry: true, setupWait: { state: "stopped", title: "Still no computer after 2 days",
       message: "Paperclip has stopped trying. Nothing starts until you press Retry.",
       readerMessage: "Paperclip has stopped trying. Nothing starts until someone who may retry this task does." } });
     const count = (await f.continuations()).length;

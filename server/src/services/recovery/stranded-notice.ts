@@ -37,6 +37,8 @@ export type StrandedRecoveryNoticeSeed = {
   title: string;
   tone: IssueCommentPresentation["tone"];
   nextAction?: string;
+  /** Fork: who decides, when "Waiting for you" would not stay true. */
+  owner?: string;
 };
 
 export const SAVED_WORK_HELD_SENTENCE = "Paperclip is holding this task until its saved work is settled.";
@@ -190,13 +192,14 @@ export function buildNoRunningExecutionNoticeSeed(input: {
   };
 }
 
-/** Fork: the run could not be set up, and the assigned-work sweep tries the task again without a person. */
-export function buildWaitingForSetupNoticeSeed(card: { title: string; message: string }): StrandedRecoveryNoticeSeed {
+/** Fork: the run could not be set up. The task's own status line says whether the assigned-work sweep tries it again. */
+export function buildWaitingForSetupNoticeSeed(record: { title: string; message: string }): StrandedRecoveryNoticeSeed {
   return {
-    body: card.message,
-    title: card.title,
+    body: record.message,
+    title: record.title,
     tone: "warning",
-    nextAction: "Paperclip tries again by itself.",
+    nextAction: "See the task's status.",
+    owner: "The board",
   };
 }
 
@@ -649,7 +652,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
       : keyValueRow(
           "Recovery owner",
           // A pre-dispatch provider outage needs no board decision, only Retry.
-          input.recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ? "Retry when ready" : "Waiting for you",
+          (seed && "owner" in seed ? seed.owner : null) ?? (input.recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ? "Retry when ready" : "Waiting for you"),
         ),
     keyValueRow(
       "Next action",
