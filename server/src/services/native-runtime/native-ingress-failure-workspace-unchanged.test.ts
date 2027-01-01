@@ -3,11 +3,12 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns,
-  issues, nativeRunFinalizations, nativeRunnerCheckpoints,
+  issues, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations,
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
+import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -111,5 +112,27 @@ const support = await getEmbeddedPostgresTestSupport();
     const f = await seed({ failureDetail: { ...ingressFailure, providerEventsExist: true } });
     await preserveNativeFailedWorkspace(db, await readRun(f.runId));
     expect((await readRun(f.runId)).resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed" });
+  });
+
+  // Fork: the next start of the task gets the folder through this release, or not at all. A start that was taken back before it worked
+  // kept the folder for good if the settings had been compared for it, and nobody answered any more.
+  const compared = { phase: "workspace_config_freshness", status: "succeeded" };
+  it.each<[string, boolean, { phase: string; status: string }[], boolean?]>([
+    ["only compared the settings: the next start has the folder", true, [compared]],
+    ["compared them and ran a setup command: held", false, [compared, { phase: "remote_workspace_provision", status: "succeeded" }]],
+    ["failed to compare them: held", false, [{ ...compared, status: "failed" }]],
+    ["is still comparing them: held", false, [{ ...compared, status: "running" }]],
+    ["compared them and began its turn: held", false, [compared], true],
+  ])("a start that was taken back and %s", async (_what, free, operations, providerTurn = false) => {
+    const { issueId, runId, workspaceId } = await seed({ providerTurn });
+    if (!providerTurn) await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, runId));
+    await db.update(nativeRunFinalizations).set({ attempt: 0, failureCode: null, failureDetail: null }).where(eq(nativeRunFinalizations.runId, runId));
+    await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: null, error: null }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(workspaceOperations).values(operations.map(operation => ({ ...operation, companyId, issueId, heartbeatRunId: runId,
+      executionWorkspaceId: workspaceId, startedAt: new Date() })));
+    await db.transaction(tx => releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId, workspaceId, runId }));
+    expect(readRemoteWorkspaceAuthority((await readWorkspace(workspaceId)).metadata))
+      .toMatchObject(free ? { dirty: false, writerRunId: null } : { dirty: true, writerRunId: runId });
   });
 });
