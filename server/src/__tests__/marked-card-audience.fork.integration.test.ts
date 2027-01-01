@@ -286,4 +286,30 @@ describeEmbeddedPostgres("a marked card that names nobody is for people (fork)",
       expect(codeOf({ body: {} })).toBeNull();
     }
   }, 30_000);
+
+  it("RE8: on a marked card addressed to him the refusal names nobody, in its text or beside it, whatever keeps the decision on the card", async () => {
+    const governed = async (rule: Record<string, unknown>) => {
+      const w = await world();
+      await ctx.db.update(companies).set({ interactionResolverGovernance: { request_confirmation: rule } as never }).where(eq(companies.id, w.companyId));
+      return w;
+    };
+    const tries: Record<string, [() => Promise<TouchesWorld>, Record<string, unknown>]> = {
+      "not_creator": [() => world(), { resolverPolicy: "not_creator" }],
+      "own_click_required": [() => world(), { ownClickRequired: true }],
+      "the org's cap": [() => governed({ cap: "human_only" }), {}],
+      "the org's default": [() => governed({ defaultPolicy: "human_only" }), {}],
+      "the org's cap, without a mark": [() => governed({ cap: "human_only" }), { touches: undefined }],
+    };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, [make, extra]] of Object.entries(tries)) {
+      const w = await make();
+      const item = await asksInChat(w, { addresseeUserId: w.P, ...extra });
+      const sp = await turn(w);
+      const res = await record(sp.http, item, sp.said);
+      outcomes[name] = { status: res.status, told: String(res.body.error ?? "").includes(OPEN), names: /Pat|Kim/.test(res.text), card: (await row(item)).status };
+    }
+    // Without the mark the refusal says whom the card waits for, as before.
+    const AS_BEFORE = { status: 403, told: false, names: true, card: "pending" };
+    expect(outcomes).toEqual(Object.fromEntries(Object.keys(tries).map(name => [name, name.endsWith("without a mark") ? AS_BEFORE : { status: 403, ...TOLD }])));
+  }, 120_000);
 });
