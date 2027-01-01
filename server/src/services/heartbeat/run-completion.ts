@@ -1265,8 +1265,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
-      // Nothing waits on this cancelled task any more (`answeredCancelledTask`).
-      let taskCancelled = false;
       try {
         let finalAgentMessage =
           await measureRunPhase("response.resolve", () => findLatestCompletedFinalAgentMessage(
@@ -1305,7 +1303,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ? await measureRunPhase("response.resolve", () => answeredCancelledTask({
               db, companyId: livenessRun.companyId, issueId, runId: livenessRun.id })) : null;
         if (cancelledTask) {
-          taskCancelled = true;
           finalAgentMessage = await measureRunPhase("response.resolve", () => findLatestFinalAgentMessage(db, {
             companyId: livenessRun.companyId, runId: livenessRun.id, ...cancelledTask }));
         }
@@ -1336,8 +1333,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             && (chatProseBesideCardEnabled() || finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD ||
               (Boolean(finalAgentMessage) && Boolean(issueId) && await finalFollowsOwnCard(db, { companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id, finalSeq: finalAgentMessage!.seq }))),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
-          taskCancelled,
-          runComments: issueId && existingRunComment && (finalAgentMessage || taskCancelled) && livenessRun.runtimeMode === "native"
+          taskCancelled: cancelledTask !== null,
+          runComments: issueId && existingRunComment && (finalAgentMessage || cancelledTask) && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
               clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
               eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
@@ -1603,7 +1600,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         livenessRun,
         agent,
         resolvedPresentationDecision,
-        taskCancelled,
       );
       const conversationSettled = await settleConversationTurn(db, livenessRun, { cardWaitNotice: true });
       // The next run may be admitted as soon as the issue is released: save the
