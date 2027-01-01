@@ -80,6 +80,8 @@ function compactOversizedRecoveryOutcome(entry: RecoveryOutcomeEntry): RecoveryO
 function selectBoundedRecoveryOutcomes(
   reconciliations: Array<{ id: string; evidence: Record<string, unknown> }>,
   priorityRunIds: Set<string>,
+  /** Fork: the decision that the wake is about. It stands beside the others, in the place of none: the next wake would take that one for new. */
+  wakeActionId?: string | null,
 ): RecoveryOutcomeEntry[] {
   const entries: RecoveryOutcomeEntry[] = reconciliations
     .filter((row) => row.evidence.executionReconciliation)
@@ -115,6 +117,13 @@ function selectBoundedRecoveryOutcomes(
       selected.set(index, candidate);
       totalBytes += separatorBytes + candidateBytes;
     }
+  }
+
+  const wakeIndex = entries.findIndex((entry) => entry.recoveryActionId === wakeActionId);
+  if (wakeIndex >= 0 && !selected.has(wakeIndex)) {
+    const entry = entries[wakeIndex]!;
+    selected.set(wakeIndex, Buffer.byteLength(JSON.stringify(entry), "utf8") + 2 > MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES
+      ? compactOversizedRecoveryOutcome(entry) : entry);
   }
 
   return [...selected.entries()]
@@ -1120,7 +1129,7 @@ export async function buildExecutionContinuation(input: {
     ...(interruptedRunId ? { interruptedRunId } : {}),
     ...(resumeDelta ? { resumeDelta } : {}),
     ...(answeredBy ? { answeredBy } : {}),
-    recoveryOutcomes: selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds),
+    recoveryOutcomes: selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds, string(input.context.recoveryActionId)),
     version: 1,
     companyId,
     issueId,
