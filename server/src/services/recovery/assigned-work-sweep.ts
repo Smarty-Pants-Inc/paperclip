@@ -50,6 +50,7 @@ import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockDecisionSql } from ".
 import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
+import { taskHasRunOrQueuedWake } from "./task-first-run.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
@@ -1185,6 +1186,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // stuck one, or a refused wake, stays a violation spaced by the claim; a block lifted for it is put back.
     const continued = !run && !continuedBefore && await wakeBecameFreshContinuation(db, issue.companyId, issue.id);
     if (!run) await release();
+    // Fork: the assigner's wake, or another server's sweep, started the task's first run after the claim. Nothing was
+    // continued or refused here, so the history says nothing and no attempt counts. A block that the claim lifted stays told.
+    if (!run && !continued && !facts.latestRun && !claimed.restoredTo
+      && await taskHasRunOrQueuedWake(db, { companyId: issue.companyId, issueId: issue.id })) {
+      pace?.release();
+      await db.delete(activityLog).where(eq(activityLog.id, claimed.activityId));
+      return { verdict: claimed.verdict, outcome: "changed", retryAt: null };
+    }
     if (!run && !continued && claimed.restoredTo) await revertRestoredBlock(issue, claimed);
     await settleContinuationActivity(claimed, claimed.reason, run || continued ? "queued" : "not_started", continued
       ? { continuedFromSavedWork: "true" }

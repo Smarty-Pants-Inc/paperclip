@@ -111,6 +111,9 @@ const PROVIDER_LIMIT_CAUSES = new Set(["provider_quota", "native_provider_usage_
 /** How long a just-finished run may still be settling (retry scheduling,
  * claim release) before its task is judged. A re-check follows at the end. */
 export const SETTLING_GRACE_MS = 90_000;
+/** Fork: how long both sweeps leave a changed task that its assignee has yet to run to its assigner's own wake. On a
+ * busy server the slowest of 294 ordinary assignment wakes took 2.4 s. */
+export const ASSIGNER_WAKE_GRACE_MS = 15_000;
 /** Upper bound on how long another server's lease can keep a finished run settling. */
 export const SETTLING_MAX_MS = 5 * 60_000;
 export const SYSTEM_RECOVERY_WORKING_BOUND_MS = 17 * 60_000;
@@ -426,7 +429,10 @@ function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = f
  * new assignment, the dependency wake follows a resolved blocker. Each grants
  * SETTLING_GRACE_MS from its own event; routine touches (comments, reads,
  * labels) never count. A held controller lease can extend the run's window,
- * but never past SETTLING_MAX_MS after the run ended. */
+ * but never past SETTLING_MAX_MS after the run ended.
+ * Fork: a task can also be assigned, or handed over, long after it was
+ * created, and nothing saved with that says when. So until its assignee runs
+ * it, its last change counts, for the short ASSIGNER_WAKE_GRACE_MS only. */
 function settlingUntil(facts: AssignedWorkFacts, now: Date): Date | null {
   const run = facts.latestRun;
   const candidates: number[] = [];
@@ -437,6 +443,8 @@ function settlingUntil(facts: AssignedWorkFacts, now: Date): Date | null {
   }
   // A task that never ran: its assignment was just created.
   if (!run && facts.issue.createdAt) candidates.push(facts.issue.createdAt.getTime() + SETTLING_GRACE_MS);
+  const notYetRunByAssignee = !run || Boolean(run.agentId && run.agentId !== facts.issue.assigneeAgentId);
+  if (notYetRunByAssignee && facts.issue.status !== "blocked") candidates.push(facts.issue.updatedAt.getTime() + ASSIGNER_WAKE_GRACE_MS);
   if (facts.lastBlockerResolvedAt) candidates.push(facts.lastBlockerResolvedAt.getTime() + SETTLING_GRACE_MS);
   if (!candidates.length) return null;
   const until = Math.max(...candidates);

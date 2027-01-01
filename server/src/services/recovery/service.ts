@@ -66,7 +66,7 @@ import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
-import { continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
+import { ASSIGNER_WAKE_GRACE_MS, continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -1033,9 +1033,6 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 // item. Treat an accepted interaction as stranded only once its accept-time
 // wake has had time to appear.
 const INTERACTION_CONTINUATION_RECOVERY_GRACE_MS = 2 * 60_000;
-// How long a changed todo that never ran is left to its assigner's own wake. On a busy server the slowest of 294
-// ordinary assignment wakes took 2.4 s. Shorter than SETTLING_GRACE_MS, so the assigned-work sweep still looks later.
-const ASSIGNER_WAKE_GRACE_MS = 15_000;
 const SOURCE_BLOCK_UPDATE_RETRY_MS = 5 * 60_000;
 
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
@@ -5959,6 +5956,19 @@ export function recoveryService(
         continue;
       }
 
+      // The assigner sends its own wake right after the assignment commits.
+      // Start the task here only when that wake had its time and was lost.
+      // A pass that cannot look again starts it now, or nobody would.
+      const leftToAssigner = () => {
+        const wakeDueBy = issue.updatedAt.getTime() + ASSIGNER_WAKE_GRACE_MS;
+        if (!opts?.onDeferredDeadline || Date.now() >= wakeDueBy) return false;
+        opts.onDeferredDeadline(wakeDueBy);
+        result.skipped += 1;
+        return true;
+      };
+      // Handed over: the last run was another agent's.
+      if (issue.status !== "in_review" && latestRun && latestRun.agentId !== agentId && leftToAssigner()) continue;
+
       if (await hasPendingWakeInteraction(db, issue.companyId, issue.id)) {
         result.skipped += 1;
         continue;
@@ -6657,15 +6667,7 @@ export function recoveryService(
             continue;
           }
 
-          // The assigner sends its own wake right after the assignment commits.
-          // Start the task here only when that wake had its time and was lost.
-          // A pass that cannot look again starts it now, or nobody would.
-          const assignerWakeDueBy = issue.updatedAt.getTime() + ASSIGNER_WAKE_GRACE_MS;
-          if (opts?.onDeferredDeadline && Date.now() < assignerWakeDueBy) {
-            opts.onDeferredDeadline(assignerWakeDueBy);
-            result.skipped += 1;
-            continue;
-          }
+          if (leftToAssigner()) continue;
 
           if (await isInvocationBudgetBlocked(issue, agentId)) {
             result.skipped += 1;

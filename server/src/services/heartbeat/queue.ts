@@ -22,6 +22,7 @@ import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, W
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
+import { taskHasRunOrQueuedWake } from "../recovery/task-first-run.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { pendingHeldReview } from "../held-github-review.js";
@@ -6591,15 +6592,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           )) return { kind: "skipped" as const };
           // Fork: a sweep starts a task that never ran. Every server sweeps it at the same moment, and its assigner's
           // wake can land after the sweep's last read, so what the sweep read is asked again under the issue lock.
-          if (issueStateGuard?.firstRunOnly && (
-            await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-              eq(heartbeatRuns.companyId, issue.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`,
-            )).limit(1).then(rows => rows.length > 0) ||
-            await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-              eq(agentWakeupRequests.companyId, issue.companyId), sql`${agentWakeupRequests.status} = 'queued'`,
-              sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-            )).limit(1).then(rows => rows.length > 0)
-          )) return { kind: "skipped" as const };
+          if (issueStateGuard?.firstRunOnly && await taskHasRunOrQueuedWake(tx as unknown as Db,
+            { companyId: issue.companyId, issueId: issue.id })) return { kind: "skipped" as const };
           if (
             issueStateGuard &&
             (!issueStateGuard.statuses.includes(issue.status) ||

@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companies, companyMemberships, heartbeatRuns, issues } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
-import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
+import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/assigned-work-sweep.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 
 // Fork: an assigned todo gets its first run from its assigner's wake. The recovery sweep starts it only when that wake
-// was lost, and every server sweeps the same task at the same moment. Real PostgreSQL, the real queue, claim and sweeps.
+// was lost, and every server sweeps the same task at the same moment. There are two sweeps, and both wait for that wake.
+// Real PostgreSQL, the real queue, claim and sweeps.
 // The first run is held where the faults happened: claimed, but not yet registered by the server that executes it, with
 // its task still todo. A wake that lands then finds no run to join, so it queues a second one.
 describeAttentionEmbeddedPostgres("first run of an assigned todo (fork)", () => {
@@ -41,7 +42,7 @@ describeAttentionEmbeddedPostgres("first run of an assigned todo (fork)", () => 
     const runs = () => h.db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
     /** Once the task has a run, its first one is claimed and held. */
-    const settled = async () => { if ((await runs()).length > 0) await firstClaim; };
+    const settled = async () => { if ((await runs()).some(run => !["succeeded", "failed"].includes(run.status))) await firstClaim; };
     cleanups.push(async () => { letRun(); await drainHeartbeatRunsToQuiescence(h.db, heartbeat); });
     /** What create_task sends once the task it made is committed. */
     const assignerWake = async () => {
@@ -71,7 +72,37 @@ describeAttentionEmbeddedPostgres("first run of an assigned todo (fork)", () => 
       await settled();
       return { dispatched: result.assignmentDispatched, deadlines };
     };
-    return { companyId, assigneeId, issueId, assignedAt, heartbeat, runs, settled, assignerWake, heldSweep, sweep };
+    /** The other sweep, which continues any assigned task that has no run and no wake. */
+    const assignedWork = async (beforeWake?: () => Promise<unknown>) => {
+      const deadlines: number[] = [];
+      const check = await assignedWorkSweep(h.db, { enqueueWakeup: async (agentId, opts) => {
+        await beforeWake?.();
+        return heartbeat.wakeup(agentId, opts);
+      } }).checkIssue({ companyId, issueId, onDeferredDeadline: at => deadlines.push(at) });
+      await settled();
+      return { check, deadlines };
+    };
+    /** What the task's history says about being continued without a person. */
+    const continuedLines = () => h.db.select({ details: activityLog.details }).from(activityLog).where(and(
+      eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId), eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION)));
+    /** The task was made long ago. Its assignment is its last change. */
+    const assignedAgo = async (ms: number) => {
+      const at = new Date(Date.now() - ms);
+      await h.db.update(issues).set({ updatedAt: at }).where(eq(issues.id, issueId));
+      return at;
+    };
+    /** The assigner worked on the task before, half an hour ago, and then handed it over. */
+    const ranForAssigner = async (status: string) => {
+      const at = new Date(Date.now() - 30 * 60_000);
+      await h.db.insert(heartbeatRuns).values({ companyId, agentId: assignerId, status, invocationSource: "assignment",
+        startedAt: at, finishedAt: at, createdAt: at, updatedAt: at, ...(status === "failed" ? { errorCode: "process_lost" } : {}),
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" } });
+    };
+    /** The runs of the agent that has the task now. */
+    const assigneeRuns = () => h.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, assigneeId)));
+    return { companyId, assigneeId, issueId, assignedAt, heartbeat, runs, settled, assignerWake, heldSweep, sweep, assignedWork,
+      continuedLines, assignedAgo, ranForAssigner, assigneeRuns };
   }
 
   it("gives one run when a sweep passes between an assignment and its assigner's wake", async () => {
@@ -121,12 +152,73 @@ describeAttentionEmbeddedPostgres("first run of an assigned todo (fork)", () => 
 
   it("gives one run when the assigner's wake lands before the assigned-work sweep's own", async () => {
     const f = await seed(10 * 60_000);
-    const check = await assignedWorkSweep(h.db, { enqueueWakeup: async (agentId, opts) => {
-      await f.assignerWake();
-      return f.heartbeat.wakeup(agentId, opts);
-    } }).checkIssue({ companyId: f.companyId, issueId: f.issueId });
-    await f.settled();
+    const { check } = await f.assignedWork(f.assignerWake);
     expect(check?.verdict).toMatchObject({ kind: "violation", reason: "no_pending_path" });
     expect(await f.runs()).toHaveLength(1);
+    // The task is running, so its history must not say that it could not start.
+    expect(check?.outcome).toBe("changed");
+    expect(await f.continuedLines()).toEqual([]);
+  }, 120_000);
+
+  it.each(["todo", "in_progress"])("gives one run, and no line about an interruption, when a %s task made long ago is assigned now", async status => {
+    const f = await seed(60 * 60_000);
+    await h.db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
+    const assignedAt = await f.assignedAgo(0);
+    const swept = await f.sweep();
+    const { check, deadlines } = await f.assignedWork();
+    expect(await f.runs()).toHaveLength(0);
+    expect({ dispatched: swept.dispatched, outcome: check?.outcome }).toEqual({ dispatched: 0, outcome: "settling" });
+    // It looks again by itself soon, in case the wake was lost.
+    expect(deadlines).toHaveLength(1);
+    expect(deadlines[0]! - assignedAt.getTime()).toBeGreaterThan(0);
+    expect(deadlines[0]! - assignedAt.getTime()).toBeLessThanOrEqual(30_000);
+    await f.assignerWake();
+    await f.assignedWork();
+    expect(await f.runs()).toHaveLength(1);
+    expect(await f.continuedLines()).toEqual([]);
+  }, 120_000);
+
+  it.each(["todo", "in_progress"])("starts a %s task made long ago once when its assigner's wake was lost", async status => {
+    const f = await seed(60 * 60_000);
+    await h.db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
+    const assignedAt = await f.assignedAgo(0);
+    const { deadlines } = await f.assignedWork();
+    expect(await f.runs()).toHaveLength(0);
+    // The deadline the sweep asked for arrives with no wake.
+    await f.assignedAgo(deadlines[0]! - assignedAt.getTime());
+    expect((await f.assignedWork()).check?.outcome).toBe("repaired");
+    await f.assignedWork();
+    await f.sweep();
+    expect(await f.runs()).toHaveLength(1);
+  }, 120_000);
+
+  it.each([["todo", "succeeded"], ["todo", "failed"], ["in_progress", "succeeded"], ["in_progress", "failed"]])(
+    "gives the new agent one run when a %s task whose last run %s is handed over", async (status, lastRun) => {
+    const f = await seed(60 * 60_000);
+    await f.ranForAssigner(lastRun);
+    await h.db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
+    await f.assignedAgo(0);
+    const before = await f.runs();
+    const swept = await f.heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId,
+      skipRelatedRecovery: true, onDeferredDeadline: () => undefined });
+    const { check } = await f.assignedWork();
+    expect(await f.runs()).toEqual(before);
+    expect({ issueIds: swept.issueIds, outcome: check?.outcome }).toEqual({ issueIds: [], outcome: "settling" });
+    await f.assignerWake();
+    await f.assignedWork();
+    expect(await f.assigneeRuns()).toHaveLength(1);
+    expect(await f.continuedLines()).toEqual([]);
+  }, 120_000);
+
+  it("starts a handed-over task once when its assigner's wake was lost", async () => {
+    const f = await seed(60 * 60_000);
+    await f.ranForAssigner("succeeded");
+    const assignedAt = await f.assignedAgo(0);
+    const { deadlines } = await f.assignedWork();
+    await f.assignedAgo(deadlines[0]! - assignedAt.getTime());
+    expect((await f.assignedWork()).check?.outcome).toBe("repaired");
+    await f.assignedWork();
+    await f.sweep();
+    expect(await f.assigneeRuns()).toHaveLength(1);
   }, 120_000);
 });
