@@ -627,6 +627,7 @@ function callerWakePayload(actorType: string, payload: Record<string, unknown> |
   return actorType === "agent" ? { ...rest, commentId: undefined, wakeCommentId: undefined, wakeCommentIds: undefined } : rest;
 }
 
+// The routes of an agent: its settings, its runs and its people.
 export function agentRoutes(
   db: Db,
   options: {
