@@ -5558,11 +5558,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return receipt;
     };
+    // Both replay paths use the company already checked against the link receipt above.
+    const readReceiptRun = linkRequest
+      ? (runId: string) => getRun(runId, { companyId: linkRequest.companyId })
+      : getRun;
     const priorReceipt = await existingDurableReceipt(db);
     if (priorReceipt) {
       // Replaying an admission receipt is not fresh authority to dispatch it.
       // The normal queue owns dispatch and its current execution-policy checks.
-      return priorReceipt.runId ? getRun(priorReceipt.runId) : null;
+      return priorReceipt.runId ? readReceiptRun(priorReceipt.runId) : null;
     }
 
     const agentDebug = parseObject(parseObject(agent.runtimeConfig).debug);
@@ -8851,7 +8855,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           },
           cancelledRuns: cancelledRunsToEmit,
           emitCancelledRun: (run) => emitAgentTaskRun(db, run),
-          readRun: getRun,
+          readRun: readReceiptRun,
           publishQueuedRun(run) {
             publishLiveEvent({
               companyId: run.companyId,

@@ -822,7 +822,8 @@ function issuePrivacyPrincipalConditionForPrincipal(
         ${principal.type === "agent" ? sql`ch.created_by_agent_id = ${privacyUuidExpr(principal.id)}` : sql`ch.created_by_user_id = ${privacyTextExpr(principal.id)}`}
         or exists (
           select 1 from ${channelAccessMembers} cm
-          where cm.channel_id = ch.id and cm.subject_type = ${principal.type} and cm.subject_id = ${privacyTextExpr(principal.id)}
+          where cm.company_id = ch.company_id and cm.channel_id = ch.id
+            and cm.subject_type = ${principal.type} and cm.subject_id = ${privacyTextExpr(principal.id)}
         )
       )
   )` : sql`false`;

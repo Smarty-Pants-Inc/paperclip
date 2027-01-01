@@ -135,8 +135,8 @@ export function primaryAgentLinkMessageId(linkId: string, sourceTaskId: string, 
   return uuidFrom(`${linkId}:${sourceTaskId}:${idempotencyKey}`);
 }
 
-function wakeKey(linkId: string, messageId: string) {
-  return `primary-agent-link-wake:${linkId}:${messageId}`;
+function wakeKey(companyId: string, linkId: string, messageId: string) {
+  return `primary-agent-link-wake:${companyId}:${linkId}:${messageId}`;
 }
 
 // ---- What each assembled server lends this layer: its heartbeat (for wakes) and its outbox worker ----
@@ -353,10 +353,41 @@ async function messageLimitReached(tx: Db, link: Pick<PrimaryAgentLinkRow, "id" 
   return (used?.hour ?? 0) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR ? "hour" : null;
 }
 
-function blockedRefusal(evaluation: PrimaryAgentLinkEvaluation) {
+class StoppedLinkSend extends PrimaryAgentLinkMessageRefusal {
+  readonly threadId: string | null;
+
+  constructor(link: PrimaryAgentLinkRow, source: typeof issues.$inferSelect) {
+    super(409, CODES.linkStopped, "This link is stopped.");
+    this.threadId = source.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND && source.id === link.threadIssueId ? source.id : null;
+  }
+}
+
+// The refused send has rolled back. Lock and recheck the private destination; never
+// create or reopen a thread. A stable comment id covers concurrent retries and new
+// keys in the same run. No message row, person, run attribution or wake.
+async function noteStoppedSend(db: Db, actor: PrimaryAgentLinkMessageActor, linkId: string, threadId: string) {
+  const { companyId, runId } = actor;
+  await db.transaction(async tx => {
+    const [thread] = await tx.select({ id: issues.id }).from(issues)
+      .innerJoin(primaryAgentLinks, and(linkIn(companyId, linkId), eq(primaryAgentLinks.threadIssueId, issues.id),
+        eq(primaryAgentLinks.userId, issues.responsibleUserId)))
+      .where(and(issueIn(companyId, threadId), eq(issues.originKind, PRIMARY_AGENT_LINK_ORIGIN_KIND),
+        eq(issues.originId, linkId), eq(issues.visibility, "private"))).for("update", { of: issues });
+    if (!thread) return;
+    const [added] = await tx.insert(issueComments).values({
+      id: uuidFrom(`primary-agent-link-stopped:${companyId}:${runId}`),
+      companyId, issueId: thread.id, authorType: "system", noSync: true,
+      body: "A message to the other company wasn't sent because the link is stopped.",
+      presentation: { kind: "system_notice", tone: "neutral", title: "Not sent: link stopped", detailsDefaultOpen: false },
+    }).onConflictDoNothing({ target: issueComments.id }).returning({ id: issueComments.id });
+    if (added) await tx.update(issues).set({ updatedAt: new Date() }).where(issueIn(companyId, thread.id));
+  });
+}
+
+function blockedRefusal(evaluation: PrimaryAgentLinkEvaluation, source: typeof issues.$inferSelect) {
   const blocks = evaluation.blocks;
   if (blocks.some((block) => PRIMARY_AGENT_LINK_STORED_BLOCKS.includes(block))) {
-    return refuse(409, CODES.linkStopped, "This link is stopped.");
+    return new StoppedLinkSend(evaluation.link, source);
   }
   if (blocks.length === 1 && blocks[0] === "needs_reissue") return refuse(409, CODES.needsReissue, "This link needs an instance admin to re-issue it.");
   return refuse(409, CODES.linkPaused, "This link is paused.");
@@ -567,11 +598,18 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
   const settled = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     // The half first, then the message: the order every attempt and every stop takes.
-    await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(linkIn(row.companyId, row.linkId)).for("update");
+    const [half] = await tx.select({ assertionRefusalCount: primaryAgentLinks.assertionRefusalCount })
+      .from(primaryAgentLinks).where(linkIn(row.companyId, row.linkId)).for("update");
     const [current] = await tx.select().from(primaryAgentLinkMessages).where(messageIn(row)).for("update");
     if (!current || current.state !== "not_confirmed") return current ?? null;
     const now = new Date();
-    if (delivered && claimed === row.messageId) return settleOutbound(tx, current, link, "delivered", null);
+    if (delivered && claimed === row.messageId) {
+      // A matching delivery verified the statement. End the streak under the same half lock as settlement.
+      if (half?.assertionRefusalCount) {
+        await tx.update(primaryAgentLinks).set({ assertionRefusalCount: 0, updatedAt: now }).where(linkIn(row.companyId, row.linkId));
+      }
+      return settleOutbound(tx, current, link, "delivered", null);
+    }
     const refused = !delivered && code !== null && TERMINAL.has(code) && answer.status >= 400 && answer.status < 500;
     // The other server looks for the message before it refuses one, and then names it. A refusal that names none (its links
     // are off, a proxy answered) says nothing about an earlier try.
@@ -646,7 +684,7 @@ async function sendMessage(
   const bodySha256 = sha256Hex(input.body);
   const inReplyTo = input.inReplyToMessageId ?? null;
 
-  const acceptOnce = () => db.transaction(async (rawTx) => {
+  const acceptOnce = (peerAnsweredStopped: boolean) => db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${actor.companyId}`}, 0))`);
     const initial = await liveRun(tx, actor);
@@ -703,8 +741,13 @@ async function sendMessage(
       }
       return { row: prior, threadIssueId: link.threadIssueId!, created: false };
     }
-    if (!evaluation.usable) throw blockedRefusal(evaluation);
-    if (!evaluation.pairConfirmed) return { needsHello: true as const };
+    if (!evaluation.usable) throw blockedRefusal(evaluation, context.source);
+    if (!evaluation.pairConfirmed) {
+      // A cached Stop alone isn't an answer. A restart may have been missed,
+      // or the peer may be unreachable. Check the fresh reply and locked state.
+      if (peerAnsweredStopped && link.peerRefusal === "stopped") throw new StoppedLinkSend(link, context.source);
+      return { needsHello: true as const };
+    }
     const limit = await messageLimitReached(tx, link);
     if (limit === "all") throw refuse(409, CODES.linkLimit, "This link holds as many messages as this server keeps for one link.");
     if (limit === "hour") throw refuse(429, CODES.linkRateLimited, "Too many messages on this link in the last hour.");
@@ -726,18 +769,28 @@ async function sendMessage(
     return { row: row!, threadIssueId: thread.id, created: true };
   });
 
-  const accept = () => retryTransientLockContention(acceptOnce, SEND_ATTEMPTS, { shouldRetry: rolledBackContention })
-    .catch((error: unknown) => {
+  const accept = async (peerAnsweredStopped = false) => {
+    try {
+      return await retryTransientLockContention(() => acceptOnce(peerAnsweredStopped), SEND_ATTEMPTS, { shouldRetry: rolledBackContention });
+    } catch (error) {
+      if (error instanceof StoppedLinkSend && error.threadId) {
+        try {
+          await noteStoppedSend(db, actor, linkId, error.threadId);
+        } catch {
+          logger.warn({ companyId: actor.companyId, runId: actor.runId }, "could not save stopped link notice");
+        }
+      }
       if (!rolledBackContention(error)) throw error;
       logger.warn({ companyId: actor.companyId, agentId: actor.agentId, runId: actor.runId, linkId }, "primary agent link send kept conflicting; nothing saved");
       throw refuse(503, "message_unconfirmed", "The message could not be saved: other writes kept conflicting. Send it again with the same idempotencyKey.");
-    });
+    }
+  };
 
   let accepted = await accept();
   if ("needsHello" in accepted) {
     // The two generations are not confirmed: say hello once, then accept against the confirmed ones or refuse.
-    await announcePrimaryAgentLinkState(db, actor.companyId, linkId);
-    accepted = await accept();
+    const hello = await announcePrimaryAgentLinkState(db, actor.companyId, linkId);
+    accepted = await accept(hello?.status === 409 && hello.json.code === PRIMARY_AGENT_LINK_REFUSAL_CODES.stopped);
     if ("needsHello" in accepted) throw refuse(409, CODES.linkPaused, "The other company's server has not confirmed this link yet.");
   }
   let row = accepted.row;
@@ -816,7 +869,7 @@ async function requestWake(db: Db, row: MessageRow): Promise<boolean> {
   if (!thread?.assigneeAgentId || !link?.primaryAgentId || link.primaryAgentId !== thread.assigneeAgentId) {
     return markWakeRefused(CODES.linkAgentMismatch);
   }
-  const key = wakeKey(row.linkId, row.messageId);
+  const key = wakeKey(row.companyId, row.linkId, row.messageId);
   try {
     await wakeup(thread.assigneeAgentId, {
       source: "automation", triggerDetail: "system", reason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
@@ -910,7 +963,7 @@ async function receiveMessage({ db, link: verified, claims, envelope }: Paramete
         senderCompanyId: link.peerCompanyId, senderUserId: link.peerUserId,
         senderAgentId: typeof envelope.senderAgentId === "string" ? envelope.senderAgentId : null },
     });
-    const wakeRequestId = uuidFrom(wakeKey(link.id, messageId));
+    const wakeRequestId = uuidFrom(wakeKey(link.companyId, link.id, messageId));
     const now = new Date();
     const [row] = await tx.insert(primaryAgentLinkMessages).values({
       companyId: link.companyId, linkId: link.id, direction: "inbound", messageId, inReplyToMessageId: inReplyTo, bodySha256,
@@ -940,20 +993,26 @@ registerPrimaryAgentLinkRunningWorkReader(async (db, companyId, linkIds) => {
   const result = new Map<string, PrimaryAgentLinkRunningWork[]>();
   for (const linkId of linkIds) result.set(linkId, []);
   if (linkIds.length === 0) return result;
-  const rows = await db.select({ linkId: primaryAgentLinkMessages.linkId, runId: agentWakeupRequests.runId })
-    .from(primaryAgentLinkMessages)
-    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, primaryAgentLinkMessages.companyId), eq(agentWakeupRequests.id, primaryAgentLinkMessages.wakeRequestId)))
-    .where(and(eq(primaryAgentLinkMessages.companyId, companyId), inArray(primaryAgentLinkMessages.linkId, linkIds), eq(primaryAgentLinkMessages.direction, "inbound"), isNotNull(agentWakeupRequests.runId)));
-  const runIds = [...new Set(rows.map((row) => row.runId!).filter(Boolean))];
-  if (runIds.length === 0) return result;
-  const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, issueId: heartbeatRuns.issueId, startedAt: heartbeatRuns.startedAt })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds), inArray(heartbeatRuns.status, ["queued", "running"])));
-  const byId = new Map(runs.map((run) => [run.id, run]));
+  // Several messages can share one run. Return each live (link, run) once, without binding historical ids.
+  const rows = await db.selectDistinct({
+    linkId: primaryAgentLinkMessages.linkId, runId: heartbeatRuns.id, status: heartbeatRuns.status,
+    issueId: heartbeatRuns.issueId, startedAt: heartbeatRuns.startedAt,
+  }).from(primaryAgentLinkMessages)
+    .innerJoin(agentWakeupRequests, and(
+      eq(agentWakeupRequests.companyId, primaryAgentLinkMessages.companyId),
+      eq(agentWakeupRequests.id, primaryAgentLinkMessages.wakeRequestId),
+    ))
+    .innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.companyId, agentWakeupRequests.companyId), eq(heartbeatRuns.id, agentWakeupRequests.runId),
+    ))
+    .where(and(
+      eq(primaryAgentLinkMessages.companyId, companyId), inArray(primaryAgentLinkMessages.linkId, linkIds),
+      eq(primaryAgentLinkMessages.direction, "inbound"), inArray(heartbeatRuns.status, ["queued", "running"]),
+    ));
   for (const row of rows) {
-    const run = row.runId ? byId.get(row.runId) : undefined;
-    const list = result.get(row.linkId);
-    if (!run || !list || list.some((item) => item.runId === run.id)) continue;
-    list.push({ runId: run.id, issueId: run.issueId ?? null, status: run.status, startedAt: run.startedAt?.toISOString() ?? null });
+    result.get(row.linkId)?.push({
+      runId: row.runId, issueId: row.issueId ?? null, status: row.status, startedAt: row.startedAt?.toISOString() ?? null,
+    });
   }
   return result;
 });

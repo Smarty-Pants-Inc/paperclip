@@ -2860,7 +2860,8 @@ export async function buildPaperclipWakePayload(input: {
         ? { type: "agent", id: row.authorAgentId }
         : row.authorUserId
           ? { type: "user", id: row.authorUserId }
-          : { type: "system", id: null },
+          // A peer agent has no local id. Keep its authorship without assigning it a local identity.
+          : { type: row.authorType === "agent" ? "agent" : "system", id: null },
     };
     excerpt.bind(selected, "body");
     selectedComments.push(selected);
