@@ -402,6 +402,9 @@ jobs:
           done
           if (( ${#tests[@]} > 0 )); then node "$CI_NODE_TEST" "${tests[@]}"; fi
 
+      - name: Test the count of own reds
+        run: node "$CI_NODE_TEST" ./scripts/ci/ci-count.integration.test.mjs
+
       - name: Test standalone package build concurrency
         run: node "$CI_NODE_TEST" ./scripts/__tests__/build-standalone-concurrency.test.mjs
 
@@ -2202,13 +2205,23 @@ jobs:
           }
           NODE
 
+  # The fork's journeys that need the real Runner or a server of their own: the configs marked "journeys" in
+  # tests/e2e/native-configs.json. Fork-only.
+  own_server_journeys:
+    name: fork journeys (own server)
+    needs: [gate]
+    if: ${{ needs.gate.outputs.full_ci == 'true' }}
+    uses: ./.github/workflows/e2e-native.yml
+    with:
+      journeys: true
+
   # Which reds of this run belong to the change? Fork-only. It reads the finished jobs, takes out what
   # scripts/ci/known-reds.json names, and says what is left in the run's summary. In the shadow for now: it sets no
   # status, and nothing waits for it.
   count_own_reds:
     name: Count of own reds
     if: ${{ always() && !cancelled() && needs.gate.result == 'success' && github.event_name != 'pull_request' }}
-    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, docker_context_integrity, sandbox_provider_tests, verify_runner_e2e_support, verify, verify_paperclip_runner, build, verify_serialized_server, canary_dry_run, e2e_shards, e2e]
+    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, docker_context_integrity, sandbox_provider_tests, verify_runner_e2e_support, verify, verify_paperclip_runner, build, verify_serialized_server, canary_dry_run, e2e_shards, e2e, own_server_journeys]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -2223,6 +2236,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.run_id }}
+          FULL_CI: ${{ needs.gate.outputs.full_ci }}
         run: |
           args=(--run "$RUN")
           node scripts/ci/ci-count.mjs "${args[@]}"
