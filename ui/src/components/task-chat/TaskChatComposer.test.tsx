@@ -1065,7 +1065,7 @@ beforeEach(() => {
     typeText("Inspect the picture.");
     pasteFiles([new File(["png"], "image.png", { type: "image/png" })]);
     await flushAsync();
-    expect(sendButton().disabled).toBe(true);
+    expect(sendButton().disabled).toBe(false);
     pressKey("Enter", { metaKey: true });
     expect(onAdd).not.toHaveBeenCalled();
     resolveUpload({
@@ -1074,10 +1074,7 @@ beforeEach(() => {
       originalFilename: "image.png",
     });
     await flushAsync();
-    expect(editable().textContent).toBe("Inspect the picture.");
-    expect(container.querySelector('img[alt="image.png"]')).not.toBeNull();
-    flushSync(() => sendButton().click());
-    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
     expect(onAdd.mock.calls[0]?.[3]).toEqual([id]);
   });
 
@@ -1193,7 +1190,7 @@ beforeEach(() => {
     pasteFiles([new File(["png"], "pending.png", { type: "image/png" })]);
     await flushAsync();
     expect(container.textContent).toContain("pending.png");
-    expect(sendButton().disabled).toBe(true);
+    expect(sendButton().disabled).toBe(false);
     flushSync(() =>
       container
         .querySelector<HTMLButtonElement>(
@@ -1983,7 +1980,7 @@ beforeEach(() => {
     expect(onAdd).toHaveBeenCalledWith("Please review this.\n\n[notes.txt](/attachments/notes.txt)", undefined, undefined, undefined, expect.any(String));
   });
 
-  it("blocks send while a file upload is pending, then includes the file once it lands", async () => {
+  it("holds send while a file upload is pending, then includes the file once it lands", async () => {
     const onAdd = vi.fn().mockResolvedValue(undefined);
     let resolveUpload!: (value: {
       contentPath: string;
@@ -2006,9 +2003,7 @@ beforeEach(() => {
     pasteFiles([new File(["plain"], "notes.txt", { type: "text/plain" })]);
     await flushAsync();
 
-    // Text alone would enable send, but the in-flight upload must hold it —
-    // otherwise the comment posts without the file the user selected.
-    expect(sendButton().disabled).toBe(true);
+    expect(sendButton().disabled).toBe(false);
     pressKey("Enter", { metaKey: true });
     await flushAsync();
     expect(onAdd).not.toHaveBeenCalled();
@@ -2018,9 +2013,7 @@ beforeEach(() => {
       originalFilename: "notes.txt",
     });
     await flushAsync();
-    expect(sendButton().disabled).toBe(false);
-    flushSync(() => sendButton().click());
-    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
     expect(onAdd).toHaveBeenCalledWith("Here is the file.\n\n[notes.txt](/attachments/notes.txt)", undefined, undefined, undefined, expect.any(String));
   });
 
@@ -4605,7 +4598,7 @@ describe("composer Stop", () => {
     pasteFiles([new File(["notes"], "notes.txt", { type: "text/plain" })]);
     await flushAsync();
     expect(stopButton()?.title).toBe("Stop response");
-    expect(sendButton().disabled).toBe(true);
+    expect(sendButton().disabled).toBe(false);
     if (failed) reject(new Error("Upload failed"));
     else resolve({ id: "attachment", contentPath: "/notes.txt", originalFilename: "notes.txt" } as never);
     await flushAsync();

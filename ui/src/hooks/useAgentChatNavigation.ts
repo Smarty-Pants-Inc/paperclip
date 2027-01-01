@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { QueryClient } from "@tanstack/react-query";
-import type { Agent, Issue } from "@paperclipai/shared";
+import type { Agent, Issue, IssueAttachment } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { agentChatsApi } from "@/api/agentChats";
 import { primaryAgentApi } from "@/api/primaryAgent";
@@ -73,8 +73,8 @@ function rememberChat(client: QueryClient, companyId: string, userId: string | n
 export interface StartAgentChatMessage {
   agent: Agent;
   body: string;
-  /** Files to attach to the first message; uploaded once the chat exists. */
-  files?: readonly File[];
+  /** Already uploaded to this conversation, in selection order. */
+  attachments: readonly IssueAttachment[];
   /** Model and effort chosen in the composer, saved on the chat before the message as the chat composer does. */
   runSettings?: ComposerRunSettings | null;
   /** Reused when the same message is sent again, so the server can tell it is the same one. */
@@ -89,25 +89,21 @@ function escapeMarkdownLabel(name: string): string {
  * Start a chat from elsewhere with its first message: the same one-per-agent
  * resolver as opening a chat, then the ordered, idempotent comments endpoint
  * the chat composer uses, then the Chat section on that conversation.
- *
- * Files are uploaded once per message: a retry with the same
- * `clientRequestId` reuses the attachments already uploaded, so it sends the
- * same body and attachment ids the server may already have saved.
  */
 export function useStartAgentChat(companyId: string | null, userId: string | null) {
   const client = useQueryClient();
   const navigate = useNavigate();
-  const uploads = useRef(new Map<string, Awaited<ReturnType<typeof issuesApi.uploadAttachment>>[]>());
   const scope = useRef({ companyId, userId, mounted: true });
   useEffect(() => {
     const current = { companyId, userId, mounted: true };
     scope.current = current;
     return () => { current.mounted = false; };
   }, [companyId, userId]);
-  return useCallback(async ({ agent, body, files = [], runSettings, clientRequestId }: StartAgentChatMessage) => {
+  return useCallback(async ({ agent, body, attachments, runSettings, clientRequestId }: StartAgentChatMessage) => {
     if (!companyId || agent.companyId !== companyId) throw new Error("Choose an agent from this company.");
     const current = scope.current;
     const chat = await agentChatsApi.ensure(companyId, agent.id);
+    if (attachments.some(file => file.issueId !== chat.id)) throw new Error("Attach the files to this conversation again.");
     rememberChat(client, companyId, userId, agent.id, chat);
     if (runSettings) {
       // Read the complete overrides first so unrelated options survive.
@@ -120,15 +116,9 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
       });
       client.setQueryData(queryKeys.issues.detail(chat.id), updated);
     }
-    const uploadKey = `${chat.id}\n${clientRequestId}`;
-    const uploaded = uploads.current.get(uploadKey) ?? [];
-    uploads.current.set(uploadKey, uploaded);
-    for (let index = uploaded.length; index < files.length; index += 1) {
-      uploaded.push(await issuesApi.uploadAttachment(companyId, chat.id, files[index]!));
-    }
-    const refLines = uploaded
-      .map((attachment, index) => {
-        const name = files[index]?.name ?? attachment.originalFilename ?? "attachment";
+    const refLines = attachments
+      .map((attachment) => {
+        const name = attachment.originalFilename ?? "attachment";
         const image = attachment.contentType?.startsWith("image/") ? "!" : "";
         return `${image}[${escapeMarkdownLabel(name)}](${attachment.contentPath})`;
       })
@@ -136,8 +126,7 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
     const fullBody = [body.trim(), refLines].filter(Boolean).join("\n\n");
     // A finished or blocked conversation picks up again with a new message, as in the chat itself.
     const reopen = chat.status === "done" || chat.status === "cancelled" || chat.status === "blocked" ? true : undefined;
-    await issuesApi.addComment(chat.id, fullBody, reopen, undefined, uploaded.map((attachment) => attachment.id), clientRequestId);
-    uploads.current.delete(uploadKey);
+    await issuesApi.addComment(chat.id, fullBody, reopen, undefined, attachments.map((attachment) => attachment.id), clientRequestId);
     void client.invalidateQueries({ queryKey: queryKeys.issues.comments(chat.id) });
     void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
     // The message is sent either way; only follow it when the person is still where they sent it from.

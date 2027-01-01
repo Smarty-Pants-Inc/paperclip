@@ -632,6 +632,16 @@ PUT|DELETE /api/routines/{routineId}/description/annotations/{threadId}/comments
 
 ## Attachments
 
+### Draft pictures
+
+Before an issue exists, the new-task composer posts a multipart `file` with
+`namespace=issues/drafts` to `POST /api/companies/{companyId}/assets/images`.
+This endpoint reads browser filenames as UTF-8. For draft pictures with a
+generic binary type it infers a permitted image type from the filename (for
+example, `.heic` → `image/heic`). SVG sanitization still applies. The create
+request references the returned content path in the description so the server
+can attach the author's draft picture in the same transaction.
+
 ### Upload
 
 ```
