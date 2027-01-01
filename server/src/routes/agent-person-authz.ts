@@ -4,7 +4,12 @@ import { agents, heartbeatRuns, issueComments, projects, type Db } from "@paperc
 import { isUuidLike } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { loadRunBoundIssue } from "../services/issue-creation-source.js";
-import { resolveCoreTrustPreset, type TrustPresetResolution } from "../services/trust-preset-resolver.js";
+import {
+  agentPermissionsAreLowTrust,
+  MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL,
+  resolveCoreTrustPreset,
+  type TrustPresetResolution,
+} from "../services/trust-preset-resolver.js";
 
 const directedRuns = new WeakMap<Request, Promise<boolean>>();
 const requestTrustCache = new WeakMap<Request, Map<string, Promise<TrustPresetResolution>>>();
@@ -12,6 +17,13 @@ const STANDARD_TRUST_RESOLUTION: TrustPresetResolution = {
   kind: "standard",
   preset: "standard",
   boundary: null,
+  sourcePresets: {},
+};
+const AGENT_NOT_IN_COMPANY: TrustPresetResolution = {
+  kind: "denied",
+  reason: "cross_company_boundary",
+  source: "agent",
+  detail: "No matching agent in this company.",
   sourcePresets: {},
 };
 
@@ -83,9 +95,8 @@ async function computeAgentRequestTrust(
   companyId: string,
 ): Promise<TrustPresetResolution> {
   const actor = req.actor;
-  if (actor.type !== "agent" || !actor.agentId || !isUuidLike(actor.agentId)) {
-    return STANDARD_TRUST_RESOLUTION;
-  }
+  if (actor.type !== "agent") return STANDARD_TRUST_RESOLUTION;
+  if (!actor.agentId || !isUuidLike(actor.agentId)) return AGENT_NOT_IN_COMPANY;
   const hasValidRunId = Boolean(actor.runId && isUuidLike(actor.runId));
   const [[agent], [run]] = await Promise.all([
     db
@@ -94,7 +105,7 @@ async function computeAgentRequestTrust(
         permissions: agents.permissions,
       })
       .from(agents)
-      .where(eq(agents.id, actor.agentId))
+      .where(and(eq(agents.id, actor.agentId), eq(agents.companyId, companyId)))
       .limit(1),
     hasValidRunId
       ? db
@@ -114,6 +125,7 @@ async function computeAgentRequestTrust(
           .limit(1)
       : Promise.resolve([]),
   ]);
+  if (!agent) return AGENT_NOT_IN_COMPANY;
   const issue = run ? await loadRunBoundIssue(db, run) : null;
   const project = issue?.projectId
     ? (
@@ -128,13 +140,24 @@ async function computeAgentRequestTrust(
       )[0] ?? null
     : null;
   const runPolicy = run ? asRecord(run.contextSnapshot).executionPolicy : undefined;
-  return resolveCoreTrustPreset({
+  const trust = resolveCoreTrustPreset({
     companyId,
-    agent: agent ?? null,
+    agent,
     project,
     issue: issue ? { companyId: issue.companyId, executionPolicy: issue.executionPolicy } : null,
     run: run ? { companyId: run.companyId, executionPolicy: runPolicy } : null,
   });
+  // A top-level standard preset can mask a nested low-trust marker without a boundary.
+  if (trust.kind === "standard" && agentPermissionsAreLowTrust(companyId, agent.permissions)) {
+    return {
+      kind: "denied",
+      reason: "missing_low_trust_boundary_scope",
+      source: "agent",
+      detail: MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL,
+      sourcePresets: { ...trust.sourcePresets, agent: "low_trust_review" },
+    };
+  }
+  return trust;
 }
 
 /**

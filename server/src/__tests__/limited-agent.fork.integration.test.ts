@@ -12,8 +12,8 @@ describe("a limited agent (fork)", () => {
   afterAll(async () => { await s?.stop(); }, 60_000);
 
   /** An agent of the company with a key of its own. */
-  async function agent(name: string, change: Partial<typeof agents.$inferInsert> = {}) {
-    const { id } = await s.avery("create agent", "POST", `/api/companies/${s.companyId}/agents`, { name, role: "engineer", adapterType: "process",
+  async function agent(name: string, change: Partial<typeof agents.$inferInsert> = {}, companyId = s.companyId) {
+    const { id } = await s.avery("create agent", "POST", `/api/companies/${companyId}/agents`, { name, role: "engineer", adapterType: "process",
       adapterConfig: { command: process.execPath, args: ["-e", "0"] } });
     await s.db.update(agents).set({ status: "idle", ...change }).where(eq(agents.id, id));
     const { token } = await s.avery("create key", "POST", `/api/agents/${id}/keys`, { name: "test" });
@@ -56,6 +56,46 @@ describe("a limited agent (fork)", () => {
     expect(made.status, made.text).toBe(201);
     const changed = await ordinary.ask("PATCH", `/api/routines/${JSON.parse(made.text).id}`, { description: "Something else." });
     expect(changed.status, changed.text).toBe(200);
+  }, 60_000);
+
+  it("sees, creates, changes and starts no routine when a standard preset masks low trust without a boundary", async () => {
+    const limited = await agent("Nested policy", { permissions: {
+      trustPreset: "standard", authorizationPolicy: { trustPreset: "low_trust_review" },
+    } });
+    const list = `/api/companies/${s.companyId}/routines`;
+    const body = { title: "Check totals", projectId: (await project("Totals")).id, assigneeAgentId: limited.id };
+    const own = await s.avery("create routine", "POST", list, body);
+    const url = `/api/routines/${own.id}`;
+
+    const seen = await limited.ask("GET", list);
+    expect(seen.status).toBe(200);
+    expect.soft(JSON.parse(seen.text).map((row: { title: string }) => row.title)).toEqual([]);
+    for (const path of ["", "/runs", "/event-triggers"])
+      expect.soft((await limited.ask("GET", url + path)).status, `read routine${path}`).toBe(404);
+    expect.soft((await limited.ask("POST", list, { ...body, title: "New check" })).status, "create").toBe(403);
+    expect.soft((await limited.ask("PATCH", url, { description: "Changed." })).status, "change").toBe(403);
+    expect.soft((await limited.ask("POST", url + "/run", {})).status, "start").toBe(403);
+  }, 60_000);
+
+  it("refuses an agent of another company and keeps event triggers readable in the right company", async () => {
+    const other = await s.avery("create company", "POST", "/api/companies", { name: "Another company" });
+    const outsider = await agent("Visitor", {}, other.id);
+    const owner = await agent("Local");
+    const peer = await agent("Same company");
+    const list = `/api/companies/${s.companyId}/routines`;
+    const routine = await s.avery("create routine", "POST", list, {
+      title: "Check stock", projectId: (await project("Stock")).id, assigneeAgentId: owner.id,
+    });
+    const url = `/api/routines/${routine.id}`;
+    expect((await outsider.ask("GET", list)).status).toBe(403);
+    expect((await outsider.ask("GET", url)).status).toBe(404);
+    expect((await outsider.ask("GET", url + "/event-triggers")).status).toBe(404);
+    expect((await outsider.ask("POST", url + "/run", {})).status).toBe(404);
+    expect((await peer.ask("GET", url)).status).toBe(200);
+    expect((await peer.ask("GET", url + "/runs")).status).toBe(200);
+    expect((await peer.ask("PATCH", url, { title: "Not mine" })).status).toBe(403);
+    expect((await owner.ask("GET", url + "/event-triggers")).status).toBe(200);
+    expect(await s.avery("list triggers", "GET", url + "/event-triggers")).toMatchObject({ eventTriggers: [] });
   }, 60_000);
 
   it("changes no project's rules for its agents, and still sets the rest of a project", async () => {

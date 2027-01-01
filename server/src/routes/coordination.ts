@@ -1,5 +1,5 @@
 import { Router, type Request, type Response } from "express";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { responsibilities, routines, type Db } from "@paperclipai/db";
 import {
   createCoordinatedTasksSchema,
@@ -559,33 +559,33 @@ export function coordinationRoutes(
   // Routine Record & Review Event Triggers
   // ---------------------------------------------------------------------------
 
-  async function resolveRoutineForEventTriggers(routineId: string) {
+  async function resolveRoutineForEventTriggers(req: Request, routineId: string) {
     const [row] = await db
-      .select({
-        companyId: routines.companyId,
-        assigneeAgentId: routines.assigneeAgentId,
-        projectId: routines.projectId,
-      })
+      .select({ companyId: routines.companyId })
       .from(routines)
       .where(eq(routines.id, routineId))
       .limit(1);
-    if (!row) throw notFound("Routine not found");
-    return row;
+    if (!row || !hasCompanyAccess(req, row.companyId)) throw notFound("Routine not found");
+    assertCompanyAccess(req, row.companyId);
+    if (req.actor.type === "agent") {
+      const [routine] = await db
+        .select({ assigneeAgentId: routines.assigneeAgentId, projectId: routines.projectId })
+        .from(routines)
+        .where(and(eq(routines.id, routineId), eq(routines.companyId, row.companyId)))
+        .limit(1);
+      if (!routine || !(await isRoutineReadableByRequest(db, req, { ...row, ...routine }))) {
+        throw notFound("Routine not found");
+      }
+    }
+    return row.companyId;
   }
 
   router.get("/routines/:routineId/event-triggers", async (req, res) => {
     assertAuthenticated(req);
     const routineId = req.params.routineId as string;
-    const routine = await resolveRoutineForEventTriggers(routineId);
-    if (!hasCompanyAccess(req, routine.companyId)) {
-      throw notFound("Routine not found");
-    }
-    assertCompanyAccess(req, routine.companyId);
-    if (!(await isRoutineReadableByRequest(db, req, routine))) {
-      throw notFound("Routine not found");
-    }
-    const actor = await resolveRecordServiceActor(db, req, routine.companyId);
-    const map = await listRoutineEventTriggersForRoutinesInTx(db, routine.companyId, [routineId], actor);
+    const companyId = await resolveRoutineForEventTriggers(req, routineId);
+    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const map = await listRoutineEventTriggersForRoutinesInTx(db, companyId, [routineId], actor);
     const list = map.get(routineId) ?? [];
     res.json({ eventTriggers: list, triggers: list });
   });
