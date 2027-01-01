@@ -65,6 +65,7 @@ import { freshContinuationIsolatesRun } from "../../../services/fresh-continuati
 import { carryPermissionToNextRun } from "../../../services/unstarted-run-permission.fork.js";
 import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
+import { automaticReviewWakeSql, isAutomaticReviewWake } from "../../../services/chat-channels/github/waiting-review.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
 import { isRefusedBeforeItStarted, isSupersededReviewStop, laterStatusHoldsReviewRequests, supersededReviewStopProven } from "../../../services/superseded-review-stop.js";
 import type { Db } from "@paperclipai/db";
@@ -502,6 +503,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         if ((isSupersededReviewStop(run) || isRefusedBeforeItStarted(run))
           && await laterStatusHoldsReviewRequests(tx, { companyId, issueId })) return null;
         const candidate = toDeferredWakeCandidate(row);
+        // A review closes its task, not the independent input that waited for it.
+        if (task?.status === "done" && run.status === "succeeded" && run.wakeupRequestId && run.agentId === row.agentId &&
+            (candidate.deferredContextSeed.approvalId || candidate.deferredContextSeed.completedChildIssueId ||
+              (row.requestedByActorType === "agent" && candidate.queuedCommentIds.length))) {
+          candidate.waitedForReview = await isAutomaticReviewWake(tx, companyId, run.wakeupRequestId);
+        }
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.
         if (task && !interruptQueueId && !row.payload?.queuedCommentInterrupt) {
@@ -1744,6 +1751,9 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             eq(agentWakeupRequests.agentId, agentId),
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+            // An automatic review can be retired independently of everything behind it.
+            sql`not (coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
+              and ${automaticReviewWakeSql(sql`${agentWakeupRequests.companyId}`, sql`${agentWakeupRequests.id}`)})`,
             // Fork: don't merge later input into the chosen review during release.
             sql`(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,savedInputFreshContinuation}' is null
               or coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%')`,

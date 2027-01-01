@@ -66,6 +66,7 @@ export interface WakeQueueHost {
 }
 
 export type DeferredWakeCandidate = {
+  waitedForReview?: boolean;
   id: string;
   companyId: string;
   agentId: string;

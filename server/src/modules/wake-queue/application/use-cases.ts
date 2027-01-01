@@ -514,6 +514,9 @@ async function promoteDeferredWake(
           })));
   }
 
+  if (currentIssue.status === "done" && workingCandidate.waitedForReview &&
+      workingCandidate.agentId === currentIssue.assigneeAgentId) shouldReopen = true;
+
   // A person's answer saved while the task was still open is owed input. The
   // worker may have finished its turn without reading it; closing the task
   // must not silently drop it. It reopens the task straight to in_progress,

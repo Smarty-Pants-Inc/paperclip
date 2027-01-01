@@ -1050,6 +1050,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               ? parseObject(latestRun?.resultJson)
               : {}),
             ...parseObject(adapterResult.resultJson),
+            // A process can exit normally after its automatic review was refused.
+            // Keep the controller's proof that it returned its comments.
+            ...(Object.values(parseObject(latestRun?.resultJson?.steeredWakeReleases))
+              .some(entry => parseObject(entry).reason === "github_review_superseded")
+              ? { steeredWakeReleases: latestRun?.resultJson?.steeredWakeReleases } : {}),
             ...(adapterResult.executionRecovery
               ? { executionRecovery: adapterResult.executionRecovery }
               : {}),

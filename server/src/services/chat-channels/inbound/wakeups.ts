@@ -18,6 +18,7 @@ import { forbidden } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { queueIssueAssignmentWakeup } from "../../issue-assignment-wakeup.js";
 import { isGitHubAutomaticDelivery, acknowledgeGitHubWakeup, GitHubWakeLabelRefreshRequired, readCurrentGitHubWakeLabels, type GitHubWakeLabelCheck } from "../github/wake-authority.js";
+import { notifyWaitingReviewClaims } from "../github/waiting-review.js";
 import { githubInboundWakeAdmission, recoverGitHubSteeredWake, steerGitHubInboundWake } from "../github/inbound-steering.js";
 import { inboundWakeScope, type createInboundWakeAuthority } from "./wakeup-authorization.js";
 import type { createInboundAttachments } from "../inbound-attachments.js";
@@ -213,6 +214,13 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
               and ${chatDeliveries.state} in ('filtered', 'failed'))`,
         ),
       );
+    // Fork: a queued review can wait for this push. It gets no wake now, so that review is claimed without it.
+    if (onlyDeliveryId) await db.transaction(async tx => {
+      const [rejected] = await tx.select({ companyId: chatDeliveries.companyId, endpointId: chatDeliveries.endpointId }).from(chatDeliveries)
+        .where(and(eq(chatDeliveries.id, onlyDeliveryId), inArray(chatDeliveries.state, ["filtered", "failed"]),
+          sql`${chatDeliveries.normalizedEvent} ? 'githubAutomatic'`));
+      if (rejected) await notifyWaitingReviewClaims(tx, rejected);
+    });
   }
 
   async function processInboundWakeup(deliveryId: string): Promise<boolean> {
@@ -280,6 +288,9 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
             ),
           )
           .returning({ id: chatActions.id });
+        // A queued review can wait for this push through the action's final update.
+        if (changed.length && status !== "issued" && (githubAdmission || status === "failed"))
+          await notifyWaitingReviewClaims(tx, claimed);
         if (changed.length && status === "failed") {
           await tx
             .update(chatDeliveries)
@@ -572,8 +583,11 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       if (closed) await reopenClosedChatTask(tx as unknown as Db, source);
       const authorized = await authorizeAction(tx as unknown as Db, source);
       for (const candidate of candidates) {
-        if (await tx.transaction(inner => authorizeAction(inner as unknown as Db, candidate.action)).then(() => true, () => false))
-          accepted.push(candidate);
+        // A closed-task sweep is another admission path. A mention cannot be
+        // retired with an automatic review, nor can two heads share a receipt.
+        if (isGitHubAutomaticDelivery(authorized.delivery)) break;
+        const other = await tx.transaction(inner => authorizeAction(inner as unknown as Db, candidate.action)).catch(() => null);
+        if (other && !isGitHubAutomaticDelivery(other.delivery)) accepted.push(candidate);
       }
       return authorized;
     });

@@ -1,3 +1,4 @@
+import { confirmWaitingReviews, returnStoppedReviewComments, waitingReviews } from "./held-github-review.js";
 import { maskFileKeys } from "./masked-patches.fork.js";
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
@@ -877,12 +878,15 @@ export function githubChatReviewService(
         "This task is bound to a GitHub issue. Pull request review tools require a PR conversation.",
         { reasonCode: "github_review_requires_pull_request" },
       );
-    const pull = await tracePreflight("pull", () => api.request<Pull>(`/pulls/${source.number}`));
     const automatic = source.delivery.normalizedEvent.githubAutomatic as
       { context: GitHubReviewEventContext } | undefined;
+    const reviewScope = { companyId: source.run.companyId, agentId: source.run.agentId, issueId: source.issue.id, runId: source.run.id };
+    const waiting = automatic && name === "begin_review" ? await waitingReviews(db, reviewScope) : [];
+    const pull = await tracePreflight("pull", () => api.request<Pull>(`/pulls/${source.number}`));
     // A repository can merge a change before its review finishes. The merged
     // head is the reviewed head, so its review still finishes and publishes.
     if (automatic && (automatic.context.headSha !== pull.head.sha || (pull.state === "closed" && pull.merged !== true))) {
+      if (!source.delivery.normalizedEvent.githubManual) await returnStoppedReviewComments(db, reviewScope);
       const refusal = await supersededAutomaticReview(source, automatic.context.headSha, pull);
       // begin_review is a repeatable preflight, and the run was just stopped
       // here. A thrown refusal is recorded as a failed write, which the
@@ -1053,6 +1057,7 @@ export function githubChatReviewService(
         source.config.revision,
         source.repositoryId,
       );
+      await confirmWaitingReviews(db, reviewScope, waiting, pull.head.sha);
       const published = await publishedAssessmentForCorrection(source, pull);
       if (published) {
         const existing = await existingReviewForRun(source, pull);
