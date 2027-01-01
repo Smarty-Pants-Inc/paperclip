@@ -45,7 +45,7 @@ function readBatch(job, sha, files) {
       const item = JSON.parse(line.slice('COUNT case '.length));
       if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' || !item[0]) return;
       const [name, status] = item;
-      if (cases.has(name) || !['passed', 'failed'].includes(status)) incomplete = true;
+      if (cases.has(name) || !['passed', 'failed', 'skipped'].includes(status)) incomplete = true;
       cases.set(name, status);
     } else if (file && line.startsWith('COUNT end ')) {
       const complete = !incomplete && cases.size && line === 'COUNT end ' + cases.size;
@@ -89,16 +89,39 @@ function collect(files, { jobs, commits }) {
   return runs;
 }
 
-function hint(row, runs) {
-  const results = isTest(row) ? runs.get(row.file) : undefined;
-  const values = [0, 1, 2, 3].map(i => results?.[i]?.get(caseName(row.title)));
-  const colors = values.map(value => value === 'failed' ? 'red' : value === 'passed' ? 'green' : '?');
+function hint(title, results, name) {
+  const values = [0, 1, 2, 3].map(i => results?.[i]?.get(name));
+  const colors = values.map(value => value === 'failed' ? 'red' : value === 'passed' ? 'green' : value ?? '?');
   const label = colors.every(c => c === 'red') ? 'red in all four'
     : colors.every(c => c === 'green') ? 'green in all four'
     : colors.join() === 'red,red,green,green' ? 'red only with the change' : 'unclear';
-  const title = row.file && !row.title.includes(row.file) ? row.file + ' | ' + row.title : row.title;
   return '- ' + title + ' — ' + label + ' (merge: ' + colors.slice(0, 2).join(', ') +
     '; base: ' + colors.slice(2).join(', ') + ')';
+}
+
+// Include neighbours that failed, skipped or disappeared in a reported leg.
+// An unreadable leg alone is not evidence that each sibling disappeared.
+function caseHints(own, runs) {
+  const original = new Map();
+  const lines = own.map(row => {
+    const title = row.file && !row.title.includes(row.file) ? row.file + ' | ' + row.title : row.title;
+    if (!isTest(row)) return hint(title);
+    const name = caseName(row.title);
+    if (!original.has(row.file)) original.set(row.file, new Set());
+    original.get(row.file).add(name);
+    return hint(title, runs.get(row.file), name);
+  });
+  const others = [];
+  for (const [file, legs] of runs) {
+    const reported = legs.filter(Boolean);
+    const names = new Set(reported.flatMap(leg => [...leg.keys()]));
+    for (const name of names) {
+      if (original.get(file)?.has(name) || reported.every(leg => leg.get(name) === 'passed')) continue;
+      others.push(hint(file + ' > ' + name, legs, name));
+    }
+  }
+  if (others.length) lines.push('', 'Other cases observed on repeat (not added to OWN):', ...others);
+  return lines;
 }
 
 // Never receive or update a verdict. These colors describe executions of a
@@ -109,13 +132,15 @@ export function repeatHints(own, repeats) {
   if (repeats && !problem) {
     try {
       runs = collect(planFiles(own), repeats);
-      if ([...runs.values()].some(legs => legs.some(leg => !leg))) problem = 'Incomplete repeat results';
+      if ([...runs.values()].some(legs => legs.some(leg => !leg || [...leg.values()].includes('skipped')))) {
+        problem = 'Incomplete repeat results';
+      }
     } catch (error) {
       problem = error instanceof SyntaxError ? 'Unreadable repeat record' : error.message;
     }
   }
   const notes = own.length ? ['### Repeat hints only — decide each original failure by hand.',
-    'Colors do not establish the same error. ? means no usable result.',
-    ...own.map(row => hint(row, runs)), ''] : [];
+    'Colors apply to one case, not the whole file or the cause of a failure. ? means no usable result.',
+    ...caseHints(own, runs), ''] : [];
   return { notes, problem };
 }
