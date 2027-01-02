@@ -9,13 +9,15 @@ import { startServer, terminal, until, type Server } from "./helpers/real-server
 // Fork. The real server as its own process, with the real runner daemon. Only the provider is scripted. Avery works
 // through the server's HTTP routes, and the test reads what the provider received and what Avery can open afterwards:
 // - the first message of a run holds the task rules, on a new session and on one that stays warm between two messages;
-// - an agent that reports a file it did not register is told the exact register_deliverable call, and that call works;
-//   for a name that the tool refuses, the agent gets the general advice and no call.
+// - an agent that reports a file it did not register is told the register_deliverable call, and that call works with the
+//   agent's own path; for a name that the tool refuses, the agent gets the general advice and no call;
+// - what the agent wrote behind a question mark does not come back to the provider.
 
 const FILE_RULE = "When the requested result is a file, use register_deliverable before paperclip_finish.";
 const CSV = "month,total\nmarch,42\n";
 // A plain name that a command can take for an option, and one that register_deliverable refuses.
 const NAME = "-march.csv", BROKEN = "./out/ma\nrch.csv";
+const MADE_UP_KEY = "made-up-key-7f3a", CITED = `./${NAME}?token=${MADE_UP_KEY}`;
 
 /** The fixture, that logs each turn's message. In a turn about march.csv it acts as an agent: it writes the file,
  * reports it unregistered, follows the refusal to the letter, and reports again. */
@@ -47,11 +49,12 @@ async function act(turnId) {
   mkdirSync(cwd + "/out", { recursive: true });
   for (const name of [${JSON.stringify(BROKEN)}, ${JSON.stringify(NAME)}]) writeFileSync(cwd + "/" + name, ${JSON.stringify(CSV)});
   await finish(${JSON.stringify(BROKEN)});
-  const refusal = (await finish(${JSON.stringify(NAME)})).text;
+  const refusal = (await finish(${JSON.stringify(CITED)})).text;
   const told = /Run: (.+?)\\. Call register_deliverable with (\\{.+?\\})\\. /.exec(refusal);
   if (!told) return;
-  const [bytes, sha256] = execFileSync("sh", ["-c", told[1]], { cwd, encoding: "utf8" }).split(/\\s+/);
-  const registered = await call("register_deliverable", JSON.parse(told[2].replaceAll("<bytes>", bytes).replaceAll("<sha256>", sha256)));
+  const [command, args] = [told[1], told[2]].map(text => text.replaceAll("<path>", ${JSON.stringify(NAME)}));
+  const [bytes, sha256] = execFileSync("sh", ["-c", command], { cwd, encoding: "utf8" }).split(/\\s+/);
+  const registered = await call("register_deliverable", JSON.parse(args.replaceAll("<bytes>", bytes).replaceAll("<sha256>", sha256)));
   const [attachment] = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/.exec(registered.text.slice(registered.text.indexOf("attachmentId"))) ?? [];
   await finish("deliverable:" + attachment);
 }
@@ -108,10 +111,12 @@ describe("the first message of a run holds the task rules, on the real server (f
     const answers = saved("answers.jsonl");
     process.stdout.write(`OBS ${JSON.stringify({ rules: rules(saved("turns.jsonl")[0]), answers })}\n`);
     expect(rules(saved("turns.jsonl")[0])).toContainEqual(expect.stringContaining(FILE_RULE));
+    expect(JSON.stringify(answers)).not.toContain(MADE_UP_KEY);
     expect(answers.map(answer => [answer.tool, answer.success])).toEqual([["paperclip_finish", false], ["paperclip_finish", false],
       ["register_deliverable", true], ["paperclip_finish", true]]);
     expect(answers[0].text).toContain("workspace-only file");
     expect(answers[0].text).not.toContain("Run: ");
+    expect(answers[1].text).toContain(`"filename":"${NAME}"`);
     const [file] = await avery<Array<{ originalFilename: string; contentType: string; contentPath: string }>>("list files", "GET", `/api/issues/${id}/attachments`);
     expect(file).toMatchObject({ originalFilename: NAME, contentType: "text/csv", byteSize: CSV.length });
     await until("the task to be done", async () => (await avery("read task", "GET", `/api/issues/${id}`)).status === "done");
