@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, like, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { activityLog, authUsers, companyMemberships, heartbeatRuns, issues, toolApplications, toolConnections, toolOauthStates } from "@paperclipai/db";
+import { activityLog, authUsers, companyMemberships, connectionGrants, heartbeatRuns, issues, toolApplications, toolConnections, toolOauthStates } from "@paperclipai/db";
 import { startOAuthRefreshFixture } from "../../../scripts/mcp-fixtures/servers/oauth-refresh-fixture.mjs";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import type { PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
@@ -149,6 +149,27 @@ describe("the mark that a connection's writes may be repeated", () => {
     expect(await agent({ config: { ...marked, [field]: value } })).toMatchObject(refused);
     expect(await stored(id)).toEqual(before);
     expect(await agent({ config: { ...marked, note: "kept" } })).toMatchObject({ status: 200 });
+  });
+
+  it("goes when two keys trade places, but not when the same bindings are listed in reverse", async () => {
+    const { f, id, path, person: by } = await connection();
+    const refs = await Promise.all(["Authorization", "X-Other"].map(async key => {
+      const secret = await by("POST", `/companies/${f.companyId}/secrets`, { name: randomUUID(), value: randomUUID() });
+      expect(secret.status).toBe(201);
+      return { name: key.toLowerCase(), key, placement: "header", secretId: secret.body.id };
+    }));
+    const save = async (credentialRefs: typeof refs) => expect((await by("PATCH", path, { credentialRefs })).status).toBe(200);
+    const on = async () => (await by("GET", `${path}/grants`)).body.repeatableWrites.on;
+    await save(refs);
+    expect((await by("PATCH", path, { repeatableWrites: true })).status).toBe(200);
+    await save([...refs].reverse());
+    expect(await on()).toBe(true);
+    await save(refs.map((ref, i) => ({ ...ref, secretId: refs[1 - i]!.secretId })));
+    const [grant] = await db().select().from(connectionGrants).where(and(eq(connectionGrants.connectionId, id),
+      eq(connectionGrants.kind, "organization"), eq(connectionGrants.status, "active"), eq(connectionGrants.isDefault, true)));
+    expect(grant?.credentialSecretRefs.find(ref => ref.configPath === "credentials.authorization")?.secretId).toBe(refs[1]!.secretId);
+    expect(await on()).toBe(false);
+    expect(await lines(id)).toEqual([`${f.userId} set (settings)`, `${f.userId} removed (new_key)`]);
   });
 
   it.each(["a person", "an agent"])("goes when %s gives the connection a new key", async who => {

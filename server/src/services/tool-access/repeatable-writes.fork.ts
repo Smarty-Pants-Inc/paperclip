@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import { toolConnections, type Db } from "@paperclipai/db";
-import type { UpdateToolConnection } from "@paperclipai/shared";
+import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { forbidden } from "../../errors.js";
 import { logActivityAfterCommit } from "../activity-log.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
@@ -62,15 +62,26 @@ export function newConnectionIsMarked(context: ConnectionManagementContext | und
   return settings.config.repeatableWrites === true;
 }
 
+type Credentials = Pick<Row, "credentialRefs" | "credentialSecretRefs">;
+
+/** Compare where each key is used, not the order of the lists or the set of secrets alone. */
+function keyBindings({ credentialRefs, credentialSecretRefs }: Credentials) {
+  return new Set([
+    ...credentialRefs.map(ref => [connectionCredentialConfigPath(ref), ref.secretId, ref.version ?? "latest",
+      ref.placement, ref.placement === "header" ? ref.key.toLowerCase() : ref.key, ref.prefix ?? ""]),
+    ...credentialSecretRefs.map(ref => [connectionCredentialConfigPath({ name: ref.configPath }), ref.secretId, ref.versionSelector ?? "latest"]),
+  ]);
+}
+
 /** What a settings change saves, judged by the row as it is now; the caller has locked it. `next` is left out when the request names no settings. */
 export async function settingsWithRepeatableWrites(tx: Transaction, connection: Pick<Row, "id" | "companyId">, next: Settings | undefined,
-  input: UpdateToolConnection, managementContext: ConnectionManagementContext | undefined): Promise<Partial<Settings>> {
+  asked: boolean | undefined, credentials: Partial<Credentials>, managementContext: ConnectionManagementContext | undefined): Promise<Partial<Settings>> {
   const [stored] = await tx.select().from(toolConnections).where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
   if (!stored) return next ?? {};
-  const marked = await writesAreRepeatable(tx, stored), byPerson = isPersonAtTheBoard(managementContext?.actor), asked = input.repeatableWrites;
-  const key = (ref: { secretId: string; version?: unknown; versionSelector?: unknown }) => `${ref.secretId}:${ref.versionSelector ?? ref.version ?? "latest"}`;
-  const held = new Set([...stored.credentialRefs, ...stored.credentialSecretRefs].map(key));
-  const newKey = marked && [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])].some(ref => !held.has(key(ref)));
+  const marked = await writesAreRepeatable(tx, stored), byPerson = isPersonAtTheBoard(managementContext?.actor);
+  // The caller has already aligned both credential lists against the locked row.
+  const newKey = marked && (credentials.credentialRefs !== undefined || credentials.credentialSecretRefs !== undefined)
+    && !isDeepStrictEqual(keyBindings(stored), keyBindings({ ...stored, ...credentials }));
   // A request that speaks neither of the settings nor of the mark leaves both as the row has them.
   if (!next && asked === undefined && !newKey) return {};
   let after: Settings = next ?? { config: stored.config, transportConfig: stored.transportConfig };

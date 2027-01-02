@@ -6,6 +6,7 @@
  */
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { activityLog, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { refusedByOwnRule } from "./tool-failed-replay.fork.js";
 import { hashToolValue } from "./tool-content-guards.js";
 
 export const REPEATABLE_WRITES_SET = "tool_connection.repeatable_writes_set";
@@ -49,18 +50,24 @@ export const withAgentRequest = (requestId: string) => sql<Record<string, unknow
 const ENDED_WITHOUT_SUCCESS = ["failed", "timed_out", "rate_limited", "denied"];
 
 /**
- * The agent asks once more for a write that did not succeed. On a marked connection this claims the call, so that it goes out
- * again; `call` is the row as it is now. Of two requests at the same moment one gets it. A request that has sent the call already
- * is the same one delivered again, and one whose earlier sender nobody knows may be that: neither gets it. Nor does an agent that
- * has sent it `MOST_SENDS` times.
+ * One of two competing requests gets the call. Unmarked connections only retry unsent calls.
+ * A marked write always needs a fresh request, even after a failure opening the session.
  */
-export async function claimRepeatedWrite(db: Db, earlier: Invocation, requestId: string | undefined, policyDecision: Invocation["policyDecision"]) {
-  const requests = requestsOf(earlier), neverSent = earlier.status === "denied";
-  if (!requestId || !earlier.connectionId || !ENDED_WITHOUT_SUCCESS.includes(earlier.status) || earlier.approvalState !== "not_required"
-    || requests.includes(hashToolValue(requestId)) || (requests.length === 0 && !neverSent) || requests.length >= MOST_SENDS) return { claimed: false, call: earlier };
-  const [connection] = await db.select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
-    .from(toolConnections).where(and(eq(toolConnections.id, earlier.connectionId), eq(toolConnections.companyId, earlier.companyId)));
-  if (!await writesAreRepeatable(db, connection)) return { claimed: false, call: earlier };
+export async function claimRepeatedWrite(db: Db, earlier: Invocation, requestId: string | undefined,
+  policyDecision: Invocation["policyDecision"], { unsent, write }: { unsent: boolean; write: boolean }) {
+  const refused = { claimed: false, call: earlier };
+  if (!ENDED_WITHOUT_SUCCESS.includes(earlier.status) || earlier.approvalState !== "not_required") return refused;
+  const requests = requestsOf(earlier);
+  const fresh = Boolean(requestId && requests.length < MOST_SENDS && !requests.includes(hashToolValue(requestId))
+    && (requests.length > 0 || refusedByOwnRule(earlier)));
+  if (!unsent && !fresh) return refused;
+  let marked = false;
+  if (write && earlier.connectionId) {
+    const [connection] = await db.select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
+      .from(toolConnections).where(and(eq(toolConnections.id, earlier.connectionId), eq(toolConnections.companyId, earlier.companyId)));
+    marked = await writesAreRepeatable(db, connection);
+  }
+  if (!(marked ? fresh : unsent)) return refused;
   const [claimed] = await db.update(toolInvocations)
     .set({ status: "authorized", policyDecision, errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
     .where(and(eq(toolInvocations.id, earlier.id), eq(toolInvocations.companyId, earlier.companyId), eq(toolInvocations.status, earlier.status),

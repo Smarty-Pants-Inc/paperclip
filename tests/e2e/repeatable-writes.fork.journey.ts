@@ -42,10 +42,16 @@ async function authenticatedServer() {
 
 /** An MCP server on this computer that keeps notes. */
 async function notesServer() {
+  let nextSetup: Promise<void> | undefined;
   const server = createHttpServer(async (req, res) => {
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const rpc = JSON.parse(raw || "{}") as { id?: unknown; method?: string };
+    if (nextSetup) {
+      await nextSetup;
+      res.writeHead(500).end();
+      return;
+    }
     if (rpc.id === undefined) { res.writeHead(202).end(); return; }
     const result = rpc.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "notes", version: "1" } }
       : { tools: [{ name: "save_note", description: "Save a note", inputSchema: { type: "object", properties: {} } }] };
@@ -53,7 +59,13 @@ async function notesServer() {
     res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
-  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`, close: () => { server.closeAllConnections(); server.close(); } };
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`,
+    holdFailedSetup: () => {
+      let fail!: () => void;
+      nextSetup = new Promise<void>(resolve => { fail = resolve; });
+      return fail;
+    },
+    close: () => { server.closeAllConnections(); server.close(); } };
 }
 
 test.setTimeout(180_000);
@@ -122,6 +134,8 @@ test("a person lets agents send a failed save again, and somebody who may only l
     await toggle.click();
     await expect(toggle).toBeChecked();
     await expect(toggle).toBeEnabled();
+    const viewer = ben.phone.getByRole("region", { name: TITLE });
+    await expect.soft(viewer.getByText("On", { exact: true }), "the open viewer updates").toBeVisible();
     await expect((await setting(ann.computer)).toggle, "also after the page is opened anew").toBeChecked();
     await reads(ben.computer, "On");
     await reads(ben.phone, "On");
@@ -131,6 +145,7 @@ test("a person lets agents send a failed save again, and somebody who may only l
     await onPhone.tap();
     await expect(onPhone).not.toBeChecked();
     await expect(onPhone).toBeEnabled();
+    await expect.soft(toggle, "the other device updates without reopening").not.toBeChecked();
     await reads(ben.computer, "Off");
 
     for (const page of [ann.computer, ann.phone]) {
@@ -141,5 +156,20 @@ test("a person lets agents send a failed save again, and somebody who may only l
         await expect(line, "with the person's name").toContainText("Ann");
       }
     }
+    // A new setup takes the mark away. Hold the app's response until the other device sees that,
+    // then fail the setup. The old connection and its mark come back, without reloading the page.
+    const owner = await setting(ann.computer);
+    await owner.toggle.click();
+    await expect(viewer.getByText("On", { exact: true })).toBeVisible();
+    const fail = notes.holdFailedSetup();
+    const setup = ann.phone.request.post(`${origin}/api/companies/${company.id}/tools/apps/connect`, {
+      headers: { Origin: origin }, data: { link: notes.url, name: "Team notes", authMode: "none", reconnectConnectionId: connection.id },
+    });
+    try {
+      await expect(owner.toggle).not.toBeChecked();
+    } finally { fail(); }
+    expect((await setup).ok()).toBe(false);
+    await expect(owner.toggle).toBeChecked();
+    await expect(viewer.getByText("On", { exact: true })).toBeVisible();
   } finally { notes.close(); await stop(); }
 });

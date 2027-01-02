@@ -14,12 +14,12 @@ import { and, eq, sql } from "drizzle-orm";
 import { chatActions, type Db } from "@paperclipai/db";
 
 export const REMOTE_SESSION_EXPIRED_MESSAGE = "Remote MCP session expired. Retry the action explicitly to start a new session.";
-/** A 404 that does not name the session: an app may pass on its own "not found" after it did part of the work. */
 /**
- * Saved with a call only when the server's 404 says in words that the session has ended. The sentence above proves nothing by
- * itself: an earlier release wrote it, with "mcp_remote_status", for every 404 in a session, also for an app's own after a save.
+ * Saved with a call only when the server's 404 proves that the session had ended before the call (`provesSessionEnded`). The sentence
+ * above proves nothing: an earlier release wrote it, with "mcp_remote_status", for every 404 in a session.
  */
 export const REMOTE_SESSION_ENDED_CODE = "mcp_remote_session_ended";
+/** A 404 that does not name the session: an app may pass on its own "not found" after it did part of the work. */
 export const REMOTE_NOT_FOUND_IN_SESSION_MESSAGE = "Remote MCP server returned HTTP 404 to a call in a session. The session may have ended, or the app did not find something.";
 export const REMOTE_CALL_NOT_SENT_MESSAGE = "Remote MCP tool call failed before it was sent. Retry the action explicitly.";
 
@@ -42,6 +42,20 @@ export function saysSessionEnded(body: string): boolean {
   return typeof text === "string" && SESSION_ENDED.test(text.trim());
 }
 
+/**
+ * Did the server refuse the call because its session had ended? Its 404 has to say so, and must not carry the call's own ID: the MCP
+ * libraries refuse an unknown session before they read the call and answer with another ID, an app that has read it answers with its own.
+ */
+export function provesSessionEnded(body: string, requestId: string): boolean {
+  return saysSessionEnded(body) && !body.includes(requestId);
+}
+
+/** What an agent reads after a 401 that made Paperclip renew the sign-in. */
+export const adviceAfterRenewedSignIn = (readOnly: boolean, repeatable = false) => readOnly
+  ? "Retry the action explicitly; the original call was not replayed."
+  : repeatable ? "The original call was not replayed. Look whether it went through. If it did not, send it again."
+  : "The original call was not replayed. Look whether it went through. If it did not, send it with changed arguments.";
+
 /** These codes are only given before a connection exists. */
 const NEVER_CONNECTED_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
 
@@ -62,9 +76,6 @@ export function remoteCallNeverSent(phase: RemoteCallPhase, error: unknown): boo
 
 type EarlierCall = { status: string; policyDecision: string | null; approvalState: string; errorCode: string | null; errorMessage: string | null; resultSummary: unknown };
 
-/** The provider refused these before running them, and the message asks for an explicit retry. */
-const REFUSED_BEFORE_RUNNING = new Set(["oauth_refreshed_retry_required", "credentials_refreshed_retry_required", REMOTE_SESSION_ENDED_CODE]);
-
 /**
  * A rule or the rate limit of Paperclip's own refused it, so it never left. `rate_limited` also stands for a provider's
  * "too many requests", and `denied` for an approval that did not come: only the policy decision tells them apart.
@@ -78,8 +89,9 @@ export function earlierCallNeverRan(call: EarlierCall): boolean {
   if (call.approvalState !== "not_required") return false;
   if (refusedByOwnRule(call)) return true;
   if (call.status !== "failed") return false;
-  if (call.errorCode && REFUSED_BEFORE_RUNNING.has(call.errorCode)) return true;
-  return call.errorCode === "mcp_remote_fetch_failed" && call.errorMessage === REMOTE_CALL_NOT_SENT_MESSAGE;
+  // A 401 is no proof, also when the sign-in was renewed after it: an app can save first and refuse then.
+  return call.errorCode === REMOTE_SESSION_ENDED_CODE
+    || (call.errorCode === "mcp_remote_fetch_failed" && call.errorMessage === REMOTE_CALL_NOT_SENT_MESSAGE);
 }
 
 export const FAILED_CALL_NOT_REPEATED = "failed_call_not_repeated";

@@ -40,9 +40,10 @@ import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
 import {
   earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_NOT_FOUND_IN_SESSION_MESSAGE,
-  REMOTE_SESSION_ENDED_CODE, REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, refusedByOwnRule, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
+  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, refusedByOwnRule, slackWriteNotRepeated,
+  adviceAfterRenewedSignIn, provesSessionEnded, REMOTE_SESSION_ENDED_CODE, type RemoteCallPhase,
 } from "./tool-failed-replay.fork.js";
-import { claimRepeatedWrite, withAgentRequest } from "./repeatable-writes-mark.fork.js";
+import { claimRepeatedWrite, withAgentRequest, writesAreRepeatable } from "./repeatable-writes-mark.fork.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
 import { toolReviewExpiryService } from "./tool-review-expiry.js";
 import { notifyToolReviewChange, writeToolReviewChange } from "./tool-review-work-notifications.js";
@@ -10460,9 +10461,7 @@ export function createToolGatewayService(
         headerSummary = builtHeaders.summary;
       };
       const requireExplicitRetryAfterOAuthRefresh = async (refreshedResponse: Response): Promise<never> => {
-        // The provider rejected this dispatch, but automatic replay is unsafe:
-        // a server can apply a request before returning 401. A caller retry
-        // starts a fresh credential-scoped MCP session and dispatches once.
+        // The app can save before returning 401. Refresh the sign-in, never replay the call.
         if (mcpSession) forgetMcpHttpSession(mcpSession);
         await refreshedResponse.body?.cancel().catch(() => undefined);
         execution.response = {
@@ -10475,11 +10474,13 @@ export function createToolGatewayService(
         };
         // Minted credentials are not OAuth tokens: say what actually happened.
         const minted = isAwsMcpConnection(connection) || isGitHubAppConnection(connection);
+        const reason = minted
+          ? "AWS refused the saved credentials, and Paperclip has made new ones."
+          : "The provider rejected the saved OAuth token, which has now been refreshed.";
+        const repeatable = tool.risk === "write" && await writesAreRepeatable(db, connection);
         throw new ToolGatewayHttpError(
           409,
-          minted
-            ? "AWS refused the saved credentials, and Paperclip has made new ones. Retry the action explicitly; the original call was not replayed."
-            : "The provider rejected the saved OAuth token, which has now been refreshed. Retry the action explicitly; the original call was not replayed.",
+          `${reason} ${adviceAfterRenewedSignIn(tool.risk === "read", repeatable)}`,
           minted ? "credentials_refreshed_retry_required" : "oauth_refreshed_retry_required",
           { connectionId: connection.id, catalogEntryId: entry.id, execution },
         );
@@ -10985,8 +10986,8 @@ export function createToolGatewayService(
         if (response.status === 401 || response.status === 403) {
           await markCallHealth("error", "Remote MCP server returned an HTTP error.");
         }
-        // Fork: only this answer proves that the call did not run, and its code says so for good.
-        const sessionEnded = sessionExpired && !taskSignals.resumesSentCall && saysSessionEnded(body);
+        // Fork: only this answer proves that the call did not run. Its code says so for good (tool-failed-replay.fork.ts).
+        const sessionEnded = sessionExpired && !taskSignals.resumesSentCall && provesSessionEnded(body, requestId);
         throw new ToolGatewayHttpError(
           502,
           sessionEnded ? REMOTE_SESSION_EXPIRED_MESSAGE
@@ -17092,25 +17093,19 @@ export function createToolGatewayService(
           // An explicit key may name a different request: only the same tool and arguments run.
           && recorded.invocation.toolName === tool.name
           && recorded.invocation.argumentsHash === toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret);
-        // That try surely never ran. The claim lets one of two repeats at the same moment run.
-        const retryingUnsentCall = repeatsEarlierCall
-          && earlierCallNeverRan(recorded.invocation)
-          && (await db.update(toolInvocations).set({ status: "authorized", policyDecision: accessDecision.decision, errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
-            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.companyId, session.companyId), eq(toolInvocations.status, recorded.invocation.status),
-              // A competing retry may already have failed again, this time after sending the write.
-              sql`${toolInvocations.errorCode} is not distinct from ${recorded.invocation.errorCode}`,
-              sql`${toolInvocations.errorMessage} is not distinct from ${recorded.invocation.errorMessage}`))
-            .returning({ id: toolInvocations.id })).length > 0;
-        // Or a person lets this connection's writes be repeated, and the agent asks anew. Slack's own record says more than the mark.
+        // Both kinds of repeat use the same claim. Even a call that never ran must respect
+        // a marked connection's delivery IDs and limit. Slack has its own delivery record.
+        const unsent = repeatsEarlierCall && earlierCallNeverRan(recorded.invocation);
+        const canRepeatWrite = session.runId && !input.idempotencyKey && tool.risk === "write" && tool.providerType !== "paperclip_slack_chat"
+          && !MCP_TASK_RETRY_CODES.has(recorded.invocation.errorCode ?? "");
         let repeatingWrite = false;
-        if (repeatsEarlierCall && !retryingUnsentCall && session.runId && !input.idempotencyKey && tool.risk === "write" && tool.providerType !== "paperclip_slack_chat"
-          // The app still works on it, or waits for a person's answer: that is a call that runs, whatever its row says.
-          && !MCP_TASK_RETRY_CODES.has(recorded.invocation.errorCode ?? "")) {
-          const repeat = await claimRepeatedWrite(db, recorded.invocation, input.requestId, accessDecision.decision);
+        if (repeatsEarlierCall && (unsent || canRepeatWrite)) {
+          const repeat = await claimRepeatedWrite(db, recorded.invocation, input.requestId, accessDecision.decision,
+            { unsent, write: tool.risk === "write" });
           repeatingWrite = repeat.claimed;
           recorded.invocation = repeat.call;
         }
-        resumesSentCall = recorded.replayed && !retryingUnsentCall;
+        resumesSentCall = recorded.replayed && !unsent;
         if (retryingGitHubPublication) {
           // Invocation hashes describe shortened audit previews. The durable
           // publication checks the complete saved request and current authority.
@@ -17135,7 +17130,7 @@ export function createToolGatewayService(
               throw new ToolGatewayHttpError(409, "The saved GitHub publication is not available yet", "github_publication_unavailable");
           }
         }
-        if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask && !retryingUnsentCall && !repeatingWrite) {
+        if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask && !repeatingWrite) {
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           // Fork: a failed call has no result to replay. Say so, never hand back an empty one.

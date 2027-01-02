@@ -6193,7 +6193,7 @@ export function toolAccessService(
         }
         // Fork: who may set the mark that writes may be repeated, and what takes it away.
         const settings = await settingsWithRepeatableWrites(database, existing,
-          savedConfig && { config: savedConfig, transportConfig: transportOverride ?? savedConfig }, input, managementContext);
+          savedConfig && { config: savedConfig, transportConfig: transportOverride ?? savedConfig }, input.repeatableWrites, credentials, managementContext);
         return database
           .update(toolConnections)
           .set({

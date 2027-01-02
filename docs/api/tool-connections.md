@@ -85,12 +85,14 @@ A write can fail, time out, or never report an end. Nobody knows then whether th
 doesn't tell either. So Paperclip doesn't send it again:
 
 - In the same run, the same call with the same arguments returns `409`, `failed_call_not_repeated`, with the earlier error. Only a call
-  that surely never reached the server goes out again.
+  that could not have run goes out again. A 401 while opening an MCP session is such a case, once the connection is healthy.
+  A 401 after dispatch is not, even if the sign-in was renewed. Check whether the write went through before trying again with
+  changed arguments. A 404 in a session only counts as an ended session if it says so and does not carry the tool request's id.
 - In a run that continues an earlier one, each write with the same tool on that task returns `409`, `recovery_effect_outcome_unresolved`.
   Commenting on or editing the task doesn't lift this.
 
 Where a double entry does no harm, such as a memory that merges what it already knows, a person can mark the connection. On its page this is
-the switch "Agents may send a failed save again". Then:
+the switch "Agents may send a failed save again". Open pages follow changes to the mark on other devices. Then:
 
 - A write goes out again when the agent asks for it again, and the agent reads the server's answer.
 - A write is no longer refused in a run that continues an earlier one.
@@ -104,7 +106,7 @@ moment one goes out. These are not sent again in the same run, with the mark or 
 - a call that is still running, or that a restart of Paperclip has cut off
 - a request without an id (`POST /api/tool-gateway/tools/call`), unless it has a new `idempotencyKey`
 - a message to Slack, because its own record says whether it arrived
-- a call that has gone out ten times in this run
+- a marked write after ten attempts in this run, including attempts that failed while opening the session
 
 Whether a tool writes or destroys is its risk level in the connection's catalog.
 
@@ -117,7 +119,7 @@ doesn't tell. `GET /api/tool-connections/{connectionId}/grants` does: `repeatabl
 `repeatableWrites.canSet` whether the caller may change it.
 
 The mark goes when the connection gets another key or account: a new key (`POST /api/tool-connections/{connectionId}/reconnect`, new
-credential references in a `PATCH`, a new default account through `POST /api/tool-connections/{connectionId}/grants/installations`, or a new
+credential references or a swap of keys between headers in a `PATCH`, a new default account through `POST /api/tool-connections/{connectionId}/grants/installations`, or a new
 client, secret or key of a machine sign-in), a new setup, or a new sign-in with a shared account. One person's own sign-in leaves it, and so
 does a new version of a secret that is made in the secret store itself. If a new setup fails and the connection goes back to what it was,
 the mark comes back with it.

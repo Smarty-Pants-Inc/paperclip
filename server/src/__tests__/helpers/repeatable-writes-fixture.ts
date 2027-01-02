@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { eq } from "drizzle-orm";
 import express from "express";
 import {
@@ -18,7 +20,7 @@ import { createToolGatewayService } from "../../services/tool-gateway.js";
  * What the app does with a call: carries it out and says so ("ok", or "slow" after half a second), answers an error, loses the session
  * number, cuts the connection or says nothing after it has carried it out; or it "dies" before it has.
  */
-export type Answer = "ok" | "slow" | 400 | 404 | 429 | 500 | "cut" | "silence" | "dies";
+export type Answer = "ok" | "slow" | "session error" | "401 opening" | 400 | 401 | 404 | 429 | 500 | "cut" | "silence" | "dies";
 
 /** An MCP server on loopback that keeps notes. `arrived` counts every call that reached it, `saved` what it carried out. */
 export async function notesServer() {
@@ -32,12 +34,15 @@ export async function notesServer() {
       if (req.method !== "POST") { res.writeHead(405).end(); return; }
       const rpc = JSON.parse(raw) as { id?: unknown; method?: string; params?: { arguments: { text: string } } };
       if (rpc.method === "initialize") {
+        if (answer === "401 opening") return json(res, 401, { error: "unauthorized" });
         const session = randomUUID();
         sessions.add(session);
         return json(res, 200, { jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "notes", version: "1" } } },
           { "mcp-session-id": session });
       }
       if (!sessions.has(String(req.headers["mcp-session-id"]))) return json(res, 404, { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Session not found" } });
+      if (rpc.method === "tools/list") return json(res, 200, { jsonrpc: "2.0", id: rpc.id,
+        result: { tools: [{ name: "save_note", inputSchema: { type: "object", properties: { text: { type: "string" } } } }] } });
       if (rpc.method !== "tools/call") { res.writeHead(202).end(); return; }
       const { text } = rpc.params!.arguments, now = answer;
       arrived.push(text);
@@ -46,7 +51,8 @@ export async function notesServer() {
       saved.push(text);
       if (now === "silence") return;
       if (now === "cut") { req.socket.destroy(); return; }
-      if (typeof now === "number") return json(res, now, { error: "refused" });
+      if (now === "session error") return json(res, 404, { jsonrpc: "2.0", id: rpc.id, error: { code: -32000, message: "Session not found" } });
+      if (typeof now === "number") return json(res, now, { error: now === 404 ? "Not found" : "refused" });
       json(res, 200, { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: `kept: ${text}` }] } });
     });
     await new Promise<void>(resolve => server.listen(port, "127.0.0.1", resolve));
@@ -63,10 +69,37 @@ export async function notesServer() {
   };
 }
 
+/** Let the SDK itself reject a request on the closed session, then accept a new handshake. */
+export async function sdkNotesServer() {
+  let transport: StreamableHTTPServerTransport;
+  let saves = 0;
+  const server = createServer(async (req, res) => {
+    if (!req.headers["mcp-session-id"]) {
+      const app = new McpServer({ name: "notes", version: "1" });
+      app.registerTool("save_note", {}, () => ({ content: [{ type: "text", text: `saved ${++saves}` }] }));
+      transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID, enableJsonResponse: true });
+      await app.connect(transport);
+    }
+    await transport.handleRequest(req, res);
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`,
+    saves: () => saves,
+    endSession: () => transport.close(),
+    close: async () => {
+      await transport?.close();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    },
+  };
+}
+
 export type Mark = { stored: unknown; /** Has a person set it? Then the server saved its line with it. */ byPerson: boolean };
 
 /** A task whose agent holds one connection with one tool that saves or deletes a note. The gateway, its HTTP client and PostgreSQL are real. */
-export async function notesTask(db: ReturnType<typeof createDb>, notes: Awaited<ReturnType<typeof notesServer>>, mark: Mark | null, risk: "write" | "destructive" = "write") {
+export async function notesTask(db: ReturnType<typeof createDb>, notes: { url: string }, mark: Mark | null,
+  risk: "write" | "destructive" = "write", withSignIn = false) {
   const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), toolName = risk === "write" ? "save_note" : "delete_note";
   await db.insert(companies).values({ id: companyId, name: "Example", issuePrefix: `RW${companyId.slice(0, 5).toUpperCase()}` });
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" }, runtimeConfig: {}, permissions: {} });
@@ -91,7 +124,28 @@ export async function notesTask(db: ReturnType<typeof createDb>, notes: Awaited<
   const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: `all-${randomUUID()}`, name: "All", defaultAction: "allow" }).returning();
   await db.insert(toolProfileBindings).values({ companyId, profileId: profile!.id, targetType: "agent", targetId: agentId });
 
-  const start = () => createToolGatewayService(db, { toolActionSigningSecret: "test-tool-action-signing-secret" });
+  // Only the external sign-in service is simulated. A 401 makes the gateway get a fresh token from it.
+  let refreshes = 0;
+  if (withSignIn) {
+    await db.update(toolConnections).set({ credentialSource: "vercel_connect",
+      externalCredential: { provider: "vercel_connect", connectorId: "scl_notes", connectorUid: "notes", service: "notes",
+        connectorType: "api-key", principalMode: "app", headerName: "Authorization", headerPrefix: "Bearer ", scopes: ["*"] },
+    }).where(eq(toolConnections.id, connectionId));
+    await db.update(connectionGrants).set({ externalCredential: { provider: "vercel_connect", subjectType: "app" } })
+      .where(eq(connectionGrants.connectionId, connectionId));
+  }
+  const unused = async (): Promise<never> => { throw new Error("Unexpected sign-in operation"); };
+  const start = () => createToolGatewayService(db, {
+    toolActionSigningSecret: "test-tool-action-signing-secret",
+    vercelConnectClient: withSignIn ? {
+      getConnectorMetadata: unused, startAuthorization: unused, revoke: unused, evict() {},
+      async getToken(_request, options) {
+        if (options?.forceRefresh) refreshes++;
+        return { token: `test-${refreshes}`, tokenId: `id-${refreshes}`, expiresAt: Date.now() + 60_000,
+          connector: { id: "scl_notes", uid: "notes", type: "api-key" } };
+      },
+    } : undefined,
+  });
   let gateway = start(), started = Date.now() - 3_600_000;
   /** Our server stops and starts again: a new gateway on the same database, and what it does at its start. */
   const restart = async () => {
@@ -152,5 +206,5 @@ export async function notesTask(db: ReturnType<typeof createDb>, notes: Awaited<
       fails: () => db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, row!.id)),
     };
   };
-  return { run, restart, personMarks, companyId, agentId, connectionId };
+  return { run, restart, personMarks, companyId, agentId, connectionId, refreshes: () => refreshes };
 }

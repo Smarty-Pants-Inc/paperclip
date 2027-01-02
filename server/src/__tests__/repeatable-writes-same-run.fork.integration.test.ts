@@ -1,9 +1,10 @@
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { toolAccessService } from "../services/tool-access.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { activityLog, createDb, toolInvocations, toolPolicies } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { notesServer, notesTask, type Answer } from "./helpers/repeatable-writes-fixture.js";
+import { notesServer, notesTask, sdkNotesServer, type Answer } from "./helpers/repeatable-writes-fixture.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const NOT_SENT = /^error: .*already failed in this run and was NOT sent again, because it may have gone through\..*changed arguments/;
@@ -26,15 +27,22 @@ describe.skipIf(!support.supported)("the same save again in the same run", () =>
   beforeAll(() => { vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1"); });
   afterAll(async () => { vi.unstubAllEnvs(); await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
 
-  async function task(marked: boolean | "by nobody", risk: "write" | "destructive" = "write") {
+  async function task(marked: boolean | "by nobody", risk: "write" | "destructive" = "write", withSignIn = false) {
     notes = await notesServer();
-    const fixture = await notesTask(db, notes, marked ? { stored: true, byPerson: marked === true } : null, risk);
+    const fixture = await notesTask(db, notes, marked ? { stored: true, byPerson: marked === true } : null, risk, withSignIn);
     const run = await fixture.run();
     /** The first request for `text`, which ends as `answer` says. */
     const failed = async (text: string, answer: Answer, callId: string) => {
       notes.answers(answer);
-      expect(await run.asks(text, callId)).toMatch(/^error: /);
+      const heard = await run.asks(text, callId);
+      expect(heard).toMatch(/^error: /);
       notes.answers("ok");
+      if (answer === "401 opening") {
+        expect(heard).toContain("before it was sent");
+        // An authorization failure hides the connection until a successful live health check.
+        const { connection } = await toolAccessService(db).checkHealth(fixture.connectionId);
+        expect(connection.healthStatus).toBe("ok");
+      }
     };
     return { ...fixture, run, failed };
   }
@@ -65,6 +73,85 @@ describe.skipIf(!support.supported)("the same save again in the same run", () =>
     expect(await run.asks("a note", "third")).toContain("kept: a note");
     expect(await run.asks("a note", "fourth"), "it has gone through: the agent reads the saved answer").toContain("kept: a note");
     expect(notes.arrived).toHaveLength(3);
+  });
+
+  for (const marked of [false, true]) {
+    it.each([401, "session error", 404, 500] as const)(`redelivery after saving then answering %s; marked ${marked}`, async answer => {
+      const { run, refreshes } = await task(marked, "write", answer === 401);
+      const client = await run.mcpClient();
+      try {
+        notes.answers(answer);
+        const first = await client.asks("a note", 7);
+        expect(first).toContain("error");
+        if (answer === 401) expect(refreshes()).toBe(1);
+        notes.answers("ok");
+        const repeated = await client.asks("a note", 7);
+        expect(notes.saved).toEqual(["a note"]);
+        expect(repeated).toContain("failed_call_not_repeated");
+        if (answer === 401) expect(first).toContain(marked
+          ? "Look whether it went through. If it did not, send it again."
+          : "Look whether it went through. If it did not, send it with changed arguments.");
+        expect(await client.asks("a note", 8)).toContain(marked ? "kept: a note" : "failed_call_not_repeated");
+        expect(notes.saved).toHaveLength(marked ? 2 : 1);
+      } finally { client.close(); }
+    });
+
+    it(`redelivery through the runner after refresh and a gateway restart; marked ${marked}`, async () => {
+      const { run, failed, restart, refreshes } = await task(marked, "write", true);
+      await failed("a note", 401, "first");
+      expect(refreshes()).toBe(1);
+      await restart();
+      expect(notes.saved).toHaveLength(1);
+      const heard = await run.asks("a note", "first");
+      expect(notes.saved).toEqual(["a note"]);
+      expect(heard).toMatch(NOT_SENT);
+    });
+
+    it.each([1, 2])(`after a 401 opening the session only one of %i repeats saves; marked ${marked}`, async count => {
+      const { run, failed } = await task(marked);
+      await failed("a note", "401 opening", "first");
+      expect(notes.arrived).toHaveLength(0);
+      const heard = await Promise.all(Array.from({ length: count }, () => run.asks("a note")));
+      expect(heard.some(answer => answer.includes("kept: a note"))).toBe(true);
+      expect(notes.saved).toEqual(["a note"]);
+    });
+
+    it.each([1, 2])(`after the SDK ends the session only one of %i repeats saves; marked ${marked}`, async count => {
+      const sdk = await sdkNotesServer();
+      try {
+        const fixture = await notesTask(db, sdk, marked ? { stored: true, byPerson: true } : null);
+        const run = await fixture.run();
+        expect(await run.asks("before")).toContain("saved 1");
+        await sdk.endSession();
+        expect(await run.asks("a note")).toContain("session expired");
+        expect(sdk.saves()).toBe(1);
+        const heard = await Promise.all(Array.from({ length: count }, () => run.asks("a note")));
+        expect(heard.some(answer => answer.includes("saved 2"))).toBe(true);
+        expect(sdk.saves()).toBe(2);
+      } finally { await sdk.close(); }
+    });
+  }
+
+  it("stops at ten even if the app answers 401 after every save", async () => {
+    const { run, refreshes } = await task(true, "write", true);
+    notes.answers(401);
+    for (let i = 0; i < 11; ++i) expect(await run.asks("a note")).toMatch(/^error: /);
+    expect(notes.saved).toHaveLength(10);
+    expect(refreshes()).toBe(10);
+  });
+
+  it("checks the request even when the marked call never reached the app", async () => {
+    const { run, failed } = await task(true);
+    await failed("a note", "401 opening", "first");
+    expect(await run.asks("a note", "first")).toMatch(NOT_SENT);
+    expect(notes.arrived).toHaveLength(0);
+  });
+
+  it("counts even unsuccessful attempts to open a session towards the marked limit", async () => {
+    const { run, failed } = await task(true);
+    for (let i = 1; i <= 10; ++i) await failed("another", "401 opening", String(i));
+    expect(await run.asks("another", "11")).toMatch(NOT_SENT);
+    expect(notes.arrived).toHaveLength(0);
   });
 
   it("goes out again after a time-out", async () => {
