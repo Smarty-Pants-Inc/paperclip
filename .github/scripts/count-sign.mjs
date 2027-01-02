@@ -225,17 +225,32 @@ function sameExecution(job, previous) {
     job.runner_name === previous.runner_name && isDeepStrictEqual(job.steps, previous.steps);
 }
 
-function nextRoster(previous, jobs, attempt) {
-  if (!jobs.length || new Set(jobs.map(job => job.id)).size !== jobs.length ||
-      new Set(jobs.map(job => job.name)).size !== jobs.length || (previous && jobs.length !== previous.size)) {
+function verifiedAfter(job, earliest) {
+  const start = Date.parse(job.started_at);
+  const end = Date.parse(job.completed_at);
+  return start >= earliest && end >= start && job.steps?.length > 0 && job.steps.every(step => {
+    const from = Date.parse(step.started_at);
+    const to = Date.parse(step.completed_at);
+    return step.status === 'completed' && start <= from && from <= to && to <= end;
+  });
+}
+
+function nextRoster(previous, jobs, attempt, seenIds) {
+  if (!jobs.length || new Set(jobs.map(job => job.name)).size !== jobs.length ||
+      (previous && jobs.length !== previous.size)) {
     throw Error('Incomplete or ambiguous Count jobs');
   }
   const roster = new Map();
-  let runnerRetried = false;
+  let lastRunnerEnd;
   for (const job of jobs) {
     if (job.run_id !== attempt.id || job.run_attempt !== attempt.run_attempt || job.head_sha !== attempt.head_sha ||
         job.status !== 'completed' || !Number.isSafeInteger(job.id) || job.id <= 0 ||
         (previous && !previous.has(job.name))) throw Error('Unexpected job for this Count attempt');
+
+    // An ID addresses a single log. A fresh job must not reuse any older ID,
+    // including one about to be restored for a different lane.
+    if (seenIds.has(job.id)) throw Error('Duplicate Count job ID across the run');
+    seenIds.add(job.id);
 
     // GitHub reissues IDs even for unchanged jobs. Use the original evidence
     // only for an exact execution match, never to fill a hole in this roster.
@@ -249,12 +264,17 @@ function nextRoster(previous, jobs, attempt) {
         roster.set(job.name, prior);
         continue;
       }
-      if (job.name.startsWith('suite / Verify Paperclip Runner (')) runnerRetried = true;
+      if (job.name.startsWith('suite / Verify Paperclip Runner (')) {
+        const end = Date.parse(job.completed_at);
+        if (!(end >= start)) throw Error('Inconsistent Runner execution time');
+        lastRunnerEnd = Math.max(lastRunnerEnd ?? boundary, end);
+      }
     }
     roster.set(job.name, job);
   }
   const verify = roster.get('suite / verify');
-  if (runnerRetried && (verify?.run_attempt !== attempt.run_attempt || !finished(verify))) {
+  if (lastRunnerEnd !== undefined && (verify?.run_attempt !== attempt.run_attempt ||
+      !finished(verify) || !verifiedAfter(verify, lastRunnerEnd))) {
     throw Error('Missing fresh verification of Runner jobs');
   }
   return roster;
@@ -262,6 +282,7 @@ function nextRoster(previous, jobs, attempt) {
 
 export async function countJobs(run, pr) {
   const path = `actions/runs/${RUN}/attempts`;
+  const seenIds = new Set();
   let roster;
   for (let number = 1; number <= Number(ATTEMPT); number++) {
     const attempt = number === Number(ATTEMPT) ? run : JSON.parse(await api(`${path}/${number}`));
@@ -274,7 +295,7 @@ export async function countJobs(run, pr) {
     const pages = JSON.parse(await api(`${path}/${number}/jobs?per_page=100`, '--paginate', '--slurp'));
     const jobs = pages.flatMap(page => page.jobs);
     if (pages.some(page => page.total_count !== jobs.length)) throw Error('Incomplete Count page');
-    roster = nextRoster(roster, jobs, attempt);
+    roster = nextRoster(roster, jobs, attempt, seenIds);
   }
   const jobs = [...roster.values()];
   for (const job of jobs) {
