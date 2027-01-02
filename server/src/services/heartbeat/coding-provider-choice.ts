@@ -1,4 +1,4 @@
-import { agents, agentWakeupRequests, heartbeatRuns, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, heartbeatRuns, issues, projects, statusDecisions, type Db } from "@paperclipai/db";
 import { getAgentWorkEligibility } from "@paperclipai/shared";
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { parseObject } from "../../adapters/utils.js";
@@ -20,7 +20,10 @@ import { maxConcurrentRunsSql } from "./timer-policy.js";
 export const codingProviderChoice = () => process.env.PAPERCLIP_CODING_PROVIDER_CHOICE === "true";
 
 const a = agents, r = heartbeatRuns, i = issues, w = agentWakeupRequests;
-const maker = modelMakerSql(sql`${a.adapterConfig}->>'model'`);
+/** Gemini is a provider in this choice only. It has no limit of its own: what an agent may run at once limits it. */
+type CodingMaker = ModelMaker | "gemini";
+const model = sql`${a.adapterConfig}->>'model'`;
+const maker = sql<CodingMaker | null>`coalesce(${modelMakerSql(model)}, case when lower(${model}) ~ '(^|/)gemini([^[:alnum:]]|$)' then 'gemini' end)`;
 const ready = sql`${a.lifecycleState} = 'ready' and ${a.status} not in ('paused','terminated','pending_approval')
   and not ${memberOwnAgentSql(sql`${a.companyId}`, sql`${a.id}`)}`;
 
@@ -37,6 +40,23 @@ function movableTask() {
         held.payload->'_paperclipWakeContext'->>'taskId'), 36) = ${i.id}::text)`;
 }
 
+// The task's own keys for a model and its level. A move replaces all of them.
+const MODEL_KEYS = ["provider", "acpxAgent", "model", "piRpcThinkingLevel", "piThinkingLevel", "thinking",
+  "modelReasoningEffort", "reasoningEffort", "effort", "claudeEffort", "grokEffort"];
+
+const ownConfig = sql`(${i.assigneeAdapterOverrides}->'adapterConfig')`;
+/** The task names a computer, a saved folder or adapter settings of its own. Gemini's coders work on another computer than the
+ * others, so such a task neither goes to them nor comes from them. */
+const ownPlaceSql = sql`(${i.executionWorkspaceId} is not null
+  or coalesce(${i.workspacePendingSelection}->'intent', ${i.workspaceSelection}) #>> '{selection,kind}' is not distinct from 'existing'
+  or coalesce(${i.executionWorkspaceSettings}->>'environmentId', ${i.executionWorkspaceSettings}->>'sandboxSize', ${i.executionWorkspaceSettings}->>'networkEgress') is not null
+  or case when jsonb_typeof(${ownConfig}) = 'object' then ${ownConfig} - array[${sql.join(MODEL_KEYS.map(key => sql`${key}`), sql`, `)}]::text[] <> '{}' else false end)`;
+
+/** Only a task with the label for small pieces may go to Gemini, and not one whose project keeps its folders with another computer's provider. */
+export const smallCodingTaskSql = () => sql<boolean>`coalesce(${i.kvLabels}->>'coding.size' = 'small' and not ${ownPlaceSql}
+  and not exists (select 1 from ${projects} where ${projects.id} = ${i.projectId}
+    and ${projects.executionWorkspacePolicy}->>'storageProviderPluginId' is not null), false)`;
+
 // The history probe matches the company/bound-issue index, including older context-only runs.
 export function movableCodingRunSql() {
   return sql<string | null>`case when ${codingGroupSql} is not null and ${r.startedAt} is null and ${r.retryOfRunId} is null
@@ -46,15 +66,16 @@ export function movableCodingRunSql() {
     and not coalesce(${r.contextSnapshot} ?| array['nativeReviewInteractionId','interactionId','preTurnRetrySession'], false)
     and ${i.status} in ('todo','in_progress') and ${i.checkoutRunId} is null
     and (${i.executionRunId} is null or ${i.executionRunId} = ${r.id}) and ${movableTask()}
+    and not (${maker} is not distinct from 'gemini' and ${ownPlaceSql})
     and not exists (select 1 from ${r} where ${r.companyId} = ${i.companyId}
       and ${boundRunIssueIdSql()} = ${i.id}::text and ${r.startedAt} is not null)
     then ${codingGroupSql} end`;
 }
 
-type Coder = { id: string; companyId: string; group: string; maker: ModelMaker; room: number; load: number };
+type Coder = { id: string; companyId: string; group: string; maker: CodingMaker; room: number; load: number };
 export type CodingRefusals = Map<string, { until: number; next: number }>;
 type Waiting = {
-  id: string; companyId: string; agentId: string; issueId: string | null; codingGroup?: string | null;
+  id: string; companyId: string; agentId: string; issueId: string | null; codingGroup?: string | null; codingSmall?: boolean;
   maker?: ModelMaker | null; room?: ModelSlots | null; agentRoom: number;
 };
 
@@ -101,8 +122,7 @@ async function canTakeTask(tx: Db, target: Coder, issue: typeof i.$inferSelect) 
 // Drop only model/provider overrides. Credentials and other private agent settings never go on the task.
 function overrides(issue: typeof i.$inferSelect, config: Record<string, unknown>) {
   const saved = issue.assigneeAdapterOverrides, adapterConfig = { ...parseObject(saved?.adapterConfig) };
-  for (const key of ["provider", "acpxAgent", "model", "piRpcThinkingLevel", "piThinkingLevel", "thinking",
-    "modelReasoningEffort", "reasoningEffort", "effort", "claudeEffort", "grokEffort"]) {
+  for (const key of MODEL_KEYS) {
     delete adapterConfig[key];
     if (key !== "provider" && key !== "acpxAgent" && typeof config[key] === "string") adapterConfig[key] = config[key];
   }
@@ -139,7 +159,7 @@ async function moveWaitingRun(db: Db, run: Waiting, target: Coder) {
     if (to.maker !== target.maker || to.room <= 0) return "fixed";
     if (!await canTransferQueuedInput(tx, current, wakes, issueId, target.id)) return "denied";
     const [eligible] = await tx.select({ id: r.id }).from(r).innerJoin(a, eq(a.id, r.agentId)).innerJoin(i, runTaskSql())
-      .where(and(eq(r.id, run.id), isNotNull(movableCodingRunSql()), sql`not (${askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`)})`));
+      .where(and(eq(r.id, run.id), isNotNull(movableCodingRunSql()), target.maker === "gemini" ? smallCodingTaskSql() : undefined, sql`not (${askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`)})`));
     if (!eligible) return "fixed";
     if (!await canTakeTask(tx as unknown as Db, target, issue)) return "denied";
 
@@ -196,13 +216,15 @@ export async function codingRefusalHandoff(tx: Db, runId: string, issue: typeof 
 export async function chooseCodingProvider(db: Db, run: Waiting, coders: Map<string, Coder>, used: ModelSlots,
   started: Map<string, number>, closed: (id: string) => boolean, refusals: CodingRefusals) {
   const source = coders.get(run.agentId);
-  const room = (maker: ModelMaker) => hasModelRoom(run.room, maker, true, used);
+  const room = (maker: CodingMaker) => maker === "gemini" || hasModelRoom(run.room, maker, true, used);
   const inPlace = !run.maker || room(run.maker) ? "ready" : "full";
   if (source && source.group === run.codingGroup && source.companyId === run.companyId) {
-    for (const maker of ["gpt", "claude"] as const) {
+    for (const maker of ["gemini", "gpt", "claude"] as const) {
       if (!room(maker)) continue;
       const available = (coder: Coder) => coder.room > (started.get(coder.id) ?? 0) && !closed(coder.id);
-      if (maker === source.maker && maker === run.maker && available(source)) return "ready";
+      // The limits know no Gemini, so a run there has no maker. Work that is with a free Gemini coder stays, whatever its label.
+      if (maker === source.maker && maker === (run.maker ?? "gemini") && available(source)) return "ready";
+      if (maker === "gemini" && !run.codingSmall) continue;
       // Rest only the transfer, never the original claim or the other provider. Resume
       // farther down the list so three permanent denials cannot hide an eligible peer.
       const key = `${run.id}:${maker}`, rest = refusals.get(key);
@@ -223,7 +245,7 @@ export async function chooseCodingProvider(db: Db, run: Waiting, coders: Map<str
         target.load++;
         run.agentId = target.id;
         run.agentRoom = target.room;
-        run.maker = target.maker;
+        run.maker = target.maker === "gemini" ? null : target.maker;
         return "ready";
       }
       refusals.set(key, { until: Date.now() + 15_000, next: start + batch.length });

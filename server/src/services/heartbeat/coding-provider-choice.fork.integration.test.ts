@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
-  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueRelations, issues, projects, userCompanyPreferences, type Db } from "@paperclipai/db";
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environments, executionWorkspaces, heartbeatRuns, issueRelations, issues, projects, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { projectPaperclipRunnerTaskConfig } from "../native-runtime/provider-profile.js";
 import { createHeartbeatQueue } from "./queue.js";
 import { passOver, readRunsWaitingForSlot, runSlotMemory } from "./run-slot-priority.js";
 
-const claude = "example/claude-sonnet", gpt = "example/gpt-test", user = "operator";
+const claude = "example/claude-sonnet", gpt = "example/gpt-test", gemini = "gemini-3.7-flash-high", user = "operator";
 const enabled = "PAPERCLIP_CODING_PROVIDER_CHOICE";
 describe("coding provider choice at slot admission", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, db: Db;
@@ -310,6 +311,132 @@ describe("coding provider choice at slot admission", () => {
     expect(await run(first.id)).toMatchObject({ agentId: first.agentId, status: "running" });
     expect(await run(held.id)).toMatchObject({ agentId: held.agentId, status: "queued" });
     expect(await run(grouped.id)).toMatchObject({ agentId: spare.id, status: "running" });
+  });
+
+  describe("with a Gemini coder on a computer of its own", () => {
+    const small = { kvLabels: { "coding.size": "small" } };
+    async function geminiCoder(patch: Partial<typeof agents.$inferInsert> = {}) {
+      const [computer] = await db.insert(environments).values({ name: randomUUID(), driver: "ssh", config: { host: "computer.example.test" } }).returning();
+      return agent(gemini, { role: "general", adapterType: "paperclip_runner", defaultEnvironmentId: computer!.id,
+        adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: gemini }, ...patch });
+    }
+    const start = (id: string) => db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, id));
+
+    it("gives it only a marked task, with its model and no other provider's settings", async () => {
+      const peer = await agent(gpt), coder = await geminiCoder(), s = server();
+      const other = await queue(await agent(claude)), marked = await queue(await agent(claude), small);
+      await s.drain();
+      expect(s.started).toEqual([other.id, marked.id]);
+      expect(await run(other.id)).toMatchObject({ agentId: peer.id, status: "running" });
+      expect(await run(marked.id)).toMatchObject({ agentId: coder.id, status: "running", createdAt: marked.createdAt });
+      const moved = await task(marked.issueId);
+      expect(moved).toMatchObject({ assigneeAgentId: coder.id, assigneeAdapterOverrides: { adapterConfig: { model: gemini } } });
+      expect(Object.keys(moved.assigneeAdapterOverrides!.adapterConfig as object)).toEqual(["model"]);
+      expect(projectPaperclipRunnerTaskConfig("acpx_runtime", coder.adapterConfig, moved.assigneeAdapterOverrides!.adapterConfig))
+        .toEqual(coder.adapterConfig);
+    });
+
+    it("goes on to GPT and then to Claude once it is at work", async () => {
+      const coder = await geminiCoder(), peer = await agent(gpt), s = server();
+      const waiting = [];
+      for (let n = 0; n < 3; n++) waiting.push(await queue(await agent(claude), small));
+      await s.drain();
+      expect(s.started).toEqual(waiting.map(({ id }) => id));
+      expect((await Promise.all(waiting.map(({ id }) => run(id)))).map(row => row.agentId)).toEqual([coder.id, peer.id, waiting[2]!.agentId]);
+    });
+
+    it("offers it a marked task while both other providers are full", async () => {
+      await limits(0, 0, 0);
+      const coder = await geminiCoder(), s = server();
+      const other = await queue(await agent(claude)), marked = await queue(await agent(gpt), small);
+      await s.drain();
+      expect(s.started).toEqual([marked.id]);
+      expect((await run(marked.id)).agentId).toBe(coder.id);
+      expect(await run(other.id)).toMatchObject({ agentId: other.agentId, status: "queued" });
+    });
+
+    it.each([true, false])("moves what waits with it to GPT, then Claude, only while it is busy (marked: %s)", async marked => {
+      const coder = await geminiCoder(), peer = await agent(gpt), spare = await agent(claude), s = server(), label = marked ? small : {};
+      const first = await queue(coder, label);
+      await s.drain();
+      expect(await run(first.id)).toMatchObject({ agentId: coder.id, status: "running" });
+      const second = await queue(coder, label), third = await queue(coder, label);
+      await s.drain();
+      expect(s.started).toEqual([first.id, second.id, third.id]);
+      expect(await run(second.id)).toMatchObject({ agentId: peer.id, status: "running", createdAt: second.createdAt });
+      expect(await run(third.id)).toMatchObject({ agentId: spare.id, status: "running" });
+      expect((await task(second.issueId)).assigneeAdapterOverrides).toEqual({ adapterConfig: { model: gpt, piRpcThinkingLevel: "high" } });
+    });
+
+    it.each(["saved folder", "chosen folder", "computer", "size of computer", "network rules", "settings"])(
+      "leaves a marked task with its own %s where it is, in both directions", async own => {
+        await limits(0, 9, 9);
+        const coder = await geminiCoder(), owner = await agent(claude), s = server();
+        const [folder] = await db.insert(executionWorkspaces).values({ companyId, name: "Saved", mode: "isolated_workspace", strategyType: "project_primary",
+          projectId: (await db.insert(projects).values({ companyId, name: "Example" }).returning())[0]!.id }).returning();
+        const place = {
+          "saved folder": { executionWorkspaceId: folder!.id },
+          "chosen folder": { workspaceSelection: { version: 1 as const, source: "explicit" as const, selection: { kind: "existing" as const, workspaceId: folder!.id } } },
+          "computer": { executionWorkspaceSettings: { environmentId: randomUUID() } },
+          "size of computer": { executionWorkspaceSettings: { sandboxSize: "large" } },
+          "network rules": { executionWorkspaceSettings: { networkEgress: { allowFqdns: ["example.test"] } } },
+          "settings": { assigneeAdapterOverrides: { adapterConfig: { model: claude, cwd: "/work/example" } } },
+        }[own]!;
+        const first = await queue(owner, { ...small, ...place });
+        await s.drain();
+        expect(await run(first.id)).toMatchObject({ agentId: owner.id, status: "running" });
+        const busy = await queue(coder), held = await queue(coder, { ...small, ...place });
+        await start(busy.id);
+        await agent(claude);
+        await s.drain();
+        expect(await run(held.id)).toMatchObject({ agentId: coder.id, status: "queued" });
+      });
+
+    it("leaves a marked task of a project whose folders are with another computer's provider", async () => {
+      await limits(0, 9, 9);
+      await geminiCoder();
+      const [project] = await db.insert(projects).values({ companyId, name: "Example",
+        executionWorkspacePolicy: { enabled: true, storageProviderPluginId: randomUUID() } }).returning();
+      const first = await queue(await agent(claude), { ...small, projectId: project!.id });
+      await server().drain();
+      expect(await run(first.id)).toMatchObject({ agentId: first.agentId, status: "running" });
+    });
+
+    it("lets two controllers compete for its one place without losing or duplicating a turn", async () => {
+      await limits(0, 0, 0);
+      vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
+      const coder = await geminiCoder();
+      const a = await queue(await agent(claude), small), b = await queue(await agent(claude), { ...small, priority: "critical" });
+      const other = createDb(database.connectionString, { maxConnections: 6 });
+      runSlotMemory(other).given.add(randomUUID()); // oldest vs highest priority
+      let drains: Promise<void[]> | undefined;
+      try {
+        const one = server(), two = server(other);
+        await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
+          drains = Promise.all([one.drain(), two.drain()]);
+          // The second may wait for the first one's hold on the agent instead.
+          await vi.waitFor(async () => {
+            const [row] = await tx.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks
+              where locktype = 'advisory' and not granted`);
+            expect(row!.waiting).toBeGreaterThan(0);
+          }, { timeout: 1_800, interval: 10 });
+        });
+        await drains;
+        expect([...one.started, ...two.started]).toHaveLength(1);
+        expect(await db.$count(heartbeatRuns, eq(heartbeatRuns.status, "running"))).toBe(1);
+        expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.status, "running")))[0]!.agentId).toBe(coder.id);
+        await limits(0, 1, 1);
+        await two.drain();
+        expect([...one.started, ...two.started].sort()).toEqual([a.id, b.id].sort());
+        expect(await db.$count(heartbeatRuns)).toBe(2);
+        for (const original of [a, b]) expect(await run(original.id)).toMatchObject({ status: "running", createdAt: original.createdAt });
+      } finally {
+        await drains;
+        clearTimeout(runSlotMemory(other).again);
+        await other.$client.end();
+      }
+    });
   });
 
   it("lets two controllers compete for one place without losing or duplicating a turn", async () => {
