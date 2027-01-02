@@ -96,8 +96,6 @@ export interface PersistedNativeSession {
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
   awaitingProviderTurn?: boolean;
-  /** Fork: the conversation was opened and has had no turn. The write that reserves its first turn takes this out of the saved checkpoint. */
-  awaitingFirstTurn?: true;
 }
 
 export interface NativeSessionRecoveryResult {

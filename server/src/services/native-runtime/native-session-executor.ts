@@ -20076,9 +20076,6 @@ async function executePaperclipNativeSessionAttempt(
               newConversation = true;
               return await input.getFreshSessionHandoff?.() ?? null;
             },
-            // Fork: only the error's class and code, because its text can quote the task.
-            onHistoryLeftOut: error => logger.warn({ ...boundedErrorFields(error), runId: input.execution.binding.runId },
-              "the task's history could not be read; the first message goes out without it"),
             // A failed seal commits nothing: the messages stay queued for the
             // turn boundary instead of failing this run before its turn.
             // A swarm turn's instruction is only the user's recorded request:
@@ -20119,12 +20116,8 @@ async function executePaperclipNativeSessionAttempt(
                 if (preTurnRetrySession != null && !run?.resultJson?.firstTurnDispatchCommitted) {
                   await assertPreTurnRetrySession(tx, binding, preTurnRetrySession, retryCheckpoint, "dispatch");
                 }
-                // Fork: the run's end can lose the reservation, so this write takes the mark out of the checkpoint too, and renews its digest.
-                const { awaitingFirstTurn, ...checkpoint } = record(run?.runnerProfileJson?.sessionCheckpoint);
                 const [reserved] = await tx.update(heartbeatRuns).set({
                   resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
-                  ...(awaitingFirstTurn ? { runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson} #- '{sessionCheckpoint,awaitingFirstTurn}',
-                    '{nativeControllerRecovery,snapshotSha256}', ${JSON.stringify(nativeSha256(checkpoint))}::jsonb, false)` } : {}),
                 }).where(and(
                   eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
                   eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),
@@ -20142,8 +20135,6 @@ async function executePaperclipNativeSessionAttempt(
                   throw new StallNoticeDeniedError();
                 }
                 if (!reserved) return null;
-                // Fork: a server that has let go of the run sends nothing any more, so it reserves nothing either.
-                assertControllerActive();
                 if (isAntigravitySwarmExecution(input.execution)) return { text: null };
                 try {
                   return { text: await claimFirstTurnQueuedInputInTransaction(tx as unknown as Db, binding) };

@@ -514,7 +514,7 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
 
   // The server and the Runner both die after the provider has the first message, and before the database has any sign of the turn.
   // A local agent, because its Runner dies with the machine that the server runs on.
-  realRunnerIt.each(Array.from({ length: 12 }, (_, i) => i + 1))("PROBE %i", async (round) => {
+  realRunnerIt.each(Array.from({ length: 16 }, (_, i) => i + 1))("PROBE %i", async (round) => {
     const c = await company("codex", { local: true }), { issueId, marker } = await c.beforeNewConversation(), from = (await seen()).length;
     const turn = await gate("turn");
     const hold = await holdWhere(async wait => {
@@ -547,6 +547,10 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
       finishes: entries.filter(entry => entry.kind === "finish").length, kinds: entries.map(entry => entry.kind + (entry.method ? ":" + entry.method : "")),
       recovery: events.filter(event => event.createdAt.getTime() > cutAt.getTime() - 2_000 && /recovery|process_identity|attach|turn\.|retire|harness|session\./.test(event.eventType)).map(event => [event.seq, event.createdAt.toISOString().slice(11, 23), event.eventType, event.payload?.reason ?? event.payload?.runnerDisposition ?? ""].join(" ")) };
     console.log("PROBE " + JSON.stringify(line));
+    if (line.opens.length > 2) {
+      const first = events.findIndex(event => event.createdAt.getTime() > cutAt.getTime());
+      for (const event of events.slice(Math.max(0, first))) console.log("EVENT " + [event.seq, event.createdAt.toISOString().slice(11, 23), event.eventType, (event.message ?? "").slice(0, 160), JSON.stringify(event.payload ?? {}).slice(0, 260)].join(" | "));
+    }
     // A round with more than one opening, or more than one copy of the history, is what this looks for.
     expect({ opens: line.opens, history: line.inputs.map(entry => entry.history), message: line.inputs.map(entry => entry.message) }).toEqual({ opens: ["thread/start", "thread/resume"], history: [1, 0], message: [1, 1] });
   }, CASE_MS);
