@@ -124,6 +124,7 @@ import { issueService } from "../issues.js";
 import { publishChatPublicationCommitSignal } from "../chat-publication-reconciliation.js";
 import { nativeSha256 } from "./canonical.js";
 import { recordedWorkAt, workedAfter } from "./native-run-order.fork.js";
+import { reportedWaitEnded } from "./reported-wait-ended.fork.js";
 import { beginRunPhase, measureRunPhase, withRunResponsePresentationTiming } from "../execution-preparation-timing.js";
 import {
   readNativeBoardResponseWaitOrigin,
@@ -2365,6 +2366,13 @@ export async function finalizeNativeRun(input: {
       agentId: run.agentId,
       priorIssueStatus: authoritativeStatus(authoritativeIssue.status),
     };
+    // Fork: the wait that the report names can end while the run is still being saved. Decide it like an open dependency:
+    // the task stays with its agent, and the end of that wait starts it.
+    if (!statusInput.hasUnresolvedIssueBlockers && statusInput.agentBlockerRecoverable && !statusInput.toolCallLimitBlockerNeedsPerson &&
+        assessment.attentionRequests.length === 0 &&
+        await reportedWaitEnded(input.db, run, authoritativeIssue.id, record(result.blocker).owner)) {
+      statusInput.hasUnresolvedIssueBlockers = true;
+    }
     let proposedDecision = resolveNativeFinalizerStatus(statusInput);
     // Already accepted results still require the server-owned first-task decision.
     // Keep the task open without inventing an interaction or rerunning the work.
