@@ -926,8 +926,16 @@ export type RemoteWorkspaceSavePhaseTiming = {
 
 /** The longest that one command of a direct save may take. A longer one would leave some providers' private way for input. */
 const DIRECT_SAVE_COMMAND_MAX_MS = 600_000;
-/** The most that goes in with one command. A larger input would leave that way too. It's enough for about a dozen parts. */
+/**
+ * The most that goes in with one command. The provider's private field takes 30,000 bytes packed, and packing adds a third:
+ * above about 22,000 a larger input would go another way without a word. This stays well below.
+ */
 const DIRECT_SAVE_INPUT_MAX_BYTES = 16_000;
+
+/** Whether this input still goes in privately. Asked with the finished input, permissions included, before each send. */
+export function fitsPrivateInput(input: DirectSealInput | DirectSendInput): boolean {
+  return Buffer.byteLength(JSON.stringify(input)) <= DIRECT_SAVE_INPUT_MAX_BYTES;
+}
 
 /** Runs one step of a direct save on the agent's computer. The input holds the save's key, so it goes in on standard input only. */
 export function runDirectSaveStep(target: RemoteWorkspaceTarget, input: DirectSealInput): Promise<DirectSealed | DirectStopped>;
@@ -935,9 +943,8 @@ export function runDirectSaveStep(target: RemoteWorkspaceTarget, input: DirectSe
 export async function runDirectSaveStep(target: RemoteWorkspaceTarget, input: DirectSealInput | DirectSendInput) {
   // 60 s, and a second for every 8 MiB. A slower line loses little against the ordinary way, which then takes over.
   const timeoutMs = Math.min(DIRECT_SAVE_COMMAND_MAX_MS, 60_000 + Math.ceil(input.byteSize / (8 * 1024 ** 2)) * 1_000);
-  const text = JSON.stringify(input);
-  if (Buffer.byteLength(text) > DIRECT_SAVE_INPUT_MAX_BYTES) return { ok: false, reason: "failed", code: "input_too_large" } satisfies DirectStopped;
-  const output = await command(target, "direct_save", ["-e", directSaveProgram()], undefined, timeoutMs, text);
+  if (!fitsPrivateInput(input)) return { ok: false, reason: "failed", code: "input_too_large" } satisfies DirectStopped;
+  const output = await command(target, "direct_save", ["-e", directSaveProgram()], undefined, timeoutMs, JSON.stringify(input));
   return input.step === "seal" ? readDirectAnswer(output, "seal") : readDirectAnswer(output, "send");
 }
 

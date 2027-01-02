@@ -21,6 +21,7 @@ import { presignS3Url } from "../storage/s3-presign.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
+import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { forgetDirectSaves, missedChanges } from "./remote-workspace-direct-save.js";
@@ -28,7 +29,7 @@ import { directSaveCheckService } from "./remote-workspace-save-check.js";
 import { openSaveApart, WITHOUT_RIGHTS } from "./remote-workspace-save-opener.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
-import { directSaveMark, enterDirectUpload, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
+import { directSaveMark, enterDirectUpload, readSavedArchiveList, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
@@ -79,6 +80,7 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
     vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_STORES", on ? store.name : undefined);
     vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_MIN_BYTES", on ? String(MB) : undefined);
     vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_PART_BYTES", undefined);
+    vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_MAX_BYTES", undefined);
     for (const [name, value] of Object.entries(more)) vi.stubEnv(`PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_${name}`, value);
   };
   /** The instance setting that an operator turns without a restart. */
@@ -276,7 +278,7 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
   it("keeps the ordinary way unless everything is named, private and switched on", async () => {
     const other = `${randomUUID()}`;
     const cases: Array<{ off?: true; settings?: Record<string, string>; input?: "readable"; switch?: "off"; task?: Partial<typeof issues.$inferInsert> }> = [
-      { off: true }, { settings: { COMPANIES: other } }, { settings: { STORES: "another.example/direct-test" } }, { settings: { MIN_BYTES: String(100 * MB) } },
+      { off: true }, { settings: { COMPANIES: other } }, { settings: { STORES: "another.example/direct-test" } }, { settings: { MIN_BYTES: String(100 * MB) } }, { settings: { MAX_BYTES: String(4 * MB) } },
       { settings: { AGENTS: other } }, { settings: { AGENTS: "" } }, { settings: { ACCESS_KEY_ID: "", SECRET_ACCESS_KEY: "" } }, { input: "readable" }, { switch: "off" },
       { task: { visibility: "private" } }, { task: { conversationAgentId: ids.agent, conversationUserId: "a person", conversationState: "active" } }];
     for (const one of cases) {
@@ -293,6 +295,19 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
       await db.insert(issues).values({ id: ids.issue, companyId: ids.company, title: "Large work", status: "in_progress", assigneeAgentId: ids.agent });
     }
   }, 180_000);
+
+  it("takes the input for private only if the stored environment says exactly so", async () => {
+    const answer = async (config: Record<string, unknown>, preResolved = false) => {
+      const environment = { id: ids.environment, driver: "sandbox", config } as never;
+      const target = await resolveEnvironmentExecutionTarget({ db, companyId: ids.company, adapterType: "paperclip_runner", environment, leaseId: null, leaseMetadata: {}, lease: null,
+        ...(preResolved ? { preResolvedSandboxConfig: { provider: String(config.provider), reuseLease: true } as never } : {}) } as never);
+      return (target as { privateCommandInput?: boolean }).privateCommandInput;
+    };
+    expect(await answer({ provider: "boat", inlineCommandInputs: true })).toBe(true);
+    expect(await answer({ provider: "boat", inlineCommandInputs: true }, true)).toBe(true);
+    for (const config of [{ provider: "boat" }, { provider: "boat", inlineCommandInputs: false }, { provider: "boat", inlineCommandInputs: "true" },
+      { provider: "novita", inlineCommandInputs: true }]) expect(await answer(config), JSON.stringify(config)).toBe(false);
+  });
 
   it("keeps the ordinary way for an agent without a way to the internet", async () => {
     for (const shut of ["run", "agent", "server"] as const) {
@@ -347,6 +362,21 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
     expect(await put(permission.url, permission.headers, content)).toBe(200);
     expect(await storage.headObject(ids.company, name)).toMatchObject({ exists: true, contentLength: content.length });
   }, 120_000);
+
+  it("sends many parts in several goes, each small enough for the provider's private input", async () => {
+    directWay(true, { PART_BYTES: String(5 * 1024 * 1024) });
+    const run = await nextRun();
+    await largeFolder(run.root, 160);
+    const before = await tree(run.root), saved = await run.save(), sends = told.filter(step => step.step === "send");
+    expect(isDirect(saved)).toBe(true); expect(saved.byteSize!).toBeGreaterThan(155 * MB);
+    expect(sends.length).toBeGreaterThan(1);
+    // What the provider packs: its field holds the input in base64 and has to stay under 30,000 bytes.
+    for (const step of sends) expect(Buffer.byteLength(JSON.stringify(step)) * 4 / 3).toBeLessThan(29_000);
+    // No part is sent twice, and none is missing.
+    expect(sends.flatMap(step => step.parts!.map(part => part.number))).toEqual(Array.from({ length: Math.ceil(saved.byteSize! / (5 * 1024 * 1024)) }, (_, index) => index + 1));
+    expect(carried("computer")).toBe(saved.byteSize);
+    expect(work(await tree(await restored(saved)))).toEqual(work(before));
+  }, 180_000);
 
   it("signs with a key that could do nothing else, even if the store let a permission slip", async () => {
     const run = await nextRun();
@@ -623,8 +653,8 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
       metadata: { ...row.metadata, directSave: { ...directSaveMark(row)!, check: { state: "due" } } } }).where(eq(executionWorkspaceSnapshots.id, row.id));
     return reference(await snapshot(row.id));
   }
-  const pack = (entries: Array<Record<string, unknown>>, bodies: Buffer[] = [], table?: Buffer) => {
-    const list = Buffer.from(JSON.stringify({ schema: PLAIN, exclusionPolicy: "paperclip.remote-workspace-exclusions.v1", excluded: [], entries })), size = Buffer.alloc(4);
+  const pack = (entries: Array<Record<string, unknown>>, bodies: Buffer[] = [], table?: Buffer, write: (list: unknown) => string = JSON.stringify) => {
+    const list = Buffer.from(write({ schema: PLAIN, exclusionPolicy: "paperclip.remote-workspace-exclusions.v1", excluded: [], entries })), size = Buffer.alloc(4);
     size.writeUInt32BE(list.length);
     return Buffer.concat([Buffer.from(table ? "PCWS2\n" : "PCWS1\n"), size, list, ...(table ? [table] : []), ...bodies]);
   };
@@ -632,6 +662,16 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
   /** The row of stored files behind the list of a compressed archive. */
   const table = (total: number, rows: Array<[number, number]>) => { const bytes = Buffer.alloc(8 + 7 * rows.length); bytes.writeBigUInt64BE(BigInt(total));
     rows.forEach(([deflated, length], index) => { bytes[8 + 7 * index] = deflated; bytes.writeUIntBE(length, 9 + 7 * index, 6); }); return bytes; };
+
+  /** Whether the server's own restore takes this save. */
+  const restores = async (reference: WorkspaceSnapshotRef) => {
+    const archivePath = path.join(directory, `${randomUUID()}.pcws`), targetDir = path.join(directory, randomUUID());
+    try {
+      await loadWorkspaceSnapshotArchive({ storage, targetPath: archivePath, bypassCache: true, reference });
+      await restoreRemoteWorkspaceArchive({ archivePath, targetDir, expectedManifestDigest: reference.manifestDigest });
+      return true;
+    } catch { return false; }
+  };
 
   it("refuses every kind of bad save in a process without rights", async () => {
     const run = await nextRun();
@@ -667,9 +707,24 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
       ["another list than announced", pack([fileEntry("file", body)], [body]), "manifest_mismatch", { manifest: sha256("another") }],
       ["a broken seal", pack([fileEntry("file", body)], [body]), "authentication_failed", { sealed: bytes => { bytes[bytes.length - 1]! ^= 1; return bytes; } }],
       ["no archive at all", randomBytes(5_000), "invalid_header"],
+      // Lists that say the same in other words: a restore writes the list anew before it takes the checksum, and refuses these.
+      ["a list written with spaces", pack([fileEntry("file", body)], [body], undefined, list => JSON.stringify(list, null, 1)), "manifest_mismatch"],
+      ["a list that names a key twice", pack([fileEntry("file", body)], [body], undefined, list => JSON.stringify(list).replace('"mode":420', '"mode":384,"mode":420')), "manifest_mismatch"],
+      ["a list with a space behind it", pack([fileEntry("file", body)], [body], undefined, list => `${JSON.stringify(list)} `), "manifest_mismatch"],
     ];
     for (const [name, archive, reason, change, options] of bad) {
-      expect(await openSaveApart(storage, await badSave(await snapshot(saved.id), archive, change), options), name).toEqual({ outcome: "refused", reason });
+      const reference = await badSave(await snapshot(saved.id), archive, change);
+      expect.soft(await openSaveApart(storage, reference, options), name).toEqual({ outcome: "refused", reason });
+      // Such a list already keeps the save from counting at all.
+      if (reason === "manifest_mismatch") await expect.soft(readSavedArchiveList(storage, reference), name).rejects.toThrow("remote_workspace_snapshot_archive_invalid");
+      // Nothing that a restore refuses may be called opened. The limits are the checker's own.
+      if (!options) expect.soft(await restores(reference), name).toBe(false);
+    }
+    // And the other way round: good packs of both formats open in both.
+    for (const archive of [pack([folder, fileEntry("a/file", body), link("a/link", "file")], [body]),
+      pack([fileEntry("file", body)], [deflateRawSync(body)], table(body.length, [[1, deflateRawSync(body).length]]))]) {
+      const reference = await badSave(await snapshot(saved.id), archive);
+      expect(await openSaveApart(storage, reference)).toMatchObject({ outcome: "opened" }); expect(await restores(reference)).toBe(true);
     }
     expect(await openSaveApart(storage, { ...good, objectKey: good.objectKey.replace(/[^/]+$/, "gone.pcws") } as WorkspaceSnapshotRef)).toEqual({ outcome: "unknown", reason: "object_missing" });
   }, 180_000);

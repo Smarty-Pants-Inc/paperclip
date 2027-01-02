@@ -523,7 +523,9 @@ export async function readSavedArchiveList(storage: StorageService, ref: Workspa
     if (format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT
       && await expandedWorkspaceArchiveBytes(ranges.plaintextBytes, read) > COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES) failure("expanded_too_large");
     const list = JSON.parse(manifest.toString("utf8")) as { schema?: unknown; entries?: Array<{ type?: unknown; path?: unknown }> };
-    if (list?.schema !== WORKSPACE_ARCHIVE_FORMAT || !Array.isArray(list.entries)) failure("archive_invalid");
+    // A restore takes the digest of the list as it writes it itself, so only a list written in exactly that way can come back.
+    if (list?.schema !== WORKSPACE_ARCHIVE_FORMAT || !Array.isArray(list.entries)
+      || createHash("sha256").update(JSON.stringify(list)).digest("hex") !== ref.manifestDigest) failure("archive_invalid");
     return { manifest, format: format!, directories: new Set(list.entries!.flatMap(entry =>
       entry?.type === "directory" && typeof entry.path === "string" ? [entry.path] : [])) };
   } finally { ranges.close(); }

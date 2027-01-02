@@ -63,6 +63,8 @@ const check=async input=>{const response=await open(input);if(response.statusCod
  const size=head.readUInt32BE(6);if(size>input.limits.manifestBytes)refuse('manifest_too_large');const bytes=await source.take(size);
  if(crypto.createHash('sha256').update(bytes).digest('hex')!==input.manifestDigest)refuse('manifest_mismatch');
  let list;try{list=JSON.parse(bytes.toString('utf8'));}catch{refuse('manifest_mismatch');}
+ // A restore writes the list anew before it takes this sum. A list in other words, or with a key twice, would pass here and fail there.
+ if(crypto.createHash('sha256').update(JSON.stringify(list)).digest('hex')!==input.manifestDigest)refuse('manifest_mismatch');
  if(!list||list.schema!=='paperclip.remote-workspace-archive.v1'||!Array.isArray(list.entries))refuse('manifest_mismatch');if(list.entries.length>input.limits.entries)refuse('entry_limit');
  const kinds=new Map(),files=[];let total=0;for(const entry of list.entries){if(!entry||!safePath(entry.path)||kinds.has(entry.path))refuse('invalid_entry');
   const slash=entry.path.lastIndexOf('/');if(slash>=0&&kinds.get(entry.path.slice(0,slash))!=='directory')refuse('invalid_parent');

@@ -62,6 +62,8 @@ export interface DirectWorkspaceSaveConfig {
   stores: string[];
   /** Only an archive above this size goes directly. */
   minBytes: number;
+  /** And only up to this one. The ordinary way ends at the server's disk; the direct one would end only at the format's 64 GB. */
+  maxBytes: number;
   /** A file above this size goes in parts of this size. No store takes more than 5 GB in one request. */
   partBytes: number;
 }
@@ -90,6 +92,7 @@ export function loadDirectWorkspaceSaves(env: NodeJS.ProcessEnv = process.env): 
   loadDirectSaveSigningKey(env);
   if (stores.some(store => !/^[a-z0-9.-]+(?::\d{1,5})?\/[a-z0-9.-]+$/.test(store))) throw new Error(`${DIRECT_SAVE}_STORES must be comma-separated <host>/<bucket> names`);
   return { companyIds, agentIds, personal: personal === "on", excludedProjectIds, stores, minBytes: bytes("MIN_BYTES", 100_000_000, 0, Number.MAX_SAFE_INTEGER),
+    maxBytes: bytes("MAX_BYTES", 10_000_000_000, 0, Number.MAX_SAFE_INTEGER),
     partBytes: bytes("PART_BYTES", 5_000_000_000, 5 * 1024 * 1024, 5_000_000_000) };
 }
 

@@ -686,8 +686,8 @@ Chats with a person, private tasks and tasks of private projects keep the ordina
 `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_PERSONAL` is `on`. Tasks of the projects in
 `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_EXCLUDE_PROJECTS` (UUIDs) keep it in any case.
 
-Two more have defaults. `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_MIN_BYTES` (100000000) is the size that an archive must
-exceed. `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_PART_BYTES` (5000000000, the most that stores take in one request) is the
+Three more have defaults. `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_MIN_BYTES` (100000000) is the size that an archive must
+exceed, and `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_MAX_BYTES` (10000000000) the largest that goes directly. `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_PART_BYTES` (5000000000, the most that stores take in one request) is the
 size above which a file goes in parts. An invalid value stops startup.
 
 **These saves always keep the ordinary way:**
@@ -704,7 +704,9 @@ size above which a file goes in parts. An invalid value stops startup.
    the encrypted file's size and checksums. It writes no second file, so a full disk cannot stop it.
 3. With the workspace locked, the server checks that the run still owns the folder and writes the object's name, size,
    key record and checksums on the save's row. Only then does it sign: one name, one length, one `Content-MD5`, `PUT`,
-   five minutes. In parts, each part has a permission of its own.
+   five minutes. In parts, each part has a permission of its own, and as many go out at once as fit the provider's private
+   input. MD5 can be forged by whoever makes both files, so a sandbox could store another file of its own with the same MD5.
+   It gains nothing by that, and the check below notices it: it compares the SHA-256.
 4. The sandbox uploads. Its own report decides nothing.
 5. The server asks the store for size and checksum, and opens the object's head and file list in memory. Only then is the
    row `uploaded`, and the ordinary publication follows, with its own checks of run and epoch.

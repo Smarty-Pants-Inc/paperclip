@@ -10,7 +10,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
 import { beginDirectUpload, enterDirectUpload, recordDirectUpload, type DirectUpload, type SavedArchiveList,
   type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
-import { currentPackingProgram, runDirectSaveStep, type CapturedWorkspaceReceipt, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
+import { currentPackingProgram, fitsPrivateInput, runDirectSaveStep, type CapturedWorkspaceReceipt, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
 import type { DirectStopped } from "./remote-workspace-direct-program.js";
 
 /**
@@ -123,7 +123,7 @@ export async function directSaveFor(input: {
   const sample = input.sample ?? (() => randomInt(SAMPLE) === 0), timing: DirectSaveTiming = {};
 
   const send: DirectSave["send"] = async (receipt, sandboxArchive) => {
-    if (receipt.byteSize <= config.minBytes || (unreachable.get(input.computerId) ?? 0) > Date.now()) return null;
+    if (receipt.byteSize <= config.minBytes || receipt.byteSize > config.maxBytes || (unreachable.get(input.computerId) ?? 0) > Date.now()) return null;
     const giveUp = (fallback: Fallback) => {
       timing.fallback = fallback.reason;
       logger.info({ code: "direct_save_fallback", snapshotId: input.snapshotId, companyId: input.companyId, ...fallback }, "A large folder is saved through the server");
@@ -188,7 +188,10 @@ export async function directSaveFor(input: {
         })).catch(onlyOutages);
         if (!parts) return giveUp({ step: "permission", reason: "not_signed" });
         timing.sends = (timing.sends ?? 0) + 1;
-        const answer = await runDirectSaveStep(target, { step: "send", archive: sandboxArchive, byteSize: receipt.byteSize, ...secret, tag: sealed.tag, parts }).catch(unanswered);
+        // As many parts as go in privately with one command. The rest gets its permissions in the next round.
+        const order = { step: "send" as const, archive: sandboxArchive, byteSize: receipt.byteSize, ...secret, tag: sealed.tag, parts };
+        while (parts.length > 1 && !fitsPrivateInput(order)) parts.pop();
+        const answer = await runDirectSaveStep(target, order).catch(unanswered);
         timing.sendMs = Math.round(performance.now() - started);
         last = answer.ok ? null : answer;
         // Whatever the computer says, only the store's own answer counts. While the store is down, this waits for it.

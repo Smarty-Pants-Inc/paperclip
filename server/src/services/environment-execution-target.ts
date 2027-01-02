@@ -448,7 +448,8 @@ export async function resolveEnvironmentExecutionTarget(input: {
       kind: "remote",
       transport: "sandbox",
       providerKey: sandboxConfig.provider,
-      privateCommandInput: handsInputOverPrivately(sandboxConfig as Record<string, unknown>),
+      // What is stored is what the provider's command gets, so that decides, not a config resolved earlier for other ends.
+      privateCommandInput: handsInputOverPrivately(parseObject(input.environment.config)),
       shellCommand,
       remoteCwd,
       enableSandboxDuplexBridge,
