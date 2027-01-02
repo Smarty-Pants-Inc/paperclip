@@ -35,6 +35,8 @@ export type Turn = {
   number: number; runId: string; opening: string;
   /** Words before a tool call (commentary) or the answer at the end (final, naming the messages put in since the last one). */
   comment(text: string): Promise<void>;
+  /** Whatever else the provider records: a report of its own, the session's goal, what it was handed. */
+  record(eventType: PrpEvent["eventType"], payload: Record<string, unknown>): Promise<void>;
   final(text: string): Promise<void>;
   /** Waits for the next message put into this turn and takes it in. */
   read(): Promise<string>;
@@ -53,6 +55,7 @@ export function chatCardTurns() {
   let db: Db & { $client: { end(): Promise<void> } };
   let heartbeat: ReturnType<typeof heartbeatService>;
   let leave: () => Promise<void> = async () => undefined;
+  let beforeStart: ((runId: string) => Promise<void>) | undefined;
   let script: (turn: Turn) => Promise<void>;
   let turns: Array<{ runId: string; opening: string; read: string[]; steps: string[]; cancelled: boolean }>;
   let how: "a script" | "the card tool" = "a script";
@@ -68,12 +71,16 @@ export function chatCardTurns() {
     let inbox: Array<{ id: string; text: string }> = [], arrived = Promise.withResolvers<void>();
     let stopped = Promise.withResolvers<never>(), cancelled = false;
     void stopped.promise.catch(() => undefined);
+    let interrupted = false, goal: Record<string, unknown> = {};
     const capabilities = { resume: true, typedEvents: true, steering: true, interruption: true, structuredResult: true };
     const session: NativeSession = {
       identity: () => identity, capabilities: async () => capabilities,
+      goal: async () => ({ threadId: "chat-stand-in", objective: String(goal.objective), status: goal.status as "active", tokenBudget: null, tokensUsed: 1, timeUsedSeconds: 1, createdAt: 1, updatedAt: 2 }),
+      // At a person's Stop or Pause, Pi ends only its turn, with a last word of its own. The run goes on to its ordinary end.
+      ...(execution.provider.kind === "pi_rpc" ? { interrupt: async () => { interrupted = true; stopped.reject(new Stopped()); } } : {}),
       attachRun: async input => { identity = input.identity; },
       startTurn: async input => {
-        active = randomUUID(); cancelled = false; inbox = [];
+        active = randomUUID(); cancelled = false; interrupted = false; inbox = [];
         stopped = Promise.withResolvers<never>(); void stopped.promise.catch(() => undefined);
         started.resolve({ turnId: active, text: input.message.text });
         return { turnId: active };
@@ -119,6 +126,11 @@ export function chatCardTurns() {
         };
         const turn: Turn = {
           number, runId: identity.runId, opening: text,
+          record: async (eventType, payload) => {
+            emit(eventType, payload);
+            if (eventType === "session.goal.updated") { goal = payload.goal as typeof goal; Object.assign(out.at(-1)!, { schema: "paperclip.prp.event.v2", schemaVersion: 2 }); }
+            await handled();
+          },
           comment: words => say(words, { channel: "progress", providerPhase: "commentary" }),
           final: words => { const named = answers; answers = []; return say(words, { channel: "final", providerPhase: "final_answer", answers: named }); },
           read: async () => {
@@ -163,6 +175,10 @@ export function chatCardTurns() {
           await script(turn);
         })().then(() => { emit("turn.completed", { status: "completed" }); }, error => {
           if (!(error instanceof Stopped)) { console.error(error); emit("turn.failed", { error: { code: "script_failed", message: String(error) } }); return; }
+          if (interrupted) {
+            emit("item.completed", { kind: "agentMessage", text: "Stopped.", channel: "final", providerPhase: "final_answer", answers: [] }, `${turnId}:stopped`);
+            emit("turn.completed", { status: "completed" }); return;
+          }
           record.cancelled = true;
           out.length = 0;
           emit("turn.cancelled", { status: "cancelled" });
@@ -182,6 +198,7 @@ export function chatCardTurns() {
     };
     return {
       descriptor: async () => {
+        await beforeStart?.(execution.binding.runId);
         const [run] = await db.select({ runnerInstanceId: heartbeatRuns.runnerInstanceId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, execution.binding.runId));
         sourceInstanceId = run!.runnerInstanceId!;
         return { kind: "mock", name: "chat-stand-in", version: "1", capabilities, runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } };
@@ -237,7 +254,9 @@ export function chatCardTurns() {
     return request(app);
   };
 
-  async function chat(conversation = true) {
+  /** onStart runs after preparation, before the server seals the first input. */
+  async function chat(conversation = true, onStart?: (runId: string) => Promise<void>) {
+    beforeStart = onStart;
     const { companyId } = environment.current;
     await db.insert(authUsers).values({ id: userId, name: "Robin Example", email: "robin@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" }).onConflictDoNothing();

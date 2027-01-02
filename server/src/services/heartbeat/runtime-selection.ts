@@ -104,6 +104,7 @@ import { EXTERNAL_CHAT_QUESTION_RESPONSE_KEY } from "../native-runtime/external-
 import {
   materializeExternalChatQuestionResponseInput,
 } from "../native-runtime/external-chat-question-response-input.js";
+import { turnEndedAtCard } from "../card-ended-turn.fork.js";
 import { CHAT_CONTROL_RECOVERY_ADMISSION_KEY } from "../chat-control-recovery-stop.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "../native-runtime/native-active-runs.js";
 import type { issueService } from "../issues.js";
@@ -599,6 +600,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     authorityCwd: sshAuthority?.location?.remoteCwd ?? null,
   });
   let nativeExecution: NativeExecutionInput | null = null;
+  // Ours: cards at which the server ended a turn, and which this turn hears of for the last time if it ends well (card-ended-turn.fork.ts).
+  let cardEndedTurnTold: string[] = [];
   // Delivered continuation messages per built task prompt, reported by the builder.
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string>; history: OpeningHistoryReceipt }>();
   // The assignment digest each built opening records as the brief its session holds (nativeAssignmentDigestToRecord).
@@ -1326,6 +1329,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // Ours: as it stands now, not when this run was made: it can have waited long for its machine.
       const onTheWay = await answersOnTheWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id });
       if (onTheWay || parseObject(context.paperclipWake).answersOnTheWay) context.paperclipWake = { ...parseObject(context.paperclipWake), answersOnTheWay: onTheWay };
+      // A session control (e.g. Compact now) sends no task opening. It cannot retire a card notice.
+      const endedAtCard = submitsNoTaskOpening(context) ? null : await turnEndedAtCard(db, {
+        companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id, interactionId: context.interactionId,
+      });
+      if (endedAtCard || parseObject(context.paperclipWake).cardEndedTurn) context.paperclipWake = { ...parseObject(context.paperclipWake), cardEndedTurn: endedAtCard?.notice ?? null };
+      cardEndedTurnTold = endedAtCard?.settled ?? [];
       // Ours: a prompt carrying anything that is not this task's own (another task's summary or result, a plug-in's or a
       // connected app's output, the project repositories prepared as this run's person) marks the run before the prompt
       // is built, so its conversation never continues for another person (managed-ai-session-personal-use.ts).
@@ -1735,6 +1744,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             // the full baseline of messages already held by the same session.
             ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
               executionContinuation: storedContinuation,
+              cardEndedTurnTold,
               // Fork: retire the compatibility reset only together with an
               // actual rebound checkpoint. A lost Retry can then be retried.
               ...(nativeResumeCheckpoint && previousNativeRun && taskResumeSessionId === persistedNativeSessionId &&
