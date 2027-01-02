@@ -1766,6 +1766,52 @@ test("a message still on its way to the server is not copied into another tab's 
   await context.close();
 });
 
+for (const screen of ["desktop", "phone"]) {
+  test(`${screen}: a message the server holds for the agent's next turn stays in the last screen, and after Stop it doesn't`, async ({ world, browser }) => {
+    const { defaultBrowserType: _, ...device } = devices[screen === "phone" ? "Pixel 7" : "Desktop Chrome"];
+    const person = await world.member(browser);
+    const mine = await chat(world, person);
+    await works(world, mine, "sleep", ["600"]);
+    const say = (body: string, attachmentIds: string[] = []) => world.post(person.request, `issues/${mine.issue.id}/comments`, { body, attachmentIds, clientRequestId: randomUUID() });
+    const running = async () => (await (await person.request.get(`${world.origin}/api/issues/${mine.issue.id}/live-runs`)).json()).filter((run: { status: string }) => run.status === "running").length;
+    await say("Please begin.");
+    await expect.poll(running, { timeout: 30_000 }).toBe(1);
+    const upload = await person.request.post(`${world.origin}/api/companies/${world.company.id}/issues/${mine.issue.id}/attachments`, {
+      headers: { Origin: world.origin }, multipart: { file: { name: "tiles.txt", mimeType: "text/plain", buffer: Buffer.from("made-up numbers") } },
+    });
+    expect(upload.ok()).toBe(true);
+    const held = `held${randomUUID().slice(0, 8)}`;
+    await say(held, [(await upload.json()).id]);
+
+    const context = await browser.newContext({ ...device, storageState: await person.context.storageState(), serviceWorkers: "block" });
+    const page = await context.newPage();
+    await tell(context);
+    await inbox(page, world);
+    await page.goto(mine.url);
+    const message = shown(page).locator('[data-conversation-message="human"]').filter({ hasText: held });
+    await expect(message.getByText("Waiting", { exact: true })).toBeVisible({ timeout: 45_000 });
+    await expect.poll(() => saved(page, held), { timeout: 20_000 }).toBe(true);
+    await page.goto(`${world.origin}/favicon.svg`);
+    await watchPlaces(context);
+    const start = await hold(page, APP);
+    await page.goto(mine.url, { waitUntil: "commit" });
+    await stands(page, held);
+    start();
+    await expect(message.getByText("Waiting", { exact: true })).toBeVisible({ timeout: 45_000 });
+    await expect(picture(page)).toHaveCount(0);
+    const { picture: frames, app } = await page.evaluate(() => (window as unknown as { places: { picture: Word[][]; app: Word[] } }).places);
+    expect(frames.length).toBeGreaterThan(0);
+    expect(moved(frames.at(-1)!, app)).toEqual([]);
+
+    // Now it waits for the person. Without its "Send now" it would look sent.
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(message.getByRole("button", { name: "Send queued messages" })).toBeVisible({ timeout: 45_000 });
+    await expect.poll(() => saved(page, held), { timeout: 20_000 }).toBe(false);
+    expect(await saved(page, mine.word)).toBe(true);
+    await context.close();
+  });
+}
+
 test("the server's yes takes longer than ten seconds: nothing is drawn and the text is deleted", async ({ world, browser }) => {
   const person = await world.member(browser);
   const mine = await chat(world, person);
