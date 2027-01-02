@@ -1,3 +1,4 @@
+import { ENDED_ANSWER_STATES, SENDABLE_ANSWER_STATES, wakeOfNoUnknownAnswer } from "./answer-delivery-states.fork.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
@@ -134,24 +135,29 @@ async function unheardAnswers(tx: Db, input: AnswerStep | AnswerRelease) {
     or ${r.resultJson}#>>'{cancellation,source}' = 'operator' or ${r.resultJson}#>>'{startupCancellation,requestedBy,type}' = 'board'
     or ${r.resultJson} ?| array['personStop', 'personStopHeld'] or exists (select 1 from person_stop_receipts s where s.run_id = ${r.id})) is true`;
   const ended = inArray(r.status, ["failed", "timed_out", "interrupted", "cancelled"]);
-  const query = tx.select({ id: w.id, runId: w.runId, payload: w.payload, adapterType: agents.adapterType }).from(w)
+  const projected = sql<boolean>`${w.payload}#>>'{executionWait,reason}' is not distinct from 'person_stop_answer'`;
+  const query = tx.select({ id: w.id, runId: w.runId, payload: w.payload, adapterType: agents.adapterType, projected }).from(w)
     .innerJoin(agents, and(eq(agents.id, w.agentId), eq(agents.companyId, w.companyId)))
     .leftJoin(r, and(eq(r.id, w.runId), eq(r.companyId, w.companyId), eq(r.agentId, w.agentId),
       sql`coalesce(${r.nativeIssueId}::text, ${r.issueId}::text, ${r.contextSnapshot}->>'issueId') = ${w.payload}->>'issueId'`));
   const fallen = and(ended, sql`not (${stopped})`);
-  const waiting = and(isNull(w.runId), eq(w.status, "deferred_issue_execution"), sql`${w.payload} ? 'answerRetryOfRunId'`);
-  const ownStop = and(eq(step.requestedByActorType, "user"), eq(step.requestedByActorId, w.requestedByActorId),
-    or(and(ended, stopped), heldByStop));
+  const deferred = and(isNull(w.runId), eq(w.status, "deferred_issue_execution"));
+  const waiting = and(deferred, sql`${w.payload} ? 'answerRetryOfRunId'`);
+  const samePerson = and(eq(step.requestedByActorType, "user"), eq(step.requestedByActorId, w.requestedByActorId));
+  const ownStop = and(samePerson, or(and(ended, stopped), heldByStop));
+  // A projected hold still belongs to its sender if admission beats release of a failed start.
+  const eligible = or(and(projected, samePerson, or(deferred, ended)),
+    and(sql`not (${projected})`, or(fallen, waiting, ownStop)));
   const scoped = "wakeId" in input ? query.innerJoin(step, and(eq(step.companyId, w.companyId), eq(step.id, input.wakeId),
     eq(step.agentId, w.agentId), sql`${step.id} <> ${w.id} and coalesce(${step.payload}->>'issueId', ${compactLine(input.context.issueId)}::text) = ${w.payload}->>'issueId'`,
-    eq(w.requestedByActorId, input.responsibleUserId), or(fallen, waiting, ownStop))) : query;
+    eq(w.requestedByActorId, input.responsibleUserId), eligible)) : query;
   const held = await scoped.where(and(eq(w.companyId, input.companyId), eq(w.requestedByActorType, "user"),
       "runId" in input ? and(eq(w.runId, input.runId), eq(w.agentId, input.agentId), sql`${w.payload}->>'issueId' = ${input.issueId}`, fallen) : undefined,
       sql`${w.idempotencyKey} like 'question-response:%' and ${w.idempotencyKey} = 'question-response:' || (${w.payload}->>'interactionId')
         and ${w.payload}->>'interactionStatus' = 'answered' and ${w.payload}->'externalChatContinuation' is distinct from 'true'::jsonb
         and coalesce(${w.payload}->'queuedSteeringReservations', '{}'::jsonb) = '{}'::jsonb`,
-      sql`not exists (select 1 from issue_question_response_deliveries d where d.company_id = ${w.companyId}
-        and d.interaction_id = ${canonicalExecutionUuid(sql`${w.payload}->>'interactionId'`)} and (d.status = 'failed' or d.delivery_mode = 'steered'))`,
+      or(projected, and(wakeOfNoUnknownAnswer, sql`not exists (select 1 from issue_question_response_deliveries d where d.company_id = ${w.companyId}
+        and d.interaction_id = ${canonicalExecutionUuid(sql`${w.payload}->>'interactionId'`)} and (d.status = 'failed' or d.delivery_mode = 'steered'))`)),
       sql`not exists (select 1 from agent_wakeup_requests other where other.company_id = ${w.companyId} and other.idempotency_key = ${w.idempotencyKey}
         and other.id <> ${w.id} and other.idempotency_key like 'question-response:%' and other.status not in ('skipped', 'failed', 'cancelled'))`,
       sql`not exists (select 1 from issue_comments said where said.company_id = ${w.companyId}
@@ -166,6 +172,28 @@ async function unheardAnswers(tx: Db, input: AnswerStep | AnswerRelease) {
   for (const answer of held) {
     const issueId = String(answer.payload?.issueId), card = String(answer.payload?.interactionId);
     if (owed.some(other => other.payload?.interactionId === card)) continue;
+    if (answer.projected) {
+      // A newer server reserves by updating this same held row. Lock and recheck it before
+      // including the card in a run. Read optional columns through JSON on an older schema.
+      if (answer.payload?.mutation !== "interaction") continue;
+      const [locked] = await tx.execute(sql`select d.id from issue_question_response_deliveries d
+        join issue_thread_interactions i on i.company_id = d.company_id and i.issue_id = d.issue_id and i.id = d.interaction_id
+        where d.company_id = ${input.companyId} and d.issue_id::text = ${issueId} and d.correlation_id = ${`question-response:${card}`}
+          and i.id::text = ${card} and i.resolved_by_user_id = to_jsonb(d)->>'answering_user_id' and i.resolved_by_agent_id is null
+          and to_jsonb(d)->>'held_at' is not null
+          -- Reassignment can recreate the wake after a reset. The card still predates it.
+          and not exists (select 1 from issue_comments reset where reset.company_id = d.company_id and reset.issue_id = d.issue_id
+            and btrim(reset.body, ${RESET_WHITESPACE}) = '/new' and reset.created_at > i.created_at)
+          and ${answer.runId ? sql`d.status = 'delivered' and d.delivery_mode = 'coalesced' and d.target_run_id = ${answer.runId}`
+            : sql`d.status = 'held'`}
+          and ${"wakeId" in input ? sql`exists (select 1 from issue_comments c where c.company_id = d.company_id and c.issue_id = d.issue_id
+            and c.id = ${canonicalExecutionUuid(sql`${compactLine(input.context.wakeCommentId)}::text`)}
+            and c.author_user_id = ${input.responsibleUserId} and c.author_user_id = i.resolved_by_user_id and c.author_agent_id is null
+            and c.author_type = 'user' and c.deleted_at is null and c.conversation_session_generation is null
+            and c.created_at >= (to_jsonb(d)->>'held_at')::timestamptz)` : sql`true`}
+        for update of d`);
+      if (!locked) continue;
+    }
     // Try the bound run first, but a retry may have replaced the actual taker. Order only IDs,
     // then open one context at a time until we have proof (including on older, failed runs).
     const [taker] = await tx.execute(sql`
@@ -206,6 +234,15 @@ async function unheardAnswers(tx: Db, input: AnswerStep | AnswerRelease) {
 export async function returnUnheardAnswers(tx: Db, input: AnswerRelease) {
   const answers = await unheardAnswers(tx, input);
   for (const answer of answers) {
+    if (answer.projected) {
+      // Not an independent retry: restore the same hold for either server's next Send.
+      const d = issueQuestionResponseDeliveries, w = agentWakeupRequests;
+      await tx.update(d).set({ status: "held", targetRunId: null, acknowledgedAt: null, attemptCount: sql`${d.attemptCount} + 1`, updatedAt: new Date() })
+        .where(and(eq(d.companyId, input.companyId), eq(d.targetRunId, input.runId), eq(d.interactionId, String(answer.payload?.interactionId))));
+      await tx.update(w).set({ status: "deferred_issue_execution", runId: null, finishedAt: null, error: null, updatedAt: new Date() })
+        .where(and(eq(w.companyId, input.companyId), eq(w.id, answer.id)));
+      continue;
+    }
     const payload = withQueuedCommentIdsInWakePayload(answer.payload, []);
     const waiting = Boolean(payload.answerRetryOfRunId);
     delete payload.heldByPersonStop;
@@ -246,7 +283,11 @@ export async function takeHeldAnswers(tx: Db, next: AnswerStep) {
     context: { ...context, interactionIds, savedInteractionIds: [...new Set([...list(context.savedInteractionIds), ...cards])],
       ...(own ? {} : { interactionId: cards.at(-1), interactionKind: "ask_user_questions", interactionStatus: "answered" }) },
     bind: async (runId: string) => {
-      const at = new Date();
+      const at = new Date(), d = issueQuestionResponseDeliveries;
+      const projected = taken.filter(answer => answer.projected).map(answer => String(answer.payload?.interactionId));
+      if (projected.length) await tx.update(d).set({ status: "delivered", deliveryMode: "coalesced", targetRunId: runId,
+        targetTurnId: null, acknowledgedAt: at, attemptCount: sql`${d.attemptCount} + 1`, updatedAt: at })
+        .where(and(eq(d.companyId, next.companyId), inArray(d.interactionId, projected)));
       await tx.update(w).set({ status: "coalesced", runId, finishedAt: at, updatedAt: at, error: null,
         // Admission beat release: this is already the next try. Do not grant another if it falls too.
         payload: sql`case when ${w.runId} is not null and not (${w.payload} ? 'answerRetryOfRunId')
@@ -723,7 +764,7 @@ export function questionResponseDeliveryService(
         .then((rows) => rows[0] ?? null);
       if (
         !current ||
-        ["delivered", "fallback_queued", "failed"].includes(current.status)
+        !SENDABLE_ANSWER_STATES.includes(current.status)
       )
         return null;
       if (
@@ -760,7 +801,7 @@ export function questionResponseDeliveryService(
       .then((rows) => rows[0] ?? null);
     if (
       !row ||
-      !["delivered", "fallback_queued", "failed"].includes(row.status)
+      !ENDED_ANSWER_STATES.includes(row.status)
     )
       return null;
     return {

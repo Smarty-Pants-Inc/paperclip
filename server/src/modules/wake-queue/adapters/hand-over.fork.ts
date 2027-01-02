@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { agentWakeupRequests as wakes, agents, companyMemberships, heartbeatRuns, issueComments, issues, projects, type Db } from "@paperclipai/db";
 import { and, asc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { DEFERRED_WAKE_CONTEXT_KEY, HANDED_ON_FOR, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
+import { wakeOfNoUnknownAnswer } from "../../../services/answer-delivery-states.fork.js";
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
@@ -61,7 +62,8 @@ export async function handOverWaitingStarts(tx: Db, input: { companyId: string; 
   const byPerson = eq(wakes.requestedByActorType, "user");
   const waiting = await tx.select({ wake: wakes, run: { id: heartbeatRuns.id, status: heartbeatRuns.status, context: heartbeatRuns.contextSnapshot } })
     .from(wakes).leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, wakes.runId)))
-    .where(and(eq(wakes.companyId, companyId), input.onlyWakeIds ? inArray(wakes.id, input.onlyWakeIds) : undefined,
+    // An unknown answer keeps its own request. Never put someone's waiting message on its unsendable key.
+    .where(and(eq(wakes.companyId, companyId), wakeOfNoUnknownAnswer, input.onlyWakeIds ? inArray(wakes.id, input.onlyWakeIds) : undefined,
       sql`${wakes.payload}->>'issueId' = ${issueId}`, sql`coalesce(${wakes.idempotencyKey}, '') !~ '^(chat-inbound|interaction-pending):'`,
       // The next holder may need no key of hers, or she is a member again.
       or(inArray(wakes.error, [KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS]), and(sql`${wakes.error} is distinct from ${HANDED_OVER}`, toAgentId ? ne(wakes.agentId, toAgentId) : undefined, or(
@@ -90,7 +92,7 @@ export async function handOverWaitingStarts(tx: Db, input: { companyId: string; 
   // A next try after a turn that fell is the server's own request. The answer or question that it repeats stands in the person's first one.
   const over = waiting.filter(({ run }) => !run || ended.has(run.id));
   const repeated = over.flatMap(({ wake, run }) => wake.requestedByActorType === "user" ? [] : [run?.context?.interactionId ?? run?.context?.annotationCommentId]).filter(id => typeof id === "string");
-  const asked = repeated.length ? await tx.select().from(wakes).where(and(eq(wakes.companyId, companyId), byPerson, sql`${wakes.payload}->>'issueId' = ${issueId}`,
+  const asked = repeated.length ? await tx.select().from(wakes).where(and(eq(wakes.companyId, companyId), byPerson, wakeOfNoUnknownAnswer, sql`${wakes.payload}->>'issueId' = ${issueId}`,
     sql`coalesce(${wakes.payload}->>'interactionId', ${wakes.payload}->>'annotationCommentId') = any(${sql.param(repeated)}::text[])`)).orderBy(asc(wakes.requestedAt)) : [];
   const rows = [...over, ...asked.map(wake => ({ wake, run: null }))].map(({ wake, run }) => {
     const payload = parseObject(wake.payload), typed = payload.mutation !== "comment" && isForTheHolder(wake.requestedByActorType, payload);
@@ -124,7 +126,7 @@ export async function handOverWaitingStarts(tx: Db, input: { companyId: string; 
       fields: { ...fields, manualUserWake: true, ...(fields.annotationReaction ? { annotationReactionUserId: wake.requestedByActorId } : {}) } });
   }
   await tx.update(wakes).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: toAgentId ? HANDED_OVER : KEPT_FOR_NEXT_HOLDER })
-    .where(and(eq(wakes.companyId, companyId), or(inArray(wakes.id, settled), inArray(wakes.runId, [...ended]))));
+    .where(and(eq(wakes.companyId, companyId), wakeOfNoUnknownAnswer, or(inArray(wakes.id, settled), inArray(wakes.runId, [...ended]))));
   if (!people.size) return [];
   // A turn goes on for whoever spoke last on the task. The hand-over's own start doesn't: it works for whoever answers for the task.
   await tx.update(issues).set({ continuationIdentityContextId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
