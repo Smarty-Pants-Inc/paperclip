@@ -706,9 +706,9 @@ function ChangeRow({ change }: { change: StatusCardUpdate["changes"][number] }) 
       </Link>
       {isTransition ? (
         <span className="flex min-w-0 items-center gap-1.5">
-          <IssueStatusBadge status={change.from!} />
+          <IssueStatusBadge status={change.from!} lifecycle />
           <span aria-hidden="true" className="text-muted-foreground">→</span>
-          <IssueStatusBadge status={change.to!} />
+          <IssueStatusBadge status={change.to!} lifecycle />
         </span>
       ) : (
         <span className="truncate text-muted-foreground">{describeChangeKind(change.changeKind)}</span>

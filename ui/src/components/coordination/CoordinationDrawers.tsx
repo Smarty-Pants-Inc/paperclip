@@ -43,6 +43,7 @@ import {
   SkillNameChip,
 } from "./CoordinationShared";
 import { RequirementInspectPopover } from "./RecordRequirementsSection";
+import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 export function RoutineCoordinationDrawerContent({
   companyId,
@@ -303,7 +304,7 @@ export function RoutineCoordinationDrawerContent({
                   to={`/issues/${encodeURIComponent(task.identifier ?? task.id)}`}
                   className="flex min-w-0 items-center gap-2 font-medium text-foreground hover:underline"
                 >
-                  <IssueStatusBadge status={task.status} />
+                  <IssueStatusBadge {...taskStatusIconProps(task)} />
                   <span className="font-mono text-muted-foreground">
                     {task.identifier ?? task.id.slice(0, 8)}
                   </span>

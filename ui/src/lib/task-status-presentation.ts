@@ -4,16 +4,11 @@ import type { Issue, IssueBlockerAttention } from "@paperclipai/shared";
 export interface TaskStatusPresentationInput {
   status: string;
   id?: string;
-  assigneeUserId?: string | null;
-  /** True only for an in-review task assigned to a person; never carries the person's id. */
-  personReview?: boolean;
   displayStatus?: string | null;
   externalConversationState?: "active" | "waiting" | null;
   blockerAttention?: IssueBlockerAttention | null;
-  unblockDescriptor?: Issue["unblockDescriptor"];
-  blockedInboxAttention?: Issue["blockedInboxAttention"];
   interruption?: Issue["interruption"];
-  /** Optional server authority; absent on older responses. Null/false means no human action. */
+  /** The server's word on who must act. Absent when a response did not work it out. */
   actionRequired?: unknown;
 }
 
@@ -50,75 +45,43 @@ function waitingLabel(attention: IssueBlockerAttention | null | undefined): stri
   return "Blocked · waiting";
 }
 
+/** Only the server says who must act (`actionRequired`); a screen never guesses it. */
 function personAction(input: TaskStatusPresentationInput): string | null {
-  if (input.status === "in_review") return input.personReview || input.assigneeUserId ? "Decide approval" : null;
-  if (Object.hasOwn(input, "actionRequired")) {
-    const required = input.actionRequired;
-    // Presence is authoritative, including null/false. Never resurrect the
-    // stop-gap from a stale descriptor after the server cleared the action.
-    if (required === true) return "Take the requested action";
-    if (required && typeof required === "object") {
-      return "action" in required && typeof required.action === "string" && required.action.trim()
-        ? required.action.trim() : "Take the requested action";
-    }
-    return null;
-  }
-  // Legacy evidence is valid only while the canonical task is blocked.
-  if (input.status !== "blocked") return null;
-  const descriptor = input.unblockDescriptor;
-  if (descriptor && typeof descriptor.owner === "object" && "userId" in descriptor.owner && descriptor.owner.userId) {
-    return descriptor.action.trim() || "Unblock this task";
-  }
-
-  // This is the task's own current human wait, not an inherited child alarm.
-  const interruption = input.interruption;
-  if (interruption?.state === "waiting_for_user" && interruption.responsibility === "user") {
-    if (interruption.userAction === "question") return "Answer question";
-    if (interruption.userAction === "approval") return "Decide approval";
-  }
-
-  const attention = input.blockedInboxAttention;
-  if (input.id && attention?.state === "awaiting_decision" && attention.sourceIssue?.id === input.id
-      && (!attention.leafIssue || attention.leafIssue.id === input.id)) {
-    if (attention.approvalId) return attention.action.label || "Decide approval";
-    // A generic board interaction can be an agent-resolvable suggestion. It is
-    // not proof of a human question; the user-decision projection is.
-    if (attention.interactionId && attention.reason === "pending_user_decision") {
-      return attention.action.label || "Answer question";
-    }
+  const required = input.actionRequired;
+  if (required === true) return "Take the requested action";
+  if (required && typeof required === "object") {
+    return "action" in required && typeof required.action === "string" && required.action.trim()
+      ? required.action.trim() : "Take the requested action";
   }
   return null;
 }
 
 /**
- * One state → glyph/label rule. Person-assigned reviews and
- * blocked tasks with an explicit person owner or their own open human question /
- * approval are red. These inputs are task read results, not loading state:
- * absent ownership is a wait, never a resting checking sign. Blocker attention
- * names the wait but cannot identify a person. Missing data cannot hide a known action.
- * Current human-action evidence wins over pause evidence; other paused work stays paused.
+ * One state → glyph/label rule. A blocked or in-review task is red only when
+ * somebody must act on it. These inputs are task read results, not loading state:
+ * no action is a wait, never a resting checking sign. Blocker attention names
+ * the wait but cannot identify a person. A required action wins over pause
+ * evidence; other paused work stays paused.
  */
 export function resolveTaskStatusPresentation(input: TaskStatusPresentationInput, context: "task" | "lifecycle" | "summary" = "task"): TaskStatusPresentation {
   const { status, displayStatus, externalConversationState, blockerAttention, interruption } = input;
   const action = personAction(input);
-  if (status === "in_review" && action && context === "task" && externalConversationState !== "waiting") {
+  // Completed/cancelled and optimistic canonical transitions win over stale
+  // projections. Resolve task projections before applying lifecycle colour so
+  // idle, monitoring and paused never revert to their raw stored status.
+  const projectedStatus = status === "in_progress" ? (displayStatus ?? status) : status;
+  if (projectedStatus === "in_review" && action && context === "task" && externalConversationState !== "waiting") {
     return { glyphStatus: "blocked", label: `Person: ${action}`, ariaLabel: `Person: ${action}` };
   }
   if (!action && (status === "paused" || (status === "blocked"
       && interruption?.state === "waiting_for_user" && interruption.userAction === "resume"))) {
     return { glyphStatus: "paused", label: "Paused", ariaLabel: "Paused" };
   }
-  // Completed/cancelled and optimistic canonical transitions win over stale
-  // projections. Resolve task projections before applying lifecycle colour so
-  // idle, monitoring and paused never revert to their raw stored status.
-  const projectedStatus = status === "in_progress" ? (displayStatus ?? status) : status;
   if (projectedStatus === "blocked" || (projectedStatus === "paused" && action)) {
     // Static lanes/filter/picker options describe a lifecycle, not an emergency.
     if (context === "lifecycle") {
       return { glyphStatus: "blocked_lifecycle", label: "Blocked", ariaLabel: "Blocked" };
     }
-    // Known task-owned human action wins even on a sparse read. Only the
-    // explicit actionRequired authority (including null/false) can clear it.
     // Summaries use bounded, stable buckets, not one segment per action/child.
     const label = context === "summary"
       ? (action ? "Needs a person" : "Waiting")
@@ -133,25 +96,14 @@ export function resolveTaskStatusPresentation(input: TaskStatusPresentationInput
   return { glyphStatus: visibleStatus, label: taskStatusLabel(visibleStatus), ariaLabel: taskStatusLabel(visibleStatus) };
 }
 
-function hasAssigneeId(value: unknown): boolean {
-  return typeof value === "string" && value.length > 0;
-}
-
 /** Spread this on every task status surface so no view drops human-wait evidence. */
-export function taskStatusIconProps(task: TaskStatusPresentationInput & { metadata?: Record<string, unknown> }): TaskStatusPresentationInput {
-  // An explicit assignment (null included) decides; a second projection without one keeps the bit.
-  const personReview = task.assigneeUserId !== undefined
-    ? hasAssigneeId(task.assigneeUserId)
-    : hasAssigneeId(task.metadata?.assigneeUserId) || task.personReview;
+export function taskStatusIconProps(task: TaskStatusPresentationInput): TaskStatusPresentationInput {
   return {
     id: task.id,
     status: task.status,
-    ...(task.status === "in_review" && personReview ? { personReview: true } : {}),
     displayStatus: task.displayStatus ?? null,
     externalConversationState: task.externalConversationState ?? null,
     blockerAttention: task.blockerAttention ?? null,
-    ...(Object.hasOwn(task, "unblockDescriptor") ? { unblockDescriptor: task.unblockDescriptor } : {}),
-    blockedInboxAttention: task.blockedInboxAttention ?? null,
     interruption: task.interruption ?? null,
     ...(Object.hasOwn(task, "actionRequired") ? { actionRequired: task.actionRequired } : {}),
   };

@@ -65,6 +65,7 @@ import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
+import { readActionRequired } from "../services/issue-display-status.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
@@ -262,6 +263,7 @@ import {
   type IssueWakeDiagnosticWakeFailureClass,
   type IssueWakeDiagnosticWakeRequest,
   type IssueWakeDiagnosticsResponse,
+  type IssueRelatedWorkSummary,
   type IssueRelationIssueSummary,
   type IssueLockedStub,
   type IssueReviewPolicy,
@@ -3363,6 +3365,8 @@ function toCompactIssue(
     // Preserve the detail projection's block contract for both compact and index.
     displayStatus: issue.displayStatus,
     unblockDescriptor: issue.unblockDescriptor ?? null,
+    // Never turn a field that was not worked out into null: null clears a red sign.
+    ...(issue.actionRequired !== undefined ? { actionRequired: issue.actionRequired } : {}),
     workMode: issue.workMode,
     priority: issue.priority,
     reviewPolicy: issue.reviewPolicy,
@@ -3592,7 +3596,9 @@ function subscribeIssueListInvalidation() {
     // still being computed. The change is announced after its commit; leaving an agent also ends it as the main agent.
     const action = String(event.payload.action ?? "");
     const changesMainAgent = (event.payload.entityType === "user_preference" && action.startsWith("primary_agent.")) || action === "resource_membership.left";
-    if (event.payload.entityType === "issue" || changesMainAgent) invalidateCompanyIssueListResponses(event.companyId);
+    // An approval changes who must act on the tasks it is linked to, and a list says who must act.
+    const changesTaskList = event.payload.entityType === "issue" || event.payload.entityType === "approval";
+    if (changesTaskList || changesMainAgent) invalidateCompanyIssueListResponses(event.companyId);
   });
 }
 
@@ -3721,7 +3727,7 @@ function issueListRequestKey(input: {
     route,
     // Version the cached projection as well as its query/actor scope. The body
     // and compact ETag both carry displayStatus and unblockDescriptor.
-    responseShape: "issue-list-block-fields-v1",
+    responseShape: "issue-list-action-fields",
   });
   return {
     actor,
@@ -4179,6 +4185,9 @@ export function issueRoutes(
   const documentAnnotationsSvc = documentAnnotationService(db);
   const decisionTrainingSvc = decisionTrainingService(db);
   const issueReferencesSvc = issueReferenceService(db);
+  const referencesForDiff = (id: string) => issueReferencesSvc.listIssueReferenceSummary(id, undefined, { forDiff: true });
+  const diffReferencesSince = async (id: string, before: IssueRelatedWorkSummary) =>
+    issueReferencesSvc.diffIssueReferenceSummary(before, await referencesForDiff(id));
   const issueThreadInteractionsSvc = issueThreadInteractionService(db);
   const questionResponseDeliveries = questionResponseDeliveryService(db, {
     heartbeat,
@@ -9268,11 +9277,11 @@ export function issueRoutes(
         status: row.status as IssueSummary["status"],
         displayStatus: row.displayStatus,
         unblockDescriptor: row.unblockDescriptor ?? null,
+        actionRequired: row.actionRequired,
         updatedAt: row.updatedAt,
         externalConversationState: row.externalConversationState,
         ...(navigation ? {
           parentId: row.parentId,
-          personReview: row.status === "in_review" && Boolean(row.assigneeUserId),
           ...navigation.get(row.id),
         } : {}),
         ...(attention ? { blockerAttention: attention } : {}),
@@ -9282,6 +9291,18 @@ export function issueRoutes(
     res.setHeader("Server-Timing", timing.header());
     res.json(summaries);
   });
+
+  /** A page merges a write's answer into the task it holds, so the answer says who must act too.
+   * The write has happened: a failed read leaves the field out, never fails the request or sends null. */
+  async function writtenActionRequired(issue: { id: string; companyId: string }) {
+    try {
+      return { actionRequired: (await readActionRequired(db, issue.companyId, [issue.id])).get(issue.id) };
+    } catch (err) {
+      logger.warn({ issueId: issue.id, errorName: err instanceof Error ? err.name : typeof err },
+        "failed to read who must act for a written task");
+      return {};
+    }
+  }
 
   function stripIssueClaimTokenHash<T extends Record<string, unknown>>(
     row: T,
@@ -13403,8 +13424,7 @@ export function issueRoutes(
       }
 
       const { actor, annotationActor } = annotationActorInput(req);
-      const referenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceSummaryBefore = await referencesForDiff(issue.id);
       const thread = await documentAnnotationsSvc.createThread(
         issue.id,
         keyParsed.data,
@@ -13414,12 +13434,7 @@ export function issueRoutes(
       const firstComment = thread.comments[0];
       if (firstComment)
         await issueReferencesSvc.syncAnnotationComment(firstComment.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
+      const referenceDiff = await diffReferencesSince(issue.id, referenceSummaryBefore);
 
       await logActivity(db, {
         companyId: issue.companyId,
@@ -13522,8 +13537,7 @@ export function issueRoutes(
       }
 
       const { actor, annotationActor } = annotationActorInput(req);
-      const referenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceSummaryBefore = await referencesForDiff(issue.id);
       const comment = await documentAnnotationsSvc.addComment(
         issue.id,
         keyParsed.data,
@@ -13532,12 +13546,7 @@ export function issueRoutes(
         annotationActor,
       );
       await issueReferencesSvc.syncAnnotationComment(comment.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
+      const referenceDiff = await diffReferencesSince(issue.id, referenceSummaryBefore);
 
       await logActivity(db, {
         companyId: issue.companyId,
@@ -13792,8 +13801,7 @@ export function issueRoutes(
 
       const actor = getActorInfo(req);
       const sourceTrust = await sourceTrustForActorWrite(issue, actor);
-      const referenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceSummaryBefore = await referencesForDiff(issue.id);
       const result = await documentsSvc.upsertIssueDocument({
         issueId: issue.id,
         key: keyParsed.data,
@@ -13816,12 +13824,7 @@ export function issueRoutes(
           : null;
       await issueReferencesSvc.syncDocument(doc.id);
       await externalObjectsSvc.syncDocumentSafely(doc.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
+      const referenceDiff = await diffReferencesSince(issue.id, referenceSummaryBefore);
       const remappedAnnotations = result.created
         ? []
         : await documentAnnotationsSvc.remapOpenThreadsForDocument({
@@ -14104,8 +14107,7 @@ export function issueRoutes(
       }
 
       const actor = getActorInfo(req);
-      const referenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceSummaryBefore = await referencesForDiff(issue.id);
       const result = await documentsSvc.restoreIssueDocumentRevision({
         issueId: issue.id,
         key: keyParsed.data,
@@ -14114,13 +14116,8 @@ export function issueRoutes(
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
       });
       await issueReferencesSvc.syncDocument(result.document.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      const referenceDiff = await diffReferencesSince(issue.id, referenceSummaryBefore);
       await externalObjectsSvc.syncDocumentSafely(result.document.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
       const remappedAnnotations =
         await documentAnnotationsSvc.remapOpenThreadsForDocument({
           issueId: issue.id,
@@ -14250,8 +14247,7 @@ export function issueRoutes(
       });
       return;
     }
-    const referenceSummaryBefore =
-      await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    const referenceSummaryBefore = await referencesForDiff(issue.id);
     const removed = await documentsSvc.deleteIssueDocument(
       issue.id,
       keyParsed.data,
@@ -14261,13 +14257,8 @@ export function issueRoutes(
       return;
     }
     await issueReferencesSvc.deleteDocumentSource(removed.id);
-    const referenceSummaryAfter =
-      await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    const referenceDiff = await diffReferencesSince(issue.id, referenceSummaryBefore);
     if (removed) await externalObjectsSvc.syncDocumentSafely(removed.id);
-    const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-      referenceSummaryBefore,
-      referenceSummaryAfter,
-    );
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: issue.companyId,
@@ -15938,6 +15929,7 @@ export function issueRoutes(
     const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
       res.status(201).json({
         ...stripIssueClaimTokenHash(issue),
+        ...(await writtenActionRequired(issue)),
         pluginAvailabilitySubscription,
         channelPath: await resolveVisibleChannelPathForIssue(req, issue),
       relatedWork: visibleReferenceSummary,
@@ -16251,6 +16243,7 @@ export function issueRoutes(
 
       res.status(201).json({
         ...stripIssueClaimTokenHash(issue),
+        ...(await writtenActionRequired(issue)),
         channelPath: await resolveVisibleChannelPathForIssue(req, issue),
       });
     },
@@ -17734,7 +17727,7 @@ export function issueRoutes(
             })) ||
           shouldResumeInProgressScheduledRetry);
       const updateReferenceSummaryBefore = titleOrDescriptionChanged
-        ? await issueReferencesSvc.listIssueReferenceSummary(existing.id)
+        ? await referencesForDiff(existing.id)
         : null;
       const hasUnresolvedFirstClassBlockers =
         isBlocked && effectiveMoveToTodoRequested
@@ -19064,7 +19057,9 @@ export function issueRoutes(
         await externalObjectsSvc.syncIssueSafely(issue.id);
       }
       const updateReferenceSummaryAfter = titleOrDescriptionChanged
-        ? await issueReferencesSvc.listIssueReferenceSummary(issue.id)
+        ? await issueReferencesSvc.listIssueReferenceSummary(issue.id, undefined, {
+          forDiff: !!commentBody && extractIssueReferenceMatches(commentBody).length > 0,
+        })
         : null;
       const updateReferenceDiff =
         updateReferenceSummaryBefore && updateReferenceSummaryAfter
@@ -19510,7 +19505,8 @@ export function issueRoutes(
         const commentReferenceSummaryBefore =
           updateReferenceSummaryAfter ??
           (shouldLoadPatchReferenceSummary
-            ? await issueReferencesSvc.listIssueReferenceSummary(issue.id)
+            // With no task named in the comment, this read is also the answer's, so it needs the signs.
+            ? await issueReferencesSvc.listIssueReferenceSummary(issue.id, undefined, { forDiff: hasPatchCommentReferences })
             : { outbound: [], inbound: [] });
         const addCommentAndReceipt = async (tx: Db) => {
           const commentSchemaBlocksForCommit = resolveCommentSchemaBlocksForCommit();
@@ -20167,6 +20163,7 @@ export function issueRoutes(
       const updatedChannelPath = await resolveVisibleChannelPathForIssue(req, issue);
       res.json({
         ...stripIssueClaimTokenHash(issueResponse),
+        ...(await writtenActionRequired(issue)),
         channelPath: updatedChannelPath,
         changes,
         comment,
@@ -23540,7 +23537,7 @@ export function issueRoutes(
               req.body.body,
             ),
         hasBodyIssueReferences || keyedComment
-          ? issueReferencesSvc.listIssueReferenceSummary(issue.id)
+          ? referencesForDiff(issue.id)
           : Promise.resolve({ outbound: [], inbound: [] }),
       ]);
       const reopenRequested = req.body.reopen === true && !isConversation(issue);
@@ -24179,14 +24176,8 @@ export function issueRoutes(
         : hasBodyIssueReferences
           ? issueReferencesSvc
               .syncComment(comment.id)
-              .then(() => issueReferencesSvc.listIssueReferenceSummary(currentIssue.id))
-              .then((commentReferenceSummaryAfter) => {
-                const commentReferenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-                  commentReferenceSummaryBefore,
-                  commentReferenceSummaryAfter,
-                );
-                return logActivity(db, buildCommentActivity(commentReferenceDiff));
-              })
+              .then(() => diffReferencesSince(currentIssue.id, commentReferenceSummaryBefore))
+              .then((diff) => logActivity(db, buildCommentActivity(diff)))
           : (() => {
               issueReferencesSvc.noteNewPlainComment?.(comment.id);
               return issueReferencesSvc

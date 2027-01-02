@@ -3,6 +3,7 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "../context/CompanyContext";
+import { useSidebar } from "../context/SidebarContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useDialogState } from "../context/DialogContext";
 import { companyAgentsQuery } from "../lib/company-agents-query";
@@ -623,6 +624,7 @@ export function BoardChat() {
   // guard caused "Rendered more hooks than during the previous render" and a
   // blank page once a company was selected.
   const [mobileFeedOpen, setMobileFeedOpen] = useState(false);
+  const { isMobile } = useSidebar();
 
   if (!selectedCompanyId) {
     return (
@@ -966,7 +968,7 @@ export function BoardChat() {
 
         {/* Right: Agent Feed — hidden on mobile */}
         <div className="hidden md:flex md:min-h-0 md:min-w-0 md:flex-1">
-          <ActivityFeed />
+          <ActivityFeed visible={!isMobile} />
         </div>
       </div>
 
@@ -985,7 +987,7 @@ export function BoardChat() {
             </Button>
           </SheetTrigger>
           <SheetContent side="bottom" className="h-(--sz-70vh) p-0 rounded-t-xl">
-            <ActivityFeed />
+            <ActivityFeed visible={isMobile && mobileFeedOpen} />
           </SheetContent>
         </Sheet>
       </div>

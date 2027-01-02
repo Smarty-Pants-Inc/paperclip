@@ -57,6 +57,7 @@ import {
   resolveRecordWriteSourceTrust,
   shouldRedactQuarantinedRecordForActor,
 } from "./trust-policy.js";
+import { issueStatusProjectionFields, settleActionRequired } from "../issue-display-status.js";
 
 function extractExternalRef(row: CompanyRecordRow): RecordExternalRef | null {
   if (!row.externalProvider || !row.externalId) return null;
@@ -424,6 +425,7 @@ export async function hydrateCompanyRecordDetailInTx(params: {
             identifier: issues.identifier,
             title: issues.title,
             status: issues.status,
+            ...issueStatusProjectionFields(companyId),
             priority: issues.priority,
             assigneeAgentId: issues.assigneeAgentId,
             assigneeUserId: issues.assigneeUserId,
@@ -455,12 +457,15 @@ export async function hydrateCompanyRecordDetailInTx(params: {
         )
       : undefined;
 
+  await settleActionRequired(tx as unknown as Db, companyId, issueRows, (row) => row.issueId);
   const linkedIssues: RecordLinkedIssueSummary[] = issueRows.map((row) => ({
     linkId: row.linkId,
     issueId: row.issueId,
     identifier: row.identifier ?? null,
     title: row.title,
     status: row.status as IssueStatus,
+    displayStatus: row.displayStatus,
+    actionRequired: row.actionRequired,
     priority: row.priority as IssuePriority,
     assigneeAgentId: row.assigneeAgentId ?? null,
     assigneeUserId: row.assigneeUserId ?? null,

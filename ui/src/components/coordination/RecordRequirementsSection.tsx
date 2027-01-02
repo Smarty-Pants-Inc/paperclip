@@ -30,6 +30,7 @@ import {
   SkillNameChip,
   VisualRuleCard,
 } from "./CoordinationShared";
+import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 export function RequirementInspectPopover({
   companyId,
@@ -417,7 +418,7 @@ export function RecordRequirementsSection({
                             to={`/issues/${encodeURIComponent(task.identifier ?? task.id)}`}
                             className="inline-flex items-center gap-1.5 rounded border border-border/70 bg-background px-1.5 py-0.5 text-xs text-foreground hover:bg-accent"
                           >
-                            <IssueStatusBadge status={task.status} />
+                            <IssueStatusBadge {...taskStatusIconProps(task)} />
                             <span className="font-mono text-muted-foreground">
                               {task.identifier ?? task.id.slice(0, 8)}
                             </span>

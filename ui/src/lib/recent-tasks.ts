@@ -67,11 +67,11 @@ export interface RecentTaskEntry {
   title: string;
   identifier: string | null;
   status: IssueStatus;
-  personReview?: boolean;
   displayStatus?: Issue["displayStatus"];
   externalConversationState?: Issue["externalConversationState"];
   /** Blocked tasks covered by active work render the "in queue" glyph everywhere. */
   blockerAttention?: Issue["blockerAttention"];
+  actionRequired?: Issue["actionRequired"];
   isUnreadForMe?: boolean;
   recordedAt: number;
   // Server version of the title/status snapshot, independent of comment activity.
@@ -89,10 +89,11 @@ export type RecentTaskSource = Pick<
   | "displayStatus"
   | "externalConversationState"
   | "blockerAttention"
+  | "actionRequired"
   | "updatedAt"
   | "conversationAgentId"
   | "archivedAt"
-> & Partial<Pick<Issue, "lastActivityAt" | "hiddenAt" | "assigneeUserId">>;
+> & Partial<Pick<Issue, "lastActivityAt" | "hiddenAt">>;
 
 interface RecentTasksUpdatedDetail {
   storageKey: string;
@@ -344,17 +345,15 @@ function trackRecord(storageKey: string, companyId: string, issueId: string, rec
   );
 }
 
-type TaskSnapshot = Omit<IssueSummary, "externalConversationState"> & Pick<Issue, "externalConversationState">
-  & Partial<Pick<Issue, "assigneeUserId">>;
-
-// Navigation supplies the bit; cached task details supply the assignment. Keep only the bit.
-function snapshotPersonReview(issue: TaskSnapshot, sameVersionReview = false) {
-  return issue.status === "in_review" && (issue.assigneeUserId !== undefined
-    ? Boolean(issue.assigneeUserId) : issue.personReview ?? sameVersionReview);
-}
+type TaskSnapshot = Omit<IssueSummary, "externalConversationState"> & Pick<Issue, "externalConversationState">;
 
 function sameBlockerAttention(a: RecentTaskEntry["blockerAttention"], b: RecentTaskEntry["blockerAttention"]) {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+/** A question can change who must act without changing the task's version. A read that leaves the field out says nothing. */
+function sameActionRequired(entry: RecentTaskEntry, next: RecentTaskEntry["actionRequired"]) {
+  return next === undefined || (entry.actionRequired !== undefined && entry.actionRequired?.action === next?.action);
 }
 
 export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnapshot): RecentTaskEntry {
@@ -362,14 +361,15 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
   const snapshotUpdatedAt = new Date(issue.updatedAt).getTime();
   if (!Number.isFinite(snapshotUpdatedAt)) return entry;
   if (entry.snapshotUpdatedAt !== undefined && snapshotUpdatedAt < entry.snapshotUpdatedAt) return entry;
-  const personReview = snapshotPersonReview(issue, snapshotUpdatedAt === entry.snapshotUpdatedAt && entry.personReview);
   // Conversation readiness also depends on deliveries and decisions, which
   // can change without changing the task's title/status version.
   if (snapshotUpdatedAt === entry.snapshotUpdatedAt) {
     return issue.status !== entry.status || (issue.externalConversationState !== undefined
       && issue.externalConversationState !== entry.externalConversationState) || issue.displayStatus !== entry.displayStatus
-      || personReview !== entry.personReview || !sameBlockerAttention(issue.blockerAttention, entry.blockerAttention)
-      ? { ...entry, status: issue.status, personReview, displayStatus: issue.displayStatus, externalConversationState: issue.externalConversationState, blockerAttention: issue.blockerAttention }
+      || !sameBlockerAttention(issue.blockerAttention, entry.blockerAttention)
+      || !sameActionRequired(entry, issue.actionRequired)
+      ? { ...entry, status: issue.status, displayStatus: issue.displayStatus, externalConversationState: issue.externalConversationState, blockerAttention: issue.blockerAttention,
+        ...(issue.actionRequired !== undefined ? { actionRequired: issue.actionRequired } : {}) }
       : entry;
   }
   return {
@@ -380,7 +380,7 @@ export function mergeRecentTaskSnapshot(entry: RecentTaskEntry, issue: TaskSnaps
     displayStatus: issue.displayStatus,
     externalConversationState: issue.externalConversationState,
     blockerAttention: issue.blockerAttention,
-    personReview,
+    ...(issue.actionRequired !== undefined ? { actionRequired: issue.actionRequired } : {}),
     snapshotUpdatedAt,
   };
 }
@@ -420,7 +420,7 @@ export function recordRecentTask(
     displayStatus: issue.displayStatus,
     externalConversationState: issue.externalConversationState,
     blockerAttention: issue.blockerAttention,
-    personReview: snapshotPersonReview(issue),
+    actionRequired: issue.actionRequired,
     recordedAt: activityAt,
     ...(Number.isFinite(snapshotUpdatedAt) ? { snapshotUpdatedAt } : {}),
   };
@@ -431,10 +431,10 @@ export function recordRecentTask(
     && existing.title === entry.title
     && existing.identifier === entry.identifier
     && existing.status === entry.status
-    && existing.personReview === entry.personReview
     && existing.displayStatus === entry.displayStatus
     && existing.externalConversationState === entry.externalConversationState
     && sameBlockerAttention(existing.blockerAttention, entry.blockerAttention)
+    && sameActionRequired(existing, entry.actionRequired)
     && existing.recordedAt === entry.recordedAt
     && existing.snapshotUpdatedAt === entry.snapshotUpdatedAt
   ) return;

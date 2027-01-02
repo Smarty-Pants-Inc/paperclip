@@ -2505,7 +2505,8 @@ jobs:
           # shellcheck disable=SC2086
           code=0; pnpm run test:e2e $specs || code=$?; ended specs "$code"
           # The fork's own browser specs (*.fork.journey.ts) sit outside upstream's partition; each shard runs its share,
-          # and a lighter shard also runs the serial ones on one worker.
+          # and a lighter shard also runs the serial ones on one worker. The sign journey stays out of this run: it alone
+          # takes most of a shard's time limit, and Fork journeys runs it in a lane of its own on the pull request.
           # Each run writes its own report and results folders (FORK_JOURNEYS_RUN).
           journeys="node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts"
           # Playwright exits zero for an empty --shard, so check its test list first.
@@ -2518,7 +2519,7 @@ jobs:
           code=0; FORK_JOURNEYS_RUN=parallel $journeys "${parallel[@]}" || code=$?
           ended journeys "$code"
           if (( shard == 5 )); then
-            code=0; FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 || code=$?; ended serial-journeys "$code"
+            code=0; FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 --grep-invert=blocked-sign-who-must-act || code=$?; ended serial-journeys "$code"
           fi
           exit $rc
 

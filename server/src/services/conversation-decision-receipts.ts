@@ -10,7 +10,7 @@ import { PENDING_INTERACTION_STATUSES } from "./attention-source-lanes.js";
 import { decisionHistoryService } from "./decision-history.js";
 import { badRequest, notFound } from "../errors.js";
 import { z } from "zod";
-import { issueDisplayStatusSql } from "./issue-display-status.js";
+import { issueActionRequiredSql, issueDisplayStatusSql, settleActionRequired } from "./issue-display-status.js";
 import { externalConversationStateSql } from "./slack-conversation-state.js";
 import { listIssueStatusBlockerAttention } from "./issue-status-presentation.js";
 import { listIssueSummaries } from "./issue-summaries.js";
@@ -320,7 +320,8 @@ export function conversationDecisionReceiptsService(db: Db) {
       const rows = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title,
         status: issues.status, createdAt: chatTaskHandoffs.createdAt, sourceRunId: issues.originRunId,
         displayStatus: issueDisplayStatusSql(), externalConversationState: externalConversationStateSql(),
-        unblockDescriptor: issues.unblockDescriptor, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        unblockDescriptor: issues.unblockDescriptor, actionRequired: issueActionRequiredSql(companyId),
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
         updatedAt: issues.updatedAt, projectId: issues.projectId,
         createdAtCursor: sql<string>`${chatTaskHandoffs.createdAt}::text`,
         suggestionInteractionId: sql<string | null>`(select ${issueThreadInteractions.id} from ${issueThreadInteractions}
@@ -340,6 +341,7 @@ export function conversationDecisionReceiptsService(db: Db) {
           cursor ? sql`(${chatTaskHandoffs.createdAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)` : undefined))
         .orderBy(desc(chatTaskHandoffs.createdAt), desc(issues.id)).limit(limit + 1);
       const page = rows.slice(0, limit);
+      await settleActionRequired(db, companyId, page, (row) => row.issueId);
       const last = page.at(-1);
       // Enrich only the bounded, readable page with the same projections used
       // by task lists/summaries. No per-task reads; the lookahead is not enriched.

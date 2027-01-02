@@ -1,6 +1,7 @@
 import type { IssueStatus } from "../constants.js";
 import type { RecordFilterClause, RecordStatusGroup, RecordView } from "./records.js";
 import type { ResponsibilityMetricSummary } from "./responsibility.js";
+import type { IssueSignFields } from "./issue.js";
 
 export const REQUIREMENT_KINDS = ["existence", "state", "quantity", "quality", "temporal"] as const;
 export type RequirementKind = (typeof REQUIREMENT_KINDS)[number];
@@ -219,7 +220,7 @@ export interface DatabaseRequirementRuleDto {
   updatedAt: string;
 }
 
-export interface RecordRequirementLinkedTaskSummary {
+export interface RecordRequirementLinkedTaskSummary extends IssueSignFields {
   id: string;
   identifier: string | null;
   title: string;
@@ -328,7 +329,7 @@ export interface FrontierPendingReviewSummary {
   unblocksRequirementCount: number;
 }
 
-export interface FrontierTaskSummary {
+export interface FrontierTaskSummary extends IssueSignFields {
   id: string;
   identifier: string | null;
   title: string;
@@ -414,7 +415,7 @@ export interface ResponsibilityCoordinationRoutineSummary {
   nextOrLastRunSummary: string;
   skillSlugs: string[];
   eventTriggers: RoutineEventTriggerDto[];
-  recentTasks: Array<{
+  recentTasks: Array<IssueSignFields & {
     id: string;
     identifier: string | null;
     title: string;

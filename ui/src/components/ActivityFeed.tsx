@@ -11,7 +11,7 @@ import { agentsApi } from "../api/agents";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { useCompany } from "../context/CompanyContext";
-import { FeedCard } from "./FeedCard";
+import { FeedCard, QuietMovesContext } from "./FeedCard";
 import { cn } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import {
@@ -246,18 +246,21 @@ const LOAD_MORE_COUNT = 30;
 
 function CollapsedFeedGroup({
   group,
+  expanded,
+  onToggle,
   userLabels,
   agentMap,
   entityNameMap,
   entityTitleMap,
 }: {
   group: CollapsedGroup;
+  expanded: boolean;
+  onToggle: () => void;
   userLabels: ReadonlyMap<string, string>;
   agentMap: Map<string, Agent>;
   entityNameMap: Map<string, string>;
   entityTitleMap: Map<string, string>;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const actor = group.latestEvent.actorType === "agent"
     ? agentMap.get(group.latestEvent.actorId)
     : null;
@@ -273,7 +276,7 @@ function CollapsedFeedGroup({
       {/* design-allow(card-pattern): interactive <button> card; Card renders a div and would break button semantics (C5a Run 3) */}
       <button
         type="button"
-        onClick={() => setExpanded((e) => !e)}
+        onClick={onToggle}
         data-fc="card"
         className={cn(
           "group ml-3 mr-3 md:ml-0 my-2 flex w-(--sz-calc-1) md:w-(--sz-calc-2) items-center gap-2 rounded-lg border bg-card p-(--sz-18px) text-left text-xs transition-(--tp-background-color-border-color) duration-150",
@@ -324,14 +327,16 @@ function CollapsedFeedGroup({
 
 interface ActivityFeedProps {
   className?: string;
+  visible?: boolean;
 }
 
-export function ActivityFeed({ className }: ActivityFeedProps) {
+export function ActivityFeed({ className, visible = true }: ActivityFeedProps) {
   const { selectedCompanyId } = useCompany();
   const [filter, setFilter] = useState<FilterValue>("all");
   const [groupMode, setGroupMode] = useState<GroupMode>("flat");
   const [showAllActivity, setShowAllActivity] = useState(false);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
   const seenIdsRef = useRef<Set<string>>(new Set());
   const initialLoadRef = useRef(true);
@@ -419,7 +424,30 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
     return collapseSequential(events);
   }, [activity, filter, showAllActivity]);
 
-  const visibleItems = processedItems.slice(0, visibleCount);
+  const visibleItems = useMemo(() => processedItems.slice(0, visibleCount), [processedItems, visibleCount]);
+  // The index is only one page. Ask for visible moves by ID on the index's refresh schedule.
+  const movedIds = useMemo(() => {
+    if (!visible) return [];
+    const ids = new Set<string>();
+    for (const item of visibleItems) {
+      if ("events" in item && !expanded[item.latestEvent.id]) continue;
+      for (const event of "events" in item ? item.events : [item]) {
+        if (event.entityType === "issue" && event.action === "issue.updated" && event.details?.status === "blocked") {
+          ids.add(event.entityId);
+        }
+      }
+    }
+    return [...ids].sort();
+  }, [visible, visibleItems, expanded]);
+  const { data: moved, isSuccess } = useQuery({
+    queryKey: [...queryKeys.issues.listIndex(selectedCompanyId ?? ""), "moved-to-blocked", movedIds],
+    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index", ids: movedIds }, { signal }),
+    enabled: !!selectedCompanyId && movedIds.length > 0,
+  });
+  const quietMoves = useMemo(() => {
+    if (!isSuccess) return new Set<string>();
+    return new Set(moved.filter(task => task.actionRequired === null).map(task => task.id));
+  }, [isSuccess, moved]);
   const hasMore = processedItems.length > visibleCount;
 
   // Track seen IDs for entrance animation
@@ -438,11 +466,6 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
     seenIdsRef.current.add(id);
     return true;
   }, []);
-
-  // Reset visible count when filter changes
-  useEffect(() => {
-    setVisibleCount(INITIAL_VISIBLE);
-  }, [filter]);
 
   // Load more on scroll to bottom
   const handleScroll = useCallback(() => {
@@ -502,13 +525,16 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
     }
 
     if ("type" in item && item.type === "collapsed") {
-      const animClass = isNewItem(item.latestEvent.id) ? "feed-item-new" : "";
+      const groupId = item.latestEvent.id;
+      const animClass = isNewItem(groupId) ? "feed-item-new" : "";
       return (
-        <div key={`group-${item.latestEvent.id}`}>
+        <div key={`group-${groupId}`}>
           {separator}
           <div className={animClass}>
             <CollapsedFeedGroup
               group={item}
+              expanded={!!expanded[groupId]}
+              onToggle={() => setExpanded(prev => ({ ...prev, [groupId]: !prev[groupId] }))}
               userLabels={userLabels}
               agentMap={agentMap}
               entityNameMap={entityNameMap}
@@ -675,7 +701,11 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
             <DropdownMenuContent align="end" className="w-48">
               <DropdownMenuRadioGroup
                 value={filter}
-                onValueChange={(v) => setFilter(v as FilterValue)}
+                onValueChange={(v) => {
+                  setFilter(v as FilterValue);
+                  setVisibleCount(INITIAL_VISIBLE);
+                  setExpanded({});
+                }}
               >
                 {FILTER_OPTIONS.map(({ value, label }) => (
                   <DropdownMenuRadioItem key={value} value={value}>
@@ -701,6 +731,7 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
         className="flex-1 min-h-0 overflow-y-auto"
         onScroll={handleScroll}
       >
+        <QuietMovesContext.Provider value={quietMoves}>
         {isEmpty ? (
           <div className="flex min-h-0 flex-1 items-center justify-center p-6 h-full">
             <div className="flex flex-col items-center gap-2 max-w-(--sz-16rem)">
@@ -720,6 +751,7 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
         ) : (
           renderGrouped()
         )}
+        </QuietMovesContext.Provider>
       </div>
     </aside>
   );

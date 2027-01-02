@@ -13,12 +13,13 @@ function combineOlderPages(results: UseQueryResult<Issue[]>[]) {
   };
 }
 
-export function useIssueListPages({ queryKey, query, fetchPage, enabled = true, pageSize = 100 }: {
+export function useIssueListPages({ queryKey, query, fetchPage, enabled = true, pageSize = 100, refetchInterval }: {
   queryKey: QueryKey;
   query: Pick<UseQueryResult<Issue[]>, "data" | "isSuccess" | "isFetching">;
   fetchPage: (offset: number, signal: AbortSignal) => Promise<Issue[]>;
   enabled?: boolean;
   pageSize?: number;
+  refetchInterval?: number;
 }) {
   const client = useQueryClient();
   const serializedKey = JSON.stringify(queryKey);
@@ -31,6 +32,7 @@ export function useIssueListPages({ queryKey, query, fetchPage, enabled = true, 
       queryKey: issueListOlderPageKey(key, (index + 1) * pageSize),
       queryFn: ({ signal }: { signal: AbortSignal }) => fetchPage((index + 1) * pageSize, signal),
       enabled: enabled && query.isSuccess,
+      refetchInterval,
       refetchOnWindowFocus: false,
       staleTime: 30_000,
     })),

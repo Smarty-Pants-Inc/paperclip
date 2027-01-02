@@ -73,6 +73,9 @@ import {
   putResponsibilityPermissions,
   putResponsibilityStandards,
 } from "./responsibility-access.js";
+import { readableSignFields, settleActionRequired } from "../issue-display-status.js";
+import { issueReadSqlCondition } from "../authorization.js";
+import { toAuthorizationActorForRecords } from "../records/common.js";
 
 export {
   assertResponsibilityCoordinationAccessInTx,
@@ -140,6 +143,9 @@ export async function getResponsibilityCoordinationOverview(
     action: "read",
   });
   const companyId = responsibility.companyId;
+  const readable = actor
+    ? await issueReadSqlCondition(db, toAuthorizationActorForRecords(actor, companyId))
+    : sql<boolean>`true`;
 
   const loadPrimaryMetric = () => {
     const latestReading = db
@@ -349,6 +355,7 @@ export async function getResponsibilityCoordinationOverview(
               identifier: issues.identifier,
               title: issues.title,
               status: issues.status,
+              ...readableSignFields(companyId, readable),
               updatedAt: issues.updatedAt,
             })
             .from(routineRuns)
@@ -369,6 +376,7 @@ export async function getResponsibilityCoordinationOverview(
   const routineSummaries: ResponsibilityCoordinationRoutineSummary[] = [];
   if (routineData) {
     const [routineRows, triggerRows, eventTriggersByRoutine, recentRuns] = routineData;
+    await settleActionRequired(db, companyId, recentRuns, (run) => run.issueId);
 
     const triggersByRoutine = new Map<string, typeof triggerRows>();
     for (const tr of triggerRows) {
@@ -386,6 +394,8 @@ export async function getResponsibilityCoordinationOverview(
           identifier: r.identifier ?? null,
           title: r.title,
           status: r.status as IssueStatus,
+          displayStatus: r.displayStatus,
+          actionRequired: r.actionRequired,
           updatedAt: r.updatedAt.toISOString(),
         });
         recentByRoutine.set(r.routineId, list);

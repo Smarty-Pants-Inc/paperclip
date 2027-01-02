@@ -8,6 +8,8 @@ import {
   issueReadSqlCondition,
   type AuthorizationActor,
 } from "../authorization.js";
+import { issueDisplayStatusSql, readActionRequired } from "../issue-display-status.js";
+import { externalConversationStateSql } from "../slack-conversation-state.js";
 
 export const LINK_PREVIEW_TTL_MS = 60 * 60 * 1000;
 
@@ -26,6 +28,7 @@ export type PhotonLinkPreviewCardRecord = {
   title: string;
   subtitle: string;
   status: string;
+  actionRequired?: boolean;
   destinationPath: string;
   previewExpiresAt?: string;
 };
@@ -184,6 +187,8 @@ export async function mintPhotonLinkPreviewUrl(
         title: issues.title,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
+        displayStatus: issueDisplayStatusSql(),
+        externalConversationState: externalConversationStateSql(),
       })
       .from(issues)
       .where(issueWhere)
@@ -205,7 +210,13 @@ export async function mintPhotonLinkPreviewUrl(
       assigneeName = agent?.name ?? null;
     }
 
-    const statusLabel = formatStatusLabel(issue.status);
+    // Red only where the app's sign is red: a task it shows as blocked, paused or in review, that needs somebody.
+    const shown = issue.status === "in_progress" ? issue.displayStatus : issue.status;
+    const actionRequired = (shown === "blocked" || shown === "paused"
+        || (shown === "in_review" && issue.externalConversationState !== "waiting"))
+      && Boolean((await readActionRequired(db, input.companyId, [issue.id])).get(issue.id));
+    // A red card never calls the task by a stored status that the app doesn't show.
+    const statusLabel = formatStatusLabel(actionRequired ? shown : issue.status);
     card = {
       schema: 1,
       kind: "issue",
@@ -213,6 +224,7 @@ export async function mintPhotonLinkPreviewUrl(
       title: truncateText(issue.title || "Open task in Paperclip", 120),
       subtitle: assigneeName ? `Assigned to ${truncateText(assigneeName, 40)}` : "Paperclip task",
       status: statusLabel,
+      actionRequired,
       destinationPath: target.destinationPath,
       previewExpiresAt,
     };
@@ -367,7 +379,9 @@ function wrapTitleLines(title: string, maxCharsPerLine = 28, maxLines = 2): stri
   return lines.slice(0, maxLines);
 }
 
-function statusDotColor(status: string): string {
+function statusDotColor({ status, actionRequired }: PhotonLinkPreviewCardRecord): string {
+  if (actionRequired) return "#ef4444";
+  if (status === "Blocked" && actionRequired === false) return "#3b82f6";
   const lower = status.toLowerCase();
   if (lower.includes("done") || lower.includes("approved") || lower.includes("complete")) {
     return "#22c55e";
@@ -383,7 +397,7 @@ function statusDotColor(status: string): string {
 
 export function renderLinkPreviewCardSvg(card: PhotonLinkPreviewCardRecord): string {
   const titleLines = wrapTitleLines(card.title, 28, 2);
-  const dotColor = statusDotColor(card.status);
+  const dotColor = statusDotColor(card);
   const statusText = truncateText(card.status, 24);
   const pillWidth = Math.min(340, Math.max(150, statusText.length * 14 + 74));
   const pillX = 1116 - pillWidth;

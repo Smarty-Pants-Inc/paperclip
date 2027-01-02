@@ -29,7 +29,7 @@ import {
 } from "@paperclipai/db";
 import { readCachedActiveMembership, withUncachedMembershipReads } from "../services/membership-read-cache.js";
 import { preparedStatement } from "../services/prepared-statements.js";
-import { issueActivityChangesTaskIdentity, type DeploymentMode, type LiveEvent } from "@paperclipai/shared";
+import { issueActivityChangesTaskIdentity, issueUpdateChangesTaskWait, type DeploymentMode, type LiveEvent } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "../middleware/logger.js";
 import { createActivityToastIdentity } from "./activity-toast-identity.js";
@@ -742,11 +742,11 @@ export function setupLiveEventsWebSocketServer(
       if (event.type === "agent.session.goal.changed") return issueId ? event : null;
       if (event.type === "activity.logged") return { ...event, payload: {
         action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
-        // A closed boolean derived from details, so task pickers can tell a
-        // created, deleted, hidden or renamed task from routine progress.
-        ...(payload.entityType === "issue"
-          ? { taskIdentityChanged: issueActivityChangesTaskIdentity(payload.action, payload.details) }
-          : {}),
+        // Signed-in clients get the effects of the edit, not its contents.
+        ...(payload.entityType === "issue" ? {
+          taskIdentityChanged: issueActivityChangesTaskIdentity(payload.action, payload.details),
+          ...(payload.action === "issue.updated" ? { taskWaitChanged: issueUpdateChangesTaskWait(payload.details) } : {}),
+        } : {}),
         // Expose only the authorized sourceIssueId for record events so signed-in
         // task chat threads invalidate live without sending restricted record details.
         ...(recordSourceIssueId ? { sourceIssueId: recordSourceIssueId } : {}),

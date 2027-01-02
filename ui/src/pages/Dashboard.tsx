@@ -128,6 +128,7 @@ export function withTaskSummaries(rows: readonly CompactIssue[], summaries: read
       ...row,
       ...(summary ? {
         displayStatus: summary.displayStatus,
+        ...(summary.actionRequired !== undefined ? { actionRequired: summary.actionRequired } : {}),
         externalConversationState: summary.externalConversationState,
         ...(summary.blockerAttention ? { blockerAttention: summary.blockerAttention } : {}),
       } : {}),

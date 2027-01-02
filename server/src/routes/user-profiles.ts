@@ -1,5 +1,5 @@
 import { withoutGoogleActivityDetailsForSupportSession } from "../services/cloud-support-session.js";
-import { issueDisplayStatusSql } from "../services/issue-display-status.js";
+import { readableSignFields, settleActionRequired } from "../services/issue-display-status.js";
 import { Router } from "express";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -21,6 +21,7 @@ import type {
 import { notFound } from "../errors.js";
 import { visibleIssueCondition } from "../services/issue-visibility.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { assertCompanyAccess } from "./authz.js";
 import { actsForThePerson, dashboardActivityCondition, dashboardAuditConversationCondition, dashboardConversationCondition } from "../services/responsibility-privacy.js";
 
@@ -338,6 +339,7 @@ export function userProfileRoutes(db: Db) {
     const canonicalSlug = userSlugCandidates(row)[0] ?? row.principalId;
     const userId = row.userId ?? row.principalId;
 
+    const readable = await issueReadSqlCondition(db, req.actor);
     const [stats, daily, recentIssues, recentActivity, topAgents, topProviders] = await Promise.all([
       Promise.all(
         PROFILE_WINDOWS.map((entry) =>
@@ -351,7 +353,7 @@ export function userProfileRoutes(db: Db) {
           identifier: issues.identifier,
           title: issues.title,
           status: issues.status,
-          displayStatus: issueDisplayStatusSql(),
+          ...readableSignFields(companyId, readable),
           priority: issues.priority,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
@@ -451,6 +453,8 @@ export function userProfileRoutes(db: Db) {
       companyId,
       withoutGoogleActivity,
     );
+
+    await settleActionRequired(db, companyId, recentIssues, (issue) => issue.id);
 
     const payload: UserProfileResponse = {
       user,

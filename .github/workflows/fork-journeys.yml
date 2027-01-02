@@ -52,7 +52,7 @@ jobs:
     needs: [plan]
     if: ${{ needs.plan.outputs.due == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.minutes || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -61,7 +61,9 @@ jobs:
           - { label: "2/4", run: parallel, args: "--project fork-parallel --shard=2/4" }
           - { label: "3/4", run: parallel, args: "--project fork-parallel --shard=3/4" }
           - { label: "4/4", run: parallel, args: "--project fork-parallel --shard=4/4" }
-          - { label: "serial", run: serial, args: "--project fork-serial --workers=1" }
+          - { label: "serial", run: serial, args: "--project fork-serial --workers=1 --grep-invert=blocked-sign-who-must-act" }
+          # The sign journey alone takes longer than the other serial specs together, so it has a lane and a limit of its own.
+          - { label: "sign", run: sign, args: "--project fork-serial --workers=1 blocked-sign-who-must-act", minutes: 45 }
 
     steps:
       - name: Checkout repository

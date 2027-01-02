@@ -56,7 +56,7 @@ function isConversationState(value: unknown): value is Issue["externalConversati
   return value === "active" || value === "waiting" || value === null;
 }
 
-function extractCollections(cached: unknown): readonly unknown[][] {
+export function cachedIssueCollections(cached: unknown): readonly unknown[][] {
   if (Array.isArray(cached)) return [cached];
   if (!cached || typeof cached !== "object") return [];
   const container = cached as { issues?: unknown; pages?: unknown };
@@ -172,7 +172,7 @@ export function collectCachedIssuesById(
     if (Array.isArray(key) && typeof key[2] === "string" && excludedSubkeys.has(key[2])) {
       continue;
     }
-    for (const rows of extractCollections(cached)) {
+    for (const rows of cachedIssueCollections(cached)) {
       for (const entry of rows) {
         mergeCandidate(entry, false);
         if (includeOrigin ? isComplete() : found.size === wanted.size) {

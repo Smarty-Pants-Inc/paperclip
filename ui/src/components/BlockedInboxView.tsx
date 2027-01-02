@@ -55,6 +55,7 @@ interface BlockedInboxViewProps {
 }
 
 const BLOCKED_LIST_LIMIT = 200;
+const BLOCKED_REFRESH_MS = 60_000;
 
 export function BlockedInboxView({
   companyId,
@@ -84,8 +85,8 @@ export function BlockedInboxView({
     includeBlockedInboxAttention: true, includeBlockedBy: true, includeLiveDescendantSummary: true,
     sortField: "updated", sortDir: "desc", limit: BLOCKED_LIST_LIMIT, offset,
   }, { signal }), [companyId, issueFilters.showAgentCreatedTasks]);
-  const blockedQuery = useQuery({ queryKey, queryFn: ({ signal }) => fetchPage(0, signal) });
-  const pages = useIssueListPages({ queryKey, query: blockedQuery, fetchPage, pageSize: BLOCKED_LIST_LIMIT });
+  const blockedQuery = useQuery({ queryKey, queryFn: ({ signal }) => fetchPage(0, signal), refetchInterval: BLOCKED_REFRESH_MS });
+  const pages = useIssueListPages({ queryKey, query: blockedQuery, fetchPage, pageSize: BLOCKED_LIST_LIMIT, refetchInterval: BLOCKED_REFRESH_MS });
   const { isLoading } = blockedQuery;
   const blockedIssues = pages.issues;
   const pagination = <TaskListPagination hasMore={pages.hasMore} isLoadingMore={pages.isLoadingMore}

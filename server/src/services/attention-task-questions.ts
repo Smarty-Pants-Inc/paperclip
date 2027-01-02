@@ -1,8 +1,6 @@
 import { and, eq, isNotNull, type SQL } from "drizzle-orm";
 import { decisionRetention, decisionTriage, type Db } from "@paperclipai/db";
 import type { AttentionItem } from "@paperclipai/shared";
-import { evaluateAgentInvokability } from "./agent-invokability.js";
-import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import {
   issueSummaryMap,
   materializeAndReadQueueAndTriage,
@@ -28,6 +26,7 @@ import {
 } from "./attention-post-hydration.js";
 import { createAttentionReadTiming } from "./attention-read-timing.js";
 import {
+  cardsAwaitingAgent,
   loadCompanyAgents,
   loadInteractionLane,
   readRecord,
@@ -140,21 +139,9 @@ export async function loadTaskQuestions(
   const readableContextPromise = Promise.all([fetchedIssuesPromise, companyAgentRowsPromise]).then(
     async ([fetchedIssues, companyAgentRows]) => {
       const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
-      const invokabilityCache = new Map<string, boolean>();
-      const isAgentInvokable = (agentId: string) => {
-        const cached = invokabilityCache.get(agentId);
-        if (cached !== undefined) return cached;
-        const result = evaluateAgentInvokability(companyAgentMap.get(agentId), companyAgentRows).invokable;
-        invokabilityCache.set(agentId, result);
-        return result;
-      };
-      // As in the full feed, a refused dispatch leaves the question for a person.
-      const refusedCardIds = await addresseeRefusedCardIds(readDb, companyId,
-        feedInteractionRows.filter((row) => fetchedIssues.has(row.issueId) && row.addresseeAgentId !== null && isAgentInvokable(row.addresseeAgentId)));
-      const readableInteractionRows = feedInteractionRows.filter(
-        (row) => fetchedIssues.has(row.issueId)
-          && (row.addresseeAgentId === null || !isAgentInvokable(row.addresseeAgentId) || refusedCardIds.has(row.id)),
-      );
+      const readable = feedInteractionRows.filter(row => fetchedIssues.has(row.issueId));
+      const awaitingAgent = await cardsAwaitingAgent(readDb, companyId, readable, companyAgentRows);
+      const readableInteractionRows = readable.filter(row => !awaitingAgent.has(row.id));
       if (readableInteractionRows.length === 0) {
         return {
           fetchedIssues,

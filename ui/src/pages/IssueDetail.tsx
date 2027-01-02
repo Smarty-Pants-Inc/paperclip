@@ -5490,7 +5490,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const breadcrumbStatusKey = JSON.stringify([
     breadcrumbPresentation,
     breadcrumbPresentation && Object.hasOwn(breadcrumbPresentation, "actionRequired"),
-    breadcrumbPresentation && Object.hasOwn(breadcrumbPresentation, "unblockDescriptor"),
   ]);
   const breadcrumbStatusEditable = Boolean(issue?.id);
   const breadcrumbStatusChangeRef = useRef<(status: string) => void>(() => {});

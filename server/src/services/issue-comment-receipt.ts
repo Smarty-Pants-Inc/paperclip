@@ -33,9 +33,10 @@ export async function completeIssueCommentReceipt(db: Db, references: CommentRef
       eq(issueComments.issueId, input.issueId),
     )).for("update");
     if (!comment || comment.deletedAt) throw notFound("Issue comment not found");
-    const before = input.referenceSummaryBefore ?? await references.listIssueReferenceSummary(input.issueId, connection);
+    const referencesForDiff = () => references.listIssueReferenceSummary(input.issueId, connection, { forDiff: true });
+    const before = input.referenceSummaryBefore ?? await referencesForDiff();
     await references.syncComment(input.commentId, connection);
-    const after = await references.listIssueReferenceSummary(input.issueId, connection);
+    const after = await referencesForDiff();
     const diff = references.diffIssueReferenceSummary(before, after);
     const [existing] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
       eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"),

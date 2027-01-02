@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, issueThreadInteractions, type Db } from "@paperclipai/db";
 
 /**
@@ -52,8 +52,8 @@ export async function addresseeRefusedCardIds(
       eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.status, "cancelled"),
       eq(heartbeatRuns.errorCode, ADDRESSEE_CANNOT_RUN_ERROR_CODE),
-      inArray(sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId')`, [...new Set(addressed.map((card) => card.issueId))]),
-      inArray(sql`(${heartbeatRuns.contextSnapshot} ->> 'interactionId')`, addressed.map((card) => card.id)),
+      sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') = any(${sql.param([...new Set(addressed.map(card => card.issueId))])}::text[])`,
+      sql`(${heartbeatRuns.contextSnapshot} ->> 'interactionId') = any(${sql.param(addressed.map(card => card.id))}::text[])`,
     ));
   const addresseeByCard = new Map(addressed.map((card) => [card.id, card.addresseeAgentId]));
   return new Set(rows

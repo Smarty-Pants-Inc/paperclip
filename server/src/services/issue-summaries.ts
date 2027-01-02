@@ -1,4 +1,4 @@
-import { issueStatusProjectionFields } from "./issue-display-status.js";
+import { issueStatusProjectionFields, settleActionRequired } from "./issue-display-status.js";
 import { hasOpenRecovery } from "./issue-blocker-attention-probe.js";
 import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
 import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, routineRuns, type Db } from "@paperclipai/db";
@@ -355,6 +355,7 @@ export async function listIssueSummaries(
         isNull(issues.hiddenAt),
         readCondition,
       ));
+  await settleActionRequired(db, companyId, rows, (row) => row.id);
   const byId = new Map(rows.map((row) => [row.id, row]));
   return uniqueIds.flatMap((id) => {
     const row = byId.get(id);

@@ -796,6 +796,8 @@ export type {
   IssueBlockedInboxAction,
   IssueBlockedInboxAttention,
   IssueUnblockDescriptor,
+  IssueActionRequired,
+  IssueSignFields,
   IssueUnblockOwner,
   IssueBlockedInboxIssueRef,
   IssueBlockedInboxOwner,
