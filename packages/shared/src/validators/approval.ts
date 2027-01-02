@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { APPROVAL_TYPES } from "../constants.js";
+import { answerForPersonFields, itemTouchesSchema } from "./item-touches.js";
 import { multilineTextSchema } from "./text.js";
 
 export const createApprovalSchema = z.object({
@@ -9,18 +10,22 @@ export const createApprovalSchema = z.object({
   issueIds: z.array(z.string().guid()).optional(),
   /** Set by the requester: only the person's own click decides this approval, never a main agent deciding for them. */
   ownClickRequired: z.boolean().optional(),
+  /** What approving this touches, by the requester. Without it the approval is reserved for the person's own words. */
+  touches: itemTouchesSchema.optional(),
 });
 
 export type CreateApproval = z.infer<typeof createApprovalSchema>;
 
 export const resolveApprovalSchema = z.object({
   decisionNote: multilineTextSchema.optional().nullable(),
+  ...answerForPersonFields,
 });
 
 export type ResolveApproval = z.infer<typeof resolveApprovalSchema>;
 
 export const requestApprovalRevisionSchema = z.object({
   decisionNote: multilineTextSchema.optional().nullable(),
+  ...answerForPersonFields,
 });
 
 export type RequestApprovalRevision = z.infer<typeof requestApprovalRevisionSchema>;
@@ -34,6 +39,8 @@ export type CancelApproval = z.infer<typeof cancelApprovalSchema>;
 
 export const resubmitApprovalSchema = z.object({
   payload: z.record(z.string(), z.unknown()).optional(),
+  /** What approving the new payload touches. A changed payload without it leaves the approval with no mark, so reserved. */
+  touches: itemTouchesSchema.optional(),
 });
 
 export type ResubmitApproval = z.infer<typeof resubmitApprovalSchema>;

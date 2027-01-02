@@ -45,6 +45,7 @@ import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { releaseUncoveredSteeredWakes, restoreHeldOnClosedCards } from "../services/steered-wake-release.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { statedAnswers } from "./helpers/stated-answers.fork.js";
 
 describeEmbeddedPostgres("a person's message that waited behind a running turn is that person's own turn (fork)", () => {
   const ctx = useEmbeddedPostgres("owner-answers-queued-");
@@ -134,7 +135,7 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
   }
 
   const mounts = [primaryConversationWriteGate, issueRoutes, approvalRoutes, primaryAgentListingRoutes, agentRoutes] as never[];
-  const app = (actor: unknown) => routeApp(ctx.db, actor as never, ...(mounts as Parameters<typeof routeApp>[2][]));
+  const app = (actor: unknown) => routeApp(ctx.db, actor as never, statedAnswers, ...(mounts as Parameters<typeof routeApp>[2][]));
   const codeOf = (res: { body: { code?: string; details?: { code?: string } } }) => res.body.code ?? res.body.details?.code;
 
   /** The org: P (owner, decision owner) and K (admin), SP (P's main agent) and X; P's chat with SP; P's switch on. */

@@ -40,14 +40,16 @@ export async function until<T>(description: string, check: () => Promise<T | nul
 function writeProviderCommand(dir: string): string {
   const source = `#!${process.execPath}
 const { spawn } = require("node:child_process");
-const { appendFileSync, existsSync, rmSync, watch } = require("node:fs");
+const { appendFileSync, existsSync, readFileSync, rmSync, watch } = require("node:fs");
 const { createInterface } = require("node:readline");
 const dir = ${JSON.stringify(dir)};
 const log = (line) => appendFileSync(dir + "/provider.log", process.pid + " " + line + "\\n");
 // A provider started while the file HOLD exists keeps its turn open until the Runner interrupts it.
 const hold = existsSync(dir + "/HOLD");
 if (hold) { rmSync(dir + "/HOLD"); log("holds its turn"); }
-const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", dir + "/state.json", "--durable-turn-ids", ...(hold ? ["--hold-turn"] : []),
+// A provider started while the file OPTIONS exists takes the fixture's further options from it, one in each line.
+const options = existsSync(dir + "/OPTIONS") ? readFileSync(dir + "/OPTIONS", "utf8").split("\\n").filter(Boolean) : [];
+const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", dir + "/state.json", "--durable-turn-ids", ...(hold ? ["--hold-turn"] : []), ...options,
   ...process.argv.slice(2)],
   { stdio: ["pipe", "pipe", "inherit"] });
 // While the file GATE exists, a turn's end (and what follows it) waits; the turn stays running until GATE is removed.

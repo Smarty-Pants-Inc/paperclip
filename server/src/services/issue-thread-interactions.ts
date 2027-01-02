@@ -28,6 +28,7 @@ import {
 } from "./execution-continuation.js";
 import { answerStartsNoRun, parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
+import { markIsForPeople, sameTouches, touchesToSave } from "./item-mark.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { buildLowTrustSourceTrust, isLowTrustQuarantined } from "./source-trust.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
@@ -538,6 +539,8 @@ export function resolveInteractionPolicy(args: {
   hasSecretProposal?: boolean;
   /** The asker's marker for the person's own click: it wins over a looser policy in the same request. */
   ownClickRequired?: boolean;
+  /** The card names nobody, and its mark is for people (markIsForPeople). It wins over a looser policy in the same request. */
+  closedByMark?: boolean;
   /** An agent raised an ask_user_questions card on a task owned by a person. */
   agentQuestionOnPersonTask?: boolean;
 }) {
@@ -561,17 +564,21 @@ export function resolveInteractionPolicy(args: {
     effectiveResolverPolicySource = "governed_action";
   } else if (args.ownClickRequired) {
     effectiveResolverPolicy = "human_only";
-  } else if (kindGovernance?.cap) {
-    const cap = normalizeIssueThreadInteractionResolverPolicy(
-      kindGovernance.cap,
-    );
-    if (
-      RESOLVER_POLICY_RESTRICTION_RANK[cap] >
-      RESOLVER_POLICY_RESTRICTION_RANK[effectiveResolverPolicy]
-    ) {
-      effectiveResolverPolicy = cap;
-      effectiveResolverPolicySource = "company_cap";
+  } else {
+    if (kindGovernance?.cap) {
+      const cap = normalizeIssueThreadInteractionResolverPolicy(
+        kindGovernance.cap,
+      );
+      if (
+        RESOLVER_POLICY_RESTRICTION_RANK[cap] >
+        RESOLVER_POLICY_RESTRICTION_RANK[effectiveResolverPolicy]
+      ) {
+        effectiveResolverPolicy = cap;
+        effectiveResolverPolicySource = "company_cap";
+      }
     }
+    // not_creator keeps its name, so the creator stays out too; the audience check closes such a card to agents by its mark.
+    if (args.closedByMark && effectiveResolverPolicy === "anyone") effectiveResolverPolicy = "human_only";
   }
   return {
     requestedResolverPolicy,
@@ -757,6 +764,7 @@ function isEquivalentCreateRequest(
     (row.title ?? null) === (input.title ?? null) &&
     (row.summary ?? null) === (input.summary ?? null) &&
     Boolean(row.ownClickRequired) === (input.ownClickRequired === true) &&
+    sameTouches(row.touches, input.touches) &&
     (row.createdByAgentId ?? null) === (actor.agentId ?? null) &&
     (row.createdByUserId ?? null) === (actor.userId ?? null) &&
     isDeepStrictEqual(row.payload, input.payload)
@@ -5731,6 +5739,7 @@ function interactionService(
           data.kind === "request_confirmation" &&
           data.payload.secretProposal !== undefined,
         ownClickRequired: data.ownClickRequired === true,
+        closedByMark: !data.addresseeUserId && markIsForPeople(data),
         agentQuestionOnPersonTask,
       });
       const inheritedQuestionPolicy = data.kind === "ask_user_questions" && !data.resolverPolicy;
@@ -6123,6 +6132,8 @@ function interactionService(
               createdByUserId: actor.userId ?? null,
               // The asker's own marker: only the person's own click answers it. Nothing clears it later.
               ownClickRequired: data.ownClickRequired === true,
+              // The asker's own mark, or none. No route loosens it later; a rewrite of the open card's text clears it.
+              touches: touchesToSave(data.touches),
               payload: data.payload,
             })
             .returning();

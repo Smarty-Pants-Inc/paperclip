@@ -20,6 +20,7 @@ import {
   isLowTrustRecordScopeAllowed,
   shouldRedactQuarantinedRecordForActor,
 } from "./trust-policy.js";
+import { withoutUnopenableMessageIds } from "../owner-answer-read.js";
 
 const RECORD_ACTIVITY_ENTITY_TYPES = new Set([
   "record",
@@ -45,6 +46,9 @@ function redactRecordActivityDetails(
  * (`record`, `record_database`, `record_column`, `record_view`) whenever the
  * requesting actor lacks `company_scope:read` or `"read"` permission on the
  * record's database. Preserves only `sourceIssueId` and `redacted: true`.
+ *
+ * Ours: every list of activity that a reader gets passes here, so it also leaves out the id of a person's message that the
+ * reader may not open (owner-answer-read.ts).
  */
 export async function redactUnauthorizedRecordActivityRows<
   T extends {
@@ -56,8 +60,9 @@ export async function redactUnauthorizedRecordActivityRows<
   db: Db,
   actor: Request["actor"],
   companyId: string,
-  rows: T[],
+  allRows: T[],
 ): Promise<T[]> {
+  const rows = await withoutUnopenableMessageIds(db, actor, companyId, allRows);
   const recordRows = rows.filter((row) => RECORD_ACTIVITY_ENTITY_TYPES.has(row.entityType));
   if (recordRows.length === 0) return rows;
 

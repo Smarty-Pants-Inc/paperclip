@@ -108,6 +108,7 @@ export async function applyNativeAttentionStatusDecision(input: {
         if (duplicate.summary !== summary) {
           await tx.update(issueThreadInteractions).set({
             summary,
+            touches: null, // The mark was about the text before this line.
             updatedAt: new Date(),
           }).where(eq(issueThreadInteractions.id, duplicate.id));
         }
@@ -129,6 +130,7 @@ export async function applyNativeAttentionStatusDecision(input: {
         if (interaction.summary !== summary) {
           await tx.update(issueThreadInteractions).set({
             summary,
+            touches: null, // The mark was about the text before this line.
             updatedAt: new Date(),
           }).where(eq(issueThreadInteractions.id, interaction.id));
         }

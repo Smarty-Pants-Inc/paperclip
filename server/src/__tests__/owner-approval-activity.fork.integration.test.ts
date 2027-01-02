@@ -11,6 +11,7 @@ import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
 import { recordApprovalOwner } from "../services/owner-answer-record.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { statedAnswers } from "./helpers/stated-answers.fork.js";
 
 describeEmbeddedPostgres("primary agent approval activity", () => {
   const ctx = useEmbeddedPostgres("owner-approval-activity-");
@@ -42,7 +43,7 @@ describeEmbeddedPostgres("primary agent approval activity", () => {
     }
     await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true });
     const routes = (who: typeof actor | Express.Request["actor"]) =>
-      routeApp(db, who as typeof actor, primaryConversationWriteGate, primaryAgentListingRoutes, approvalRoutes);
+      routeApp(db, who as typeof actor, statedAnswers, primaryConversationWriteGate, primaryAgentListingRoutes, approvalRoutes);
     const person = routes(actor);
     await request(person).put(`/api/companies/${companyId}/primary-agent/me/answers`).send({ enabled: true }).expect(200);
 

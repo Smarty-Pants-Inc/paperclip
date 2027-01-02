@@ -1424,6 +1424,8 @@ export interface IssueThreadInteractionActorFields {
   resolvedForUserId?: string | null;
   /** Set by the asker: only the person's own click answers it. */
   ownClickRequired?: boolean;
+  /** What saying yes touches, by the asker. Null: no mark, so the card is reserved for the person's own words. */
+  touches?: string[] | null;
 }
 
 export interface SuggestedTaskDraft {

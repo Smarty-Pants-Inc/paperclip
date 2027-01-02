@@ -462,6 +462,7 @@ async function deletionConfirmation(call: ApiCall, input: {
     idempotencyKey: `${input.key}:${cards.length + 1}`,
     title: input.label,
     resolverPolicy: "human_only",
+    touches: ["deleting"],
     continuationPolicy: "wake_assignee",
     payload: {
       version: 1,

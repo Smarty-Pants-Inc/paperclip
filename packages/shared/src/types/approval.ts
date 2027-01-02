@@ -16,6 +16,8 @@ export interface Approval {
   decidedForUserId?: string | null;
   /** Only the person's own click decides it. */
   ownClickRequired?: boolean;
+  /** What approving this touches, by the requester. Null: no mark, so it is reserved for the person's own words. */
+  touches?: string[] | null;
   decidedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;

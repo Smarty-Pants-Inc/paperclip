@@ -16,6 +16,7 @@ type ActivityDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
 import { activityLog, afterTransactionCommit, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
+import { withoutMessageId } from "./activity-message-ids.js";
 import { publishLiveEvent } from "./live-events.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { redactCurrentUserValue } from "../log-redaction.js";
@@ -294,10 +295,12 @@ async function notifyIssueActivitySideEffects(runner: Db, input: LogActivityInpu
 
 function buildActivityPublication(
   input: LogActivityInput,
-  redactedDetails: Record<string, unknown> | null,
+  savedDetails: Record<string, unknown> | null,
   responsibleUserId: string | null,
   activityId?: string,
 ): ActivityPublication {
+  // Ours: neither the live event nor a plugin says which message of a person's stood behind an answer given for them.
+  const redactedDetails = withoutMessageId(savedDetails);
   const payload = {
     issueId: input.issueId ?? (input.entityType === "issue" ? input.entityId : null),
     actorType: input.actorType,

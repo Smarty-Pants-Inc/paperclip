@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ISSUE_PRIORITIES, type IssuePriority, type IssueStatus } from "../constants.js";
+import { itemTouchesSchema } from "../validators/item-touches.js";
 import type { IssueScope } from "./identity.js";
 import { writableKvLabelsRecordSchema } from "./labels.js";
 import {
@@ -201,6 +202,8 @@ export const OneLineAskSchema = z
     question: z.string().min(1),
     choices: z.array(z.string().min(1)).optional(),
     humanOnly: z.boolean().optional(),
+    /** What saying yes touches. Without it the card is reserved for the person's own words. */
+    touches: itemTouchesSchema.optional(),
     agent: z.string().min(1).optional(),
     continuationPolicy: z
       .enum(["none", "wake_assignee", "requeue_on_resolve"])
@@ -217,6 +220,8 @@ export const OneLineConfirmSchema = z
   .object({
     prompt: z.string().min(1),
     humanOnly: z.boolean().optional(),
+    /** What saying yes touches. Without it the card is reserved for the person's own words. */
+    touches: itemTouchesSchema.optional(),
     wakeOnAccept: z.boolean().optional(),
     continuationPolicy: z
       .enum(["none", "wake_assignee", "wake_assignee_on_accept", "requeue_on_resolve"])

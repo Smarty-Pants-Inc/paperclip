@@ -15,6 +15,7 @@ import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
 import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { statedAnswers } from "./helpers/stated-answers.fork.js";
 import { testSignIn } from "./helpers/test-sign-in.fork.js";
 
 describeEmbeddedPostgres("primary agent answers require the person's own read", () => {
@@ -41,7 +42,7 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     }
     await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true });
     const routes = (who: typeof actor | Express.Request["actor"]) =>
-      routeApp(db, who as typeof actor, primaryConversationWriteGate, primaryAgentListingRoutes, approvalRoutes, issueRoutes);
+      routeApp(db, who as typeof actor, statedAnswers, primaryConversationWriteGate, primaryAgentListingRoutes, approvalRoutes, issueRoutes);
     const person = routes(actor);
     await request(person).put(`/api/companies/${companyId}/primary-agent/me/answers`).send({ enabled: true }).expect(200);
 

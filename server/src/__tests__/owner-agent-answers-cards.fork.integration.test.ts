@@ -117,6 +117,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { createStorageService } from "../storage/service.js";
 import { activityNames } from "./helpers/activity-names.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { statedAnswers } from "./helpers/stated-answers.fork.js";
 
 describeEmbeddedPostgres("a person's own primary agent answers that person's cards and approvals (fork)", () => {
   const ctx = useEmbeddedPostgres("owner-agent-answers-");
@@ -195,7 +196,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     agentRoutes, (db: typeof ctx.db) => instanceSettingsRoutes(db), (db: typeof ctx.db) => toolAccessRoutes(db, gatewayOptions),
     (db: typeof ctx.db) => toolGatewayRoutes(db, gatewayFor(db)), (db: typeof ctx.db) => issueTreeControlRoutes(db), (db: typeof ctx.db) => headlessQueuesEventsRoutes(db),
     (db: typeof ctx.db) => decisionRoutes(db, { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeatService(db).wakeup) }), (db: typeof ctx.db) => secretRoutes(db), (db: typeof ctx.db) => coordinationRoutes(db)] as never[];
-  const app = (actor: unknown) => routeApp(ctx.db, actor as never, ...(mounts as Parameters<typeof routeApp>[2][]));
+  const app = (actor: unknown) => routeApp(ctx.db, actor as never, statedAnswers, ...(mounts as Parameters<typeof routeApp>[2][]));
 
   /**
    * A run of `agentId` started by `who`'s own Agent Chat message in their chat `chatId`, with the records the chat outbox

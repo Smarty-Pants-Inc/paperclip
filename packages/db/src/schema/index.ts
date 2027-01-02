@@ -115,6 +115,7 @@ export { issueCreateIdempotencyKeys } from "./issue_create_idempotency_keys.js";
 export { issueThreadInteractions } from "./issue_thread_interactions.js";
 export { issueOwnerChanges } from "./issue_owner_changes.js";
 export { ownerAnswerRecords } from "./owner_answer_records.js";
+export { ownerAnswerStatements } from "./owner_answer_statements.js";
 export { issueQuestionResponseDeliveries } from "./issue_question_response_deliveries.js";
 export {
   decisions,

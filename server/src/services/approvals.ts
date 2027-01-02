@@ -3,10 +3,12 @@ import { writeApprovalChange } from "./approval-work-notifications.js";
 import { approvalDeciderColumns, approvalResolutionRecords, resolvableApprovalStatuses as resolvableStatuses, type ApprovalDecider } from "../lib/approval-records.js";
 import { notifyHireApproved } from "./hire-hook.js";
 
+import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import type { ItemTouch } from "@paperclipai/shared";
 import type { Db } from "@paperclipai/db";
 import { approvalComments, approvals } from "@paperclipai/db";
-import { unprocessable } from "../errors.js";
+import { conflict, unprocessable } from "../errors.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
@@ -19,6 +21,7 @@ import {
 import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { approvalRecordedFor, endApprovalRecord, madeByPrimaryAgent, namesSameTasks } from "./owner-answer-record.js";
 import { approvalFromPlainSite } from "./owner-primary-agent-answers.js";
+import { sameTouches, touchesToSave } from "./item-mark.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 type OwnerDecisionHooks = {
@@ -181,7 +184,7 @@ export function approvalRecords(db: Db) {
       return updated;
     },
 
-    resubmit: async (id: string, payload?: Record<string, unknown>) => {
+    resubmit: async (id: string, payload?: Record<string, unknown>, touches?: ItemTouch[]) => {
       const existing = await getExistingApproval(id);
       return withAccountingTransaction(db, existing.companyId, async tx => {
         const [locked] = await tx.select().from(approvals)
@@ -189,12 +192,18 @@ export function approvalRecords(db: Db) {
         if (locked?.status !== "revision_requested") throw unprocessable("Only revision requested approvals can be resubmitted");
         const prepared = locked.type === "hire_agent"
           ? await prepareHireProposal(tx, locked.companyId, payload, locked.payload) : payload ?? locked.payload;
+        // The mark is about the text. A changed text needs a new one, and has none without it, which reserves the approval. An
+        // unchanged text keeps the mark it was asked with.
+        const sameText = isDeepStrictEqual(prepared, locked.payload);
+        if (sameText && touches && !sameTouches(locked.touches, touches)) {
+          throw conflict("This approval's text is unchanged, so what it touches stays as it was asked", { code: "touches_unchanged_text" });
+        }
         return writeApprovalChange(tx, locked.companyId, async database => {
           // Changing the named tasks or resubmitting as the person's primary agent ends the record for good.
           if (!namesSameTasks(locked.payload, prepared) || await madeByPrimaryAgent(database, locked.companyId,
             await approvalRecordedFor(database, locked.companyId, id), locked.requestedByAgentId)) await endApprovalRecord(database, locked.companyId, id);
           return database.update(approvals)
-            .set({ status: "pending", payload: prepared,
+            .set({ status: "pending", payload: prepared, touches: sameText ? locked.touches : touchesToSave(touches),
               decisionNote: null, decidedByUserId: null, decidedByAgentId: null, decidedByRunId: null, decidedForUserId: null,
               decidedAt: null, updatedAt: new Date() })
             .where(and(eq(approvals.companyId, locked.companyId), eq(approvals.id, id), eq(approvals.status, "revision_requested")))

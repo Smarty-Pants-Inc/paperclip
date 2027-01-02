@@ -169,6 +169,7 @@ import { documentService } from "../documents.js";
 import { issueService } from "../issues.js";
 import { assertAgentChatAddressee, issueThreadInteractionService } from "../issue-thread-interactions.js"; // Fork: the chat addressee rule.
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
+import { touchesOfCall, withTouches } from "./request-human-input-touches.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
 import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
@@ -374,6 +375,8 @@ type Binding = {
   normalizedSessionId?: string;
   pinnedMcpDigest?: string;
   hireProvider?: string;
+  /** The program of this very run. An account pool can make it another one than the agent is saved with. */
+  runProvider?: string;
   /** Server-owned API origin and storage; never obtained from tool input. */
   apiUrl?: string;
   storage?: StorageService;
@@ -809,6 +812,8 @@ export class PaperclipRunnerToolAuthority {
               : descriptor.inputSchema,
         };
       });
+    const asking = definitions.findIndex(tool => tool.name === "request_human_input");
+    if (asking >= 0) definitions[asking] = withTouches(definitions[asking]!, this.binding.runProvider);
     const hire = definitions.find(tool => tool.name === "hire_agent");
     if (hire && this.binding.hireProvider !== "pi_rpc") {
       hire.description = "Create a persistent native Runner teammate with an identity and persona. The teammate reports to the caller and inherits the caller's native runtime; provider, adapter, environment, and credential settings are selected by Paperclip and are never caller-supplied here. Reuse a suitable teammate from list_agents when possible.";
@@ -5423,6 +5428,7 @@ export class PaperclipRunnerToolAuthority {
           summary: prompt,
           ...(addresseeUserId === undefined ? {} : { addresseeUserId }), // Fork
           ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
+          ...touchesOfCall(input),
           continuationPolicy: requiredString(input.continuationPolicy),
           payload: {
             ...normalizedPayload,

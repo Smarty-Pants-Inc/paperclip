@@ -1491,7 +1491,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       );
       expect(advertised.description).not.toContain("mock");
       expect(advertised.description).not.toContain("questionSpec");
-      expect(advertised.inputSchema).toEqual(original.inputSchema);
+      expect(advertised.inputSchema).toEqual({ ...original.inputSchema, properties: { ...original.inputSchema.properties, touches: expect.objectContaining({ type: "array" }) } });
       expect(advertised.inputSchema.properties).toHaveProperty("payload");
       expect(advertised.inputSchema.properties).not.toHaveProperty(
         "questionSpec",

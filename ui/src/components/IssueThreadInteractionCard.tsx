@@ -3,6 +3,7 @@ import { brandChipBadge } from "@/lib/status-colors";
 import { ProjectGitAuthorizationRequestCard } from "./ProjectGitAuthorizationRequestCard";
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
+import { CardAnswersForPerson } from "./AnswersForPerson";
 import { ResumeReviewAction } from "./ResumeReviewAction";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -4814,6 +4815,9 @@ export function IssueThreadInteractionCard({
           </Tooltip>
         </div>}
 
+        {/* An open card says it above what is still to decide, a closed one below. */}
+        {interaction.status === "pending" ? <CardAnswersForPerson card={interaction} viewerId={currentUserId} personLabel={(userId) => userLabelMap?.get(userId)}
+          className={compactDecision ? undefined : "mt-3"} /> : null}
         <div className={compactDecision ? undefined : "mt-5"}>
           {interaction.kind === "suggest_tasks" ? (
             <SuggestTasksCard
@@ -4979,6 +4983,8 @@ export function IssueThreadInteractionCard({
             {interaction.resolvedAt ? ` on ${formatShortDate(interaction.resolvedAt)}` : ""}
           </div>
         ) : null}
+        {interaction.status !== "pending" ? <CardAnswersForPerson card={interaction} viewerId={currentUserId} personLabel={(userId) => userLabelMap?.get(userId)}
+          footerNames={adminOutcome ? undefined : { agentId: interaction.resolvedByAgentId, forUserId: interaction.resolvedForUserId }} /> : null}
       </div>
       </CompactArtifactRowContext.Provider>
     </InteractionAudienceContext.Provider>

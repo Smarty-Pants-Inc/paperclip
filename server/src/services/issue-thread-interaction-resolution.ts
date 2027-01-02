@@ -4,6 +4,7 @@ import type {
 } from "@paperclipai/shared";
 import { normalizeIssueThreadInteractionResolverPolicy } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
+import { markIsForPeople } from "./item-mark.js";
 import { dashboardConversationReadable, type DashboardConversationFields } from "./responsibility-privacy.js";
 
 export const ISSUE_THREAD_INTERACTION_RESOLUTION_DENIAL_CODES = [
@@ -35,6 +36,10 @@ export const ISSUE_THREAD_INTERACTION_RESOLUTION_DENIAL_CODES = [
   "change_consent_his_own",
   "app_question_his_own",
   "approval_without_linked_task",
+  "connection_his_own",
+  "touches_required",
+  "own_words_required",
+  "cited_message_refused",
   "origin_not_person",
   "origin_mixed",
   "origin_limited_credential",
@@ -93,6 +98,11 @@ export type IssueThreadInteractionResolverAudienceInput = {
     resolverPolicyProvenance?: string | null;
     /** The asker's own marker: only a person answers the card, never an agent, not even as the relay of their reply. */
     ownClickRequired?: boolean | null;
+    requestedResolverPolicy?: string | null;
+    kind?: string | null;
+    payload?: unknown;
+    /** What saying yes touches, by the asker (item-mark.ts). */
+    touches?: unknown;
   };
   /**
    * A server-derived restriction owned by a binding flow such as issue review.
@@ -194,6 +204,18 @@ function reviewPolicyDeniedDecision(
 }
 
 /**
+ * On a card that its mark closes to agents, the mark counts like the asker's own `human_only` for the relay: the agent that
+ * asked "Shall I pay this?" may record the person's typed yes. Never where a company's cap or default asks for people, and
+ * never for a card that was asked with `not_creator`. Which reply counts is the caller's to verify
+ * (confirmation-comment-resolution.ts).
+ */
+function markOpensRelay(interaction: IssueThreadInteractionResolverAudienceInput["interaction"], persistedPolicy: IssueThreadInteractionCanonicalResolverPolicy) {
+  return markIsForPeople(interaction)
+    && persistedPolicy !== "not_creator"
+    && interaction.requestedResolverPolicy === "anyone";
+}
+
+/**
  * An agent may record a human-only confirmation only as the relay of a verified
  * human decision, and only on a card it created with an explicit human_only
  * request. Company caps (checked again at resolution by the caller), governed
@@ -208,11 +230,11 @@ function relayedHumanDecisionAllowed(
   const userId = input.actor.relayedHumanUserId;
   return Boolean(userId && input.actor.agentId)
     && !input.governedAction
-    && persistedPolicy === "human_only"
-    // Only this agent's own explicit request; a company default, cap or a
+    // Only this agent's own explicit request, or its mark; a company default, cap or a
     // human-created card keeps its direct human resolution.
     && input.interaction.createdByAgentId === input.actor.agentId
-    && input.interaction.resolverPolicyProvenance === "explicit"
+    && ((persistedPolicy === "human_only" && input.interaction.resolverPolicyProvenance === "explicit")
+      || markOpensRelay(input.interaction, persistedPolicy))
     && input.interaction.effectiveResolverPolicySource === "requested"
     && !additionalRestriction
     && (!input.interaction.addresseeUserId || input.interaction.addresseeUserId === userId);
@@ -258,6 +280,8 @@ export function evaluateIssueThreadInteractionResolverAudience(
   const humanOnly =
     Boolean(input.governedAction)
     || persistedPolicy === "human_only"
+    // A marked card asked with not_creator, or under such a cap, keeps that name in its policy and is for people besides.
+    || (persistedPolicy === "not_creator" && markIsForPeople(input.interaction))
     || additionalRestriction?.policy === "human_only";
   const effectiveResolverPolicy: IssueThreadInteractionCanonicalResolverPolicy = humanOnly
     ? "human_only"
@@ -418,6 +442,9 @@ export function evaluateIssueThreadInteractionResolverAudience(
   }
 
   if (input.interaction.addresseeUserId) {
+    if (relayedHumanDecisionAllowed(input, persistedPolicy, additionalRestriction)) {
+      return { allowed: true, effectiveResolverPolicy, reason: "allow_relayed_human" };
+    }
     return {
       allowed: false,
       effectiveResolverPolicy,

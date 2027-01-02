@@ -10,9 +10,11 @@ import { buildCompanyUserProfileMap } from "../lib/company-members";
 import { agentsApi } from "../api/agents";
 import { companyAgentsQuery } from "../lib/company-agents-query";
 import { usePageContentReady } from "../hooks/usePageContentReady";
+import { useResolvedViewerId } from "../hooks/useResolvedViewerId";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { AnswersForPerson, answersForPersonQuery } from "../components/AnswersForPerson";
 import { StatusBadge } from "../components/StatusBadge";
 import { Identity } from "../components/Identity";
 import { approvalLabel, typeIcon, defaultTypeIcon, ApprovalPayloadRenderer } from "../components/ApprovalPayload";
@@ -56,12 +58,16 @@ export function ApprovalDetail() {
     refetchOnWindowFocus: false,
   });
 
+  // Asked on every approval: once it is sent in again, or somebody else decides it, its own fields no longer say that the agent did.
+  const { data: given } = useQuery({ ...answersForPersonQuery({ approvalId: approvalId!, updatedAt: approval?.updatedAt }), enabled: !!approval });
+
   const { data: directory } = useQuery(
     companyUserDirectoryQueryOptions(approval?.companyId, {
-      enabled: !!comments?.some((comment) => comment.authorUserId),
+      enabled: !!comments?.some((comment) => comment.authorUserId) || !!given?.answers.length,
     }),
   );
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
+  const { userId: viewerId } = useResolvedViewerId();
 
   const { data: linkedIssues } = useQuery({
     queryKey: queryKeys.approvals.issues(approvalId!),
@@ -277,6 +283,8 @@ export function ApprovalDetail() {
           {approval.decisionNote && (
             <p className="text-xs text-muted-foreground">Decision note: {approval.decisionNote}</p>
           )}
+          <AnswersForPerson item={{ approvalId: approval.id, updatedAt: approval.updatedAt }} lastStands={!!approval.decidedForUserId} viewerId={viewerId}
+            personLabel={(userId) => users.get(userId)?.label} />
         </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
         {linkedIssues && linkedIssues.length > 0 && (

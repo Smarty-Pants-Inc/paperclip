@@ -13,6 +13,7 @@ import { createRunSecretRedactionRegistry } from "../services/run-secret-redacti
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { recordCardOwner } from "../services/owner-answer-record.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { statedAnswers } from "./helpers/stated-answers.fork.js";
 
 describeEmbeddedPostgres("a card's answer by the person's own primary agent", () => {
   const ctx = useEmbeddedPostgres("owner-card-answers-");
@@ -44,7 +45,7 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
     }
     await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true });
     const routes = (who: typeof actor | Express.Request["actor"]) =>
-      routeApp(db, who as typeof actor, primaryConversationWriteGate, primaryAgentListingRoutes, issueRoutes);
+      routeApp(db, who as typeof actor, statedAnswers, primaryConversationWriteGate, primaryAgentListingRoutes, issueRoutes);
     const person = routes(actor);
     await request(person).put(`/api/companies/${companyId}/primary-agent/me/answers`).send({ enabled: true }).expect(200);
 

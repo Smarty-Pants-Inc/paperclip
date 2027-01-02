@@ -1,6 +1,7 @@
 import type { ComponentProps } from "react";
 import { onboardingWelcomeQuestionPayload, type IssueDocument } from "@paperclipai/shared";
 import type { MentionOption } from "@/components/MarkdownEditor";
+import { CardAnswersForPerson } from "@/components/AnswersForPerson";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
@@ -168,6 +169,7 @@ export function TaskChatInteractionCard({
           <span className="min-w-0 flex-1"><span className="block text-xs">{label}</span><span className="block truncate">{previewText}</span></span>
           <ChevronRight aria-hidden className="h-3 w-3 shrink-0" />
         </button>
+        <CardAnswersForPerson card={interaction} viewerId={cardProps.currentUserId} personLabel={(userId) => cardProps.userLabelMap?.get(userId)} className="pl-6.5" />
       </div>
     );
   }

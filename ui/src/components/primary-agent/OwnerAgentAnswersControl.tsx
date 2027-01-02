@@ -53,8 +53,17 @@ export function OwnerAgentAnswersControl({ agent }: { agent: Pick<Agent, "id" | 
             its assigned or responsible person, project, parent task or channel. Turn this off to stop it at once.
           </p>
           <p>
+            If a card or an approval is about money, words that leave the org, access or deleting, your main agent answers
+            it only after you have written to it since it came up. Any message from you in its chat counts, even one about
+            something else; your main agent judges whether you meant this. It has to name the message, and the page links to
+            it. The agent that asks has to say on the card that it&apos;s about one of these. If it marks one wrongly and
+            your main agent misses it too, it can still be answered.
+          </p>
+          <p>
             Rights given another way, such as an admin&apos;s grant or the org&apos;s Inbox policy, are separate from this
-            switch. So are cards that anyone may answer: any agent can answer those, whether this is on or off.
+            switch. So are cards that anyone may answer: any agent can answer those, whether this is on or off, unless the
+            agent that asked marked the card as being about money, words that leave the org, access or deleting. The review
+            of a task&apos;s plan stays open to other agents even then.
           </p>
         </div>
       </div>

@@ -8,6 +8,7 @@ import {
   issueThreadInteractions,
   type Db,
 } from "@paperclipai/db";
+import { forgetStatementReasons } from "../../owner-answer-statement.js";
 import { requiredQualityReview } from "../../required-quality-review.js";
 import { DELETED_TEXT, withoutFreeText } from "./content-cleaning.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
@@ -794,7 +795,8 @@ async function scrubInteractionsForRunBatch(
     await tx
       .update(issueThreadInteractions)
       .set({
-        ...(sourceTainted ? { title: null, summary: null } : {}),
+        // The asker's mark was about the text that goes: without it the card is reserved for the person's own words.
+        ...(sourceTainted ? { title: null, summary: null, touches: null } : {}),
         ...(sourceTainted && !payloadAlreadyDeleted && isPlainRecord(interaction.payload)
           ? {
               payload: scrubInteractionPayload(
@@ -844,6 +846,7 @@ export async function forgetRunInteractions(
   deletedAt: string,
 ): Promise<{ unsettledContinuationCount: number; newlyMarkedSettledRunIds: string[] }> {
   await scrubInteractionsForRunBatch(tx, scope.companyId, [run.id], run, deletedAt);
+  if (await forgetStatementReasons(tx, scope.companyId, run.id)) run.changed = true;
 
   const taskSessions = await tx
     .select({

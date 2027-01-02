@@ -30,10 +30,11 @@ import {
   OWN_CLICK_REQUIRED_MESSAGE,
   type IssueThreadInteractionResolverAudienceInput,
 } from "./issue-thread-interaction-resolution.js";
+import { itemStoodBefore, type ItemForPerson } from "./item-present-form.js";
 import { audienceIsPersonal, OWNER_PRIMARY_AGENT_INTERACTION_KINDS, recordStillNames } from "./owner-answer-record.js";
+import { checkOwnerAnswerStatement, type CheckedOwnerStatement, type OwnerAnswerStatement, type OwnerAnswerStatementCode } from "./owner-answer-statement.js";
 import { personActedOnItem } from "./person-acted-on-item.js";
 import { evaluatePersonMessageOrigin, type PersonMessageOriginCode, type PersonMessageOriginResult } from "./person-message-origin.js";
-import { RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 /**
@@ -74,7 +75,9 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  * - an approval is linked to a task, as the approval's own wake finds it;
  * - no review keeps it with P (issue-review-policy.ts): what a review asked that only a person may accept, any approval on a task
  *   with that setting, and what P or P's agents sent for a review that its sender may not decide;
- * - a company cap of `human_only` for that kind of card, or a quality review, keeps the card on-card (as the relay).
+ * - a company cap of `human_only` for that kind of card, or a quality review, keeps the card on-card (as the relay);
+ * - last, the agent said what its answer touches and why, and named P's own words where the item needs them
+ *   (owner-answer-statement.ts, reserved-items.ts). A card about a sign-in or a connection of P's waits for P.
  *
  * The outcome is `not_applicable` when the actor is not P's own primary agent answering a card of P's (the route then
  * gives today's refusal and code), `refused` with this check's own code, or `eligible` with P and the message that
@@ -109,6 +112,7 @@ export function approvalFromPlainSite(approval: { type: string; payload: Record<
 
 export type OwnerPrimaryAgentRefusalCode =
   | PersonMessageOriginCode
+  | OwnerAnswerStatementCode
   | "delegation_not_enabled"
   | "inbox_management_disabled"
   | "inbox_agent_not_allowed"
@@ -141,6 +145,8 @@ export type OwnerPrimaryAgentAnswerOutcome =
       runId: string;
       originCommentId: string;
       audienceReason: string;
+      /** What the agent said with this answer, to be saved in the answer's own transaction. */
+      statement: CheckedOwnerStatement;
     };
 
 export type OwnerPrimaryAgentActor = AuthorizationActor;
@@ -153,6 +159,7 @@ export type OwnerPrimaryAgentInteractionCard = {
     createdAt: Date | string;
     payload?: unknown;
     ownClickRequired?: boolean | null;
+    touches?: unknown;
   };
   issue: { id: string; companyId: string; conversationAgentId?: string | null; conversationUserId?: string | null };
   governedAction: boolean;
@@ -170,12 +177,13 @@ export type OwnerPrimaryAgentApprovalCard = {
     requestedByUserId: string | null;
     createdAt: Date;
     ownClickRequired?: boolean | null;
+    touches?: unknown;
   };
 };
 
 const NOT_APPLICABLE = { kind: "not_applicable" } as const;
 
-const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessageOriginCode>, string> = {
+const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessageOriginCode | OwnerAnswerStatementCode>, string> = {
   delegation_not_enabled:
     "This person has not turned on \"My primary agent may answer my cards and approvals\" in this company, so only they can answer it.",
   inbox_management_disabled: "This person has turned off agent management of their inbox.",
@@ -241,43 +249,12 @@ async function personPrimaryAgentIds(db: Db, companyId: string, userId: string):
 
 /**
  * Whether the card or approval was there, as it is now, before the newest of P's own messages that the turn began with
- * (by the time P sent it, not the turn's start), so that P could have seen it when P wrote. Equal or unknown times say no.
- *
- * - The turn began with the message that started it and the ones that waited with it. A message that joined the run counts
- *   only if it was sent before the turn started.
- * - An approval counts from the later of its two dates: one that is sent in again keeps the date it was made.
- * - A card too: the few places that change an open card (its addressee, a server's own line in its summary, a
- *   connection's card that is asked again) set its second date. Text that goes with a removed connection leaves its own
- *   date in the payload. The answer to one item of a card with many sets the second date as well. When this run gave the
- *   last one for P, the date the card was made counts: the run could give it only while nothing newer was there. After any
- *   other answer to an item, the card counts as changed.
- * - Read to the millisecond, the shortest step that every one of these dates keeps.
+ * (by the time P sent it, not the turn's start), so that P could have seen it when P wrote (item-present-form.ts). The turn
+ * began with the message that started it and the ones that waited with it. A message that joined the run counts only if it was
+ * sent before the turn started. The cutoff and the unchanged-item test must use the very same set of opening messages, so
+ * this reuses the aggregate rather than fetching them again.
  */
-function thereBeforeMessage(
-  input: { companyId: string; runId: string; forUserId: string;
-    source: { kind: "card" | "approval"; id: string; payload?: unknown } },
-) {
-  const { companyId, source } = input;
-  const textRemoved = source.kind === "card" ? readObject(source.payload)[RUN_CONTENT_DELETED_MARKER] : undefined;
-  const removedAt = textRemoved === undefined ? null : Date.parse(String(textRemoved));
-  if (removedAt !== null && Number.isNaN(removedAt)) return sql`false`;
-  const cardItems = sql`case when jsonb_typeof(${issueThreadInteractions.result} -> 'items') = 'array'
-    then ${issueThreadInteractions.result} -> 'items' else '[]'::jsonb end`;
-  const since = source.kind === "approval"
-    ? sql`(select greatest(${approvals.createdAt}, ${approvals.updatedAt}) from ${approvals}
-        where ${approvals.companyId} = ${companyId} and ${approvals.id} = ${source.id})`
-    : sql`(select case when date_trunc('milliseconds', ${issueThreadInteractions.updatedAt})
-            = (select max((item ->> 'resolvedAt')::timestamptz) from jsonb_array_elements(${cardItems}) item
-                where item ->> 'resolvedByRunId' = ${input.runId} and item ->> 'resolvedForUserId' = ${input.forUserId})
-          then ${issueThreadInteractions.createdAt}
-          else greatest(${issueThreadInteractions.createdAt}, ${issueThreadInteractions.updatedAt}) end
-        from ${issueThreadInteractions}
-        where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.id} = ${source.id})`;
-  // The cutoff and the unchanged-item test must use the very same set of
-  // opening messages. Reuse the aggregate rather than fetching them again.
-  return sql`date_trunc('milliseconds', ${since}) < max(sent_at)
-    ${removedAt === null ? sql`` : sql`and max(sent_at) > ${new Date(removedAt).toISOString()}::timestamptz`}`;
-}
+const thereBeforeMessage = (input: ItemForPerson) => itemStoodBefore(input, sql`max(sent_at)`);
 
 /** P's own messages that the turn began with: the ones that opened it, and one that joined it only if P sent it before the start. */
 function messagesItBeganWith({ companyId, runId, origin }: { companyId: string; runId: string; origin: Extract<PersonMessageOriginResult, { ok: true }> }) {
@@ -295,7 +272,7 @@ function messagesItBeganWith({ companyId, runId, origin }: { companyId: string; 
  */
 async function currentMessage(
   db: Db,
-  input: Parameters<typeof thereBeforeMessage>[0] & { origin: Extract<PersonMessageOriginResult, { ok: true }> },
+  input: ItemForPerson & { origin: Extract<PersonMessageOriginResult, { ok: true }> },
 ) {
   const { companyId, forUserId, origin } = input;
   const [row] = await db.execute<{ sentAt: string; commentIds: string[]; before: boolean | null }>(sql`
@@ -331,6 +308,8 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     actor: OwnerPrimaryAgentActor;
     companyId: string;
     card: OwnerPrimaryAgentInteractionCard | OwnerPrimaryAgentApprovalCard;
+    /** What the agent sent with its answer (ownerAnswerStatement of the request's body). */
+    statement: OwnerAnswerStatement;
     lock?: boolean;
   },
 ): Promise<OwnerPrimaryAgentAnswerOutcome> {
@@ -483,6 +462,8 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     promotedChatMessage: true });
   if (!origin.ok) return refused(origin.code, baseDetails, origin.message);
 
+  /** The messages of P's that this turn began with, as the check of P's newest word read them. */
+  let began: string[] = [];
   // None of P's primary agents raised it.
   const ownAgents = await personPrimaryAgentIds(db, companyId, forUserId);
   if (card.sourceKind === "issue_thread_interaction") {
@@ -506,6 +487,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     // Last, so that what these two say to do ("finish the turn", "their next message counts") helps.
     const message = await currentMessage(db, { companyId, runId, forUserId, origin, source: { kind: "card", id: interaction.id, payload } });
     if (!message) return refused("person_wrote_again", baseDetails);
+    began = message.commentIds;
     const act = await personActedOnItem(db, { companyId, forUserId, agentId, runId, chatId: origin.issueId, ...message },
       { id: interaction.id, taskIds: [card.issue.id], requesterIds: interaction.createdByAgentId ? [interaction.createdByAgentId] : [],
         sourceRunId: interaction.sourceRunId });
@@ -533,6 +515,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
         createdByAgentId: card.approval.requestedByAgentId, createdByUserId: card.approval.requestedByUserId } });
     const message = await currentMessage(db, { companyId, runId, forUserId, origin, source: { kind: "approval", id: card.approval.id } });
     if (!message) return refused("person_wrote_again", baseDetails);
+    began = message.commentIds;
     const act = await personActedOnItem(db, { companyId, forUserId, agentId, runId, chatId: origin.issueId, ...message },
       { id: card.approval.id, taskIds: linkedTasks.map(({ id }) => id),
         requesterIds: [card.approval.requestedByAgentId, submittedBy].filter((id): id is string => Boolean(id)) });
@@ -542,5 +525,16 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     }
   }
 
-  return { kind: "eligible", forUserId, agentId, runId, originCommentId: origin.originCommentId, audienceReason };
+  // After every other rule: what the agent says about its answer, and P's own words where the item needs them.
+  const checked = await checkOwnerAnswerStatement(db, {
+    item: card.sourceKind === "approval"
+      ? { companyId, runId, forUserId, source: { kind: "approval", id: card.approval.id }, itemKind: card.approval.type, askerTouches: card.approval.touches }
+      : { companyId, runId, forUserId, source: { kind: "card", id: card.interaction.id, payload: card.interaction.payload },
+          itemKind: card.interaction.kind, askerTouches: card.interaction.touches },
+    chat: { issueId: origin.issueId, began },
+    statement: input.statement,
+  });
+  if (!checked.ok) return refused(checked.code, { ...baseDetails, ...checked.details }, checked.message);
+
+  return { kind: "eligible", forUserId, agentId, runId, originCommentId: origin.originCommentId, audienceReason, statement: checked.statement };
 }
