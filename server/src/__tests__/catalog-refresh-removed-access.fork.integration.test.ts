@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, createDb, heartbeatRuns, issues, principalPermissionGrants, toolCatalogEntries, toolConnections, toolMcpAppViews, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessService } from "../services/tool-access.js";
+import { readConnectionAccessBoundaries } from "../services/tool-access/connection-access-boundary.js";
 
 // A person archives or deletes a connection's access profile to take the access away. A refresh of the action list must
 // leave it off, whoever or whatever starts the refresh: the Refresh button, opening a list older than 15 minutes, a new
@@ -23,7 +24,8 @@ import { toolAccessService } from "../services/tool-access.js";
 // to seed the run (no route starts a run without an adapter), to make a saved action list 16 minutes old, to delete a
 // profile the way a server without this change does, and to hold a row lock. The last step of an agent's request for an
 // app is called on the service, because its route needs a running agent.
-// What a person took away is off for every way in: the agent's own call, and a call that a person makes as that agent, from the Test window or from an app's view inside a task.
+// What a person took away is off for every way in: the agent's own call, also when the agent may use tools in general, and
+// a call that a person makes as that agent, from the Test window or from an app's view inside a task.
 const support = await getEmbeddedPostgresTestSupport();
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const STARTUP_DEADLINE_MS = 180_000;
@@ -294,7 +296,14 @@ describe.skipIf(!support.supported)("a refresh of the action list after a person
     const allowTools = async (scope: Record<string, unknown> | null = null) => {
       await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: agentId, permissionKey: "tools:use", scope });
     };
-    return { ...ids, catalog, profile, savePermissions, access, call, test, approve, allowTools };
+    /** The notes app once more, added by the API: nobody ever saved its Permissions tab, so no one has it installed. */
+    const addedByApi = async () => {
+      const created = await ok("POST", `/companies/${companyId}/tools/connections`,
+        { name: `Notes by the API ${randomUUID().slice(0, 8)}`, transport: "mcp_remote", authKind: "none", status: "active", enabled: true, transportConfig: { url: mcpUrl } });
+      await ok("POST", `/tool-connections/${created.id}/catalog/refresh`);
+      return notesOf({ ...ids, connectionId: created.id as string });
+    };
+    return { ...ids, catalog, profile, savePermissions, access, call, test, approve, allowTools, addedByApi };
   }
   type Notes = ReturnType<typeof notesOf>;
   type AddedNotes = Awaited<ReturnType<typeof companyWithNotes>>;
@@ -518,6 +527,26 @@ describe.skipIf(!support.supported)("a refresh of the action list after a person
   });
 
   for (const kind of ["archived", "deleted"] as const) {
+    it(`${kind}, on an app that only the API added: off for an agent that may use tools in general, until a person gives the access back`, async () => {
+      const f = await (await companyWithNotes()).addedByApi();
+      await f.allowTools();
+      expect(await f.access()).toEqual({ note_read: "allowed", note_write: "allowed" });
+      expect(await f.call()).toEqual({ offered: true, status: 200, reached: true });
+      await takeAway[kind](f);
+      await expectOff(f);
+      expect(await f.test("note_read")).toMatchObject({ decision: "off", reached: false });
+      await f.savePermissions();
+      await expectOn(f);
+    });
+
+    it(`${kind}: a permission that names the app still opens it`, async () => {
+      const f = await (await companyWithNotes()).addedByApi();
+      await f.allowTools({ connectionId: f.connectionId });
+      await takeAway[kind](f);
+      expect(await f.access()).toEqual({ note_read: "allowed", note_write: "allowed" });
+      expect(await f.call()).toEqual({ offered: true, status: 200, reached: true });
+    });
+
     it(`${kind}: a person's call as the agent is off too, also one that was asked before and is approved after`, async () => {
       const f = await companyWithNotes();
       await f.allowTools();
@@ -531,6 +560,32 @@ describe.skipIf(!support.supported)("a refresh of the action list after a person
       expect(await f.approve(asked.actionRequestId)).toEqual({ reached: false, failed: true });
     });
   }
+
+  it("an app that never had rules stays open for an agent that may use tools in general", async () => {
+    const f = await (await companyWithNotes()).addedByApi();
+    await f.allowTools();
+    // No profile, nobody's install and no deletion on record: nothing says that this app ever had rules.
+    await db.delete(toolProfiles).where(and(eq(toolProfiles.companyId, f.companyId), eq(toolProfiles.profileKey, `app:${f.connectionId}`)));
+    expect(await f.profile()).toBeUndefined();
+    expect(await f.access()).toEqual({ note_read: "allowed", note_write: "allowed" });
+    expect(await f.call()).toEqual({ offered: true, status: 200, reached: true });
+    expect(await f.test("note_read")).toMatchObject({ decision: "allowed", reached: true });
+  });
+
+  it("telling a taken away app from one that never had rules costs an app whose rules are in force no more reads", async () => {
+    const f = await (await companyWithNotes()).addedByApi();
+    // Every call of an agent reads this. Four reads: the connection, its installs, its profile, and who the profile is for.
+    const reads = async () => {
+      let count = 0;
+      const counting = { select: (...args: Parameters<typeof db.select>) => { count += 1; return db.select(...args); } } as Pick<typeof db, "select">;
+      const boundary = (await readConnectionAccessBoundaries(counting, { companyId: f.companyId, agentId: f.agentId, connectionIds: [f.connectionId] })).get(f.connectionId)!;
+      return { count, governed: boundary.governedByAccessRules };
+    };
+    expect(await reads()).toEqual({ count: 4, governed: true });
+    await takeAway.deleted(f);
+    // Without a profile, the record of its deletion is read in place of who the profile is for.
+    expect(await reads()).toEqual({ count: 4, governed: true });
+  });
 
   it("a person's call as the agent follows the agent's rules and the person's own, and either no or ask first wins", async () => {
     const f = await companyWithNotes();

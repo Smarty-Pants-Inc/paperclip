@@ -3276,7 +3276,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       );
     }
     const governedByConnectionProfile = ctx.actorType === "agent" && !!ctx.connectionId && (
-      Boolean(connectionBoundary?.requiresInstall || connectionBoundary?.hasManagedProfile)
+      Boolean(connectionBoundary?.governedByAccessRules)
       || profileState.hasConnectionAccessProfile
       || profileState.entryConnectionIds.has(ctx.connectionId)
       || anyProfileEntriesMatch(profileState.profiles, profileState.entriesByProfile, ctx)
