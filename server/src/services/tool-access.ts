@@ -5865,7 +5865,19 @@ export function toolAccessService(
         existingSecretIds: internalOptions?.trustedSecretIds,
         stage: "company_only",
       });
+      // That waits for a removal which holds one of these secrets, and locks them
+      // for the rest of a transaction. So one whose app somebody is removing is
+      // marked as deleted by now, or gone.
+      const assertKeysStillThere = async (database: Db) => {
+        try {
+          await assertSecretRefs(companyId, allSecretRefs, { actor, stage: "company_only", db: database });
+        } catch (error) {
+          if (!(error instanceof HttpError) || error.status !== 422) throw error;
+          throw unprocessable("This key was deleted while you were adding the app, so nothing was saved. Enter the key again.", { code: "secret_missing" });
+        }
+      };
       await assertSecretsIssuedForAddress(db, companyId, { config }, allSecretRefs);
+      await assertKeysStillThere(db);
       // A sign-in token is named only at its own path, by the connection that holds it.
       await assertSignInTokensOnlyAtTheirPaths(db, companyId, null, input);
       await assertSecretRefs(companyId, allSecretRefs, {
@@ -5891,19 +5903,6 @@ export function toolAccessService(
             "Connection transport must match application type",
           );
         }
-      } else {
-        const [app] = await db
-          .insert(toolApplications)
-          .values({
-            companyId,
-            applicationKey: normalizeKey(input.applicationName ?? input.name),
-            name: input.applicationName ?? input.name,
-            type: isBrowserUseConnection({ transport, config }) || nativeProviderCatalogFor({ transport, config }) || restConnectorFor({ transport, config }) ? "rest_api" : transport === "mcp_remote" ? "mcp_http" : "mcp_stdio",
-            status: "active",
-            metadata: {},
-          })
-          .returning();
-        applicationId = app.id;
       }
       const credentialPolicy = input.credentialPolicy ??
         (input.authKind === "oauth" ? "per_user" : "shared");
@@ -5924,9 +5923,24 @@ export function toolAccessService(
       const binding = actorBinding(actor);
       const row = await writeToolConnectionHealthChange(db, { companyId, id: connectionId }, async tx => {
         // The checks above fail early. These hold until the references are saved.
-        await assertSecretsIssuedForAddress(tx, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
+        await assertSecretsIssuedForAddress(tx, companyId, { config }, allSecretRefs);
+        await assertKeysStillThere(tx);
         await assertSignInTokensOnlyAtTheirPaths(tx, companyId, null, input);
         await assertKeyKeepsSavedAddress(tx, companyId, input.credentialSecretRefs ?? []);
+        if (!applicationId) {
+          const [app] = await tx
+            .insert(toolApplications)
+            .values({
+              companyId,
+              applicationKey: normalizeKey(input.applicationName ?? input.name),
+              name: input.applicationName ?? input.name,
+              type: isBrowserUseConnection({ transport, config }) || nativeProviderCatalogFor({ transport, config }) || restConnectorFor({ transport, config }) ? "rest_api" : transport === "mcp_remote" ? "mcp_http" : "mcp_stdio",
+              status: "active",
+              metadata: {},
+            })
+            .returning();
+          applicationId = app.id;
+        }
         const [row] = await tx
           .insert(toolConnections)
           .values({

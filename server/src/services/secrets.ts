@@ -6964,6 +6964,10 @@ function createSecretService(db: Db | DbTransaction) {
         projectionClass: SecretProjectionClass;
         projectionAllowlistKey: string | null;
       }> = [];
+      const secretMissing = (configPath: string) => unprocessable(
+        `Secret referenced at ${configPath} was not found`,
+        { code: "secret_missing", configPath },
+      );
       const readDb = options?.db ?? db;
       const uniqueRefSecretIds = [...new Set(
         refs
@@ -6978,10 +6982,7 @@ function createSecretService(db: Db | DbTransaction) {
       for (const ref of refs) {
         const secret = loadedSecretsById.get(normalizeUuidKey(ref.secretId)) ?? null;
         if (!secret || secret.status === "deleted") {
-          throw unprocessable(
-            `Secret referenced at ${ref.configPath} was not found`,
-            { code: "secret_missing", configPath: ref.configPath },
-          );
+          throw secretMissing(ref.configPath);
         }
         if (secret.systemPurpose) {
           throw forbidden("System-owned secrets cannot be bound to agent or environment credentials");
@@ -7019,6 +7020,15 @@ function createSecretService(db: Db | DbTransaction) {
       }
 
       const writeBindings = async (executor: SecretBindingDb) => {
+        // Asked again with the secrets held until the bindings are saved: a
+        // removal may have marked one as deleted since it was read above.
+        const held = uniqueRefSecretIds.length > 0
+          ? await executor.select({ id: companySecrets.id, status: companySecrets.status }).from(companySecrets)
+            .where(inArray(companySecrets.id, uniqueRefSecretIds)).orderBy(companySecrets.id).for("key share")
+          : [];
+        const usable = new Set(held.filter((row) => row.status !== "deleted").map((row) => normalizeUuidKey(row.id)));
+        const removed = normalizedRefs.find((ref) => !usable.has(normalizeUuidKey(ref.secretId)));
+        if (removed) throw secretMissing(removed.configPath);
         await executor
           .delete(companySecretBindings)
           .where(
