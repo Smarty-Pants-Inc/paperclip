@@ -51,7 +51,8 @@ export async function fellOpeningConversation(db: Pick<Db, "select">, input: {
       eq(heartbeatRuns.errorCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)));
   const crash = failed?.detail?.providerCrash as { failedStage?: unknown } | undefined;
   if (!failed) return fellSilentAfterAttach(db, input);
-  if (crash?.failedStage !== "thread_open" || failed.detail?.providerEventsExist !== false) return false;
+  // A Pi that was silent from its first word (initialize) was never asked to open anything.
+  if (!["initialize", "thread_open"].includes(String(crash?.failedStage)) || failed.detail?.providerEventsExist !== false) return false;
   // Includes both acceptance events and every progress event, in this company only.
   return !await providerWorkedFor(db, { companyId, runId });
 }

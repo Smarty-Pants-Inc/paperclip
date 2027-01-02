@@ -191,6 +191,25 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       await holder.$client.end();
     } };
   }
+  /**
+   * The message has its place and is on record as being sent. Its sender looks for the message's files next, and waits there until `go`: it has
+   * sent nothing. The queue looks for files before all this, too. So the table is closed behind the transaction that writes the record.
+   */
+  async function holdSend(send: () => unknown) {
+    const records = [await holdWrites("agent_wakeup_requests", "new.payload->'queuedSteeringReservations' <> '{}'::jsonb", "update"),
+      await holdWrites("heartbeat_runs", `new.result_json->'automaticSteeringSends' @> '[{"state":"pending"}]'
+        or new.result_json->'nativeSteeringCommands' @> '[{"state":"pending","reserved":true}]'`, "update")];
+    void send();
+    await expect.poll(async () => await records[0]!.waiting() + await records[1]!.waiting(), { timeout: 30_000 }).toBeGreaterThan(0);
+    const holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+    await holder.execute(sql`begin`);
+    const closed = holder.execute(sql`lock table issue_attachments in access exclusive mode`).then(() => undefined);
+    await expect.poll(async () => (await t.db.execute(sql`select 1 from pg_locks where relation = 'issue_attachments'::regclass and mode = 'AccessExclusiveLock'`)).length).toBe(1);
+    for (const record of records) await record.release();
+    await closed;
+    for (const record of records) await record.end();
+    return { go: async () => { await holder.execute(sql`rollback`); await holder.$client.end(); } };
+  }
   /** The Runner's answer is there, and its sender can write down neither the receipt nor whose run it is now. */
   async function holdAnswer() {
     const receipt = await holdWrites("heartbeat_run_events", "new.payload->'prpEvent'->'payload'->>'kind' = 'steering_acknowledgement'");
@@ -248,15 +267,10 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
   boxIt("is a saved message again when the first server died before it sent it", async () => {
     const other = await t.otherServer();
     const run = await annasTurn(other.wakeup);
-    // The sender looks for files of the message after it has reserved the message's place, and before it sends.
-    const holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
-    await holder.execute(sql`begin`);
-    await holder.execute(sql`lock table issue_attachments in access exclusive mode`);
-    await writes(ben, WORDS, other.wakeup);
-    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "pending"]]);
+    const { go } = await holdSend(() => writes(ben, WORDS, other.wakeup));
+    expect(await steered()).toEqual([["Ben", "pending"]]);
     await dies(other);
-    await holder.execute(sql`rollback`);
-    await holder.$client.end();
+    await go();
     expect(await t.steers()).toEqual([]);
     await dialled(() => takesOver(run));
     const runs = await finish();
@@ -314,17 +328,13 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
   inParts(it, 3).each([["when it is reserved after the next server has the run", false], ["while that sender can still send it", true]])("is left to its sender %s", async (_name, asLeftOpen) => {
     if (!boxSupported) return;
     const run = await annasTurn();
-    // The sender has reserved the message's place, looks for its files, and has sent nothing.
-    const holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
-    await holder.execute(sql`begin`);
-    await holder.execute(sql`lock table issue_attachments in access exclusive mode`);
+    const { go } = await holdSend(() => writes(ben, WORDS));
     try {
-      await writes(ben, WORDS);
-      await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "pending"]]);
+      expect(await steered()).toEqual([["Ben", "pending"]]);
       void awaitAcceptanceLeftOpen(t.db, { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: run.id }, asLeftOpen ? await settleAcceptanceLeftOpen(t.db, run.id) : null).catch(() => undefined);
       await new Promise(resolve => setTimeout(resolve, 2_000));
       expect(await steered()).toEqual([["Ben", "pending"]]);
-    } finally { await holder.execute(sql`rollback`); await holder.$client.end(); }
+    } finally { await go(); }
     await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "accepted"]]);
     expect((await finish()).map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
     expect(await delivered()).toEqual({ steered: 1, opened: 0 });
@@ -332,13 +342,9 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
 
   /** Ben's message has its place in Anna's turn. Its sender looks for files, and has sent nothing until `go`. */
   async function reservedOnly() {
-    const run = await annasTurn(), holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
-    await holder.execute(sql`begin`);
-    await holder.execute(sql`lock table issue_attachments in access exclusive mode`);
-    await writes(ben, WORDS);
-    await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "pending"]]);
-    return { run, binding: { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: run.id },
-      go: async () => { await holder.execute(sql`rollback`); await holder.$client.end(); } };
+    const run = await annasTurn(), { go } = await holdSend(() => writes(ben, WORDS));
+    expect(await steered()).toEqual([["Ben", "pending"]]);
+    return { run, binding: { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: run.id }, go };
   }
   const becomesBens = async (run: { id: string }) => {
     await expect.poll(steered, { timeout: 30_000 }).toEqual([["Ben", "accepted"]]);
@@ -619,10 +625,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
    * Everybody else's are answered.
    */
   async function hangs(send: () => unknown) {
-    const locker = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
-    await locker.execute(sql`begin`);
-    await locker.execute(sql`lock table issue_attachments in access exclusive mode`);
-    void send();
+    const { go } = await holdSend(send);
     const waiting = async () => await t.db.execute(sql`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
       and query like '%issue_attachments%' and query not like 'lock table%'`) as unknown as Array<{ pid: number }>;
     await expect.poll(async () => onRecord((await t.runs())[0]!), { timeout: 30_000 }).toBe(true);
@@ -630,8 +633,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     expect(await steered()).toEqual([["Ben", "pending"]]);
     const [{ pid }] = await waiting() as [{ pid: number }];
     process.kill(pid, "SIGSTOP");
-    await locker.execute(sql`rollback`);
-    await locker.$client.end();
+    await go();
     return { answers: () => { process.kill(pid, "SIGCONT"); }, /** The question is never answered: its connection breaks. The sender sends nothing. */ async breaks() {
       await t.db.execute(sql`select pg_terminate_backend(${pid})`);
       process.kill(pid, "SIGCONT");
@@ -1100,22 +1102,20 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
     }
 
     boxIt("keeps the person's stopped answer when a call finds the first send's refusal while the message is on its way a second time", async () => {
-      const { run, answer } = await openWithAnswer(false), holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+      const { run, answer } = await openWithAnswer(false);
       await t.refuseSteer();
       await t.release("steer");
       await cleanedUp(run);
       expect([await steered(), await answer.status()]).toEqual([[["Ben", "rejected"]], "held"]);
       // Now the model would take it. The message has its place and the answer again, and its sender still looks for files.
       await rm(join(dirname(t.controller), "model/refuse-steer"));
-      await holder.execute(sql`begin`);
-      await holder.execute(sql`lock table issue_attachments in access exclusive mode`);
+      const { go } = await holdSend(() => reconsiderQueuedCommentSteering(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId }));
       try {
-        void reconsiderQueuedCommentSteering(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId });
-        await expect.poll(steered, { timeout: 15_000 }).toEqual([["Ben", "pending"]]);
+        expect(await steered()).toEqual([["Ben", "pending"]]);
         expect(await answer.status()).toBe("reserved");
         expect(await settleFailedAcceptance(t.db, run.id), "the call has ended the place").toBe(true);
         expect([await steered(), await answer.status()]).toEqual([[["Ben", "rejected"]], "held"]);
-      } finally { await holder.execute(sql`rollback`); await holder.$client.end(); }
+      } finally { await go(); }
       await expect.poll(async () => ((await t.runs())[0]!.resultJson?.automaticSteeringSends as Array<{ state: string }>).map(send => send.state), { timeout: 15_000 }).toEqual(["rejected", "rejected"]);
       expect((await finish()).map(row => [row.status, nameOf(row.responsibleUserId)])).toEqual([["succeeded", "Anna"], ["succeeded", "Ben"]]);
       expect([await delivered(), await answer.told(), await answer.status(), await answer.moves()], "the model was asked once in Anna's turn").toEqual([{ steered: 1, opened: 1 }, { steered: 1, opened: 1 }, "delivered", 5]);
@@ -1131,14 +1131,10 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       boxIt(`takes the person's stopped answer along when the other server dies before it has sent it: ${name}`, async () => {
         await untilPressed(presses);
         const other = await t.otherServer(), answer = await stoppedAnswer(), run = await annasTurn(other.wakeup);
-        const holder = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
-        await holder.execute(sql`begin`);
-        await holder.execute(sql`lock table issue_attachments in access exclusive mode`);
-        await writesBesideAnswer(run, presses);
-        await expect.poll(answer.status, { timeout: 30_000 }).toBe("reserved");
+        const { go } = await holdSend(() => writesBesideAnswer(run, presses));
+        expect(await answer.status()).toBe("reserved");
         await dies(other);
-        await holder.execute(sql`rollback`);
-        await holder.$client.end();
+        await go();
         expect([await steered(), await t.steers()]).toEqual([[["Ben", "pending"]], []]);
         await dialled(() => takesOver(run));
         await becomesBens(run);

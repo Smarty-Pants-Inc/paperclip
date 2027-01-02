@@ -1,7 +1,7 @@
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { providerInputRedactor } from "./provider-input-redaction.js";
-import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { queuedFileLines, queuedMessageFiles, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { queuedCommentIdsFromRunContext } from "./issue-queued-comment-queue.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { sentBeforeAndForgotten } from "./open-steering-acceptance.fork.js";
@@ -191,7 +191,10 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
     ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []), context.wakeCommentId,
     ...(readFirstTurnQueuedInputReceipt({ id: input.runId, contextSnapshot: context })?.commentIds ?? []),
   ].filter((id): id is string => typeof id === "string" && id.length > 0 && id !== input.messageId))];
-  if (!opening.length) return null;
+  // A report's turn: until it has replied, the finished task is as unanswered as an opening message.
+  const report = context.wakeReason === "chat_task_completed" &&
+    Array.isArray(context.chatCompletionDeliveryIds) && context.chatCompletionDeliveryIds.length > 0;
+  if (!opening.length && !report) return null;
   // A failed read means no note for an opening of one message. Behind several, the message stays queued.
   const unread = (error: unknown): never => {
     if (opening.length > 1) keepQueued();
@@ -212,16 +215,17 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
       where progress_run.id = ${input.runId} and progress_run.company_id = ${input.companyId}
         and receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = ${issueComments.id}::text)`)).limit(1).catch(unread);
   if (replied) return null;
-  const earlier = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
+  const earlier = opening.length ? await executor.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, opening),
-    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId))).catch(unread);
-  if (!earlier.length) return null;
+    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId))).catch(unread) : [];
+  if (!earlier.length && !report) return null;
   const many = earlier.length > 1;
   return {
     // The agent can have written its answer in this very turn, before anything of it is saved. Whether it has, only the agent knows.
-    text: `\n\n[Paperclip note, not from the person: ${many ? `${earlier.length} earlier messages that opened this turn` : "an earlier message that opened this turn"} had no saved reply when this one was handed over. If you have already answered ${many ? "them" : "it"} in this turn, don't repeat that; if you haven't, answer ${many ? "them" : "it"} too.]`,
+    text: (earlier.length ? `\n\n[Paperclip note, not from the person: ${many ? `${earlier.length} earlier messages that opened this turn` : "an earlier message that opened this turn"} had no saved reply when this one was handed over. If you have already answered ${many ? "them" : "it"} in this turn, don't repeat that; if you haven't, answer ${many ? "them" : "it"} too.]` : "") +
+      (report ? "\n\n[Paperclip note, not from the person: this turn reports finished delegated work, and the person hasn't got that report yet. Give them both: the report with its task link, and your answer to the message above. If you already wrote the report in this turn, don't write it again.]" : ""),
     // Names the opening this message is answered with: a sole opening by its own id, several by severalMessageOpening.
-    combinedOpeningId: opening.length === 1 ? earlier[0]!.id : (await severalMessageOpening(executor, {
+    combinedOpeningId: opening.length === 1 ? earlier[0]?.id : !opening.length ? undefined : (await severalMessageOpening(executor, {
       id: input.runId, companyId: input.companyId, driverKind: run!.driverKind, contextSnapshot: context }).catch(unread))?.name ?? undefined,
   };
 }
@@ -265,20 +269,19 @@ export function noOpeningNote(error: unknown) {
   return null;
 }
 
-/** Steering is text only. Keep the wake for the normal file handoff, or if either registry cannot be read. */
+/** Steering is text only: one line per file says how the agent copies it. Keep the wake for the normal file handoff when it can't, or if either registry cannot be read. */
 async function steerableCopy(executor: Pick<Db, "select">, input: {
   companyId: string; runId: string; messageId: string; message: string;
 }): Promise<string> {
   try {
-    const [file] = await executor.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
-      eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueCommentId, input.messageId),
-    )).limit(1);
-    if (file) {
-      throw new NativeSessionSteeringError("steering_unsupported", "A message with files is sent with the next turn, not into this one.");
+    const files = (await queuedMessageFiles(executor, { ...input, commentIds: [input.messageId] })).get(input.messageId);
+    if (files === null) {
+      throw new NativeSessionSteeringError("steering_unsupported", "This message's files are sent with the next turn, not into this one.");
     }
     // Use the caller's transaction for every read, including the issue and live run registries.
     const mask = await providerInputRedactor(executor as Db, { companyId: input.companyId, runId: input.runId });
-    return mask(input.message);
+    const copy = mask({ body: input.message, files });
+    return [copy.body, ...queuedFileLines(copy.files)].join("\n\n");
   } catch (error) {
     if (error instanceof NativeSessionSteeringError) throw error;
     keepQueued();

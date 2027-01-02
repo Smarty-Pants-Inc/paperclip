@@ -18,10 +18,15 @@ export async function acquireExecutionWorkspaceLifecycleLock(
   await acquireAdvisoryLockOnHandle(tx, `execution_workspace_lifecycle:${workspaceId}`);
 }
 
+/** For a sweep over many workspaces: how long to wait for one that somebody else is working on, and how long this
+ * process may stop inside the transaction before PostgreSQL ends it. */
+export type LifecycleLockBounds = { waitMs: number; idleMs: number };
+
 export async function withExecutionWorkspaceLifecycleLock<T>(
   db: Db,
   workspaceId: string,
   work: (tx: Transaction) => Promise<T>,
+  bounds?: LifecycleLockBounds,
 ): Promise<T> {
   const [source] = await db.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
     providerType: executionWorkspaces.providerType, sourceIssueId: executionWorkspaces.sourceIssueId, cwd: executionWorkspaces.cwd, providerRef: executionWorkspaces.providerRef }).from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
@@ -36,7 +41,8 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
   const workWithLifecycle = () => withSingleAdvisoryLock(
     db,
     `execution_workspace_lifecycle:${workspaceId}`,
-    {},
+    // A sweep neither waits long for a workspace nor keeps it from the others when this process is held up.
+    bounds ? { limits: { lockMs: bounds.waitMs, idleMs: bounds.idleMs } } : {},
     async ({ lock }) => {
       if ((projectIds.length || issueIds.length) && source) {
         const [fresh] = await lock.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
@@ -52,7 +58,8 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
     },
   );
   return (projectIds.length || issueIds.length) && source
-    ? withWorkspaceSourceLocks(db, { companyId: source.companyId, projectIds, issueIds }, workWithLifecycle)
+    ? withWorkspaceSourceLocks(db, { companyId: source.companyId, projectIds, issueIds }, workWithLifecycle, false,
+      bounds && { waitMs: bounds.waitMs })
     : workWithLifecycle();
 }
 

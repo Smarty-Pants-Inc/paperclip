@@ -56,6 +56,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     turnId = randomUUID();
     reply({ turn: { id: turnId, status: "inProgress" } });
     event("turn/started", { turn: { id: turnId, status: "inProgress" } });
+    // The message that opened the turn is reported first, as Codex does; the page takes the first report for it.
+    const opening = { id: randomUUID(), type: "userMessage", content: [] };
+    event("item/started", { item: opening });
+    event("item/completed", { item: opening });
     const probe = JSON.stringify(params.input).includes("Respond only with hello");
     const text = probe ? "hello" : "Checking the plan now.";
     const item = { id: randomUUID(), type: "agentMessage", phase: probe ? "final_answer" : "commentary", text: "" };

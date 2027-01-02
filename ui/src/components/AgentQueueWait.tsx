@@ -1,7 +1,7 @@
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { Hourglass } from "lucide-react";
 import { Link } from "@/lib/router";
-import { agentQueueConfigureHref, agentQueueWaitParts } from "@/lib/agent-queue-wait";
+import { agentQueueConfigureHref, agentQueueWaitParts, compactModelWait } from "@/lib/agent-queue-wait";
 import { cn } from "@/lib/utils";
 
 /**
@@ -50,18 +50,18 @@ export function AgentQueueWait({
   );
 }
 
-/** List-row form: one muted word, the full sentence on hover. */
-export function AgentQueueWaitChip({ queue }: { queue: ExecutionAgentQueue | null }) {
-  const title = queue ? agentQueueWaitParts(queue).join(" · ") : "Waiting to start";
+/** Keep a model wait explicit even on a touch screen without hover. */
+export function AgentQueueWaitChip({ queue, modelWait }: { queue: ExecutionAgentQueue | null; modelWait?: string | null }) {
+  const title = modelWait ?? (queue ? agentQueueWaitParts(queue).join(" · ") : "Waiting to start");
   return (
     <span
-      className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground"
+      className={cn("inline-flex items-center gap-1 text-xs text-muted-foreground", !modelWait && "shrink-0")}
       title={title}
       aria-label={title}
       data-testid="agent-queue-wait-chip"
     >
       <Hourglass className="size-3" aria-hidden="true" />
-      Waiting
+      {modelWait ? compactModelWait(modelWait) : "Waiting"}
     </span>
   );
 }

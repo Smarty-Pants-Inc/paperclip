@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
+  agents, agentWakeupRequests, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 
 // Real code on a real database, with cross-process work ON (the split controller, the primary deployment), and NO mock. A database holds no live provider session, so a steer is never SENT here: where a message
@@ -10,7 +10,7 @@ import {
 // delivery step returns it without asking the provider again. A message with no such record is refused by the real steering step (no provider session is attached), which is the refusal the drain skips past.
 process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
 const { steerCommittedQueuedComment } = await import("../modules/wake-queue/index.js");
-const { readBoardQueuedComments } = await import("../modules/wake-queue/adapters/queued-comment-board-postgres.js");
+const { findAutomaticSteeringHead, readBoardQueuedComments } = await import("../modules/wake-queue/adapters/queued-comment-board-postgres.js");
 const { currentControllerBootId } = await import("../services/controller-process-identity.js");
 const { releaseUncoveredSteeredWakes } = await import("../services/steered-wake-release.js");
 const { steeredInputDeliveryRecords } = await import("../services/queued-comment-delivery.js");
@@ -76,7 +76,7 @@ const support = await getEmbeddedPostgresTestSupport();
         payload: { issueId: issue!.id, commentId: first, ...reservation(wakeId), _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id, source: "issue.comment",
           wakeReason: "issue_commented", commentId: first, wakeCommentId: first, wakeCommentIds: [first, second] } } });
     }
-    return { scope: { companyId, issueId: issue!.id, agentId }, first, second, runId };
+    return { scope: { companyId, issueId: issue!.id, agentId }, opening: alphaId, first, second, runId };
   }
 
 
@@ -181,6 +181,31 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { await db.execute(sql`drop trigger if exists steer_test_end_run on heartbeat_runs`); }
   }, 60_000);
 
+  it("releases an unanswered steer without fetching the rest of a large run context", async () => {
+    const f = await seedMessages({ preCreationFirst: true, reserveFirst: false });
+    await providerTook(f, f.second, 2);
+    expect(await drain(f.scope)).toEqual(["sent", "none"]);
+    const padding = "x".repeat(1024 * 1024);
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(),
+      contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ conversationSessionGeneration: 0, padding })}::jsonb`,
+    }).where(eq(heartbeatRuns.id, f.runId));
+
+    // Observe the JSONB values PostgreSQL actually returns, before the service reads their properties.
+    const returned: unknown[] = [];
+    const transform = db.$client.options.transform.value;
+    const previous = transform.from;
+    transform.from = (value, column) => {
+      if (column?.type === 3802) returned.push(value);
+      return previous ? previous(value, column) : value;
+    };
+    // The turn broke off before it answered the message it began with, so that one comes back as well.
+    try {
+      expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([f.opening, f.second]);
+    } finally { transform.from = previous; }
+    expect(JSON.stringify(returned).length).toBeLessThan(padding.length);
+    expect(returned).toContainEqual({ issueId: f.scope.issueId, conversationSessionGeneration: 0 });
+  }, 60_000);
+
   // The message steered out of a merged wake leaves its older neighbour in it. If the turn is cut before a reply, the steered message goes back into that wake, in order, for the next run.
   it("a merged wake's steered message goes back into the wake when the turn is cut before a reply", async () => {
     const f = await seedMessages({ preCreationFirst: true, reserveFirst: false });
@@ -234,6 +259,24 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([f.second]);
     const [row] = await db.select({ payload: agentWakeupRequests.payload, status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
     expect({ ids: queuedCommentIdsFromWakePayload(row!.payload), status: row!.status }).toEqual({ ids: [f.second], status: "deferred_issue_execution" });
+  }, 60_000);
+
+  // Saved between the message that opened the run and the run itself: a picture the turn can take is treated as a text there is.
+  it.each([["joins first", 3, false, "first"], ["waits when it is too large, and holds nobody", 10 * 1024 * 1024 + 1, false, "second"],
+    ["holds what is behind it when it was changed, as a text does", 3, true, null]] as const)("a picture from before the run %s", async (_what, byteSize, changed, head) => {
+    const f = await seedMessages({ preCreationFirst: true, reserveFirst: false, separateWakes: true });
+    const { companyId, issueId, agentId } = f.scope;
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const opening = String(run!.contextSnapshot!.wakeCommentId), saved = new Date(run!.createdAt.getTime() - 20_000);
+    await db.update(issueComments).set({ createdAt: saved, updatedAt: saved }).where(eq(issueComments.id, opening));
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented", status: "claimed", runId: f.runId,
+      requestedByActorType: "user", requestedByActorId: "local-board", requestedAt: saved, idempotencyKey: `conversation-comment:${opening}`, payload: { issueId, commentId: opening } });
+    const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: f.first, originalFilename: "total.png", contentType: "image/png",
+      byteSize, sha256: "0".repeat(64) }).returning();
+    await db.insert(issueAttachments).values({ companyId, issueId, assetId: asset!.id, issueCommentId: f.first });
+    if (changed) await db.update(issueComments).set({ updatedAt: new Date() }).where(eq(issueComments.id, f.first));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect((await findAutomaticSteeringHead(db, issue!, run!, false))?.commentId ?? null).toBe(head && f[head]);
   }, 60_000);
 
   // The board says what the head search does: a message saved before the run was created is held for its own run (shown as held, so nothing offers to steer it automatically), and one saved after it is not.

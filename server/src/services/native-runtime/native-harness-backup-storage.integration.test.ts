@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, stat, symlink, readlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults,
   nativeProviderArtifacts, nativeProviderArtifactReferences, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
@@ -471,7 +471,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     expect(await readFile(join(targetRoot, "opencodeProxy"), "utf8")).toBe(f.original.opencodeProxy);
     expect(await fs.readdir(home)).toEqual(["provider-artifacts"]);
   });
-  it("reuses a sequentially admitted closure and releases it only after the last stopped checkpoint retires", async () => {
+  it("keeps both durable backup pins on a shared closure after the last stopped checkpoint retires", async () => {
     const version = randomUUID(), first = await artifactFixture(version), other = await artifactFixture(version);
     const second = { ...other, storage: first.storage };
     const put = vi.spyOn(first.storage, "putFile");
@@ -491,21 +491,21 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     };
     await stop(first);
     await first.db.update(nativeHarnessBackups).set({ status: "retired" }).where(eq(nativeHarnessBackups.id, firstBackup.id));
-    expect(await deleteRetiredNativeHarnessBackup(first.db, first.storage, firstBackup.id)).toBe(true);
+    expect(await deleteRetiredNativeHarnessBackup(first.db, first.storage, firstBackup.id)).toBe(false);
     expect(await first.db.select().from(nativeProviderArtifacts).where(eq(nativeProviderArtifacts.id, artifact.id))).toHaveLength(1);
     const replacement = join(environment.current.runtimeRoot, randomUUID()); ownedHomes.push(replacement);
     expect(await restoreDurableNativeHarnessBackup({ ...second, backupRoot: replacement })).toBe(true);
     await stop(second);
     await second.db.update(nativeHarnessBackups).set({ status: "retired" }).where(eq(nativeHarnessBackups.id, secondBackup.id));
-    expect(await deleteRetiredNativeHarnessBackup(second.db, second.storage, secondBackup.id)).toBe(true);
+    expect(await deleteRetiredNativeHarnessBackup(second.db, second.storage, secondBackup.id)).toBe(false);
     expect(await first.db.select().from(nativeProviderArtifacts).where(eq(nativeProviderArtifacts.id, artifact.id))).toHaveLength(1);
-    const runPins = await first.db.select().from(nativeProviderArtifactReferences).where(eq(nativeProviderArtifactReferences.artifactId, artifact.id));
-    expect(runPins).toHaveLength(2); expect(runPins.every(pin => pin.backupId === null)).toBe(true);
+    const pins = () => first.db.select().from(nativeProviderArtifactReferences).where(eq(nativeProviderArtifactReferences.artifactId, artifact.id));
+    expect((await pins()).filter(pin => pin.backupId === null)).toHaveLength(2);
     await first.db.insert(nativeRunnerCheckpoints).values([first, second].map(f => ({ companyId: f.companyId,
       issueId: f.issueId, runId: f.runId, part: "header", material: { retained: "canonical checkpoint expiry fixture" } })));
     expect((await nativeHarnessBackupExpirationService(first.db, { storage: first.storage }).tickCheckpoints()).expiredCheckpoints).toBe(2);
-    expect(await first.db.select().from(nativeProviderArtifacts).where(eq(nativeProviderArtifacts.id, artifact.id))).toHaveLength(0);
-    expect(await first.db.select().from(nativeProviderArtifactReferences).where(eq(nativeProviderArtifactReferences.artifactId, artifact.id))).toHaveLength(0);
+    expect(await first.db.select().from(nativeProviderArtifacts).where(eq(nativeProviderArtifacts.id, artifact.id))).toHaveLength(1);
+    expect((await pins()).map(pin => pin.backupId).sort()).toEqual([firstBackup.id, secondBackup.id].sort());
   });
   it("admits a later run from the company's ready launch artifact with a lookup and no transfer", async () => {
     const version = randomUUID(), first = await artifactFixture(version), other = await artifactFixture(version);
@@ -613,7 +613,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       expect(await readFile(join(replacement, "current/provider-artifacts/opencodeProxy"), "utf8")).toBe(f.original.opencodeProxy);
     }
   });
-  it("keeps a resumable run pin when an interrupted backup is retired", async () => {
+  it("keeps the interrupted backup pin even after the resumable run pin expires", async () => {
     const f = await artifactFixture(), put = f.storage.putFile.bind(f.storage);
     const interrupted = vi.spyOn(f.storage, "putFile").mockImplementation(async input => {
       const result = await put(input);
@@ -621,9 +621,9 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       return result;
     });
     await expect(persistNativeHarnessBackup(f)).rejects.toThrow("harness upload reply lost"); interrupted.mockRestore();
-    const [pending] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
-    expect(pending.status).toBe("pending");
-    const receipt = pending.reference.providerArtifacts as NonNullable<Parameters<typeof restoreNativeProviderArtifacts>[0]["receipt"]>;
+    const [interruptedBackup] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
+    expect(interruptedBackup.status).toBe("upload_failed");
+    const receipt = interruptedBackup.reference.providerArtifacts as NonNullable<Parameters<typeof restoreNativeProviderArtifacts>[0]["receipt"]>;
     const identity = { runnerInstanceId: f.native.runnerInstanceId, environmentLeaseId: f.native.environmentLeaseId,
       runId: f.runId, normalizedSessionId: f.identity.normalizedSessionId, turnId: f.native.turnId, itemId: f.native.itemId };
     const controller = new DurablePrpControlPlane({ stateDirectory: join(f.home, "resumable-controller"), identity,
@@ -633,7 +633,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       { version: "0.0.0", digest: "sha256:" + "1".repeat(64) });
     await nativeRunnerCheckpointWriter(f.db, { ...f.owner, leaseOwner: f.owner.leaseOwner! })(checkpoint);
     const old = new Date(Date.now() - 10 * 86_400_000); await settle(f, old);
-    await f.db.update(nativeHarnessBackups).set({ createdAt: old, updatedAt: old }).where(eq(nativeHarnessBackups.id, pending.id));
+    await f.db.update(nativeHarnessBackups).set({ createdAt: old, updatedAt: old }).where(eq(nativeHarnessBackups.id, interruptedBackup.id));
     const leaseId = randomUUID(), providerLeaseId = randomUUID(), confirmedAt = new Date();
     await f.db.insert(environmentLeases).values({ id: leaseId, companyId: f.companyId, heartbeatRunId: f.runId,
       issueId: f.issueId, provider: "daytona", providerLeaseId, status: "expired", cleanupStatus: "success", releasedAt: confirmedAt,
@@ -644,9 +644,9 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       sessionParamsJson: { sessionId: f.identity.normalizedSessionId } }).returning();
     const retention = nativeHarnessBackupExpirationService(f.db, { storage: f.storage });
     const first = await retention.tickCheckpoints();
-    expect(first.expired).toBe(1); expect(first.expiredCheckpoints).toBe(0);
-    expect(await f.db.select().from(nativeProviderArtifactReferences).where(eq(nativeProviderArtifactReferences.runId, f.runId)))
-      .toMatchObject([{ backupId: null, artifactId: receipt.artifactId }]);
+    expect(first.expired).toBe(0); expect(first.expiredCheckpoints).toBe(0);
+    const pins = () => f.db.select().from(nativeProviderArtifactReferences).where(eq(nativeProviderArtifactReferences.runId, f.runId));
+    expect((await pins()).map(pin => pin.backupId)).toEqual(expect.arrayContaining([null, interruptedBackup.id]));
     expect((await loadNativeRunnerCheckpoint(f.db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId }))?.recoveryEvidence.normalizedSessionId)
       .toBe(f.identity.normalizedSessionId);
     await removeNativeHarnessBackup(f.providerArtifacts.sourceRoot);
@@ -655,7 +655,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     expect(await readFile(join(restored, "opencodeProxy"), "utf8")).toBe(f.original.opencodeProxy);
     await f.db.delete(agentTaskSessions).where(eq(agentTaskSessions.id, selected.id));
     expect((await retention.tickCheckpoints()).expiredCheckpoints).toBe(1);
-    expect(await f.db.select().from(nativeProviderArtifacts).where(eq(nativeProviderArtifacts.id, receipt.artifactId))).toEqual([]);
+    expect(await pins()).toMatchObject([{ backupId: interruptedBackup.id, artifactId: receipt.artifactId }]);
   });
   it("keeps the exact encrypted upload receipt when its artifact owner changes after upload", async () => {
     const f = await artifactFixture(), put = f.storage.putFile.bind(f.storage);
@@ -881,7 +881,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     await expect(persistNativeHarnessBackup(f)).rejects.toThrow("storage unavailable"); put.mockRestore();
     const rows = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     expect(rows.filter(row => row.status === "current").map(row => row.id)).toEqual([before.id]);
-    expect(rows.filter(row => row.status === "pending")).toHaveLength(1);
+    expect(rows.map(row => row.status).sort()).toEqual(["current", "upload_failed"]);
     expect(await readFile(join(f.root, "manifest.json"), "utf8")).toContain("native-harness-backup");
   });
   async function commitWarmRun(f: Awaited<ReturnType<typeof fixture>>) {
@@ -1061,7 +1061,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       : change === "queued_turn" ? "native_harness_storage_prestage_source_active" : "native_harness_storage_prestage_source_changed");
     const rows = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     expect(rows.filter(row => row.status === "current").map(row => row.id)).toEqual([before.id]);
-    expect(rows.filter(row => row.status === "pending")).toHaveLength(1);
+    expect(rows.map(row => row.status).sort()).toEqual(["current", "upload_failed"]);
     expect(await readFile(join(f.root, "manifest.json"), "utf8")).toContain("paperclip.native-harness-backup.v1");
   });
   it("publishes with the captured provider owner while an accepted result is still saving its workspace", async () => {
@@ -1201,6 +1201,27 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     expect((await f.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest),
       eq(nativeHarnessBackups.status, "current")))).map(row => row.id)).toEqual([before.id]);
   });
+  it("restores the last answer when two saves of one turn start in the same millisecond", async () => {
+    const f = await fixture();
+    await persistNativeHarnessBackup(f);
+    const history = join("codex", "sessions", "history.json");
+    const latest = { ...f.identity, answer: "The planter is 30 cm wide." };
+    await writeFile(join(f.root, history), JSON.stringify(latest));
+    const manifest = join(f.root, "manifest.json");
+    await writeFile(manifest, JSON.stringify({ ...JSON.parse(await readFile(manifest, "utf8")), completedAt: new Date().toISOString() }));
+    const put = f.storage.putFile.bind(f.storage);
+    f.storage.putFile = async input => {
+      // PostgreSQL stores microseconds. Put the real uploads 500 µs apart, without timing the filesystem.
+      await f.db.update(nativeHarnessBackups).set({ createdAt: sql`date_trunc('milliseconds', now()) - interval '1 second'
+        + case when ${nativeHarnessBackups.status} = 'current' then interval '100 microseconds' else interval '600 microseconds' end` })
+        .where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
+      return put(input);
+    };
+    await persistNativeHarnessBackup(f);
+    const backupRoot = join(f.home, "another-server");
+    expect(await restoreDurableNativeHarnessBackup({ ...f, backupRoot })).toBe(true);
+    expect(JSON.parse(await readFile(join(backupRoot, "current", history), "utf8"))).toEqual(latest);
+  });
   it("cannot replace a newer conversation backup with a released predecessor's late upload", async () => {
     const f = await fixture(); await commitWarmRun(f);
     await f.db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
@@ -1247,7 +1268,8 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     await expect(persistNativeHarnessBackup(f)).rejects.toThrow("native_harness_storage_publication_retired");
     expect((await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, current.id)))[0].status).toBe("current");
     const [retired] = await f.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest), eq(nativeHarnessBackups.status, "retired")));
-    expect(await deleteRetiredNativeHarnessBackup(f.db, f.storage, retired.id)).toBe(true);
+    expect(await deleteRetiredNativeHarnessBackup(f.db, f.storage, retired.id)).toBe(false);
+    expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, retired.id))).toEqual([retired]);
   });
   it("rejects corrupt objects and cross-company lookups without publishing a local cache", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
@@ -1340,21 +1362,20 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     expect(await readFile(join(root, "runner", "runner-state.json"), "utf8")).toBe(orphan);
     expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest))).toHaveLength(0);
   });
-  it("retains live work and retries an uncertain object deletion through the existing startup retention pass", async () => {
+  it("reports a settled backup at startup without attempting deletion", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const old = new Date(Date.now() - 10 * 86_400_000);
     await f.db.update(nativeHarnessBackups).set({ createdAt: old }).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     const retention = nativeHarnessBackupExpirationService(f.db, { storage: f.storage });
-    expect((await retention.tickCheckpoints()).expired).toBe(0);
+    const live = await retention.tickCheckpoints();
+    expect(live.expired).toBe(0);
     await settle(f, old);
-    const drop = vi.spyOn(f.storage, "deleteObject").mockRejectedValueOnce(new Error("delete reply lost"));
-    expect((await retention.tickCheckpoints()).failed).toBe(1);
-    expect((await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest)))[0].status).toBe("retired");
-    expect((await retention.tickCheckpoints()).expired).toBe(1);
-    expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest))).toHaveLength(0);
-    expect(drop).toHaveBeenCalledTimes(2);
+    const drop = vi.spyOn(f.storage, "deleteObject");
+    expect(await retention.tickCheckpoints()).toMatchObject({ expired: 0, failed: 0, candidates: live.candidates + 1 });
+    expect(await verifyDurableNativeHarnessBackup(f)).toBe(true);
+    expect(drop).not.toHaveBeenCalled();
   });
-  it("expires obsolete objects without clearing an open conversation or its exact lease backup", async () => {
+  it("reports obsolete objects without clearing an open conversation or its exact lease backup", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const [obsolete] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     await writeFile(join(f.root, "manifest.json"), JSON.stringify({ revision: 2 }));
@@ -1367,42 +1388,46 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       heartbeatRunId: f.runId, status: "pending_cleanup", metadata: { nativeHarnessBackup: {
         sessionScopeSha256: f.scopeDigest, manifestSha256: obsolete.manifestSha256 } } }).returning();
     const retention = nativeHarnessBackupExpirationService(f.db, { storage: f.storage });
-    expect((await retention.tickCheckpoints()).expired).toBe(0);
+    const held = await retention.tickCheckpoints();
+    expect(held.expired).toBe(0);
     await f.db.update(environmentLeases).set({ status: "expired" }).where(eq(environmentLeases.id, lease.id));
     expect((await retention.tickCheckpoints({ dryRun: true })).expired).toBe(0);
     expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, obsolete.id))).toHaveLength(1);
-    expect((await retention.tickCheckpoints()).expired).toBe(1);
+    expect(await retention.tickCheckpoints()).toMatchObject({ expired: 0, candidates: held.candidates + 1 });
     const rows = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
-    expect(rows).toHaveLength(1); expect(rows[0].status).toBe("current");
+    expect(rows.map(row => row.status).sort()).toEqual(["current", "superseded"]);
     expect((await f.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, selected.id)))[0]).toEqual(selected);
     expect((await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].status).toBe("running");
   });
-  it("retains an in-flight pending upload and removes it once its owner settles", async () => {
+  it("retains an in-flight pending upload and reports it once its owner settles", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const put = vi.spyOn(f.storage, "putFile").mockRejectedValueOnce(new Error("upload unavailable"));
     await expect(persistNativeHarnessBackup(f)).rejects.toThrow("upload unavailable"); put.mockRestore();
     const rows = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
-    const pending = rows.find(row => row.status === "pending")!;
+    const pending = rows.find(row => row.status !== "current")!;
     const old = new Date(Date.now() - 10 * 86_400_000);
-    await f.db.update(nativeHarnessBackups).set({ createdAt: old, updatedAt: old }).where(eq(nativeHarnessBackups.id, pending.id));
+    // Model a crash before the uploader could retire its row.
+    await f.db.update(nativeHarnessBackups).set({ status: "pending", createdAt: old, updatedAt: old }).where(eq(nativeHarnessBackups.id, pending.id));
     const retention = nativeHarnessBackupExpirationService(f.db, { storage: f.storage });
-    expect((await retention.tickCheckpoints()).expired).toBe(0);
+    const pendingPass = await retention.tickCheckpoints();
+    expect(pendingPass.expired).toBe(0);
     await settle(f);
-    expect((await retention.tickCheckpoints()).expired).toBe(1);
+    expect(await retention.tickCheckpoints()).toMatchObject({ expired: 0, candidates: pendingPass.candidates + 1 });
     const remaining = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
-    expect(remaining).toHaveLength(1); expect(remaining[0].status).toBe("current");
+    expect(remaining.map(row => row.status).sort()).toEqual(["current", "pending"]);
   });
-  it("keeps deleted-source objects unchanged during a retention dry run", async () => {
+  it("keeps deleted-source objects unchanged in both dry and ordinary passes", async () => {
     const f = await fixture(); await persistNativeHarnessBackup(f);
     const old = new Date(Date.now() - 10 * 86_400_000);
     await f.db.update(nativeHarnessBackups).set({ createdAt: old, runId: randomUUID() })
       .where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     const [before] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     const retention = nativeHarnessBackupExpirationService(f.db, { storage: f.storage });
-    expect((await retention.tickCheckpoints({ dryRun: true })).expired).toBe(0);
+    const dry = await retention.tickCheckpoints({ dryRun: true });
+    expect(dry.expired).toBe(0);
     expect((await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, before.id)))[0]).toEqual(before);
+    expect(await retention.tickCheckpoints()).toMatchObject({ expired: 0, candidates: dry.candidates });
     expect(await verifyDurableNativeHarnessBackup(f)).toBe(true);
-    expect((await retention.tickCheckpoints()).expired).toBe(1);
-    expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, before.id))).toHaveLength(0);
+    expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, before.id))).toEqual([before]);
   });
 });
