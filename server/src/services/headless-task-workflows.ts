@@ -124,15 +124,18 @@ async function wakeAssignedAgent(
     });
 }
 
+type AssignmentOptions = {
+  heartbeat?: ReturnType<typeof heartbeatService>;
+  preflightTarget?: (agentId: string) => Promise<void>;
+  authorizeTargetAssignee?: (tx: DbOrTx, agentId: string | null, locked: typeof issues.$inferSelect) => Promise<void>;
+};
+
 export async function assignTask(
   db: Db,
   issueId: string,
   actor: HeadlessActorContext,
   rawInput: unknown,
-  opts?: {
-    heartbeat?: ReturnType<typeof heartbeatService>;
-    authorizeTargetAssignee?: (tx: DbOrTx, targetAgentId: string | null) => Promise<void>;
-  },
+  opts?: AssignmentOptions,
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.assign" });
   const parsed = TaskAssignSchema.safeParse(rawInput ?? {});
@@ -152,6 +155,11 @@ export async function assignTask(
   if (!wantsUnassign && !input.assignee && !input.assigneeAgentId) {
     throw badRequest("Provide 'assignee', 'assigneeAgentId', or 'unassign: true'");
   }
+  const resolvedAgentId = wantsUnassign ? null : await resolveAssigneeAgent(db, actor.companyId, {
+    ...(input.assigneeAgentId ? { assigneeAgentId: input.assigneeAgentId } : {}),
+    ...(input.assignee ? { for: input.assignee } : {}),
+  });
+  if (resolvedAgentId) await opts?.preflightTarget?.(resolvedAgentId);
 
   const committed = await db.transaction(async (tx) => {
     await tx.execute(
@@ -182,16 +190,7 @@ export async function assignTask(
       );
     }
 
-    const resolvedAgentId = wantsUnassign
-      ? null
-      : await resolveAssigneeAgent(tx, issue.companyId, {
-          ...(input.assigneeAgentId ? { assigneeAgentId: input.assigneeAgentId } : {}),
-          ...(input.assignee ? { for: input.assignee } : {}),
-        });
-
-    if (opts?.authorizeTargetAssignee) {
-      await opts.authorizeTargetAssignee(tx, resolvedAgentId);
-    }
+    await opts?.authorizeTargetAssignee?.(tx, resolvedAgentId, issue);
 
     const now = new Date();
     const clearingLease = hasActiveWork(issue);
@@ -342,10 +341,7 @@ export async function handoffTask(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
-  opts?: {
-    heartbeat?: ReturnType<typeof heartbeatService>;
-    authorizeTargetAssignee?: (tx: DbOrTx, targetAgentId: string | null) => Promise<void>;
-  },
+  opts?: AssignmentOptions,
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.handoff" });
   const parsed = TaskHandoffSchema.safeParse(rawInput ?? {});
@@ -365,6 +361,9 @@ export async function handoffTask(
   if (input.unsetLabels) {
     assertNoReservedKeys(input.unsetLabels);
   }
+  const targetAgentId = !input.unassign && input.assignee
+    ? await resolveAssigneeAgent(db, actor.companyId, { for: input.assignee }) : null;
+  if (targetAgentId) await opts?.preflightTarget?.(targetAgentId);
 
   const committed = await db.transaction(async (tx) => {
     await tx.execute(
@@ -457,14 +456,12 @@ export async function handoffTask(
       nextAssigneeUserId = null;
       assigneeChanging = true;
     } else if (input.assignee !== undefined) {
-      nextAssigneeAgentId = await resolveAssigneeAgent(tx, issue.companyId, {
-        for: input.assignee,
-      });
+      nextAssigneeAgentId = targetAgentId;
       nextAssigneeUserId = null;
       assigneeChanging = true;
     }
     if (assigneeChanging && opts?.authorizeTargetAssignee) {
-      await opts.authorizeTargetAssignee(tx, nextAssigneeAgentId);
+      await opts.authorizeTargetAssignee(tx, nextAssigneeAgentId, issue);
     }
 
     let nextResultSchemaRef = issue.resultSchemaRef;

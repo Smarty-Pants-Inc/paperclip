@@ -2277,6 +2277,7 @@ export function buildHostServices(
         }
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
+          checkedTaskModel: patch.assigneeAdapterOverrides !== undefined || assigneeAgentId !== existing.assigneeAgentId ? existing : undefined,
           actorAgentId,
           actorUserId,
         })) as Issue;

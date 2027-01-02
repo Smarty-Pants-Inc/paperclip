@@ -26,13 +26,14 @@ export async function installCatalog(root: string) {
     payload, digest: sha(canonicalProviderPackJson(payload)) }));
 }
 
-export async function mixedGateway() {
+export async function mixedGateway(ids = [...Object.values(catalogs).flat(), "other"], beforeList?: () => Promise<void>) {
   const hits: string[] = [];
-  const server = createServer((req, res) => {
+  const server = createServer(async (req, res) => {
     hits.push(req.url!);
     if (req.url !== "/v1/models") { res.writeHead(503).end(); return; }
+    await beforeList?.();
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ data: [...Object.values(catalogs).flat(), "other"].map(id => ({ id })) }));
+    res.end(JSON.stringify({ data: ids.map(id => ({ id })) }));
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   return { hits, url: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, close: () => server.close() };

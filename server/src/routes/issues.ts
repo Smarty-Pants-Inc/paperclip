@@ -543,7 +543,7 @@ import {
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "../services/trust-preset-resolver.js";
-import { assertTaskModelConnection, taskModel, type TaskModelPlacement } from "../services/task-model-protocol.fork.js";
+import { assertTaskModelConnection, checkInheritedTaskModel, taskModel, type TaskModelPlacement } from "../services/task-model-protocol.fork.js";
 import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-trust-boundary.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
@@ -17427,10 +17427,9 @@ export function issueRoutes(
       const modelAgent = modelAssigneeId && (updateFields.assigneeAdapterOverrides !== undefined
         || (changedHolder && (taskModel(nextOverrides) || req.actor.type === "agent")))
         ? await agentsSvc.getById(modelAssigneeId) : null;
-      const sameTaskModel = !existing.conversationAgentId && !changedHolder && modelAgent?.companyId === existing.companyId
-        && !!taskModel(nextOverrides) && taskModel(nextOverrides, modelAgent) === taskModel(existing.assigneeAdapterOverrides, modelAgent);
       if (modelAgent?.companyId === existing.companyId) {
-        if (!existing.conversationAgentId && taskModel(nextOverrides) && !sameTaskModel) {
+        if (!existing.conversationAgentId && taskModel(nextOverrides)
+          && (changedHolder || taskModel(nextOverrides, modelAgent) !== taskModel(existing.assigneeAdapterOverrides, modelAgent))) {
           await assertTaskModelConnection(db, req.actor, modelAgent, existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null,
             nextOverrides, { id: existing.id, projectId: updateFields.projectId === undefined ? existing.projectId : updateFields.projectId,
               parentId: updateFields.parentId === undefined ? existing.parentId : updateFields.parentId,
@@ -17459,8 +17458,8 @@ export function issueRoutes(
       if (updateFields.assigneeAdapterOverrides !== undefined && modelAssigneeId) {
         if (modelAgent?.companyId === existing.companyId) {
           updateFields.assigneeAdapterOverrides = normalizePiIssueModelSelection(modelAgent, updateFields.assigneeAdapterOverrides);
-          // Repeating a saved choice with a comment must also work after the gateway retires its name.
-          if (!sameTaskModel) await validatePiGatewayModelSelection(db, modelAgent,
+          // Tasks checked the explicit choice above. Clearing it is not a new choice of the agent's default.
+          if (existing.conversationAgentId) await validatePiGatewayModelSelection(db, modelAgent,
             existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides,
             req.actor.type === "board" && req.actor.userId === existing.conversationUserId
               ? { id: existing.id, environmentId: () => managedPiSelectionEnvironment(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId) }
@@ -18586,6 +18585,7 @@ export function issueRoutes(
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
+        ...((assigneeWillChange || updateFields.assigneeAdapterOverrides !== undefined) ? { checkedTaskModel: existing } : {}),
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
@@ -20249,6 +20249,7 @@ export function issueRoutes(
           assigneeAgentId: req.body.agentId,
           assigneeUserId: null,
         });
+        await checkInheritedTaskModel(db, req.actor, issue, req.body.agentId);
       }
 
       const closedExecutionWorkspace =
@@ -20297,20 +20298,10 @@ export function issueRoutes(
       });
       const actor = getActorInfo(req);
       try {
-        updated = actor.actorType === "user"
-          ? await svc.checkout(
-              id,
-              req.body.agentId,
-              req.body.expectedStatuses,
-              checkoutRunId,
-              { actorUserId: actor.actorId },
-            )
-          : await svc.checkout(
-              id,
-              req.body.agentId,
-              req.body.expectedStatuses,
-              checkoutRunId,
-            );
+        updated = await svc.checkout(id, req.body.agentId, req.body.expectedStatuses, checkoutRunId, {
+          checkedTaskModel: issue,
+          ...(actor.actorType === "user" ? { actorUserId: actor.actorId } : {}),
+        });
       } catch (error) {
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
           res.status(409).json({

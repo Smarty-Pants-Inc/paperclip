@@ -7,6 +7,7 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, environments, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
+import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { issueRoutes } from "../routes/issues.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { createPluginEventBus } from "../services/plugin-event-bus.js";
@@ -184,6 +185,65 @@ describeEmbeddedPostgres("task model on the assignee's Pi connection", () => {
       expect((await f.snapshot()).tasks.find(t => t.id === f.targetId)?.assigneeAdapterOverrides).toEqual(next);
     });
   }
+
+  for (const action of ["assign", "handoff", "checkout"]) {
+    it(`${action} checks the inherited model before changing ownership`, async () => {
+      const f = await fixture("openai");
+      const url = `/api/issues/${f.targetId}`;
+      const api = request(routeApp(f.db, f.actor, db => headlessQueuesEventsRoutes(db)));
+      const transfer = (id: string) => action === "checkout"
+        ? f.api.post(url + "/checkout").send({ agentId: id, expectedStatuses: ["backlog"] })
+        : api.post(url + "/" + action).send({ assignee: id, comment: "Take over",
+          ...(action === "assign" ? { keepStatus: true } : { status: "backlog" }) });
+      if (action === "checkout") await f.patch({ assigneeAgentId: null }).expect(200);
+      const west = await addWorker(f.db, f.companyId, f.userId, gateway.url, "openai", "West");
+      const before = await f.snapshot();
+      const result = await transfer(f.alternative.id);
+      expect(result.status, result.body.error).toBe(422);
+      expect(result.body.details.compatibleAgentIds).toContain(west.id);
+      expect(await f.snapshot()).toEqual(before);
+      await transfer(west.id).expect(200);
+      expect((await f.snapshot()).tasks.find(row => row.id === f.targetId)).toMatchObject({
+        assigneeAgentId: west.id, assigneeAdapterOverrides: f.right,
+      });
+    });
+  }
+
+  it("refuses a pinned model missing from the live gateway on both create and edit", async () => {
+    const f = await fixture("openai");
+    const small = await mixedGateway(["gpt-5.4"]);
+    try {
+      const worker = await addWorker(f.db, f.companyId, f.userId, small.url, "openai", "Small");
+      await f.patch({ assigneeAgentId: worker.id }).expect(200);
+      const before = await f.snapshot();
+      const change = { assigneeAdapterOverrides: pick("gpt-5.2") };
+      const edit = await f.patch(change);
+      const create = await f.api.post(`/api/companies/${f.companyId}/issues`).send({ title: "Same choice",
+        status: "backlog", assigneeAgentId: worker.id, ...change });
+      for (const result of [edit, create]) {
+        expect(result.status, result.body.error).toBe(422);
+        expect(result.body.details.compatibleAgentIds).toEqual([f.holder.id]);
+      }
+      expect(await f.snapshot()).toEqual(before);
+    } finally { small.close(); }
+  });
+
+  it("does not combine an in-flight model edit with a later handoff", async () => {
+    const f = await fixture("openai");
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const gated = await mixedGateway(["gpt-5.4"], async () => { started.resolve(); await release.promise; });
+    try {
+      const worker = await addWorker(f.db, f.companyId, f.userId, gated.url, "openai", "First");
+      await f.patch({ assigneeAgentId: worker.id, assigneeAdapterOverrides: null }).expect(200);
+      const edit = f.patch({ assigneeAdapterOverrides: f.right, comment: "Use the new model" }).then(res => res);
+      await Promise.race([started.promise, edit.then(res => { throw new Error(`Unexpected response: ${res.status}`); })]);
+      await f.patch({ assigneeAgentId: f.alternative.id }).expect(200);
+      const before = await f.snapshot();
+      release.resolve();
+      expect((await edit).status).toBe(409);
+      expect(await f.snapshot()).toEqual(before);
+    } finally { release.resolve(); gated.close(); }
+  });
 
   it("refuses a model the gateway lists but the installed driver does not", async () => {
     const f = await fixture("openai");

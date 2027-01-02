@@ -42,7 +42,6 @@ async function selection(db: Db, agent: Agent, userId: string | null, overrides:
   if (!route || !provider) return;
   const environmentId = typeof task.environmentId === "string" ? task.environmentId : agent.defaultEnvironmentId;
   const catalog = await readPinnedPiChatModels(provider, environmentId);
-  if (!catalog) return;
   // The gateway adds paperclip/ if missing. Pi strips just that prefix; a nested namespace is part of the id.
   return { route, catalog, model, id: model.startsWith("paperclip/") ? model.slice("paperclip/".length) : model };
 }
@@ -59,12 +58,12 @@ export async function reportTaskModelMismatch(error: unknown): Promise<never> {
 
 async function modelMismatch(db: Db, agent: Agent, userId: string | null, overrides: unknown, task: TaskModelPlacement, cachedOnly = false) {
   const selected = await selection(db, agent, userId, overrides, task);
-  if (!selected || selected.catalog.has(selected.id)) return;
-  // Pi requires membership in this protocol's sealed catalog, even for an id another protocol doesn't know.
-  const { route, id, model } = selected;
+  if (!selected) return;
+  // The live endpoint and Pi's installed protocol catalog must both serve the model.
+  const { route, catalog, id, model } = selected;
   const offered = cachedOnly ? peekGatewayModels(route.url, route.connectionId)
     : await listGatewayModels(route.url, route.headers, route.connectionId);
-  return offered ? { id, model } : undefined;
+  return offered && (!offered.has(id) || (catalog && !catalog.has(id))) ? { id, model } : undefined;
 }
 
 export async function assertTaskModelConnection(db: Db, actor: AuthorizationActor | null, agent: Agent,
@@ -74,6 +73,16 @@ export async function assertTaskModelConnection(db: Db, actor: AuthorizationActo
   const refusal = () => explainMismatch(toolDb ?? db, actor, agent, userId, overrides, task, mismatch.model, mismatch.id);
   if (toolDb) throw new TaskModelMismatch(refusal);
   throw await refusal();
+}
+
+// An explicit handoff inherits the task's own model. Do this before taking locks or reopening a workspace.
+export async function checkInheritedTaskModel(db: Db, actor: AuthorizationActor, issue: Pick<typeof issues.$inferSelect,
+  "id" | "companyId" | "assigneeAgentId" | "assigneeAdapterOverrides" | "responsibleUserId" | "projectId" |
+  "parentId" | "executionPolicy" | "executionWorkspaceSettings">, agentId: string) {
+  if (issue.assigneeAgentId === agentId || !taskModel(issue.assigneeAdapterOverrides)) return;
+  const [agent] = await db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, issue.companyId)));
+  if (agent) await assertTaskModelConnection(db, actor, agent, issue.responsibleUserId, issue.assigneeAdapterOverrides,
+    { ...issue, environmentId: issue.executionWorkspaceSettings?.environmentId });
 }
 
 // Filter before counting: even the number of private tasks is not part of the agent edit response.
@@ -116,7 +125,7 @@ async function explainMismatch(db: Db, actor: AuthorizationActor | null, agent: 
       assigneeAgentId: candidate.id, assigneeUserId: null };
     if (!(await access.decide({ actor, action: "tasks:assign", resource: { type: "issue", companyId, ...scope }, scope })).allowed) continue;
     const fit = await selection(db, candidate, userId, { adapterConfig: { model } }, task);
-    if (!fit?.catalog.has(id)) continue;
+    if (!fit?.catalog?.has(id)) continue;
     if (await agentInteractionDenial(db, { companyId, actorAgentId: actor.agentId, operation: "assign",
       issueId: task.id, parentIssueId: task.parentId, targetAgentId: candidate.id })) continue;
     // reassign_task must also deliver a comment to its recipient.
