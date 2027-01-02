@@ -603,6 +603,8 @@ async function promoteDeferredWake(
   const promotedPayload = { ...workingCandidate.payload };
   delete promotedPayload["_paperclipWakeContext"];
   delete promotedPayload["queuedCommentInterrupt"];
+  // A Retry of a stopped yes names the card only in its context (findNextDeferredWake). Its turn has the card like the turn of any answered card.
+  if (workingCandidate.reason === "task_retry" && workingCandidate.deferredContextSeed.interactionStatus === "accepted") promotedPayload.mutation = "interaction";
 
   const promotedContextSeed: Record<string, unknown> = { ...workingCandidate.deferredContextSeed };
   if (pauseHold.activePauseHold) {

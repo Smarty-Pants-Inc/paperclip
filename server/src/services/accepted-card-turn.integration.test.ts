@@ -7,11 +7,15 @@ import { agents, agentWakeupRequests, authUsers, budgetIncidents, budgetPolicies
 import { longTaskConversation } from "../__tests__/helpers/long-task-conversation.js";
 import { nativeRestartFixture } from "../__tests__/helpers/native-restart.js";
 import { errorHandler } from "../middleware/index.js";
+import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { getStorageService } from "../storage/index.js";
 import { deliverBudgetResumeContinuations } from "./budget-resume-continuation.js";
 import { documentService } from "./documents.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { filterZombieCoalesceTarget } from "./heartbeat.js";
+import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "./heartbeat/queue.js";
+import { mergeCoalescedContextSnapshot } from "./heartbeat/run-preparation.js";
 import { issueService } from "./issues.js";
 import { ASSIGNED_WORK_CONTINUATION_SOURCE } from "./recovery/assigned-work-sweep.js";
 import { confirmationTurns, readQueuedInteractionResponse } from "./queued-interaction-response.js";
@@ -130,10 +134,19 @@ describe("a confirmation has one executing turn", () => {
         contextSnapshot: { issueId, taskId: issueId, commentId: said!.id, wakeCommentId: said!.id, source: "issue.comment", wakeReason: "issue_commented" } });
       return id;
     }
+    /** What waits behind this turn starts through the turn's own queue, as on a server that has just ended it. */
+    const release = async (runId: string) => {
+      const unexpected = async () => { throw new Error("unexpected escalation"); };
+      await createWakeQueue(db, { resolveResponsibleUserId: async (_company, _agent, context) => typeof context?.responsibleUserId === "string" ? context.responsibleUserId : person, resolveSessionBeforeForWakeup: async () => null,
+        getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+        wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
+        recovery: { escalateStrandedAssignedIssue: unexpected, escalateStrandedRecoveryIssueInPlace: unexpected } } as never)
+        .releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+    };
     /** The yes is older than the sweep's two minutes. */
     const age = (id: string) => db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '4 minutes'`, resolvedAt: sql`now() - interval '3 minutes'` }).where(eq(issueThreadInteractions.id, id));
     const sweep = async () => { await t.heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId }); await t.drain(); };
-    return { ...t, fall, member, other, age, sweep, page, path, decide, list, settle, message, joins, notes, lines, status, live: busy!.id };
+    return { ...t, fall, member, other, release, age, sweep, page, path, decide, list, settle, message, joins, notes, lines, status, live: busy!.id };
   }
 
   for (const chat of [false, true]) {
@@ -584,7 +597,7 @@ describe("a confirmation has one executing turn", () => {
     expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toHaveLength(since === "the Plan has changed" ? 1 : 0);
   }, 120_000);
 
-  it.each([["she", "a newer Plan"], ["she", "the same Plan"], ["another member", "the same Plan"]])("the yes's own turn is stopped, and %s presses Retry with %s: only her own Retry brings the yes, and only for the Plan she saw", async (who, which) => {
+  for (const path of ["the Retry's own start", "the stopped turn's queue"]) it.each([["she", "a newer Plan"], ["she", "the same Plan"], ["another member", "the same Plan"]])(`${path}: the yes's own turn is stopped, and %s presses Retry with %s: only her own Retry brings the yes, and only for the Plan she saw`, async (who, which) => {
     const t = await scenario(false, 1, true);
     const plan = await approvedPlan(t);
     await t.settle("listed");
@@ -595,7 +608,8 @@ describe("a confirmation has one executing turn", () => {
     if (which === "a newer Plan") await documentService(t.db).upsertIssueDocument({ issueId: t.issueId, key: "plan", format: "markdown", body: "File only March.", baseRevisionId: plan.revision, createdByUserId: t.person });
     const before = (await t.turns()).length, actorId = who === "she" ? t.person : await t.member();
     await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId, actorSource: "session", observedRunId: stopped.id, idempotencyKey: randomUUID() });
-    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    if (path === "the Retry's own start") await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    else await t.release(stopped.id);
     await t.drain();
     const turns = (await t.turns()).slice(before), brings = who === "she" && which === "the same Plan";
     expect(turns).toHaveLength(1);
@@ -669,7 +683,7 @@ describe("a confirmation has one executing turn", () => {
     expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toHaveLength(1);
   }, 120_000);
 
-  it.each(["nobody writes", "she writes"])("she stops the yes's turn and presses Retry, that turn gets no computer, and %s: the yes comes once all the same", async then => {
+  for (const path of ["the Retry's own start", "the stopped turn's queue"]) it.each(["nobody writes", "she writes"])(`${path}: she stops the yes's turn and presses Retry, that turn gets no computer, and %s: the yes comes once all the same`, async then => {
     const t = await scenario(false, 1, true);
     const card = await t.decide();
     await t.settle("listed");
@@ -680,7 +694,8 @@ describe("a confirmation has one executing turn", () => {
     const before = (await t.turns()).length;
     await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.person, actorSource: "session", observedRunId: stopped.id, idempotencyKey: randomUUID() });
     t.hooks.beforeSelection = async () => { throw new Error("The sandbox didn't come up"); };
-    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    if (path === "the Retry's own start") await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    else await t.release(stopped.id);
     await t.drain();
     t.hooks.beforeSelection = async () => {};
     expect((await t.turns()).slice(before)).toEqual([]);

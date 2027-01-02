@@ -110,6 +110,7 @@ import { nativeStatusRetryIntents } from "../../../services/native-runtime/nativ
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
+import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../../../services/stopped-accepted-confirmation.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
@@ -502,6 +503,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
+        // A Retry of a stopped yes brings the card along, here as in the Retry's own start (queue.ts). Otherwise it depends on who starts it first.
+        // Only the turn's context gets it: a request with a card's answer in it would be called off, because the stopped turn has had that answer.
+        const stopped = row.reason === "task_retry" ? readTaskRetryIntent(row.payload)?.acceptedConfirmationOrigin : undefined;
+        const again = stopped && await readStrandedAcceptedConfirmation(tx as unknown as Db, { companyId, issueId, interactionId: stopped.interactionId, requiredResolvedByUserId: stopped.resolvedByUserId });
+        if (again && again.kind === stopped.interactionKind) row.payload = { ...row.payload,
+          [DEFERRED_WAKE_CONTEXT_KEY]: { ...parseObject(row.payload?.[DEFERRED_WAKE_CONTEXT_KEY]), ...buildAcceptedConfirmationWakeFields(again).contextSnapshot } };
         // A yes that its person's later word or a newer Plan has overtaken ends here, before it becomes a turn: what waits behind it goes on.
         const overtaken = row.payload?.mutation === "interaction" && !row.payload.queuedCommentInterrupt
           ? await confirmationStartEnded(tx, { companyId }, parseObject(row.payload[DEFERRED_WAKE_CONTEXT_KEY])) : null;
