@@ -2225,9 +2225,17 @@ impl CodexProviderState {
             .tool_bridge
             .pending_calls()
             .any(|pending| pending.call_id == call_id);
-        let call =
-            self.tool_bridge
-                .begin_call(call_id.to_owned(), operation_id.to_owned(), input.clone());
+        let begin = if self.config.provider == "pi_rpc" {
+            ProviderToolBridge::begin_pi_call
+        } else {
+            ProviderToolBridge::begin_call
+        };
+        let call = begin(
+            &mut self.tool_bridge,
+            call_id.to_owned(),
+            operation_id.to_owned(),
+            input.clone(),
+        );
         let call = call.map_err(|error| {
             if !error.is_retryable() {
                 self.record_terminal_tool_rejection(operation_id, false);
@@ -6156,6 +6164,16 @@ impl CodexCommandExecutor {
                     }),
                 )],
             });
+        }
+        if next_state.config.provider == "pi_rpc" {
+            next_state
+                .tool_bridge
+                .keep_newest_pi_answers()
+                .map_err(|error| {
+                    DurableRunnerError::invalid(format!(
+                        "failed to release old semantic tool results: {error}"
+                    ))
+                })?;
         }
         let terminal_tool_authoritative =
             terminal_tool_input
