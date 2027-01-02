@@ -1,6 +1,3 @@
-import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
-import { redactCurrentUserText } from "../../log-redaction.js";
-import { instanceSettingsService } from "../instance-settings.js";
 import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
@@ -10,7 +7,7 @@ import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
-import { assertAgentInteraction } from "../agent-interaction-policy.js";
+import { assertAgentInteraction, withoutRefusedMentions } from "../agent-interaction-policy.js";
 import { forbidden, HttpError } from "../../errors.js";
 import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_DELIVERY_DENIED, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
@@ -56,13 +53,11 @@ import type { CreateIssueThreadInteraction, SchemaBlock } from "@paperclipai/sha
 import {
   agentWakeupRequests,
   agents,
-  companies,
   approvals,
   completionContracts,
   heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
-  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -91,6 +86,8 @@ import { getNativeReviewAssignment, type NativeReviewAssignmentContext } from ".
 import {
   readNativeBoardResponseWaitSource,
   readNativeBoardResponseWaitOrigin,
+  readNativeCarriedMessageReply,
+  unpostedBoardReply,
   type NativeBoardResponseWaitOrigin,
   type NativeBoardResponseWaitSource,
 } from "./native-board-response-wait.js";
@@ -646,27 +643,6 @@ async function validateGovernanceGate(
     .then((rows) => rows[0] ?? null);
   if (!approval) throw new Error("native_governance_gate_resolved");
   return approval.id;
-}
-
-/** Compare without rewriting either post. A fence or an indented paragraph can contain code:
- * keep leading whitespace throughout that answer rather than guess where the code ends. */
-function boardReplyForComparison(body: string): string {
-  const mayContainCode = /```|~~~|(?:^|\n[ \t]*\r?\n)(?: {4}| {0,3}\t)/.test(body);
-  if (mayContainCode) return body.trimEnd().split(/\r?\n/).map(line => line.trimEnd()).join("\n");
-  return body.trim().split(/\r?\n/).map(line => line.trim()).join("\n");
-}
-
-/** The body addComment stores for an agent's comment: links on an invented host relativized and the current user's
- * name censored as configured (issues.ts addComment). */
-async function storedAgentCommentBody(db: Db, companyId: string, body: string): Promise<string> {
-  const linked = mayContainInventedHostLink(body)
-    ? relativizeInventedHostLinks(body, {
-      companyPrefix: await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId))
-        .then(rows => rows[0]?.issuePrefix ?? null),
-      ownOrigin: instancePublicOrigin(),
-    })
-    : body;
-  return redactCurrentUserText(linked, { enabled: (await instanceSettingsService(db).getGeneral({ db })).censorUsernameInLogs });
 }
 
 /** An effect carries the result's words to a wake, a task or a person: masked as
@@ -2689,44 +2665,33 @@ export async function commitNativeStatusDecision(input: {
         { agentId: planWait.source.agentId, runId: input.runId }, undefined, tx,
       );
     }
-    let boardReply: Awaited<ReturnType<typeof readInterruptedPreparationReply>> =
-      reasonCode === "board_response_waiting" ? boardResponseWait : null;
-    // The interrupted preparation lane can owe a reply, not a new wait or wake.
-    if (reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && input.decision.statusAction === "in_progress" &&
-        !input.decision.effects.length && coordinator.resultId &&
-        originRun?.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON) {
-      try {
-        boardReply = await readInterruptedPreparationReply(tx as unknown as Db, issue, {
-          runId: input.runId, agentId: originRun.agentId, attempt: originRun.scheduledRetryAttempt, resultId: coordinator.resultId,
-        });
-      } catch (error) {
-        if (isExternalChatWaitAuthorizationContention(error)) throw new NativeStatusRaceError();
-        throw error;
+    if (originRun?.agentId && (reasonCode === "board_response_waiting" || reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON)) {
+      const binding = { companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: originRun.agentId };
+      const db = tx as unknown as Db;
+      let reply: Parameters<typeof unpostedBoardReply>[2] | null =
+        reasonCode === "board_response_waiting" ? boardResponseWait : await readNativeCarriedMessageReply(db, binding);
+      // The interrupted preparation lane can owe a reply, not a new wait or wake.
+      if (!reply && reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && input.decision.statusAction === "in_progress" &&
+          !input.decision.effects.length && coordinator.resultId &&
+          originRun.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON) {
+        try {
+          reply = await readInterruptedPreparationReply(db, issue, {
+            runId: input.runId, agentId: originRun.agentId, attempt: originRun.scheduledRetryAttempt, resultId: coordinator.resultId,
+          });
+        } catch (error) {
+          if (isExternalChatWaitAuthorizationContention(error)) throw new NativeStatusRaceError();
+          throw error;
+        }
       }
-    }
-    if (boardReply) {
-      // The answer is posted masked. The agent may already have posted the same answer itself, as written: that
-      // comment is the answer (addComment reuses only an identical body, and the masked body differs). It is
-      // compared as addComment stored it, after the same link and name changes.
-      // Compared here, not in SQL: the answer as written is never bound into a query, whose error text keeps its values.
-      const storedAnswer = boardReplyForComparison(
-        await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardReply.sourceReplyText),
-      );
-      const postedAsWritten = (await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
-        eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
-        eq(issueComments.createdByRunId, input.runId), eq(issueComments.authorType, "agent"),
-        eq(issueComments.authorAgentId, boardReply.source.agentId),
-        isNull(issueComments.deletedAt),
-      ))).some(comment => boardReplyForComparison(comment.body) === storedAnswer);
-      // The answer and passive-wait receipt commit together. In particular,
-      // no chat presentation authorization is supplied: this is Board-only.
-      if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
-        input.issueId,
-        boardReply.replyText,
-        { agentId: boardReply.source.agentId, runId: input.runId },
-        undefined,
-        tx,
-      );
+      // A mention that an agent's switch refuses would take the whole decision along, the wait too, and the agent would go
+      // on without the person's answer. Post it as the plain name, and compare it so: the agent may have posted that itself.
+      const author = { companyId: input.companyId, issueId: input.issueId, actorAgentId: binding.agentId, lock: true };
+      const parts = reply && await withoutRefusedMentions(db, author, reply.parts);
+      const text = reply && parts && await unpostedBoardReply(db, binding, { ...reply, parts });
+      // The very text that addComment checks: joining the parts must not bring a refusal back.
+      const body = text && (await withoutRefusedMentions(db, author, [text]))?.[0];
+      // Commit with the wait, without granting chat presentation authority.
+      if (body) await issueService(db).addComment(input.issueId, body, { agentId: binding.agentId, runId: input.runId }, undefined, tx);
     }
 
     if (input.decision.statusAction === "done" && issue.status !== "done" &&

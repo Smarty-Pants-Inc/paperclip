@@ -28,6 +28,7 @@ export async function readInterruptedPreparationReply(tx: Db, issue: typeof issu
   let sessionId: string | null = null;
   let contractId: string | null = null;
   let contractSha: string | null = null;
+  let sourceCommentId: string | null = null;
   for (let n = attempt; n >= 0; n--) {
     const [run] = await tx.select({ status: runs.status, resultJson: runs.resultJson,
       parent: runs.retryOfRunId, request: runs.wakeupRequestId, reason: runs.scheduledRetryReason,
@@ -74,8 +75,9 @@ export async function readInterruptedPreparationReply(tx: Db, issue: typeof issu
         and (newer.created_at, newer.id) > (${comments.createdAt}, ${comments.id}))`,
     )).for("share", { noWait: true });
     if (!question) return null;
+    sourceCommentId = question.id;
   }
-  if (!sessionId || !contractId || !contractSha) return null;
+  if (!sessionId || !contractId || !contractSha || !sourceCommentId) return null;
   const binding = { companyId, issueId, agentId, runId };
   await lockNativeGovernanceSources({ db: tx, companyId, issueId });
   if (await pendingNativeGovernance({ db: tx, ...binding, executionState: issue.executionState })) return null;
@@ -99,5 +101,5 @@ export async function readInterruptedPreparationReply(tx: Db, issue: typeof issu
   // Give the resolver no summary to fall back to. Only final prose can qualify.
   const reply = resolveHeartbeatRunResponse({ resultJson: null, finalAgentMessage });
   if (reply.decision.chosenSource !== "final_agent_message" || !reply.sourceText || !reply.text) return null;
-  return { source: { agentId }, replyText: reply.text, sourceReplyText: reply.sourceText };
+  return { parts: [reply.sourceText], source: { sourceCommentId } };
 }

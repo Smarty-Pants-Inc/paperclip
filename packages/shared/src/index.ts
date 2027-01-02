@@ -2897,6 +2897,7 @@ export {
   parseRoutineMentionHref,
   parseSkillMentionHref,
   parseUserMentionHref,
+  unlinkAgentMentions,
   type ParsedAgentMention,
   type ParsedProjectMention,
   type ParsedRoutineMention,
