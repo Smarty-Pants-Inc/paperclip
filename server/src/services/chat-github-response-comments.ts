@@ -67,17 +67,47 @@ const isRequestPause = (source: Source, comment: Comment) =>
   comment.body?.startsWith(`${GITHUB_PAUSED_STATUS_TEXT}\n\n`) && comment.body.includes(requestResponseMarker(source)) &&
   comment.body.includes(statusMarker) && !comment.body.includes("<!-- paperclip-response-state:final -->");
 
-async function findResponseComment(source: Source, api: Api, legacyMarkers: string[] = []): Promise<Comment | null> {
+async function* responsePages(source: Source, api: Api) {
   const list = source.replyId ? `/pulls/${source.number}/comments` : `/issues/${source.number}/comments`;
-  let legacy: Comment | null = null;
   for (let page = 1; page <= 100; page++) {
     const rows = await api.request<Comment[]>(`${list}?per_page=100&page=${page}`);
-    const found = rows.find(row => row.body?.includes(responseMarker(source)) && row.user?.login === source.endpoint.botUsername);
-    if (found) return found;
-    legacy ??= rows.find(row => legacyMarkers.some(marker => row.body?.includes(marker)) && row.user?.login === source.endpoint.botUsername) ?? null;
-    if (rows.length < 100) return legacy;
+    yield rows.filter(row => row.user?.login === source.endpoint.botUsername);
+    if (rows.length < 100) return;
   }
   throw conflict("GitHub history is too large to safely recover the response");
+}
+
+async function findResponseComment(source: Source, api: Api, legacyMarkers: string[] = []): Promise<Comment | null> {
+  const marker = responseMarker(source);
+  let legacy: Comment | null = null;
+  for await (const rows of responsePages(source, api)) {
+    const found = rows.find(row => row.body?.includes(marker));
+    if (found) return found;
+    legacy ??= rows.find(row => legacyMarkers.some(marker => row.body?.includes(marker))) ?? null;
+  }
+  return legacy;
+}
+
+/** Choose under the publication lease, before either a POST or a PATCH. A
+ * missing receipt doesn't rule out a visible pause (or a successful edit).
+ * Read the thread once for the whole group, not once per joined message. */
+async function ownsExhaustionNotice(source: Source, api: Api, group: { deliveryIds: string[]; live: string[] }, body: string) {
+  if (!group.live.includes(source.delivery.id)) return false;
+  if (group.deliveryIds.length === 1) return true;
+  const members = group.deliveryIds.map(id => ({ ...source, delivery: { ...source.delivery, id } }));
+  const byMarker = new Map(members.map(member => [requestResponseMarker(member), member]));
+  const paused = new Set<string>();
+  for await (const rows of responsePages(source, api)) {
+    for (const row of rows) {
+      const marker = row.body?.match(/<!-- paperclip-response:[a-f0-9]{64} -->/)?.[0];
+      const member = marker && byMarker.get(marker);
+      if (!member || !row.body?.includes(responseMarker(member))) continue;
+      if (holdsStatusNotice(row.body) && row.body.startsWith(`${body}\n\n`)) return false;
+      if (isRequestPause(member, row)) paused.add(member.delivery.id);
+    }
+  }
+  // Both lists are newest first. Prefer editing a pause to posting beside it.
+  return (group.live.find(id => paused.has(id)) ?? group.live[0]) === source.delivery.id;
 }
 
 /** One durable, App-owned comment per accepted request. Callers hold the same
@@ -331,15 +361,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       throw forbidden("Invalid GitHub request repository");
     return { ...row, repositoryId, repository: match[1]!, number: Number(match[2]), replyId: match[3] ?? null };
   }
-  /** Fork: a message of the same group already has a status on GitHub, which says it or is edited to say it. Or a later request,
-   * whose message nobody removed, has the pull request's one comment. */
-  async function toldOrOvertaken(source: Source, api: Api, group: { deliveryIds: string[]; live: string[] }) {
-    for (const id of group.live) {
-      if (id === source.delivery.id) continue;
-      const joined = { ...source, delivery: { ...source.delivery, id } };
-      const comment = await findResponseComment(joined, api);
-      if (comment?.body?.includes(requestResponseMarker(joined)) && holdsAnyStatus(comment.body)) return true;
-    }
+  /** A later request whose message nobody removed owns the pull request's one comment. */
+  async function overtaken(source: Source, group: { deliveryIds: string[] }) {
     if (!isMainPullResponse(source)) return false;
     const [newer] = await db.select({ id: chatActions.id }).from(chatActions)
       .innerJoin(chatDeliveries, and(eq(chatDeliveries.id, chatActions.deliveryId), eq(chatDeliveries.companyId, chatActions.companyId)))
@@ -533,18 +556,21 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         }
       }
       const api = await repositoryApi();
-      const recovered = onlyExisting ? await findResponseComment(source, api) : null;
+      const superseded = outOfTries && !outOfTries.removed &&
+        !await ownsExhaustionNotice(source, api, outOfTries, finalBody);
+      const recovered = onlyExisting && !superseded ? await findResponseComment(source, api) : null;
       // Fork: GitHub shows no pause for this request that could say it, so the notice is a comment of its own.
-      if (outOfTries?.speaks && onlyExisting && closingPause && !(recovered && isRequestPause(source, recovered))
-        && (!recovered || isMainPullResponse(source)) && !await toldOrOvertaken(source, api, outOfTries))
+      if (outOfTries && !outOfTries.removed && !superseded && onlyExisting && closingPause && !(recovered && isRequestPause(source, recovered))
+        && (!recovered || isMainPullResponse(source)) && !await overtaken(source, outOfTries))
         return writeGitHubResponseComment(db, source, api, lease,
           { body: finalBody, final: true, status: true, notStarted: true, versionAt: new Date() }, assertCurrent);
-      if (onlyExisting && (!recovered || (closingPause && !isRequestPause(source, recovered)))) {
+      if (superseded || (onlyExisting && (!recovered || (closingPause && !isRequestPause(source, recovered))))) {
         const existing = await stageResponse(db, source);
         await lease.commit(async tx => {
           if (revisitedBy) await parkRevisit(tx, existing, revisitedBy);
           else await tx.update(chatActions).set({ status: closingPause ? "processed" : "cancelled", updatedAt: new Date(),
-            result: closingPause ? { final: true, statusNotice: false, code: "task_closed" } : { final: true, code: "run_already_answered" },
+            result: superseded ? { ...existing.result, final: true, statusNotice: false, code: "status_superseded" }
+              : closingPause ? { final: true, statusNotice: false, code: "task_closed" } : { final: true, code: "run_already_answered" },
           }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`${chatActions.result}->>'final' is distinct from 'true'`));
           await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
             companyId: source.endpoint.companyId, endpointId: source.endpoint.id,

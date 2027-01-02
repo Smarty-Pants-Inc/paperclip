@@ -46,12 +46,12 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     const [delivery] = await tx
       .select()
       .from(chatDeliveries)
-      .where(eq(chatDeliveries.id, action.deliveryId!))
+      .where(and(eq(chatDeliveries.companyId, action.companyId), eq(chatDeliveries.id, action.deliveryId!)))
       .for("update", { noWait: true });
     const [currentAction] = await tx
       .select()
       .from(chatActions)
-      .where(eq(chatActions.id, action.id))
+      .where(and(eq(chatActions.companyId, action.companyId), eq(chatActions.id, action.id)))
       .for("update", { noWait: true });
     if (
       !currentAction ||
@@ -88,7 +88,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     const [receipt] = await tx
       .select()
       .from(agentWakeupRequests)
-      .where(eq(agentWakeupRequests.id, action.id))
+      .where(and(eq(agentWakeupRequests.companyId, action.companyId), eq(agentWakeupRequests.id, action.id)))
       .for("update", { noWait: true });
     const ownerId =
       receipt?.payload?.coalescedIntoWakeupRequestId ?? receipt?.id;
@@ -99,7 +99,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
         : await tx
           .select()
           .from(agentWakeupRequests)
-          .where(eq(agentWakeupRequests.id, ownerId))
+          .where(and(eq(agentWakeupRequests.companyId, action.companyId), eq(agentWakeupRequests.id, ownerId)))
           .for("update", { noWait: true })
           .then((rows) => rows[0]);
     const resolved = resolveInboundWakeReceipt(
@@ -175,6 +175,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       .innerJoin(
         coalescedReceipt,
         and(
+          eq(coalescedReceipt.companyId, chatActions.companyId),
           eq(coalescedReceipt.id, chatActions.id),
           sql`${coalescedReceipt.payload}->>'coalescedIntoWakeupRequestId' = ${deferredOwner.id}::text`,
         ),
@@ -220,10 +221,11 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           sql`${chatActions.payload}->>'commentId' = ${chatPublications.commentId}::text`,
         ),
       )
-      .innerJoin(visibleQueuedReceipt, eq(visibleQueuedReceipt.id, chatActions.id))
+      .innerJoin(visibleQueuedReceipt, and(eq(visibleQueuedReceipt.companyId, chatActions.companyId), eq(visibleQueuedReceipt.id, chatActions.id)))
       .innerJoin(
         visibleQueuedOwner,
-        sql`${visibleQueuedOwner.id} = case when ${visibleCoalescedOwnerId} is null then ${visibleQueuedReceipt.id} else ${visiblePayloadUuid(visibleCoalescedOwnerId)} end`,
+        and(eq(visibleQueuedOwner.companyId, chatPublications.companyId),
+          sql`${visibleQueuedOwner.id} = case when ${visibleCoalescedOwnerId} is null then ${visibleQueuedReceipt.id} else ${visiblePayloadUuid(visibleCoalescedOwnerId)} end`),
       )
       .where(
         and(
@@ -276,7 +278,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       .from(outOfTriesOwner)
       .innerJoin(chatActions, and(eq(chatActions.companyId, outOfTriesOwner.companyId),
         sql`${chatActions.payload}->>'issueId' = ${outOfTriesOwner.payload}->>'issueId'`))
-      .innerJoin(coalescedReceipt, and(eq(coalescedReceipt.id, chatActions.id),
+      .innerJoin(coalescedReceipt, and(eq(coalescedReceipt.companyId, chatActions.companyId), eq(coalescedReceipt.id, chatActions.id),
         sql`${coalescedReceipt.payload}->>'coalescedIntoWakeupRequestId' = ${outOfTriesOwner.id}::text`))
       .where(ranOutOfTries);
     return db.$with("notice_candidate_ids").as(
@@ -360,7 +362,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     return baseSelect.from(settledWakes)
       .innerJoin(
         agentWakeupRequests,
-        eq(agentWakeupRequests.id, chatActions.id),
+        and(eq(agentWakeupRequests.companyId, chatActions.companyId), eq(agentWakeupRequests.id, chatActions.id)),
       )
       .innerJoin(
         owner,
@@ -483,7 +485,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           const [receipt] = await tx
             .select()
             .from(agentWakeupRequests)
-            .where(eq(agentWakeupRequests.id, action.id));
+            .where(and(eq(agentWakeupRequests.companyId, action.companyId), eq(agentWakeupRequests.id, action.id)));
           const ownerId =
             receipt?.payload?.coalescedIntoWakeupRequestId ?? receipt?.id;
           if (
@@ -507,7 +509,8 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
                 eq(chatPublications.idempotencyKey, queuedKey),
               ),
             );
-          const [owner] = ownerId === receipt!.id ? [receipt!] : await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ownerId));
+          const [owner] = ownerId === receipt!.id ? [receipt!] : await tx.select().from(agentWakeupRequests)
+            .where(and(eq(agentWakeupRequests.companyId, action.companyId), eq(agentWakeupRequests.id, ownerId)));
           const outOfTries = Boolean(owner && chatWakeOutOfTries(owner));
           // Only the exact original notice may be retired; never post a failure
           // notice for input which never received a provider queue acknowledgement.

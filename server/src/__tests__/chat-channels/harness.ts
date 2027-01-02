@@ -28,7 +28,7 @@ import { resolveChatRunPresentationAuthorizationReason } from "../../services/ch
 import { startEmbeddedPostgresTestDatabase } from "../helpers/embedded-postgres.js";
 import { type TestDb, slackProtocolCapture, slackProtocolDatabaseUrl, externalTestDatabaseUrl, FakeChatSdkRuntime, uniqueDiscordApplicationId, fakeSlackFetch, fakeDiscordFetch, fakeTelegramFetch, chatSdkProvider, makeThread, makeMessage } from "./providers.js";
 
-export function createChatChannelHarness() {
+export function createChatChannelHarness(createHeartbeat?: (db: TestDb) => ChatChannelServiceOptions["heartbeat"]) {
   let db!: TestDb;
   let tempDb: Awaited<
     ReturnType<typeof startEmbeddedPostgresTestDatabase>
@@ -389,7 +389,7 @@ export function createChatChannelHarness() {
     );
     const service = chatChannelService(db, {
       fetch: providerFetch,
-      heartbeat: { cancelRun, wakeup: receiptBackedWakeup(wakeup) },
+      heartbeat: createHeartbeat?.(db) ?? { cancelRun, wakeup: receiptBackedWakeup(wakeup) },
       publicBaseUrl: "https://paperclip.example",
       runtime: runtime as unknown as ChatSdkRuntime,
       ...serviceOverrides,

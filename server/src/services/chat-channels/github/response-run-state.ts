@@ -67,15 +67,14 @@ export async function joinedDeliveries(db: DbOrTransaction, input: { companyId: 
 export const liveSourceComment = sql`exists (select 1 from ${issueComments} source_comment where source_comment.company_id = ${chatActions.companyId}
   and source_comment.id::text = ${chatActions.payload}->>'commentId' and source_comment.deleted_at is null)`;
 
-/** Fork: a request that went through all its tries. Whoever wrote it and the messages that joined it is told once: `speaks` is the
- * newest of them that nobody removed. An automatic review has its check instead. */
+/** Live mentions in preference order for a single notice. Automatic reviews have their own checks. */
 export async function outOfTriesGroup(db: DbOrTransaction, input: { companyId: string; issueId: string; deliveryId: string }) {
   const [own] = await db.select({ requestId: sql<string>`${joinedRequestId}` }).from(chatActions)
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId), eq(agentWakeupRequests.id, chatActions.id)))
     .where(and(eq(chatActions.companyId, input.companyId), eq(chatActions.deliveryId, input.deliveryId), sql`${chatActions.kind} = 'inbound_wakeup'`));
   const group = own ? await joinedDeliveries(db, { ...input, requestId: own.requestId }) : [];
   const live = group.filter(message => !message.removed && !message.automatic).map(message => message.deliveryId);
-  return { deliveryIds: group.map(message => message.deliveryId), live, speaks: live[0] === input.deliveryId,
+  return { deliveryIds: group.map(message => message.deliveryId), live,
     removed: group.find(message => message.deliveryId === input.deliveryId)?.removed ?? true };
 }
 
