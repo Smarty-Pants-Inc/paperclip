@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
 import { recordRequirements, responsibilities, routines, type Db } from "@paperclipai/db";
@@ -14,6 +15,7 @@ import {
   updateRequirementSchema,
   upsertRequirementSchema,
   upsertRoutineEventTriggerSchema,
+  type RoutineEventTriggerDto,
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { forbidden, notFound, unauthorized } from "../errors.js";
@@ -49,6 +51,7 @@ import {
   type FiledTask,
 } from "../services/coordination/index.js";
 import { logActivitiesBatch } from "../services/activity-log.js";
+import { withBefore } from "../services/locked-before.fork.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
@@ -62,6 +65,12 @@ const listRequirementsQuerySchema = z.object({
     .optional()
     .default(false),
 });
+
+/** Fork: what is different now about a trigger on records, for the activity log (person-decided-since.ts). */
+const EVENT_TRIGGER_FIELDS = ["kind", "label", "enabled", "watchDatabaseId", "watchRequirementId", "eventTypes", "enteredCel", "filterCel", "batchWindowSeconds", "maxBatchSize"] as const;
+function changedEventTriggerKeys(before: Partial<RoutineEventTriggerDto>, after: RoutineEventTriggerDto) {
+  return EVENT_TRIGGER_FIELDS.filter((field) => !isDeepStrictEqual(before[field], after[field]));
+}
 
 export function coordinationRoutes(
   db: Db,
@@ -606,7 +615,7 @@ export function coordinationRoutes(
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
     const actor = await resolveRecordServiceActor(db, req, routine.companyId);
     const body = upsertRoutineEventTriggerSchema.parse(req.body);
-    const trigger = await upsertRoutineEventTrigger(db, routineId, body, actor);
+    const { saved: trigger, before } = await withBefore<RoutineEventTriggerDto, Partial<RoutineEventTriggerDto>>({}, () => upsertRoutineEventTrigger(db, routineId, body, actor));
     await logCoordActivity(
       req,
       routine.companyId,
@@ -617,6 +626,8 @@ export function coordinationRoutes(
         triggerId: trigger.id,
         kind: trigger.kind,
         watchDatabaseId: trigger.watchDatabaseId,
+        // Fork: read by person-decided-since.ts. Whether it is a new one, or what is different now and whether it is on.
+        ...(!body.triggerId ? { created: true } : before.kind ? { changedKeys: changedEventTriggerKeys(before, trigger), enabled: trigger.enabled } : {}),
       },
     );
     res.status(201).json({ eventTrigger: trigger, trigger });

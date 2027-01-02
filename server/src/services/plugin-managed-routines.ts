@@ -1,7 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  activityPluginCallers,
   agents,
   heartbeatRuns,
   pluginManagedResources,
@@ -22,6 +21,8 @@ import type {
 import { isUuidLike, ROUTINE_STATUSES } from "@paperclipai/shared";
 import { notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import { keepPluginCaller } from "./activity-plugin-callers.js";
+import { withBefore } from "./locked-before.fork.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { routineService } from "./routines.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -350,7 +351,7 @@ export function pluginManagedRoutineService(
       const [run] = origin.runId && isUuidLike(origin.runId) ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, origin.agentId), eq(heartbeatRuns.id, origin.runId))) : [];
       const activity = await logActivity(tx, entry, publications);
-      if (activity) await tx.insert(activityPluginCallers).values({ activityId: activity.id, companyId, agentId: origin.agentId, runId: run?.id ?? null });
+      if (activity) await keepPluginCaller(tx, entry, activity.id, { agentId: origin.agentId, runId: run?.id ?? null });
     });
     publications.forEach(publishActivity);
   }
@@ -515,7 +516,8 @@ export function pluginManagedRoutineService(
       }
       updatePatch.status = patch.status as RoutineStatus;
     }
-    const updated = await routinesSvc.update(current.routine.id, updatePatch, { agentId: null, userId: null });
+    const { routine: known } = current;
+    const { saved: updated, before } = await withBefore(known, () => routinesSvc.update(known.id, updatePatch, { agentId: null, userId: null }));
     if (!updated) throw notFound("Managed routine not found");
     await logPluginEntry({
       companyId,
@@ -528,7 +530,7 @@ export function pluginManagedRoutineService(
         sourcePluginKey: options.pluginKey,
         managedResourceKey: declaration.routineKey,
         status: updated.status,
-        changedKeys: updated.status === current.routine.status ? [] : ["status"],
+        changedKeys: updated.status === before.status ? [] : ["status"],
       },
     });
     const routine = await getRoutineWithManagedBy(companyId, declaration);

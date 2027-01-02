@@ -670,6 +670,8 @@ export type PrimaryAgentLinkExchangeHandler = (input: {
   rawBody: Buffer;
   /** Acts consume their signed statement inside the receipt claim, before any dispatch. */
   admitAct?: (tx: Db) => Promise<PrimaryAgentLinkExchangeAnswer | null>;
+  /** A message keeps the key that signed it only once it is accepted: in its own transaction, on the half as it is locked there. */
+  noteKey?: (tx: Db, half: PrimaryAgentLinkRow) => Promise<void>;
 }) => Promise<PrimaryAgentLinkExchangeAnswer>;
 
 const exchangeHandlers = new Map<PrimaryAgentLinkExchangeKind, PrimaryAgentLinkExchangeHandler>();
@@ -879,8 +881,9 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
     };
     return { answer: await handler({ db, ...verified, admitAct }), authenticated: true };
   }
-  await noteVerifiedKey(db, link, signer, statement.claims.link_keys ?? []);
-  return { answer: await handler({ db, ...verified }), authenticated: true };
+  // The half can have moved on since it was read. So the message's handler keeps the key, after it has compared the generations under the lock.
+  const noteKey = (tx: Db, half: PrimaryAgentLinkRow) => noteVerifiedKey(tx, half, signer, statement.claims.link_keys ?? []);
+  return { answer: await handler({ db, ...verified, noteKey }), authenticated: true };
 }
 
 const NEVER_CONNECTED = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);

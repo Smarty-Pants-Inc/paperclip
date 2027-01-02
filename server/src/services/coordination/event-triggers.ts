@@ -12,6 +12,7 @@ import {
 import { filterRecordEventTriggersForTrustInTx } from "./event-trigger-trust.js";
 import { notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { tellBefore } from "../locked-before.fork.js";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { idleDeadlineRowLimit, isFutureIdleDeadline, type IdleDeadlineSnapshot } from "../idle-deadline-types.js";
@@ -168,6 +169,9 @@ export async function upsertRoutineEventTrigger(
     let saved: RoutineEventTriggerRow;
 
     if (input.triggerId) {
+      const [before] = await tx.select().from(routineEventTriggers)
+        .where(and(eq(routineEventTriggers.companyId, routine.companyId), eq(routineEventTriggers.routineId, routine.id), eq(routineEventTriggers.id, input.triggerId))).for("update");
+      if (before) tellBefore(before);
       const [updated] = await tx
         .update(routineEventTriggers)
         .set({

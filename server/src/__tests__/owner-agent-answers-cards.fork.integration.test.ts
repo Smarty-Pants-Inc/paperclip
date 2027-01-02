@@ -12,7 +12,7 @@ import { createServer, request as rawRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { and, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import express from "express";
 import request from "supertest";
@@ -58,6 +58,7 @@ import {
   projects,
   decisions,
   recordRequirements,
+  routineRevisions,
   runIdentityContexts,
   toolActionRequests,
   toolApplications,
@@ -89,6 +90,7 @@ import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
 import { primaryAgentRoutes } from "../routes/primary-agent.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { projectRoutes } from "../routes/projects.js";
+import { routineRoutes } from "../routes/routines.js";
 import { secretRoutes } from "../routes/secrets.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
@@ -194,7 +196,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     (db: typeof ctx.db) => issueRoutes(db, storage), (db: typeof ctx.db) => projectRoutes(db), (db: typeof ctx.db) => costRoutes(db), approvalRoutes, attentionRoutes, inboxDismissalRoutes, decisionQueueRoutes, primaryAgentListingRoutes,
     agentRoutes, (db: typeof ctx.db) => instanceSettingsRoutes(db), (db: typeof ctx.db) => toolAccessRoutes(db, gatewayOptions),
     (db: typeof ctx.db) => toolGatewayRoutes(db, gatewayFor(db)), (db: typeof ctx.db) => issueTreeControlRoutes(db), (db: typeof ctx.db) => headlessQueuesEventsRoutes(db),
-    (db: typeof ctx.db) => decisionRoutes(db, { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeatService(db).wakeup) }), (db: typeof ctx.db) => secretRoutes(db), (db: typeof ctx.db) => coordinationRoutes(db)] as never[];
+    (db: typeof ctx.db) => decisionRoutes(db, { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeatService(db).wakeup) }), (db: typeof ctx.db) => secretRoutes(db), (db: typeof ctx.db) => coordinationRoutes(db), (db: typeof ctx.db) => routineRoutes(db)] as never[];
   const app = (actor: unknown) => routeApp(ctx.db, actor as never, ...(mounts as Parameters<typeof routeApp>[2][]));
 
   /**
@@ -4179,6 +4181,74 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(answerOf(await acceptCard(sp.http, asked.card))).toEqual(expected);
     await over(sp.runId);
   }, 60_000);
+
+  it("A43h: whichever way the turn takes a schedule of P's own routine away, it loses its right by what P does to that one, and not by turning another on", async () => {
+    type Call = (verb: "post" | "patch" | "delete", path: string, body?: object) => Promise<any>;
+    const calls = (http: ReturnType<typeof app>): Call => async (verb, path, body) => {
+      const res = await request(http)[verb](`/api${path}`).send(body);
+      expect(res.status, `${verb} ${path}: ${res.text.slice(0, 300)}`).toBeLessThan(300);
+      return res.body;
+    };
+    const MONDAY = { cronExpression: "0 9 * * 1", timezone: "UTC" }, WEDNESDAY = { cronExpression: "0 9 * * 3", timezone: "UTC" }, FRIDAY = { cronExpression: "0 9 * * 5", timezone: "UTC" };
+    /** P's own routine, run by SP: Friday's schedule is off, Monday's is on and was off once. `versions` are those without Monday's, with it off, and as it is now. */
+    const routine = async (w: World, p: Call) => {
+      const id = (await p("post", `/companies/${w.companyId}/routines`, { title: "Look at the models", assigneeAgentId: w.SP })).id as string;
+      const friday = await p("post", `/routines/${id}/triggers`, { kind: "schedule", enabled: false, ...FRIDAY });
+      const monday = await p("post", `/routines/${id}/triggers`, { kind: "schedule", ...MONDAY });
+      const on = async (enabled: boolean) => { await p("patch", `/routine-triggers/${monday.trigger.id}`, { enabled });
+        return (await ctx.db.select({ id: routineRevisions.id }).from(routineRevisions).where(and(eq(routineRevisions.companyId, w.companyId), eq(routineRevisions.routineId, id)))
+          .orderBy(desc(routineRevisions.revisionNumber)).limit(1))[0]!.id; };
+      return { id, friday: friday.trigger.id as string, monday: monday.trigger.id as string, versions: { without: friday.revision.id as string, off: await on(false), now: await on(true) } };
+    };
+    type Routine = Awaited<ReturnType<typeof routine>>;
+    const back = (p: Call, { id }: Routine, version: string) => p("post", `/routines/${id}/revisions/${version}/restore`);
+    const turnsOn = (p: Call, { monday }: Routine) => p("patch", `/routine-triggers/${monday}`, { enabled: true });
+    const atNine = (p: Call, { monday }: Routine) => p("patch", `/routine-triggers/${monday}`, MONDAY);
+    const nowAgain = (p: Call, r: Routine) => back(p, r, r.versions.now);
+    /** What the turn does, and how P has Monday's schedule again as it was. */
+    const takes: Record<string, { turn: (sp: Call, r: Routine) => Promise<any>; again: (p: Call, r: Routine, made: any) => Promise<unknown>; stays?: true }> = {
+      "turns it off": { turn: (sp, { monday }) => sp("patch", `/routine-triggers/${monday}`, { enabled: false }), again: turnsOn },
+      "gives it another day": { turn: (sp, { monday }) => sp("patch", `/routine-triggers/${monday}`, WEDNESDAY), again: atNine },
+      "takes it off the page": { turn: (sp, { monday }) => sp("patch", `/routine-triggers/${monday}`, { archived: true }), again: (p, { monday }) => p("patch", `/routine-triggers/${monday}`, { archived: false }) },
+      "deletes it": { turn: (sp, { monday }) => sp("delete", `/routine-triggers/${monday}`), again: nowAgain },
+      "leaves the routine without a schedule": { turn: (sp, { id }) => sp("patch", `/routines/${id}`, { schedule: null }), again: turnsOn },
+      "gives the routine another day": { turn: (sp, { id }) => sp("patch", `/routines/${id}`, { schedule: WEDNESDAY }), again: atNine },
+      "goes back to the version where it was off": { turn: (sp, r) => back(sp, r, r.versions.off), again: turnsOn },
+      "goes back to the version without it": { turn: (sp, r) => back(sp, r, r.versions.without), again: nowAgain },
+      // Not taken away: a new one beside it that is still off. Turning that on is a yes.
+      "adds one that is off": { turn: (sp, { id }) => sp("post", `/routines/${id}/triggers`, { kind: "schedule", enabled: false, ...WEDNESDAY }), again: (p, _r, made) => p("patch", `/routine-triggers/${made.trigger.id}`, { enabled: true }), stays: true },
+    };
+    // Two steps of one turn, in both orders.
+    const [empties, adds] = [takes["leaves the routine without a schedule"]!, takes["adds one that is off"]!];
+    takes["leaves the routine without a schedule and adds one that is off"] = { ...adds, turn: async (sp, r) => { await empties.turn(sp, r); return adds.turn(sp, r); } };
+    takes["adds one that is off and leaves the routine without a schedule"] = { ...adds, turn: async (sp, r) => { const made = await adds.turn(sp, r); await empties.turn(sp, r); return made; } };
+    const next: Record<string, { does: (p: Call, r: Routine) => Promise<unknown>; stays?: true }> = {
+      "turns Friday's on": { does: (p, { friday }) => p("patch", `/routine-triggers/${friday}`, { enabled: true }), stays: true },
+      "sorts the routine": { does: (p, { id }) => p("patch", `/routines/${id}`, { priority: "high" }), stays: true },
+      "adds a new one": { does: (p, { id }) => p("post", `/routines/${id}/triggers`, { kind: "schedule", ...MONDAY }) },
+      "gives the routine its day": { does: (p, { id }) => p("patch", `/routines/${id}`, { schedule: { cronExpression: "0 9 * * 2", timezone: "UTC" } }) },
+      "gives Friday's another day": { does: (p, { friday }) => p("patch", `/routine-triggers/${friday}`, WEDNESDAY) },
+      "deletes Friday's": { does: (p, { friday }) => p("delete", `/routine-triggers/${friday}`) },
+    };
+    const outcomes: Record<string, unknown> = {}, expected: Record<string, unknown> = {};
+    for (const [what, { turn, again, stays }] of Object.entries(takes)) {
+      const then: Record<string, { does: (p: Call, r: Routine, made: any) => Promise<unknown>; stays?: true }> = { "nothing": { does: async () => null, stays: true }, "has that one again, or turns the new one on": { does: again, stays }, ...next };
+      for (const [does, act] of Object.entries(then)) {
+        const w = await world();
+        await switchFor(w, w.asP, true);
+        const p = calls(app(w.asP));
+        const r = await routine(w, p);
+        const [asked, sp] = [await waiting(w), await nextTurn(w)];
+        const made = await turn(calls(sp.http), r);
+        await act.does(p, r, made);
+        outcomes[`${what} | ${does}`] = answerOf(await acceptCard(sp.http, asked.card));
+        expected[`${what} | ${does}`] = act.stays ? [200, null] : [403, "origin_decided_since"];
+        await over(sp.runId);
+      }
+    }
+    // Before anything was read here, the server took every one of these answers.
+    expect(outcomes).toEqual(expected);
+  }, 600_000);
 
   it("A43e: with many approvals that his agent wrote under, and many links taken away since, the answer comes in time, and one No among them counts", async () => {
     const w = await world();
