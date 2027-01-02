@@ -12683,6 +12683,20 @@ export function verifyNativeHarnessBackup(input: {
   return null;
 }
 
+/** Fork: a Runner can be started again only to put its idle conversation away, and its provider gives no answer. Then the server has received a
+ * few reports of that start, and the save has not. They say nothing of the conversation, so the save is as new as it was. Every number after the
+ * save must be there and be such a report, and the server must have given no order since then but to drain and to suspend. */
+function onlyStartReportsSince(control: Record<string, unknown>, runner: Record<string, unknown>, produced: number): boolean {
+  if (!Array.isArray(control.committedEvents) || !Array.isArray(control.commands)) return false;
+  const later = control.committedEvents.map(record).filter(event => Number(event.sourceSeq) > produced);
+  const known = record(runner.processedCommands);
+  return later.length === Number(control.ackedSourceSeq) - produced
+    && later.every((event, index) => event.sourceSeq === produced + index + 1 && (event.eventType === "runner.reconciled"
+      || event.eventType === "harness.diagnostic" && record(record(record(event.envelope).payload).payload).code === "provider_startup_ownership"))
+    && control.commands.map(record).every(command => typeof command.commandId === "string"
+      && (command.commandId in known || command.type === "runner.drain" || command.type === "runner.suspend"));
+}
+
 export function nativeHarnessBackupCursorConflict(input: {
   backupRoot: string;
   stateRoot: string;
@@ -12697,7 +12711,7 @@ export function nativeHarnessBackupCursorConflict(input: {
       return null;
     }
   };
-  const control = input.controllerState ?? read(resolve(input.stateRoot, "control-plane", "control-plane-state.json"),
+  const control: Record<string, unknown> | null = input.controllerState ?? read(resolve(input.stateRoot, "control-plane", "control-plane-state.json"),
     NATIVE_CONTROL_PLANE_STATE_MAX_BYTES);
   if (!control || !RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(control.schema))) return null;
   const runner = read(resolve(input.backupRoot, "runner", "runner-state.json"), NATIVE_RUNNER_STATE_MAX_BYTES);
@@ -12707,7 +12721,7 @@ export function nativeHarnessBackupCursorConflict(input: {
   if (!Number.isSafeInteger(acked) || !Number.isSafeInteger(next) || (next as number) < 1 ||
       record(control.identity).runnerInstanceId !== runner.runnerInstanceId) return null;
   const produced = (next as number) - 1;
-  return (acked as number) > produced
+  return (acked as number) > produced && !onlyStartReportsSince(control, runner, produced)
     ? `native_event_replay_conflict: failover backup is behind the controller cursor (backup produced ${produced}, controller acknowledged ${acked as number})`
     : null;
 }
