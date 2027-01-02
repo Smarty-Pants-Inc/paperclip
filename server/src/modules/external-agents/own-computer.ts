@@ -152,8 +152,10 @@ const CHANGES_THAT_ASK_FOR_NOTHING = ["priority", "labels", "labelIds", "goalId"
 const REQUESTS_BY_ACTION = ["issue.monitor_scheduled", "issue.recovery_action_resolved", "issue.retry_requested"];
 const CHANGES_THAT_REQUEST = ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "title", "description"];
 
-/** So many steps are read of each list, to find all of the latest instant. */
+/** So many steps of one instant are compared. Each list is read with one more, so that it shows when there are more. */
 const SAME_INSTANT = 20;
+/** Whether this list, newest first, may have lost a step of that instant. In milliseconds: the database sorts more finely, but that says nothing about who was last. */
+const maybeCutOff = (rows: Array<{ askedAt: Date }>, at: number) => rows.length > SAME_INSTANT && rows.at(-1)!.askedAt.getTime() === at;
 
 /**
  * A continuation inherits the last request, including a refused one. A plain
@@ -176,7 +178,7 @@ async function lastRequest(db: Reader, scope: Request, parts: string[], before?:
       sql`(coalesce(${w.payload}->>'refusedReason', ${w.reason}, '') not in ('issue_commented', 'issue_comment_mentioned')
         or ${w.payload}->>'interactionId' is not null
         or (${w.requestedByActorType} = 'user' and ${w.requestedByActorId} = ${scope.ownerId}))`)),
-  )).orderBy(desc(w.requestedAt)).limit(SAME_INSTANT);
+  )).orderBy(desc(w.requestedAt)).limit(SAME_INSTANT + 1);
   const log = activityLog, changes = sql`${log.details}->'changes'`;
   const theirs = or(and(eq(log.actorType, "user"), eq(log.actorId, scope.ownerId)), and(eq(log.actorType, "agent"), eq(log.actorId, scope.agentId)));
   const moves = await db.select({
@@ -191,13 +193,13 @@ async function lastRequest(db: Reader, scope: Request, parts: string[], before?:
         or exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${changes}) = 'object' then ${changes} else '{}'::jsonb end) key
           where key <> all(${textArray(CHANGES_THAT_ASK_FOR_NOTHING)}))
       else ${log.action} !~ ${ASKS_FOR_NOTHING} end`,
-  )).orderBy(desc(log.createdAt)).limit(SAME_INSTANT);
+  )).orderBy(desc(log.createdAt)).limit(SAME_INSTANT + 1);
   const put = await whoPutParts(db, scope, parts, before);
   if (!put) return null;
-  const steps: Array<{ actorType: string | null; actorId: string | null; askedAt: Date; outside?: boolean }> = [...wakes, ...moves, ...put];
+  const steps: Array<{ actorType: string | null; actorId: string | null; askedAt: Date; outside?: boolean }> = [...wakes, ...moves, ...put.steps];
   const at = Math.max(...steps.map(step => step.askedAt.getTime())), last = steps.filter(step => step.askedAt.getTime() === at), [latest] = last;
   // Nobody knows which of several steps of one instant came last. Then all of them have to be the same person's.
-  if (!latest || last.some(step => step.outside || step.actorType !== latest.actorType || step.actorId !== latest.actorId)) return null;
+  if (!latest || [wakes, moves, put.moves].some(rows => maybeCutOff(rows, at)) || last.some(step => step.outside || step.actorType !== latest.actorType || step.actorId !== latest.actorId)) return null;
   // The task waited for a record, and somebody's change let it go on after that request. Only the owner's own yes is known.
   const link = issueRequirementLinks, needed = recordRequirements;
   const [letGo] = await db.select({ id: needed.id }).from(link).innerJoin(needed, eq(needed.id, link.recordRequirementId)).where(and(
@@ -222,19 +224,19 @@ async function whoPutParts(db: Reader, scope: Request, parts: string[], before?:
   // A link without a name was set by the server itself.
   (await db.select({ agentId: link.createdByAgentId, userId: link.createdByUserId, at: link.createdAt }).from(link)
     .where(and(eq(link.companyId, scope.companyId), eq(link.relatedIssueId, scope.issueId!), eq(link.type, "blocks")))).forEach(by);
-  if (!parts.length) return steps;
+  if (!parts.length) return { steps, moves: [] };
   const found = await db.select({ id: issues.id, agentId: issues.createdByAgentId, userId: issues.createdByUserId, at: issues.createdAt, originKind: issues.originKind })
     .from(issues).where(and(eq(issues.companyId, scope.companyId), inArray(issues.id, parts)));
   // The server's own look at whether the task still moves is no part that somebody put there.
   if (found.length < parts.length || !found.every(part => part.originKind === "task_watchdog" || by(part))) return null;
   const previous = sql`${log.details}->'_previous'`;
-  steps.push(...await db.select({ actorType: log.actorType, actorId: log.actorId, askedAt: log.createdAt }).from(log).where(and(
+  const moves = await db.select({ actorType: log.actorType, actorId: log.actorId, askedAt: log.createdAt }).from(log).where(and(
     eq(log.companyId, scope.companyId), eq(log.entityType, "issue"), inArray(log.entityId, found.filter(part => part.originKind !== "task_watchdog").map(part => part.id)),
     ne(log.actorType, "system"), before ? lt(log.createdAt, before) : undefined,
     sql`(${log.details}->'changes' ? 'parentId' or ${previous} ? 'parentId' or ${log.details}->>'reopened' = 'true'
       or coalesce(${log.details}->'changes'->'status'->>'from', ${previous}->>'status', '') in ('done', 'cancelled'))`,
-  )).orderBy(desc(log.createdAt)).limit(SAME_INSTANT));
-  return steps;
+  )).orderBy(desc(log.createdAt)).limit(SAME_INSTANT + 1);
+  return { steps: [...steps, ...moves], moves };
 }
 
 /**

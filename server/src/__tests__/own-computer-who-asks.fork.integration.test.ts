@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql, type SQL } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agentApiKeys, agents, agentWakeupRequests, authUsers, chatActions, chatCompletionDeliveries, chatDeliveries, chatTaskHandoffs, companies, companyMemberships, createDb,
@@ -259,6 +259,19 @@ describe("what the server starts by itself on a person's own computer", () => {
     const s = await scene(), at = s.next();
     for (const userId of [s.anna, s.anna, s[who]]) await db.insert(activityLog).values({ companyId: s.companyId, actorType: "user", actorId: userId, entityType: "issue", entityId: s.issueId, action: "issue.updated", details: { changes: { status: { from: "todo", to: "backlog" } } }, createdAt: at });
     expect(await s.start("issue_assignment_recovery")).toEqual(Array(3).fill(who === "anna" ? "hers" : "refused"));
+  });
+  // The server compares twenty steps of one instant. The database sorts by microseconds, so here the teammate's is the oldest of its millisecond and the first to be cut off.
+  const lists: Record<string, (s: Scene, part: string, userId: string, at: SQL<Date>) => Promise<unknown>> = {
+    "requests": (s, _part, userId, at) => db.insert(agentWakeupRequests).values({ companyId: s.companyId, agentId: s.hers, payload: { issueId: s.issueId }, source: "assignment", reason: "issue_assigned", status: "completed", requestedByActorType: "user", requestedByActorId: userId, requestedAt: at }),
+    "steps on the task": (s, _part, userId, at) => db.insert(activityLog).values({ companyId: s.companyId, actorType: "user", actorId: userId, entityType: "issue", entityId: s.issueId, action: "issue.updated", details: { changes: { status: { from: "todo", to: "backlog" } } }, createdAt: at }),
+    "steps on a part of it": (s, part, userId, at) => db.insert(activityLog).values({ companyId: s.companyId, actorType: "user", actorId: userId, entityType: "issue", entityId: part, action: "issue.updated", details: { reopened: true, reopenedFrom: "done" }, createdAt: at }),
+  };
+  for (const [name, puts] of Object.entries(lists)) for (const [says, hers, his, why] of [["hers", 3, 0, "three of one instant, all hers"], ["hers", 20, 0, "twenty of one instant, all hers"],
+    ["refused", 21, 1, "more than twenty of one instant, and a teammate's that is cut off"], ["refused", 21, 0, "more than twenty of one instant, because nobody knows the rest"]] as const) it(`${says === "hers" ? "carries on after" : "doesn't start after"} ${name}, ${why}`, async () => {
+    const s = await scene(), part = await s.part({ createdByUserId: s.anna }), instant = s.next().toISOString(), at = (microseconds: number) => sql<Date>`${instant}::timestamptz + make_interval(secs => ${microseconds / 1_000_000})`;
+    for (let step = 0; step < hers; step += 1) await puts(s, part, s.anna, at(900 - step));
+    for (let step = 0; step < his; step += 1) await puts(s, part, s.bob, at(100));
+    expect(await s.partDone(part)).toEqual(Array(3).fill(says));
   });
   for (const who of ["anna", "bob"] as const) it(`${who === "anna" ? "carries on for" : "doesn't start for"} a part that is stuck and that ${who === "anna" ? "she" : "a teammate"} made`, async () => {
     const s = await scene(), stalledIssueId = await s.part({ createdByUserId: s[who] });
