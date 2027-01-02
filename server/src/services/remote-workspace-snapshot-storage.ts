@@ -426,7 +426,8 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
   // Reusing an earlier upload still reads it back: time that too.
   const verifyTimed = async (ref: WorkspaceSnapshotRef) => {
     if (input.timing) input.timing.bytes = ref.byteSize;
-    input.stored?.(await timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () => verify(ref)) || undefined);
+    const mark = await timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () => verify(ref));
+    input.stored?.(mark || undefined);
   };
   const [row] = await input.db.select().from(executionWorkspaceSnapshots).where(scope(input));
   if (!row) failure("missing");
@@ -531,9 +532,10 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     // The backend checked every part of this upload against digests of these
     // exact bytes, so only its size needs confirming. Any other provider, and
     // a caller that needs the bytes back, still reads the object back.
-    input.stored?.(await timedStep<string | undefined | void>(input.timing, "verifyMs", "storage.snapshot.verify", () =>
+    const mark = await timedStep<string | undefined | void>(input.timing, "verifyMs", "storage.snapshot.verify", () =>
       options.acceptServerVerifiedUpload && stored.integrity === "server_verified_md5"
-        ? verifyStoredSize(input.storage, uploaded, input.signal) : verify(uploaded)) || undefined);
+        ? verifyStoredSize(input.storage, uploaded, input.signal) : verify(uploaded));
+    input.stored?.(mark || undefined);
     if (recapture) {
       const recovered = await availableAttempt(attempts);
       if (recovered) return publish(recovered);
