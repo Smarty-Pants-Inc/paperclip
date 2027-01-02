@@ -101,7 +101,7 @@ import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/wo
 import { handBackFailedReattachPreparation, handBackFailedResumePreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_RETIREMENT_BOUND_MS, RESUME_PREPARATION_RETRY_MS, dueHandedBackResumeAfterRetirement } from "./native-runtime/native-execution-lease.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
-import { giveBackClaimOfStoppedStart, nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
+import { giveBackClaimOfStoppedRetry, giveBackClaimOfStoppedStart, nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
 import { withdrawnStartLetGo } from "./native-runtime/cap-start.fork.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
@@ -5804,6 +5804,10 @@ export function heartbeatService(
               sql`${heartbeatRuns.usageJson}#>'{budgetDispatch,handedOffAt}' is null`)).returning();
             latestRun = settled ?? latestRun;
           }
+          // Fork: a retry of this run that was stopped before its dispatch. The release below must not meet its own claim.
+          if (latestRun?.status === "cancelled" && runOptions.nativeResumeClaim && stillPreparing())
+            await giveBackClaimOfStoppedRetry(db, run, runOptions.nativeResumeClaim).catch(error =>
+              logger.warn({ err: error, runId: run.id }, "a stopped same-run retry could not give its claim back"));
           await withAdapterExecutionPhase(executionPhaseContext, "lease_release", () => releaseEnvironmentLeasesForRun({
             runId: run.id,
             companyId: run.companyId,
