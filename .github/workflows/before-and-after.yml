@@ -1,0 +1,309 @@
+name: Repeat the Emergency STOP cases
+'on':
+  push:
+    branches:
+    - ci/both/emergency-stop-cases
+permissions:
+  contents: read
+jobs:
+  side:
+    name: ${{ matrix.pr }} on its ${{ matrix.side }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - pr: whole-file-1
+          base: 9ae18f4aa1ca5ee2dc57eda6ef779650360f75be
+          head: 9ae18f4aa1ca5ee2dc57eda6ef779650360f75be
+          run: server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts
+          lay: ''
+          other: ''
+          modes: default
+          rounds: '1'
+          case: ''
+          warm: ''
+          key: whole-file-1
+          side: head
+        - pr: whole-file-2
+          base: 9ae18f4aa1ca5ee2dc57eda6ef779650360f75be
+          head: 9ae18f4aa1ca5ee2dc57eda6ef779650360f75be
+          run: server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts
+          lay: ''
+          other: ''
+          modes: default
+          rounds: '1'
+          case: ''
+          warm: ''
+          key: whole-file-2
+          side: head
+        - pr: whole-file-3
+          base: 9ae18f4aa1ca5ee2dc57eda6ef779650360f75be
+          head: 9ae18f4aa1ca5ee2dc57eda6ef779650360f75be
+          run: server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts
+          lay: ''
+          other: ''
+          modes: default
+          rounds: '1'
+          case: ''
+          warm: ''
+          key: whole-file-3
+          side: head
+        - pr: red-before-two-servers-1
+          base: 3badc2cba06cc7758d724bc2c70eec87122712c5
+          head: 3badc2cba06cc7758d724bc2c70eec87122712c5
+          run: server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts
+          lay: ''
+          other: ''
+          modes: default
+          rounds: '8'
+          case: (he works on another server|he waits on another server)$
+          warm: ''
+          key: red-before-two-servers-1
+          side: head
+        - pr: red-before-two-servers-2
+          base: 3badc2cba06cc7758d724bc2c70eec87122712c5
+          head: 3badc2cba06cc7758d724bc2c70eec87122712c5
+          run: server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts
+          lay: ''
+          other: ''
+          modes: default
+          rounds: '8'
+          case: (he works on another server|he waits on another server)$
+          warm: ''
+          key: red-before-two-servers-2
+          side: head
+        - pr: red-after-two-servers
+          base: 8f91221a8f2b5f1e0c9007ec5c35a6df576269ba
+          head: 8f91221a8f2b5f1e0c9007ec5c35a6df576269ba
+          run: server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts
+          lay: ''
+          other: ''
+          modes: default
+          rounds: '8'
+          case: (he works on another server|he waits on another server)$
+          warm: ''
+          key: red-after-two-servers
+          side: head
+        - pr: red-before-silent
+          base: 3badc2cba06cc7758d724bc2c70eec87122712c5
+          head: 3badc2cba06cc7758d724bc2c70eec87122712c5
+          run: server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts
+          lay: ''
+          other: ''
+          modes: default
+          rounds: '3'
+          case: (he works here, and the provider doesn't answer the stop for 25 s|he is just being woken here|while this one prepares her message)
+          warm: ''
+          key: red-before-silent
+          side: head
+        - pr: red-after-silent
+          base: 8f91221a8f2b5f1e0c9007ec5c35a6df576269ba
+          head: 8f91221a8f2b5f1e0c9007ec5c35a6df576269ba
+          run: server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts
+          lay: ''
+          other: ''
+          modes: default
+          rounds: '3'
+          case: (he works here, and the provider doesn't answer the stop for 25 s|he is just being woken here|while this one prepares her message)
+          warm: ''
+          key: red-after-silent
+          side: head
+        - pr: programs
+          base: 981c5accb91af13ac4d0a6e3f80d02ecfa6d760c
+          head: 981c5accb91af13ac4d0a6e3f80d02ecfa6d760c
+          run: server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts
+          lay: ''
+          other: ''
+          modes: default
+          rounds: '12'
+          case: (he works on another server|he works here, and the provider doesn't answer the stop for 25 s)$
+          warm: ''
+          key: programs
+          side: head
+    steps:
+    - name: Check out the commit of this side
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: ${{ matrix.side == 'base' && matrix.base || matrix.head }}
+        fetch-depth: 1
+    - name: Lay the pull request's own test files on its base
+      if: matrix.side == 'base'
+      env:
+        HEAD: ${{ matrix.head }}
+        LAY: ${{ matrix.lay }}
+      run: 'set -euo pipefail
+
+        git fetch -q --depth=1 origin "$HEAD"
+
+        # shellcheck disable=SC2086
+
+        git checkout -q "$HEAD" -- $LAY
+
+        git status --short
+
+        '
+    - name: Setup Node.js for pnpm bootstrap
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version-file: .nvmrc
+        package-manager-cache: false
+    - name: Check preinstalled pnpm
+      id: pnpm_preinstalled
+      run: "expected=\"$(node -e 'const m = /^pnpm@([^+\\s]+)(?:\\+.*)?$/.exec(JSON.parse(require(\"node:fs\").readFileSync(\"package.json\", \"utf8\")).packageManager || \"\"); process.stdout.write(m ? m[1] : \"\");')\"\nif [ -x \"$HOME/setup-pnpm/node_modules/.bin/pnpm\" ] && [ -n \"$expected\" ] && [ \"$(\"$HOME/setup-pnpm/node_modules/.bin/pnpm\" --version 2>/dev/null || true)\" = \"$expected\" ]; then\n  echo \"PNPM_HOME=$HOME/setup-pnpm/node_modules/.bin\" >> \"$GITHUB_ENV\"\n  echo \"$HOME/setup-pnpm/node_modules/.bin\" >> \"$GITHUB_PATH\"\n  echo \"hit=true\" >> \"$GITHUB_OUTPUT\"\nelse\n  echo \"hit=false\" >> \"$GITHUB_OUTPUT\"\nfi\n"
+    - name: Setup pnpm
+      if: steps.pnpm_preinstalled.outputs.hit != 'true'
+      uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+      env:
+        NPM_CONFIG_AUDIT: 'false'
+        NPM_CONFIG_FUND: 'false'
+        NPM_CONFIG_UPDATE_NOTIFIER: 'false'
+      with:
+        version: 9.15.4
+    - name: Restore materialized dependencies and shared builds
+      if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') != ''
+      uses: ./.github/actions/setup-ci-dependencies
+    - name: Locate pnpm store
+      if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+      id: pnpm_store
+      run: 'echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+        echo "arch=$(node -p ''process.arch'')" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Restore pnpm store (read only)
+      if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ steps.pnpm_store.outputs.path }}
+        key: node-cache-${{ runner.os }}-${{ steps.pnpm_store.outputs.arch }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: node-cache-${{ runner.os }}-${{ steps.pnpm_store.outputs.arch }}-pnpm-
+    - name: Install dependencies
+      if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+      run: "if ! pnpm install --frozen-lockfile; then\n  echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'\n  pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile\n  pnpm install --frozen-lockfile\nfi\n"
+    - name: Pin the Runner Rust workspace path
+      id: runner_rust_workspace
+      run: 'set -euo pipefail
+
+        pinned="$HOME/paperclip-runner-rust"
+
+        # A symlink here is removed as a link, never followed into the checkout.
+
+        rm -rf "$pinned"
+
+        ln -s "$GITHUB_WORKSPACE/packages/paperclip-runner/runner" "$pinned"
+
+        echo "path=$pinned" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Select the pinned Runner Rust toolchain
+      working-directory: packages/paperclip-runner
+      run: "set -uo pipefail\n\n# release-verify.yml runs on a single post-merge fleet image; the\n# gate here can route to ubuntu-latest or the public PR fleet, so\n# this tolerates an image without rustup instead of failing every\n# pull request. Without the pin the cache key simply will not match.\nif ! command -v rustup >/dev/null 2>&1; then\n  echo '::notice title=Runner Rust cache::rustup is unavailable; building with the image default toolchain'\n  exit 0\nfi\n\nrustup show\ntoolchain=\"$(rustup show active-toolchain | awk '{print $1}')\"\necho \"RUSTUP_TOOLCHAIN=$toolchain\" >> \"$GITHUB_ENV\"\n\n# rust-cache hashes every installed toolchain into the cache key, not\n# only the active one. Each runner image also ships its own stable\n# Rust, and those disagree across images: 1.98.0 on the RunsOn fleets\n# against 1.98.1 on ubuntu-latest. Two runners that agreed on the pin\n# therefore still computed different keys, and every GitHub-hosted\n# pull request missed this cache while the fleet hit it. Remove every\n# toolchain except the pin, so the key depends on the pinned compiler\n# and the lockfile alone rather than on what the image happens to\n# carry. Keep this block identical in both workflows: the reader and\n# the writer must agree or the key matches nothing.\nextra_toolchains=\"$(rustup toolchain list | awk '{print $1}' | grep -vx \"$toolchain\" || true)\"\nif [ -n \"$extra_toolchains\" ]; then\n  echo \"$extra_toolchains\" | xargs -n1 rustup toolchain uninstall \\\n    || echo '::notice title=Runner Rust cache::could not remove an extra toolchain; the cache key may not match'\nfi\nrustup toolchain list\n"
+    - name: Restore Runner Rust dependencies (read only)
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      with:
+        workspaces: ${{ steps.runner_rust_workspace.outputs.path }} -> target
+        shared-key: release-runner-v2-${{ hashFiles('packages/paperclip-runner/runner/Cargo.toml', '.cargo/config', '.cargo/config.toml', 'packages/.cargo/config', 'packages/.cargo/config.toml', 'packages/paperclip-runner/.cargo/config', 'packages/paperclip-runner/.cargo/config.toml', 'packages/paperclip-runner/runner/.cargo/config', 'packages/paperclip-runner/runner/.cargo/config.toml') }}
+        cache-workspace-crates: false
+        cache-bin: false
+        save-if: false
+    - name: Compute the Runner release crate cache key
+      id: runner_release_crate_key
+      run: echo "scope=$(node scripts/runner-release-crate-cache.mjs scope)" >> "$GITHUB_OUTPUT"
+    - name: Restore the Runner release crate (read only)
+      id: runner_release_crate
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: 'packages/paperclip-runner/runner/target/release/.fingerprint/paperclip-runner-core-*
+
+          packages/paperclip-runner/runner/target/release/deps/libpaperclip_runner_core-*
+
+          packages/paperclip-runner/runner/target/release/deps/paperclip_runner_core-*.d
+
+          packages/paperclip-runner/runner/target/release/deps/paperclip_runnerd-*
+
+          packages/paperclip-runner/runner/target/release/paperclip-runnerd
+
+          packages/paperclip-runner/runner/target/release/paperclip-runnerd.d
+
+          packages/paperclip-runner/runner/target/release/.fingerprint/paperclip-process-table-*
+
+          packages/paperclip-runner/runner/target/release/deps/libpaperclip_process_table-*
+
+          packages/paperclip-runner/runner/target/release/deps/paperclip_process_table-*.d
+
+          '
+        key: runner-release-crate-v1-${{ steps.runner_release_crate_key.outputs.scope }}-${{ hashFiles('packages/paperclip-runner/rust-toolchain.toml', 'packages/paperclip-runner/acpx-profiles.json', 'packages/paperclip-runner/antigravity-distributions.json', 'packages/paperclip-runner/runner/Cargo.toml', 'packages/paperclip-runner/runner/Cargo.lock', 'packages/paperclip-runner/runner/crates/**', 'packages/paperclip-runner/protocol/**', 'packages/paperclip-runner/test-fixtures/**', 'packages/paperclip-runner/test/fixtures/**', 'tests/runner-e2e/fixtures/**') }}
+    - name: Mark the restored Runner release crate current
+      if: ${{ steps.runner_release_crate.outputs.cache-hit == 'true' }}
+      run: node scripts/runner-release-crate-cache.mjs mark-current
+    - name: Run the test files
+      env:
+        RUN: ${{ matrix.run }}
+        SIDE: ${{ matrix.side }}
+        MODES: ${{ matrix.modes }}
+        ROUNDS: ${{ matrix.rounds }}
+        CASE: ${{ matrix.case }}
+        PAPERCLIP_CI_NATIVE_RUNNER_LANE: '1'
+        PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT: ${{ matrix.warm }}
+        STOP_TRACE: /tmp/stop-trace.jsonl
+      run: "set +e -uo pipefail\necho \"side $SIDE, commit $(git rev-parse HEAD)\"\npnpm --filter @paperclipai/paperclip-runner run ensure:eval-build-deps && pnpm --filter @paperclipai/paperclip-runner run build:rust || exit 1\nmkdir -p out\ni=0\n[ -n \"$CASE\" ] && only=(-t \"$CASE\") || only=()\nfor file in $RUN; do for mode in $MODES; do for round in $(seq 1 \"$ROUNDS\"); do\n  i=$((i + 1))\n  unset PAPERCLIP_CROSS_PROCESS_WORK\n  [ \"$mode\" = on ] && export PAPERCLIP_CROSS_PROCESS_WORK=true\n  [ \"$mode\" = off ] && export PAPERCLIP_CROSS_PROCESS_WORK=false\n  dir=\"$(dirname \"$file\")\"\n  while [ ! -f \"$dir/package.json\" ]; do dir=\"$(dirname \"$dir\")\"; done\n  project=\"$(node -p \"require('./$dir/package.json').name\")\"\n  echo \"== round $round, shared work: $mode, $file\"\n  # Names and results only: the text of a failure can hold a program's whole output, so it is neither printed nor kept.\n  if [ \"$dir\" = server ] || [ \"$dir\" = ui ] || [ \"$dir\" = cli ] || grep -qF \"\\\"$dir\\\"\" vitest.config.ts; then\n    timeout 5400 pnpm exec vitest run --project \"$project\" --reporter=json --outputFile=\"$RUNNER_TEMP/$i.json\" \"${only[@]}\" \"$file\" > \"$RUNNER_TEMP/$i.log\" 2>&1\n  else\n    (cd \"$dir\" && timeout 5400 pnpm exec vitest run --reporter=json --outputFile=\"$RUNNER_TEMP/$i.json\" \"${only[@]}\" \"${file#\"$dir\"/}\") > \"$RUNNER_TEMP/$i.log\" 2>&1\n  fi\n  LATE=$([ $? = 124 ] && echo yes) FILE=\"$file\" MODE=\"$mode\" node -e '\n    const fs = require(\"node:fs\"), [from, to] = process.argv.slice(1), mode = process.env.MODE === \"default\" ? \"\" : ` [shared work ${process.env.MODE}]`;\n    let suites = [];\n    try { suites = JSON.parse(fs.readFileSync(from, \"utf8\")).testResults; } catch {}\n    const tests = suites.flatMap((s) => s.assertionResults.map((t) => ({ name: t.fullName + mode, status: t.status, kind: t.status === \"failed\" ? (t.failureMessages || [\"\"])[0].split(\"\\n\")[0].slice(0, 130) + \" @\" + ((/emergency-stop-keeps-sandbox[^:]*:([0-9]+)/.exec((t.failureMessages || [\"\"])[0]) || [])[1] || \"?\") : \"\" })));\n    fs.writeFileSync(to, JSON.stringify({ file: process.env.FILE, tests, late: process.env.LATE === \"yes\" }));\n    for (const t of tests) if (t.status === \"passed\" || t.status === \"failed\") console.log(t.status.padEnd(8), t.name);\n    if (!tests.length) console.log(process.env.LATE === \"yes\" ? \"no result within 90 minutes:\" : \"the file did not load:\", process.env.FILE);\n  ' \"$RUNNER_TEMP/$i.json\" \"out/$i.json\"\ndone; done; done\n[ -f \"$STOP_TRACE\" ] && cat \"$STOP_TRACE\" && cp \"$STOP_TRACE\" out/programs.jsonl\ngit rev-parse HEAD > out/commit\nexit 0\n"
+    - name: Keep the results
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: both-${{ matrix.key }}-${{ matrix.side }}
+        path: out
+        retention-days: 30
+  types:
+    name: types on the head
+    runs-on: ubuntu-latest
+    steps:
+    - name: Check out the commit of this side
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+        ref: 9ae18f4aa1ca5ee2dc57eda6ef779650360f75be
+    - name: Setup Node.js for pnpm bootstrap
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version-file: .nvmrc
+        package-manager-cache: false
+    - id: pnpm_preinstalled
+      name: Check preinstalled pnpm
+      run: "expected=\"$(node -e 'const m = /^pnpm@([^+\\s]+)(?:\\+.*)?$/.exec(JSON.parse(require(\"node:fs\").readFileSync(\"package.json\", \"utf8\")).packageManager || \"\"); process.stdout.write(m ? m[1] : \"\");')\"\nif [ -x \"$HOME/setup-pnpm/node_modules/.bin/pnpm\" ] && [ -n \"$expected\" ] && [ \"$(\"$HOME/setup-pnpm/node_modules/.bin/pnpm\" --version 2>/dev/null || true)\" = \"$expected\" ]; then\n  echo \"PNPM_HOME=$HOME/setup-pnpm/node_modules/.bin\" >> \"$GITHUB_ENV\"\n  echo \"$HOME/setup-pnpm/node_modules/.bin\" >> \"$GITHUB_PATH\"\n  echo \"hit=true\" >> \"$GITHUB_OUTPUT\"\nelse\n  echo \"hit=false\" >> \"$GITHUB_OUTPUT\"\nfi\n"
+    - env:
+        NPM_CONFIG_AUDIT: 'false'
+        NPM_CONFIG_FUND: 'false'
+        NPM_CONFIG_UPDATE_NOTIFIER: 'false'
+      if: steps.pnpm_preinstalled.outputs.hit != 'true'
+      name: Setup pnpm
+      uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+      with:
+        version: 9.15.4
+    - if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') != ''
+      name: Restore materialized dependencies and shared builds
+      uses: ./.github/actions/setup-ci-dependencies
+    - id: pnpm_store
+      if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+      name: Locate pnpm store
+      run: 'echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+        echo "arch=$(node -p ''process.arch'')" >> "$GITHUB_OUTPUT"
+
+        '
+    - if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+      name: Restore pnpm store (read only)
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        key: node-cache-${{ runner.os }}-${{ steps.pnpm_store.outputs.arch }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+        path: ${{ steps.pnpm_store.outputs.path }}
+        restore-keys: node-cache-${{ runner.os }}-${{ steps.pnpm_store.outputs.arch }}-pnpm-
+    - if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
+      name: Install dependencies
+      run: "if ! pnpm install --frozen-lockfile; then\n  echo '::notice title=Lockfile::checked-in lockfile is stale for this merge tree; resolving it inline'\n  pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile\n  pnpm install --frozen-lockfile\nfi\n"
+    - name: Type check of the server
+      run: pnpm --filter @paperclipai/server typecheck
+    timeout-minutes: 60
