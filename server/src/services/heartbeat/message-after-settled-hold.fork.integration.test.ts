@@ -51,7 +51,10 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
     /** The message was written just before the press, and its request was saved just after it. */ savedAfterPress?: boolean;
     /** Somebody else pressed Stop, and the message came back to the queue for it (crash-start-returned.fork.ts). */ returned?: boolean };
   async function saved({ hold, continued, wait = "none", stopped, pressed, pressedAgain, later, newer, task, savedAfterPress, returned }: Shape) {
-    const issueId = randomUUID(), runId = randomUUID(), presser = returned ? otherPerson : person, at = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+    const issueId = randomUUID(), runId = randomUUID(), presser = returned ? otherPerson : person;
+    // Database writes must not move the message or its request across Stop.
+    const now = Date.now();
+    const at = (minutes: number) => new Date(now - minutes * 60_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: task === "done" ? "done" : "in_progress", assigneeAgentId: task === "moved" ? otherAgentId : agentId, responsibleUserId: person });
     const run = { companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", invocationSource: "automation", triggerDetail: "system",
       responsibleUserId: person, contextSnapshot: { issueId } };
