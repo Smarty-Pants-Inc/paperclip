@@ -11,8 +11,8 @@ import { cancellationIntentId } from "./native-cancellation-request.js";
 import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, waitForNativeCommandAck,
   type NativeCommandOwnerTarget } from "./native-command-delivery.js";
 
-/** Fork: runs whose held Stop this process waits for itself (routes/agents.ts, a server of its own). Their Stop goes to the provider from there. It
- * is never taken out: the mark of a held Stop stays on the run, and a second delivery would interrupt the turn twice. */
+/** Fork: runs whose Stop this process sends itself (routes/agents.ts, a server of its own), at once or when the turn is there. It is never
+ * taken out: the mark of a held Stop stays on the run, and a second delivery would interrupt the turn twice. */
 export const personStopsHeldHere = new Set<string>();
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -354,10 +354,18 @@ async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attemp
 
 /** The owner binds a held Stop (pressed before any turn was published) to the run's first turn once it
  * is live; the accepting API may be gone. A hold the first turn passed by missed it. */
+/** Fork: a server of its own writes a press as a claim in the mark and sends it from its memory. With the claim still there
+ * and no record of a send, that server went away in between. */
+const unsentClaim = (result: unknown) => {
+  const mark = object(object(result).personStop);
+  return Array.isArray(mark.pending) && mark.pending.length > 0 && !mark.interrupt;
+};
+
 async function bindHeldPersonStop(db: Db, companyId: string, runId: string) {
   return db.transaction(async tx => {
     const [run] = await tx.select().from(heartbeatRuns).where(and(scope(companyId, runId), eq(heartbeatRuns.status, "running"))).for("no key update");
-    const records = readRecords(run?.resultJson, runId), presses = records.presses;
+    const records = readRecords(run?.resultJson, runId), unsent = unsentClaim(run?.resultJson);
+    const presses = unsent ? records.presses.map(press => press.target === "turn" && !press.attemptId ? { ...press, target: "hold" as const } : press) : records.presses;
     if (!run || !presses.some(press => press.target === "hold" && !press.attemptId)) return null;
     const [first] = await tx.select({ turnId: sql<string>`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}'` }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.started")))
@@ -365,7 +373,8 @@ async function bindHeldPersonStop(db: Db, companyId: string, runId: string) {
     if (!first) return "waiting" as const;
     const live = await readActiveNativeTurn(tx, companyId, runId);
     let attempts = records.attempts, attempt: Attempt | undefined;
-    if (live === first.turnId) {
+    // An unsent press was for the turn at work, which needn't be the run's first.
+    if (live && (unsent || live === first.turnId)) {
       attempt = attempts.find(saved => saved.turnId === live && saved.state === "pending");
       if (!attempt) attempts = [...attempts, attempt = { companyId, turnId: live, attemptId: randomUUID(), state: "pending" }];
     } else {
@@ -381,7 +390,10 @@ async function bindHeldPersonStop(db: Db, companyId: string, runId: string) {
     const bindTo = attempt?.attemptId ?? null;
     const bound = presses.map(press => press.target === "hold" && !press.attemptId
       ? bindTo ? { ...press, attemptId: bindTo } : { ...press, target: "no_op" as const } : press);
-    await writeRecords(tx, companyId, runId, run.resultJson, { mark: records.mark, attempts, presses: bound });
+    // The records answer for the press from here on. A claim left in the mark would keep the Stop unsettled for good.
+    const mark = records.mark && { ...records.mark };
+    if (mark) { delete mark.pending; delete mark.deferred; }
+    await writeRecords(tx, companyId, runId, run.resultJson, { mark, attempts, presses: bound });
     return attempt ?? null;
   });
 }
@@ -393,13 +405,14 @@ export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: 
   cancellation?: PersonStopRunCancellation) {
   const result = heartbeatRuns.resultJson;
   // Every form readRecords reads: the two arrays; #468's arrays inside the mark; before them one attempt
-  // at personStop.interrupt and a hold as personStopHeld beside the mark.
+  // at personStop.interrupt and a hold as personStopHeld beside the mark. And a claim that was never sent (unsentClaim).
   const has = (path: string, match: unknown) => sql`${result} #> ${sql.raw(`'{${path}}'`)} @> ${JSON.stringify(match)}::jsonb`;
   const attemptsWith = (match: Record<string, string>) =>
     or(has("personStopAttempts", [match]), has("personStop,attempts", [match]), has("personStop,interrupt", match));
   const hold = { target: "hold", attemptId: null };
   const held = sql<boolean>`${heartbeatRuns.status} = 'running' and (${has("personStopPresses", [hold])} or ${has("personStop,presses", [hold])}
-    or (${result} -> 'personStopPresses' is null and ${result} #> '{personStop,presses}' is null and ${result} -> 'personStopHeld' is not null
+    or (${result} -> 'personStopPresses' is null and ${result} #> '{personStop,presses}' is null
+      and (${result} -> 'personStopHeld' is not null or ${result} #> '{personStop,pending,0}' is not null)
       and ${result} #> '{personStop,requestedAt}' is not null and ${result} #> '{personStop,interrupt}' is null))`;
   const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: nativeRunFinalizations.issueId, generation: nativeRunFinalizations.controllerGeneration, held })

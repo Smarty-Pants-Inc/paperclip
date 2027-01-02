@@ -47,11 +47,12 @@ afterAll(async () => {
 const turnStarts = (runId: string) => db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started",
   payload: { prpEvent: { turnId: "turn-1", eventType: "turn.started" } } } as never);
 /** A run that this server has taken over from the one before it. */
-async function takenOver(options: { stop?: boolean; turn?: boolean; heldHere?: boolean } = {}) {
+async function takenOver(options: { stop?: boolean; turn?: boolean; heldHere?: boolean; unsent?: boolean } = {}) {
   const runId = randomUUID(), issueId = randomUUID(), pressed = { userId: "person", at: new Date().toISOString() };
   await db.insert(issues).values({ id: issueId, companyId, title: "Stopped work", status: "in_progress" });
   await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, runtimeMode: "native", status: "running", nativeIssueId: issueId,
-    resultJson: options.stop === false ? {} : { personStop: { requestedAt: pressed.at, userId: pressed.userId }, personStopHeld: { pressedAt: pressed.at, userId: pressed.userId } } });
+    // Unsent: the route had written the press, and its server went away before it could send it.
+    resultJson: options.stop === false ? {} : options.unsent ? { personStop: { requestedAt: pressed.at, userId: pressed.userId, requestId: null, pending: [randomUUID()] } } : { personStop: { requestedAt: pressed.at, userId: pressed.userId }, personStopHeld: { pressedAt: pressed.at, userId: pressed.userId } } });
   await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "executing", controllerBootId: (await currentNativeControllerIdentity()).bootId,
     leaseOwner: "this-server", leaseExpiresAt: new Date(Date.now() + 120_000) });
   if (options.turn !== false) await turnStarts(runId);
@@ -82,13 +83,29 @@ it("waits for the turn when it hasn't begun, and ends it then", async () => {
   expect(interrupts(runId)).toEqual([`${runId} turn-1`]);
 });
 
-it("leaves alone a Stop that this server holds itself, and a run that nobody stopped", async () => {
-  const held = await takenOver({ heldHere: true }), working = await takenOver({ stop: false });
+const mark = async (runId: string) => ((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.resultJson as { personStop?: object }).personStop;
+
+it("ends the turn whose Stop was written and not yet sent when its server went away, also a later turn of the run", async () => {
+  const first = await takenOver({ unsent: true }), later = await takenOver({ unsent: true });
+  await db.insert(heartbeatRunEvents).values(["turn.completed", "turn.started"].map((eventType, index) => ({ companyId, runId: later, agentId, seq: index + 2, eventType,
+    payload: { prpEvent: { turnId: `turn-${index + 1}`, eventType } } })) as never);
+  attach(first);
+  attach(later);
+  for (const runId of [first, later]) await expect.poll(() => attempts(runId), { timeout: 15_000 }).toEqual(["acknowledged"]);
+  expect([...interrupts(first), ...interrupts(later)]).toEqual([`${first} turn-1`, `${later} turn-2`]);
+  // No claim is left: it would keep the Stop unsettled, and everything that waits for it.
+  for (const runId of [first, later]) expect(await mark(runId)).toEqual(expect.not.objectContaining({ pending: expect.anything() }));
+  expect(errors).toEqual([]);
+});
+
+it("leaves alone a Stop that this server holds or sends itself, and a run that nobody stopped", async () => {
+  const held = await takenOver({ heldHere: true }), working = await takenOver({ stop: false }), sending = await takenOver({ heldHere: true, unsent: true });
   attach(held);
+  attach(sending);
   attach(working);
   // The pass has gone over all of them once the third one's turn has ended.
   const stopped = await takenOver();
   attach(stopped);
   await expect.poll(() => attempts(stopped), { timeout: 15_000 }).toEqual(["acknowledged"]);
-  expect([...interrupts(held), ...interrupts(working)]).toEqual([]);
+  expect([...interrupts(held), ...interrupts(working), ...interrupts(sending)]).toEqual([]);
 });
