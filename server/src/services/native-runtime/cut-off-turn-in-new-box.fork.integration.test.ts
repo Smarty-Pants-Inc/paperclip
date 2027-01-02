@@ -26,7 +26,7 @@ const TOLD = "The connection to your last turn broke in the middle of it, and yo
 const ELSEWHERE = "Its last commands may have run, and it may already have acted elsewhere: comments, pull requests, messages.";
 const PERSON = "The connection to the agent’s computer broke in the middle of the last answer. Your agent continues on another computer, but doesn’t remember what it did there. Some of its last files may be missing.";
 
-const RECORD = /The server has the record of that turn.*?`GET (\/api\/heartbeat-runs\/([0-9a-f-]{36})\/events\?afterSeq=\d+&limit=200)`/;
+const RECORD = /The server has its record.*?`GET (\/api\/heartbeat-runs\/([0-9a-f-]{36})\/events\?afterSeq=\d+&limit=200)`/;
 
 describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a start in another sandbox", () => {
   const fixture = nativeRestartFixture();
@@ -43,12 +43,12 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
   afterEach(async () => { vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", ""); await t?.close(); }, 120_000);
 
   /** One finished turn, saved; then a turn at work when the line breaks. The provider's own calls still work: it stops the sandbox and says so. */
-  async function lineBreaks() {
-    await t.say(FIRST);
-    const saved = await t.drain(), first = saved.at(-1)!;
-    expect(first.status, first.error ?? "first turn").toBe("succeeded");
-    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first.id))).map(row => row.status), { timeout: 15_000 }).toContain("current");
-    const old = [...t.boxes.keys()][0]!, box = t.boxes.get(old)!;
+  async function lineBreaks(inVeryFirstTurn = false) {
+    if (!inVeryFirstTurn) await t.say(FIRST);
+    const saved = inVeryFirstTurn ? [] : await t.drain(), first = saved.at(-1)!;
+    if (!inVeryFirstTurn) expect(first.status, first.error ?? "first turn").toBe("succeeded");
+    if (!inVeryFirstTurn) await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first.id))).map(row => row.status), { timeout: 15_000 }).toContain("current");
+    let old = [...t.boxes.keys()][0]!;
     let gone = false, lost = false, back = false;
     let broken = false;
     const still = new Set<string>();
@@ -66,6 +66,8 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     const cut = async () => (await t.runs())[saved.length];
     await expect.poll(async () => { const run = await cut(); return run ? (await t.db.select({ type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id))).some(event => event.type === "turn.started") : false; },
       { timeout: 60_000 }).toBe(true);
+    old ??= [...t.boxes.keys()][0]!;
+    const box = t.boxes.get(old)!;
     broken = true;
     t.provider.answers = () => false;
     box.cut();
@@ -150,7 +152,7 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     expect.soft(said.text, "so that nothing is done twice").toContain(ELSEWHERE);
     const [, path, run] = said.text!.match(RECORD) ?? [];
     expect.soft(run, "where the record of the turn is that it doesn't remember").toBe(cut.id);
-    expect.soft(said.text, "and up to when it remembers").toContain(`What you remember ends on ${first.finishedAt!.toISOString().slice(0, 16).replace("T", " at ")} UTC.`);
+    expect.soft(said.text, "and since when it remembers nothing").toContain(`You remember nothing that happened since ${cut.startedAt!.toISOString().slice(0, 16).replace("T", " at ")} UTC.`);
     if (path) expect.soft((await readsRecord(last.id, path)).body.map((step: { eventType: string }) => step.eventType)).toContain("turn.started");
     expect.soft(said.text!.split(CUT), "the words of the turn that was cut off, once").toHaveLength(2);
     if (who.startsWith("the old sandbox")) expect.soft(looks, "it was asked again").toBeGreaterThan(2);
@@ -278,6 +280,8 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     expect(last.status, seen).toBe("succeeded");
     expect(opens.map(open => open.event), seen).toEqual(["start", "resume", "resume"]);
     expect(starts, "both name the same place").toEqual([first.id, first.id]);
+    const [, cut] = await t.runs();
+    expect.soft(said.text, "the refused start is no turn that it remembers").toContain(`You remember nothing that happened since ${cut!.startedAt!.toISOString().slice(0, 16).replace("T", " at ")} UTC.`);
     expect.soft(last.nativeSessionId, seen).toBe(first.nativeSessionId);
     expect.soft(said.before).toBe(1);
     expect.soft(said.text).toContain(TOLD);
@@ -366,6 +370,16 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     } finally { over = true; await work.catch(() => undefined); end(); }
   }, 600_000);
 
+  boxIt("says where the record is also when the very first turn on a task was cut off", async () => {
+    vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "");
+    const { cut, comesBack, end } = await lineBreaks(true);
+    comesBack(true);
+    try { await serverWorksUntil(t, async () => (await t.turns()).length > 1, 300_000); } finally { end(); }
+    const { said, last, seen } = await outcome();
+    expect(last.nativeSessionId, seen).not.toBe(cut.nativeSessionId);
+    expect(said.text!.match(RECORD)?.[2], seen).toBe(cut.id);
+  }, 600_000);
+
   boxIt.each(["the message is another person's", "the operator's switch is off", "the old sandbox stays awake", "the turn worked in another folder", "nobody knows which folder the turn worked in"])("begins a new conversation when %s", async why => {
     if (why.startsWith("the operator")) vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "");
     if (why.startsWith("the operator")) await t.db.update(environments).set({ config: sql`${environments.config} || '{"piHistoryConfig":"00000000-0000-4000-8000-000000000001"}'::jsonb` }).where(eq(environments.id, t.environmentId));
@@ -399,11 +413,12 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     if (why.startsWith("the message")) expect(after.filter(turn => turn.text!.includes(NEXT)).map(turn => RECORD.test(turn.text!)), "nobody is sent to another person's turn").not.toContain(true);
     else {
       expect(run, "where the record of the turn is that it doesn't remember").toBe(cut.id);
+      expect(after[0]!.text).toContain("Your last turn on this task was cut off, and you don't remember it. The server has its record");
       const reader = (await t.runs()).find(started => started.nativeSessionId && started.nativeSessionId !== cut.nativeSessionId)!, answer = await readsRecord(reader.id, path!);
       expect(answer.status, JSON.stringify(answer.body).slice(0, 300)).toBe(200);
       expect(answer.body.map((step: { eventType: string }) => step.eventType)).toContain("turn.started");
       // The route refuses an agent with low trust, so no record is named to it.
-      const named = () => cutTurnRecord(t.db, { companyId: t.companyId, runId: reader.id, cut: cut.id });
+      const named = () => cutTurnRecord(t.db, reader.id, async () => ({ companyId: t.companyId, runId: reader.id, cut: cut.id }));
       expect(await named()).toContain(path);
       await t.db.update(agents).set({ permissions: { trustPreset: "low_trust_review", authorizationPolicy: {
         trustBoundary: { mode: "low_trust_review", companyId: t.companyId, issueIds: [t.issueId], allowedAgentIds: [t.agentId] } } } }).where(eq(agents.id, t.agentId));
