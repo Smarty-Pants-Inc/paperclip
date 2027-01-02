@@ -60,6 +60,8 @@ export type GuardedRemoteHttpFetchOptions = RemoteHttpEndpointGuardOptions & {
   /** Deadline for response headers, and idle deadline between body chunks. */
   responseTimeoutMs?: number;
   connectionPool?: RemoteHttpConnectionPool;
+  /** Awaited after the connection stands and before the first byte of the request. If it throws, nothing is sent. */
+  beforeSend?: () => Promise<void>;
   /**
    * Platform `fetch`, used only for IP literals, which cannot be rebound.
    */
@@ -105,6 +107,8 @@ export async function guardedRemoteHttpFetch(
   const approved = await resolveApprovedRemoteHttpAddresses(endpoint, options, options.error);
   const platformFetch = options.unpinnedFetch ?? fetch;
   if (literalHost) {
+    // Platform `fetch` connects and sends in one step, so this is as late as it gets here.
+    await options.beforeSend?.();
     try {
       return await platformFetch(endpoint.toString(), { ...init, redirect: "manual" });
     } catch (error) {
@@ -129,6 +133,7 @@ async function pooledRequest(
   pool: RemoteHttpConnectionPool,
 ): Promise<Response> {
   init.signal?.throwIfAborted?.();
+  await options.beforeSend?.();
   return sendRequest({
     endpoint,
     hostname: endpoint.hostname.replace(/^\[|\]$/g, ""),
@@ -190,6 +195,8 @@ async function pinnedRequest(
   const socket = await dialApprovedAddress({ approved, approvedSet, port, hostname, useTls, signal, options });
 
   try {
+    await options.beforeSend?.();
+    signal?.throwIfAborted?.();
     return await sendRequest({
       endpoint,
       hostname,

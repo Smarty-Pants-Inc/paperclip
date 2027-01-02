@@ -7,6 +7,7 @@ import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text"
 import { redactCurrentUserText } from "../log-redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
+import { sentWithoutClearAnswer } from "./unclear-write-guard.fork.js";
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -177,6 +178,8 @@ const UNFENCED_GITHUB_CHAT_TOOLS = ["comment", "update_comment", "submit_review"
 export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   companyId: string; issueId: string; runId: string; connectionId: string;
   toolName: string; risk: string; providerType?: string | null; upstreamToolName?: string | null;
+  /** Fork: set when `beforeWrite` decides about the same call of this agent, so that a look in the app is a way on. */
+  guarded?: { agentId: string; argumentsHash: string } | null;
 }): Promise<string | null> {
   if (input.risk === "read") return null;
   if (input.providerType === "paperclip_github_chat"
@@ -195,6 +198,10 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
       sql`${toolInvocations.startedAt} is not null`,
       // A call with files says for certain when its action did not run (see mcp-file-uploads.ts).
       sql`${toolInvocations.policyExplanation}->>'mcpFileAction' is distinct from 'not_run'`,
+      // So does every other write to a connected app, and whether a later run has looked (see unclear-write-guard.fork.ts).
+      sql`coalesce(${toolInvocations.policyExplanation}->>'connectedWrite', '') not in ('not_run', 'looked')`,
+      input.guarded ? sql`(${and(eq(toolInvocations.agentId, input.guarded.agentId), eq(toolInvocations.argumentsHash, input.guarded.argumentsHash),
+        sql`${toolInvocations.policyExplanation}->>'mcpFiles' is null`, sentWithoutClearAnswer())}) is not true` : undefined,
       sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs
         where id = ${input.runId} and company_id = ${input.companyId})`,
     )).limit(1);

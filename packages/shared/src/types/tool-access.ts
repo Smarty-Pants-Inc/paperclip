@@ -1701,6 +1701,7 @@ export type ToolAccessReasonCode =
   | "deny_missing_agent"
   | "github_repo_outside_app_installations"
   | "mcp_file_approval_needs_attachment"
+  | "earlier_write_unconfirmed"
   | "rate_limited";
 
 export interface ToolAccessSelector {

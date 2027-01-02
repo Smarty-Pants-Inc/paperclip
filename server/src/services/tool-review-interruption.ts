@@ -37,8 +37,10 @@ export function toolReviewInterruptionService(db: Db, onSettled: (input: {
               request.updatedAt.getTime() !== row.updatedAt.getTime()) return null;
             const completed = ["succeeded", "failed", "denied", "timed_out", "rate_limited", "cancelled"].includes(invocation.status);
             const status = invocation.status === "succeeded" ? "executed" as const : "failed" as const;
-            const unsent = invocation.policyExplanation?.mcpFiles && invocation.policyExplanation.mcpFileAction === "not_run";
-            const errorCode = completed ? invocation.errorCode : unsent ? "mcp_file_dispatch_interrupted" : "tool_execution_outcome_unknown";
+            const unsentFile = invocation.policyExplanation?.mcpFiles && invocation.policyExplanation.mcpFileAction === "not_run";
+            const unsent = unsentFile || invocation.policyExplanation?.connectedWrite === "not_run";
+            const errorCode = completed ? invocation.errorCode : unsentFile ? "mcp_file_dispatch_interrupted"
+              : unsent ? "tool_dispatch_interrupted" : "tool_execution_outcome_unknown";
             const errorMessage = completed ? invocation.errorMessage
               : unsent ? "Interrupted before dispatch. The action did not run."
               : "Execution was interrupted; the external outcome is unknown. Inspect the provider before retrying.";
