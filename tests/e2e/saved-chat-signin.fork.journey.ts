@@ -6,7 +6,7 @@ import { removeTestHome } from "../helpers/remove-test-home.js";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type BrowserContext, type Page } from "@playwright/test";
 
 // PAPERCLIP_E2E_SAVED_CHAT_REALTIME=1 observes the same deadlines in wall time instead of advancing Chromium's clock.
 const realTime = process.env.PAPERCLIP_E2E_SAVED_CHAT_REALTIME === "1";
@@ -49,10 +49,12 @@ function gate() {
 test.setTimeout(300_000);
 test.use({ screenshot: "off", video: "off", trace: "off" });
 
-test("saved chat stays concealed past the history deadline until the browser session is verified", async ({ browser, page }) => {
-  const { origin, config, server, stop } = await authenticatedServer();
+async function setupCompany(
+  page: Page,
+  member: BrowserContext,
+  { origin, config, server }: Pick<Awaited<ReturnType<typeof authenticatedServer>>, "origin" | "config" | "server">,
+) {
   const headers = { Origin: origin };
-  const member = await browser.newContext({ serviceWorkers: "block" });
   async function post(request: APIRequestContext, route: string, data: object) {
     const response = await request.post(`${origin}/api/${route}`, { headers, data });
     expect(response.ok(), `POST ${route.split("/")[0]}: ${response.status()}`).toBe(true);
@@ -63,34 +65,42 @@ test("saved chat stays concealed past the history deadline until the browser ses
     await post(request, "auth/sign-up/email", { name, email, password });
     return email;
   }
+  await expect.poll(async () => {
+    if (server.exitCode !== null) throw new Error(`Authenticated server exited: ${server.exitCode}`);
+    const response = await fetch(`${origin}/api/health`).catch(() => null);
+    return response?.ok && (await response.json()).deploymentMode;
+  }, { timeout: 90_000 }).toBe("authenticated");
+  await signUp(page.request, "Company owner");
+  const invite = execFileSync(process.platform === "win32" ? "pnpm.cmd" : "pnpm", [
+    "--filter", "@paperclipai/db", "exec", "tsx", path.resolve("packages/db/scripts/create-auth-bootstrap-invite.ts"),
+    "--config", config, "--base-url", origin,
+  ], { encoding: "utf8" }).trim();
+  const accept = (request: APIRequestContext, url: string) =>
+    post(request, `invites/${new URL(url, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
+  await accept(page.request, invite);
+  const company = await post(page.request, "companies", { name: "Saved chat" });
+  const scope = `companies/${company.id}`;
+  const createAgent = (name: string) => post(page.request, `${scope}/agents`, {
+    name, adapterType: "process", adapterConfig: { command: "true" },
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+  });
+  await createAgent("Owner primary"); // The first agent is private to its creator.
+  const agent = await createAgent("Shared agent");
+  const join = await post(page.request, `${scope}/invites`, { allowedJoinTypes: "human", humanRole: "operator" });
+  const password = randomUUID();
+  const email = await signUp(member.request, "Chat member", password);
+  await accept(member.request, join.inviteUrl);
+  const { members } = await (await page.request.get(`${origin}/api/${scope}/members`)).json();
+  const membership = members.find((row: { user?: { email: string } }) => row.user?.email === email);
+  return { headers, post, company, scope, agent, email, password, membership };
+}
+
+test("saved chat stays concealed past the history deadline until the browser session is verified", async ({ browser, page }) => {
+  const { origin, config, server, stop } = await authenticatedServer();
+  const member = await browser.newContext({ serviceWorkers: "block" });
   try {
-    await expect.poll(async () => {
-      if (server.exitCode !== null) throw new Error(`Authenticated server exited: ${server.exitCode}`);
-      const response = await fetch(`${origin}/api/health`).catch(() => null);
-      return response?.ok && (await response.json()).deploymentMode;
-    }, { timeout: 90_000 }).toBe("authenticated");
-    await signUp(page.request, "Company owner");
-    const invite = execFileSync(process.platform === "win32" ? "pnpm.cmd" : "pnpm", [
-      "--filter", "@paperclipai/db", "exec", "tsx", path.resolve("packages/db/scripts/create-auth-bootstrap-invite.ts"),
-      "--config", config, "--base-url", origin,
-    ], { encoding: "utf8" }).trim();
-    const accept = (request: APIRequestContext, url: string) =>
-      post(request, `invites/${new URL(url, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
-    await accept(page.request, invite);
-    const company = await post(page.request, "companies", { name: "Saved chat" });
-    const scope = `companies/${company.id}`;
-    const createAgent = (name: string) => post(page.request, `${scope}/agents`, {
-      name, adapterType: "process", adapterConfig: { command: "true" },
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
-    });
-    await createAgent("Owner primary"); // The first agent is private to its creator.
-    const agent = await createAgent("Shared agent");
-    const join = await post(page.request, `${scope}/invites`, { allowedJoinTypes: "human", humanRole: "operator" });
-    const password = randomUUID();
-    const email = await signUp(member.request, "Chat member", password);
-    await accept(member.request, join.inviteUrl);
-    const { members } = await (await page.request.get(`${origin}/api/${scope}/members`)).json();
-    const membership = members.find((row: { user?: { email: string } }) => row.user?.email === email);
+    const { headers, post, company, scope, agent, email, password, membership } =
+      await setupCompany(page, member, { origin, config, server });
     const chat = await post(member.request, `${scope}/chats/${agent.id}`, {});
     const text = `Saved message ${randomUUID()}`;
     await post(member.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
@@ -276,3 +286,174 @@ test("saved chat stays concealed past the history deadline until the browser ses
     await stop();
   }
 });
+
+for (const [device, viewport] of Object.entries({
+  desktop: { width: 1280, height: 900 },
+  phone: { width: 390, height: 844 },
+})) {
+  test(`task privacy follows its parent and project on ${device}`, async ({ page, browser }) => {
+    await page.setViewportSize(viewport);
+    page.setDefaultTimeout(15_000);
+    const { origin, config, server, stop } = await authenticatedServer();
+    const member = await browser.newContext({ viewport, serviceWorkers: "block" });
+    try {
+      const { company, scope, headers, post, membership } = await setupCompany(page, member, { origin, config, server });
+      const memberId = (await (await member.request.get(`${origin}/api/auth/get-session`)).json()).user.id;
+      const prefix = `${origin}/${company.issuePrefix}`;
+      const task = (title: string, fields: object) => post(page.request, `${scope}/issues`, { title, status: "backlog", ...fields });
+      const parent = await task("Private parent", { visibility: "private" });
+      const child = await task("Child for review", { parentId: parent.id });
+      const project = await post(page.request, `${scope}/projects`, { name: "Private reports", visibility: "private" });
+      const report = await task("Team forecast", { projectId: project.id });
+      const issueUrl = (id: string) => `${origin}/api/issues/${id}`;
+      const read = async (id: string) => {
+        const result = await page.request.get(issueUrl(id));
+        expect(result.status()).toBe(200);
+        return result.json();
+      };
+      const actions = page.getByRole("button", { name: "More task actions" }).last();
+      const openMenu = async (issue: { identifier: string }) => {
+        await page.goto(`${prefix}/issues/${issue.identifier}`);
+        await actions.click();
+      };
+      const makePublic = page.getByRole("button", { name: "Make public", exact: true });
+      const cannotPublish = async (id: string) => {
+        await expect(makePublic).toBeDisabled();
+        const refused = await page.request.patch(issueUrl(id), { headers, data: { visibility: "open" } });
+        expect(refused.status()).toBe(422);
+        expect((await read(id)).visibility).toBe("private");
+      };
+
+      await test.step("the owner cannot publish before an access check or under a private parent", async () => {
+        const constraints = `${issueUrl(child.id)}/privacy-constraints`;
+        await page.clock.install();
+        const held = gate();
+        const started = page.waitForRequest(constraints);
+        await page.route(constraints, async route => {
+          await held.pending;
+          await route.abort("failed");
+        });
+        try {
+          await openMenu(child);
+          await started;
+          await expect(makePublic).toBeDisabled();
+        } finally { held.open(); }
+        const retry = page.getByRole("button", { name: "Retry access check" });
+        // Advance the product's transient-read backoff, leaving the network
+        // unavailable until the app offers its own manual retry.
+        await expect.poll(async () => {
+          if (!await retry.isVisible()) await page.clock.fastForward(15_000);
+          return retry.isVisible();
+        }).toBe(true);
+        await expect(makePublic).toBeDisabled();
+        await page.unroute(constraints);
+        const checked = page.waitForResponse(constraints);
+        await retry.click();
+        expect(await (await checked).json()).toMatchObject({ publicBlockedBy: "parent" });
+        await expect(retry).toBeHidden();
+        await cannotPublish(child.id);
+        expect((await member.request.get(issueUrl(child.id))).status()).toBe(404);
+      });
+
+      await test.step("opening the parent permits a separate, confirmed child change", async () => {
+        await openMenu(parent);
+        await makePublic.click();
+        const confirm = page.getByRole("alertdialog");
+        await expect(confirm).toContainText("leave its personal project");
+        expect((await read(parent.id)).visibility).toBe("private");
+        await confirm.getByRole("button", { name: "Make public" }).click();
+        await expect(confirm).toBeHidden();
+        expect((await read(parent.id)).visibility).toBe("open");
+        expect((await read(child.id)).visibility).toBe("private");
+        await openMenu(child);
+        await makePublic.click();
+        await confirm.getByRole("button", { name: "Make public" }).click();
+        await expect(confirm).toBeHidden();
+        expect((await member.request.get(issueUrl(child.id))).status()).toBe(200);
+      });
+
+      await test.step("removing a project member removes inherited task access", async () => {
+        await post(page.request, `projects/${project.id}/access-members`, { subjectType: "user", subjectId: memberId });
+        const other = await member.newPage();
+        await other.goto(`${prefix}/issues/${report.identifier}`);
+        await expect(other.getByTestId("issue-detail-header").getByRole("heading", { name: report.title })).toBeVisible();
+        await openMenu(report);
+        await cannotPublish(report.id);
+        const share = page.getByRole("button", { name: "Share…", exact: true });
+        await share.click();
+        const sheet = page.getByRole("dialog");
+        await expect(sheet.getByText("Chat member", { exact: true })).toBeVisible();
+        await page.keyboard.press("Escape");
+        // As in the fast flows, change routes without reloading. A new
+        // document would discard the very audience cache this checks.
+        await page.evaluate(path => {
+          history.pushState({}, "", path);
+          dispatchEvent(new PopStateEvent("popstate", { state: {} }));
+        }, `/${company.issuePrefix}/projects/${project.id}/configuration`);
+        await page.getByRole("button", { name: "Manage access" }).click();
+        const remove = page.getByRole("button", { name: "Remove Chat member" });
+        await expect(remove).toBeVisible();
+        // Dialog autofocus can open the people picker over the member list.
+        const picker = page.getByPlaceholder("Search people and agents");
+        if (await picker.isVisible()) await picker.press("Escape");
+        await remove.click();
+        await expect(remove).toHaveCount(0);
+        const denied = await member.request.get(issueUrl(report.id));
+        expect(denied.status()).toBe(404);
+        expect(await denied.text()).not.toContain(report.title);
+        await other.reload();
+        await expect(other.locator('[data-query-view="error"]').first()).toBeVisible();
+        await expect(other.getByText(report.title, { exact: true })).toHaveCount(0);
+        await page.keyboard.press("Escape");
+        await page.goBack();
+        await actions.click();
+        const audience = page.waitForResponse(`${issueUrl(report.id)}/access-grants`);
+        await share.click();
+        expect((await (await audience).json()).some((grant: { subjectId: string }) => grant.subjectId === memberId)).toBe(false);
+        await expect(sheet).toBeVisible();
+        await expect(sheet.getByText("Chat member", { exact: true })).toHaveCount(0);
+        await other.close();
+      });
+
+      await test.step("a new membership check supersedes the saved board access", async () => {
+        const tab = await member.newPage();
+        const url = `${prefix}/issues/${child.identifier}`;
+        await tab.goto(url);
+        await expect(tab.getByTestId("issue-detail-header").getByRole("heading", { name: child.title })).toBeVisible();
+        await tab.goto(`${origin}/favicon.svg`); // Flush the page cache before suspension.
+        expect(await tab.evaluate(companyId => Object.keys(localStorage).some(key => {
+          if (!key.startsWith("paperclip:query-cache:v1:") || !key.endsWith(":root")) return false;
+          const record = JSON.parse(localStorage.getItem(key)!);
+          return record?.state?.queries?.some((q: { queryKey: string[]; state: { data: { companyIds?: string[] } } }) =>
+            q.queryKey[1] === "current-board-access" && q.state.data.companyIds?.includes(companyId));
+        }), company.id)).toBe(true);
+        const suspended = await page.request.patch(`${origin}/api/${scope}/members/${membership.id}`, {
+          headers, data: { status: "suspended" },
+        });
+        expect(suspended.ok()).toBe(true);
+        // Let the real session check settle first. A later read may not mask
+        // reuse of the old board access for this same member.
+        const rest = gate();
+        try {
+          await tab.route("**/api/**", async route => {
+            const path = new URL(route.request().url()).pathname;
+            if (path !== "/api/auth/get-session" && path !== "/api/health") await rest.pending;
+            await route.continue();
+          });
+          const checked = tab.waitForResponse(`${origin}/api/auth/get-session`);
+          await tab.goto(url);
+          const session = await (await checked).json();
+          expect(session.boardBootstrap.boardAccess).toMatchObject({ userId: memberId, companyIds: [] });
+          await expect(tab.getByRole("heading", { name: "No organization access" })).toBeVisible();
+          await expect(tab.getByText(child.title, { exact: true })).toHaveCount(0);
+          const denied = await member.request.get(issueUrl(child.id));
+          expect([403, 404]).toContain(denied.status());
+          expect(await denied.text()).not.toContain(child.title);
+        } finally { rest.open(); }
+      });
+    } finally {
+      await member.close();
+      await stop();
+    }
+  });
+}
