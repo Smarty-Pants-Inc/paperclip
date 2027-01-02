@@ -83,6 +83,8 @@ interface Input {
   agent: { name?: string | null; icon?: string | null; agent?: AvatarAgent | null };
   /** The newest message this reply answers, if the person who looks wrote it and the server has it. */
   ownSavedMessageAtMs: number | null;
+  /** The run before this one on the same task. The server names none when that run's cleanup holds this one up. */
+  previousRun: { runId: string; agentId: string } | null;
   /** The message field's own Stop. It keeps what stands in the field, and says there why a Stop failed. */
   onStop: (() => unknown) | undefined;
   stopping: boolean;
@@ -96,7 +98,7 @@ export interface Live {
 }
 
 /** Null without the Float look: the thread then draws its status line as always. */
-export function useLiveActivity({ companyId, issueId, line, run, countedRunId, execution, entries, items, events, shown, starting, computerReused, agent, ownSavedMessageAtMs, onStop, stopping }: Input): Live | null {
+export function useLiveActivity({ companyId, issueId, line, run, countedRunId, execution, entries, items, events, shown, starting, computerReused, agent, ownSavedMessageAtMs, previousRun, onStop, stopping }: Input): Live | null {
   const on = isFloat();
   const props = on ? line?.props as Line | undefined : undefined;
   const state = props?.state;
@@ -126,6 +128,12 @@ export function useLiveActivity({ companyId, issueId, line, run, countedRunId, e
   const late = useWaitingToStart(waitsForStart, waitingSince);
   const startWait = started && starting && isStartWait(run?.startupStage);
   const attention = execution?.cause === "agent_setup_failed" || execution?.cause === "previous_run_cleanup_required" ? execution : null;
+  const agentRef = agent.agent?.id ? agentRouteRef(agent.agent as { id: string }) : null;
+  // The one thing to do about it, and it leads where its words say.
+  const remedy = !attention || !agentRef ? null
+    : attention.cause === "agent_setup_failed" ? { to: agentDetailHref(agentRef, "runtime"), words: "Open the agent’s setup" }
+    : previousRun ? { to: `/agents/${encodeURIComponent(previousRun.agentId)}/runs/${previousRun.runId}`, words: "Open the previous run" }
+    : { to: `/agents/${encodeURIComponent(agentRef)}/runs`, words: "Open the agent’s runs" };
   const works = Boolean(state?.working) && !stopping && !late && !startWait && !attention && (WORKING.has(label) || STARTING.has(label) || ARRIVING.has(label));
   const rest = !state || works ? null : stopping ? "Stopping" : attention ? attention.label : late ? "Waiting to start" : label;
 
@@ -172,10 +180,7 @@ export function useLiveActivity({ companyId, issueId, line, run, countedRunId, e
         {attention ? <p className="fl-live-note">{attention.nextAction}</p>
           : !started && rest !== null && ownSavedMessageAtMs !== null ? <p className="fl-live-note">Your message is in. No need to send it again</p>
           : <Worked startedAtMs={started ? props?.startedAtMs ?? null : null} totals={started ? soFar : null} />}
-        {attention && agent.agent?.id ? <Link className="fl-btn" to={attention.cause === "previous_run_cleanup_required" && attention.predecessorRunId
-          ? `/agents/${encodeURIComponent(agentRouteRef(agent.agent as { id: string }))}/runs/${attention.predecessorRunId}` : agentDetailHref(agentRouteRef(agent.agent as { id: string }), "runtime")}>
-          {attention.cause === "previous_run_cleanup_required" ? "Open the previous run" : "Open the agent’s setup"}
-        </Link> : props?.waitAction ? <span className="fl-live-action">{props.waitAction}</span> : null}
+        {remedy ? <Link className="fl-btn" to={remedy.to}>{remedy.words}</Link> : props?.waitAction ? <span className="fl-live-action">{props.waitAction}</span> : null}
         {onStop ? <button ref={setStop} type="button" className="fl-live-stop" aria-label="Stop" title="Stop this reply" disabled={stopping}
           onClick={() => void onStop()}><span><Square aria-hidden="true" /></span></button> : null}
       </div>

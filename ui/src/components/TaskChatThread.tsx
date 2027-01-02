@@ -6531,6 +6531,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     entries: transcriptByRun.get(countedRunId ?? "") ?? EMPTY_TRANSCRIPT, items: statusLineRun && statusLineInputAt == null ? statusLineItems : null,
     events: nativeEventsByRun?.get(countedRunId ?? ""), shown: tailItems, starting: statusLineBeforeTurn, computerReused: !statusLineNamesComputerStart,
     agent: { name: visibleTailAgentName ?? requestAgent?.name, icon: tailAgent?.icon, agent: tailAgent ?? requestAgent },
+    previousRun: liveExecution?.cause !== "previous_run_cleanup_required" ? null : linkedRuns?.reduce<(typeof linkedRuns)[number] | null>((latest, run) =>
+      run.runId !== statusLineRun?.id && isTerminalRunStatus(run.status) && (!latest || toMs(run.createdAt) > toMs(latest.createdAt)) ? run : latest, null) ?? null,
     ownSavedMessageAtMs: ownNewestMessage ? toMs(ownNewestMessage.createdAt) : null, onStop: showComposer && (stopEarlierTurn ?? handleCancelRun) ? () => composerStop.current?.() : undefined, stopping: stoppingReply,
   });
   const liveTotals = live?.totals;
