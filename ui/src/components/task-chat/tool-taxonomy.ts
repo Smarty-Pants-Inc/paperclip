@@ -496,8 +496,9 @@ const PAPERCLIP_THING = /(^|_)(tasks?|documents?|agents?|approvals?|records?|req
  * tool by its verb alone, so "create_task" became an edited file. A tool named after a thing of Paperclip's counts as a tool.
  */
 export function summaryFamily({ family, icon, technicalName }: Pick<ToolActivityPresentation, "family" | "icon" | "technicalName">): { family: ToolFamily; icon: ToolIcon } {
-  const key = normalizedKey(technicalName ?? "");
-  const ours = /^(read|edit|search)$/.test(family) && PAPERCLIP_THING.test(key) && !/(^|_)files?(_|$)/.test(key);
+  const name = (technicalName ?? "").trim(), key = normalizedKey(name);
+  // Some agents send a title and no name: "Read AGENTS.md". Its words say which file, not which tool.
+  const ours = !/\s/.test(name) && /^(read|edit|search)$/.test(family) && PAPERCLIP_THING.test(key) && !/(^|_)files?(_|$)/.test(key);
   return ours ? { family: "other", icon: FAMILY_ICONS.other } : { family, icon };
 }
 

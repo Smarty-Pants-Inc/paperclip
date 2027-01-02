@@ -33,7 +33,9 @@ const CALLS: { name: string; input: Record<string, unknown>; line: string; raw: 
   { name: "search_tasks", input: { query: "songs" }, line: "songs", raw: "songs" },
 ];
 // Other products' names for real file work. The finished line goes on saying so.
-const FILE_CALLS = [{ name: "readToolCall", input: { path: "README.md" } }, { name: "grep_search", input: { query: "songs" } }];
+const FILE_CALLS = [{ name: "readToolCall", input: { path: "README.md" } }, { name: "grep_search", input: { query: "songs" } },
+  // A title in place of a name. The file it names is called like a thing of the app.
+  { name: "Read AGENTS.md", input: {} }];
 
 test("the condensed tool line of a running reply is in words, and the opened list keeps what was sent", async ({ page, request }) => {
   const f = await setup(request);
