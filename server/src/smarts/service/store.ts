@@ -10,7 +10,8 @@ import pg from "pg";
 import * as Y from "yjs";
 
 import { kindOf } from "./kind-of.ts";
-import { LARGEST_BYTES } from "./memory.ts";
+import { LARGEST_BYTES, traffic } from "./memory.ts";
+import { mergedInTurns } from "./merge.ts";
 import { metrics } from "./metrics.ts";
 import { RightLost, WriteRight } from "./write-right.ts";
 
@@ -233,8 +234,11 @@ export class SmartStore {
     return { versionId: id, baseSeq: baseSeq ?? "0", baseBytes: base ?? 0, bytes: (base ?? 0) + Number(tail ?? 0) };
   }
 
-  /** The page as it was right after edit `seq`, as one Yjs update. The edits are put together a page of them at a time. */
-  at(documentId: string, page: string, seq: string): Promise<Uint8Array | null> {
+  /**
+   * The page as it was right after edit `seq`, as one Yjs update. The edits are put together a few at a time, and people's
+   * edits are saved in between. Once nobody waits for it any more (`gone`), it stops, and what it returns says nothing.
+   */
+  at(documentId: string, page: string, seq: string, gone = () => false): Promise<Uint8Array | null> {
     return this.again(async () => {
       const from = await this.before(documentId, page, seq);
       if (!from) return null;
@@ -247,7 +251,11 @@ export class SmartStore {
         await this.slices("state", row, values, from.baseBytes, (piece, at) => base.write(piece, (at / 4) * 3, "base64"));
         whole = base;
       }
-      for await (const edits of this.editsSince(documentId, page, from.baseSeq, seq)) whole = Y.mergeUpdates([...(whole ? [whole] : []), ...edits.map((e) => e.update)]);
+      for await (const edits of this.editsSince(documentId, page, from.baseSeq, seq)) {
+        if (gone()) return null;
+        whole = await mergedInTurns([...(whole ? [whole] : []), ...edits.map((e) => e.update)]);
+        traffic(4 * edits.reduce((n, e) => n + e.update.byteLength, 0) + whole.byteLength);
+      }
       return whole;
     });
   }

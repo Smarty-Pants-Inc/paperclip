@@ -36,6 +36,8 @@ class Metrics {
   noRoom = 0;
   tooLarge = 0;
   threadDeaths = 0;
+  /** How often somebody met a limit of their share (share.ts). */
+  readonly limits = { windows: 0, opens: 0, read: 0, saved: 0, large: 0, cursors: 0, parts: 0 };
   frontCollections = 0;
   frontCollectionMs = 0;
   openMs: number[] = [];
@@ -110,6 +112,7 @@ class Metrics {
       receiversFellBehind: this.receiversFellBehind,
       editsReadBack: this.editsReadBack,
       basesRead: this.basesRead,
+      limits: this.limits,
       frontCollections: this.frontCollections,
       slowestFrontCollectionMs: Math.round(this.frontCollectionMs),
       documents: { opened: this.opened, folded: this.folded, woken: this.woken, noRoom: this.noRoom, tooLarge: this.tooLarge, threadDeaths: this.threadDeaths, slowestOpenMs: Math.round(Math.max(0, ...this.openMs)) },

@@ -13,6 +13,7 @@ export function registerSmartDocumentOpenApiRoutes(register: RegisterRouteFn) {
   add("get", "/api/smarts/{id}/may", "Get what you may do with a Smart", `${ONLY_PEOPLE} \`until\` is when the sign-in runs out if it isn't used before. The documents' process asks this as the person when they open a document, before it saves an edit, and when somebody's rights may have changed.`);
   add("get", "/api/smarts/{id}/history", "List the versions of a Smart");
   add("get", "/api/smarts/{id}/at/{seq}", "Get a Smart as it was after one edit", `${ONLY_PEOPLE} Answers one Yjs update.`);
+  add("get", "/api/smarts/{id}/figures", "Read the figures of a live dashboard", "For signed-in people, and for agents with their own key, while Smarts are switched on. `show` names the figures, with commas between them: `org.agents`, `org.tasks`, `org.blocked`, `org.done`. Each counts and names only what whoever asks finds in Paperclip's own lists; it is `null` if they may not read that list at all.");
   add("get", "/api/smarts/{id}/files/{key}", "Get a picture of a Smart", `${ONLY_PEOPLE} Leads on to the attachment of the task that holds it.`);
   add("get", "/api/smarts/{id}/comments", "List the comments on a Smart", `${ONLY_PEOPLE} Agents read them at \`/api/issues/{id}/documents/{key}/annotations\`, once the words are in a finished version. \`asks\` is the agent that a question mark starts.`);
   add("post", "/api/smarts/{id}/comments", "Comment on words in a Smart", `${ONLY_PEOPLE} The words carry the id \`thread\` as their mark in the page.`, newSmartThreadSchema);

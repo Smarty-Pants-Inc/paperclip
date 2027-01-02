@@ -12,9 +12,11 @@ people write in it at the same time. It is off until the experimental setting
 | `server/src/smarts/supervisor.ts` | Starts, stops and restarts it |
 | `server/src/smarts/passthrough.ts` | Passes the live connections on to it; it listens on `127.0.0.1` only |
 | `server/src/smarts/service/line.ts` | The connection on which the database says that somebody's rights may have changed |
+| `server/src/smarts/service/share.ts` | One person's share of the program: how much may arrive, be saved and be open |
 | `server/src/smarts/service/finish.ts` | When a draft becomes a finished version |
 | `server/src/smarts/versions.ts` | Saves finished versions like any other write of a document |
 | `server/src/smarts/comments.ts` | Comments on its words, and when agents get to read them |
+| `server/src/smarts/figures.ts` | The figures of a live dashboard, as whoever asks may see them |
 | `server/src/smarts/make.ts` | The one way to make a new Smart |
 | `server/src/routes/smart-documents.ts` | The addresses of one Smart, `/api/smarts/{id}` |
 | `packages/db/src/schema/smarts.ts` | Its tables. Only Paperclip's migrations create or change them |
@@ -164,6 +166,53 @@ addresses they know, and a person's question mark starts the task's agent.
   still answer, ask and resolve; a new comment needs a mark in the text.
 - An open page hears of comments as the rest of the app does, by the activity record.
   A comment that waits is there without its words, because agents read that record too.
+
+## One person's share
+
+One person can't use up the program for the others. The limits count for each person,
+over all their windows and documents. Whoever writes, pastes and reads meets none.
+
+| What | At once | Then | Past it |
+| --- | --- | --- | --- |
+| Open windows | 40 each, and one for each MB of memory for everybody | | The window closes with the code `4429` and words |
+| Documents opened | 100 | 8 a second | `429`; the page tries again |
+| What arrives | 24 MB | 1 MB a second | Nothing more is read from them for a while |
+| What is saved | 64 MB, with 440 bytes for each edit | 16 KB a second | The edit is refused (`too-much`). The page keeps it, and hears when to send it again |
+| Questions to Paperclip because of their edits | 120 | 40 a second | Their next edits share a question |
+| Messages over 64 KB on their way | 1 each, 2 for everybody at 512 MB | | The rest waits on the sender's side |
+| Reads of histories and figures | 1 | | Up to 20 wait in line for at most 10 seconds, then `429` |
+
+- **A document has up to 8 parts,** and a window shows up to 4 cursors. A cursor of more
+  than 32 KB shows only who is there.
+- **Finished versions are made one after the other,** with a rest in between that is
+  three times as long as the last one took. Locking a document doesn't wait for that.
+- `limits` in the metrics counts how often somebody met one.
+
+`smart-limits.integration.test.ts` does all of this at once to a real server while
+somebody else writes: they have to be able to go on, and the process has to stay
+the same one and below 512 MB.
+
+## Figures
+
+`GET /api/smarts/{id}/figures?show=org.tasks,org.blocked` answers what a live
+dashboard shows.
+
+- **Whoever asks gets their own figures:** a page asks with its person's sign-in, an
+  agent with its own key. There is no way to ask as somebody else.
+- **A figure counts and names what its reader finds in Paperclip's own lists,** by the
+  same checks. Nothing says that there is more. An agent's work is named only if the
+  reader may open that task.
+- **The values are never stored:** not in the document, its history or its Markdown, and
+  not in memory. The documents' process never asks for them.
+- **The server's own load is no figure here.** Where several organizations share a
+  machine, it would show everybody's.
+
+## How the tables grow
+
+Each saved letter takes about 440 bytes with its indexes, and nothing removes them. A
+person who writes all day (20,000 keys in 40 sittings) adds about 9 MB, and 14 MB of
+write-ahead log. Each finished version keeps a whole copy: about 80 KB for a page of
+1,000 lines.
 
 ## Running it
 

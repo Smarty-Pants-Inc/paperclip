@@ -3,13 +3,14 @@
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
 import { agents, authSessions, documents, issueAttachments, issueDocuments, smartDocuments, smartFiles, type Db } from "@paperclipai/db";
-import { newSmartOnTaskSchema, newSmartThreadSchema, putSmartFileSchema, smartAnswerSchema, type OpenSmart, type SmartComments, type SmartRefusal, type SmartRefusalCode, type SmartRights } from "@paperclipai/shared";
+import { newSmartOnTaskSchema, newSmartThreadSchema, putSmartFileSchema, smartAnswerSchema, smartFiguresQuerySchema, type OpenSmart, type SmartComments, type SmartFigures, type SmartRefusal, type SmartRefusalCode, type SmartRights } from "@paperclipai/shared";
 import { z } from "zod";
 import { HttpError } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { signInWasUnread } from "../services/membership-read-cache.js";
 import { accessService, instanceSettingsService, issueService, logActivity } from "../services/index.js";
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
+import { readSmartFigures } from "../smarts/figures.js";
 import { makeSmart } from "../smarts/make.js";
 import { passOn } from "../smarts/passthrough.js";
 import type { SmartsSupervisor } from "../smarts/supervisor.js";
@@ -21,22 +22,29 @@ const REFUSED = {
   "signed-out": [401, "You're signed out of Paperclip. Sign in, then open this document again."],
   "not-found": [404, "This document doesn't exist, or you can't open the task it's in."],
   "people-only": [403, "Agents can't open a Smart yet."],
+  "no-lists": [403, "This key may not read the company's lists."],
+  "no-figure": [400, "There's no such figure."],
   "smarts-off": [409, "Smarts are switched off here."],
   starting: [503, "Smarts are starting. This can take 20 seconds."],
   failed: [503, "Smarts aren't working right now."],
   "no-file": [404, "This picture is no longer among the task's attachments."],
   "no-version": [404, "This version doesn't exist."],
+  "too-many": [429, "You've asked for this too many times at once. Try again in a moment."],
 } as const satisfies Record<SmartRefusalCode, readonly [number, string]>;
 const READ_ONLY = { code: "read-only", say: "You can read this document, but not change it." } as const;
 const LOCKED = { code: "locked", say: "This document is locked. You can read it, but not change it." } as const;
 
 const uuid = z.guid();
+/** Of one person or agent: so many reads of a history or of figures wait their turn. More than anybody clicks. */
+const READS_WAITING = 20;
+/** And no longer than this: who they are was looked up when they asked. */
+const READ_WAITS_MS = 10_000;
 /** The editor names a picture by a hash of what is in it. */
 const FILE_KEY = /^[\w%=+-]{1,200}$/;
 
 function refuse(res: Response, code: SmartRefusalCode) {
   const [status, error] = REFUSED[code];
-  if (code === "starting") res.setHeader("Retry-After", "2");
+  if (code === "starting" || code === "too-many") res.setHeader("Retry-After", "2");
   res.status(status).json({ code, error } satisfies SmartRefusal);
 }
 
@@ -46,11 +54,11 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
   const settings = instanceSettingsService(db);
   const issuesSvc = issueService(db);
 
-  /** The switch is on, and a person asks. Else it is answered here. */
-  async function open(req: Request, res: Response): Promise<boolean> {
+  /** The switch is on, and a person asks, or an agent where that is allowed. Else it is answered here. */
+  async function open(req: Request, res: Response, agentsToo = false): Promise<boolean> {
     // If the sign-in couldn't be read, that's no answer about this person, neither a yes nor a no: they may be asked about again.
     if (req.actor.type === "none") return refuse(res, signInWasUnread() ? "failed" : "signed-out"), false;
-    if (req.actor.type !== "board" || !req.actor.userId) return refuse(res, "people-only"), false;
+    if (!(req.actor.type === "board" ? req.actor.userId : agentsToo && req.actor.agentId)) return refuse(res, "people-only"), false;
     assertNotSupportSession(req.actor);
     // Not from memory, which may be 2 seconds old: whoever is asked about because this has changed isn't asked about again.
     const on = people && (await settings.getExperimentalReadOnly()).enableSmarts;
@@ -61,8 +69,8 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
   }
 
   /** A Smart and its task, if this person may read it: by the rule that Paperclip reads any document of a task by. */
-  async function readable(req: Request, res: Response) {
-    if (!(await open(req, res))) return null;
+  async function readable(req: Request, res: Response, agentsToo = false) {
+    if (!(await open(req, res, agentsToo))) return null;
     const id = uuid.safeParse(req.params.id);
     const [smart] = !id.success ? [] : await db
       .select({ id: documents.id, title: documents.title, lockedAt: documents.lockedAt, key: issueDocuments.key, issueId: issueDocuments.issueId })
@@ -132,16 +140,73 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
     res.json({ ...rights, until: signIn?.until, you: you(req) });
   });
 
+  /**
+   * What takes long to read, one after the other for each person or agent: an earlier version is put together from every
+   * edit before it, and figures count the whole company.
+   */
+  const reads = new Map<string, (() => void)[]>(); // those who wait, for everybody of whom something is being read
+  async function inTurn(req: Request, res: Response, read: () => Promise<void>) {
+    const reader = getActorInfo(req).actorId;
+    const line = reads.get(reader);
+    if (!line) reads.set(reader, []);
+    else if (line.length >= READS_WAITING) return refuse(res, "too-many");
+    else {
+      const how = await new Promise<"called" | "late" | "gone">((resolve) => {
+        const end = (why: "called" | "late" | "gone") => {
+          clearTimeout(patience);
+          res.off("close", gone);
+          const at = line.indexOf(called);
+          if (at >= 0) line.splice(at, 1);
+          resolve(why);
+        };
+        const called = () => end("called"), gone = () => end("gone");
+        const patience = setTimeout(() => end("late"), READ_WAITS_MS);
+        res.once("close", gone);
+        line.push(called);
+      });
+      if (how === "late") return refuse(res, "too-many");
+      if (how === "gone") return;
+    }
+    try {
+      await read();
+    } finally {
+      const next = reads.get(reader)![0];
+      if (next) next();
+      else reads.delete(reader);
+    }
+  }
+
   router.get(["/smarts/:id/history", "/smarts/:id/at/:seq"], async (req, res) => {
-    const found = await readable(req, res);
-    if (!found) return;
-    const to = smarts.address();
-    if (!to) return refuse(res, smarts.state() === "starting" ? "starting" : "failed");
-    const seq = req.params.seq === undefined ? null : String(req.params.seq);
-    if (seq !== null && !/^\d{1,18}$/.test(seq)) return refuse(res, "no-version");
-    await passOn(to, `/documents/${found.smart.id}/${seq === null ? "history" : `at/${seq}`}`, res).catch((err) => {
-      if (res.headersSent) throw err;
-      refuse(res, "failed");
+    if (!(await open(req, res))) return;
+    await inTurn(req, res, async () => {
+      const found = await readable(req, res);
+      if (!found) return;
+      const to = smarts.address();
+      if (!to) return refuse(res, smarts.state() === "starting" ? "starting" : "failed");
+      const seq = req.params.seq === undefined ? null : String(req.params.seq);
+      if (seq !== null && !/^\d{1,18}$/.test(seq)) return refuse(res, "no-version");
+      await passOn(to, `/documents/${found.smart.id}/${seq === null ? "history" : `at/${seq}`}`, res).catch((err) => {
+        if (res.headersSent) throw err;
+        refuse(res, "failed");
+      });
+    });
+  });
+
+  // The figures of a dashboard, each as whoever asks may see it: a page asks with its person's sign-in, an agent with its own key.
+  // Nobody can ask as somebody else, and the documents' process never asks for any (smarts/figures.ts).
+  router.get("/smarts/:id/figures", async (req, res) => {
+    if (!(await open(req, res, true))) return;
+    const { actor } = req;
+    if (actor.type === "agent" && actor.source === "agent_key" && actor.keyScope?.kind === "task_bridge") return refuse(res, "no-lists");
+    const query = smartFiguresQuerySchema.safeParse(req.query);
+    if (!query.success) return refuse(res, "no-figure");
+    await inTurn(req, res, async () => {
+      const found = await readable(req, res, true);
+      if (!found) return;
+      const at = new Date().toISOString();
+      const figures = await readSmartFigures(db, actor, found.issue.companyId, query.data.show);
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ at, figures } satisfies SmartFigures);
     });
   });
 
