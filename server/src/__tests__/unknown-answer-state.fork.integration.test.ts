@@ -6,12 +6,14 @@ import {
   issueQuestionResponseDeliveries, issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // A newer server beside this one, or the one that ran before a way back, saves an answer that a person's Stop holds
-// back in a state of its own. What such a state means only that server knows: here the answer is left as it is.
+// back in a state of its own. Only the sender's next message can take a held answer.
 const notOurs = ["held", "reserved", "a_state_of_tomorrow"];
 
 describe("an answer in a state that this server doesn't know", () => {
@@ -20,10 +22,12 @@ describe("an answer in a state that this server doesn't know", () => {
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("unknown-answer-state-");
     db = createDb(temporary.connectionString);
-    // The newer server's migration allows its own states.
-    await db.execute(sql`alter table issue_question_response_deliveries drop constraint issue_question_response_deliveries_status_check`);
+    closeProcessRunAdmission();
+    // The newer schema, also allowing a state neither version knows.
+    await db.execute(sql`alter table issue_question_response_deliveries drop constraint issue_question_response_deliveries_status_check,
+      add column answering_user_id text, add column authorizing_receipt_id uuid, add column held_at timestamptz`);
   }, 120_000);
-  afterAll(async () => { await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
+  afterAll(async () => { resetProcessRunAdmissionForTests(); await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
 
   async function seed(status: string) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = randomUUID(), sourceRunId = randomUUID();
@@ -46,23 +50,35 @@ describe("an answer in a state that this server doesn't know", () => {
         options: [{ id: "cedar", label: "Cedar" }, { id: "pine", label: "Pine" }] }] } }, { agentId, runId: sourceRunId });
     await cards.answerQuestions({ id: issueId, companyId }, card.id, { answers: [{ questionId: "tree", optionIds: ["cedar"] }] }, { userId });
     const anHourAgo = new Date(Date.now() - 3_600_000);
-    await db.update(issueQuestionResponseDeliveries).set({ status, updatedAt: anHourAgo })
+    if (notOurs.includes(status)) {
+      await db.execute(sql`update issue_question_response_deliveries set status = ${status === "reserved" ? "held" : status}, answering_user_id = ${userId},
+        held_at = now(), target_run_id = null, target_turn_id = null, authorizing_receipt_id = null, acknowledged_at = null,
+        attempt_count = attempt_count + 1, updated_at = now() where interaction_id = ${card.id}`);
+      if (status === "reserved") {
+        // The carrier fell before the newer server released its reservation. Its receipt can be gone.
+        const [carrier] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "failed", finishedAt: new Date(),
+          contextSnapshot: { issueId, taskId: issueId, stopHeldAnswerIds: [card.id] } }).returning();
+        await db.execute(sql`update issue_question_response_deliveries set status = 'reserved', target_run_id = ${carrier!.id},
+          delivery_mode = 'coalesced', authorizing_receipt_id = ${randomUUID()}, attempt_count = attempt_count + 1, updated_at = now()
+          where interaction_id = ${card.id} and status = 'held'`);
+      }
+    } else await db.update(issueQuestionResponseDeliveries).set({ status, updatedAt: anHourAgo })
       .where(eq(issueQuestionResponseDeliveries.interactionId, card.id));
     const heartbeat = heartbeatService(db);
     const state = async () => ({
       delivery: await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, card.id)),
       wakes: await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)),
-      runs: await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+      runs: await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)),
     });
     /** The wake of a waiting answer, as the newer server saves it together with a held one. */
     const saveWake = () => db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
       reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
-      idempotencyKey: `question-response:${card.id}`, requestedAt: anHourAgo, updatedAt: anHourAgo,
+      idempotencyKey: `question-response:${card.id}`,
       payload: { issueId, interactionId: card.id, mutation: "interaction", interactionKind: "ask_user_questions", interactionStatus: "answered",
         queuedSteeringReservations: {}, _paperclipWakeContext: { issueId, taskId: issueId, interactionId: card.id, mutation: "interaction",
           interactionKind: "ask_user_questions", interactionStatus: "answered", sourceRunId, wakeReason: "issue_commented", source: "issue.interaction.respond" },
-        executionWait: { reason: "person_stop_answer", trigger: null, message: "Your answer is saved." } } });
+        executionWait: { reason: "person_stop_answer", trigger: null, message: "Your answer is saved. The agent gets it when you send a message or continue the task." } } });
     /** Another run of the task ends, which hands the task to whatever waits. */
     const endAnotherRun = async () => {
       const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued", invocationSource: "on_demand", runtimeMode: "legacy",
@@ -70,16 +86,27 @@ describe("an answer in a state that this server doesn't know", () => {
       await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, issueId));
       await heartbeat.cancelRun(run!.id, "The task changed", { suppressImmediateRecovery: true });
     };
-    /** A message that the same person wrote after that, saved behind a run that has ended since. */
-    const saveMessage = async (executionWait?: Record<string, unknown>) => {
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "Check May too." }).returning();
+    /** A message saved behind a run that has ended since. */
+    const saveMessage = async (executionWait?: Record<string, unknown>, sender: string = userId) => {
+      const actor = sender === agentId ? { authorType: "agent" as const, authorAgentId: sender } : { authorType: "user" as const, authorUserId: sender };
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, ...actor, body: "Check May too.",
+        ...(executionWait ? { createdAt: anHourAgo } : {}) }).returning();
       const context = { issueId, taskId: issueId, commentId: comment!.id, wakeCommentId: comment!.id, wakeCommentIds: [comment!.id],
         wakeReason: "issue_commented", source: "issue.comment" };
       await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
-        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+        status: "deferred_issue_execution", requestedByActorType: actor.authorType, requestedByActorId: sender,
         payload: { issueId, commentId: comment!.id, mutation: "comment", ...(executionWait ? { executionWait } : {}), _paperclipWakeContext: context } });
+      return comment!.id;
     };
-    return { companyId, issueId, card, sourceRunId, heartbeat, state, saveWake, saveMessage, endAnotherRun };
+    const send = async (sender?: string) => {
+      const message = await saveMessage(undefined, sender);
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+      const after = await state();
+      const run = after.runs.find(row => row.context?.wakeCommentId === message);
+      expect(run, "the message has a turn").toBeDefined();
+      return { ...after, run: run! };
+    };
+    return { companyId, issueId, agentId, userId, card, sourceRunId, heartbeat, state, saveWake, saveMessage, send, endAnotherRun };
   }
 
   it.each(notOurs)("isn't sent, neither when it is asked for nor by the regular look: %s", async status => {
@@ -101,17 +128,70 @@ describe("an answer in a state that this server doesn't know", () => {
     await f.endAnotherRun();
     const { runs, ...unchanged } = await f.state();
     expect(unchanged).toEqual({ delivery: before.delivery, wakes: before.wakes });
-    expect(runs.map(run => run.status).sort()).toEqual(["cancelled", "succeeded"]);
-    // It holds up nobody: a later message on the task is sent, without the answer.
-    await f.saveMessage();
-    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
-    const after = await f.state();
+    expect(runs.map(run => run.status).sort()).toEqual(["cancelled", ...before.runs.map(run => run.status)].sort());
+    const after = await f.send();
     expect(after.runs).toHaveLength(runs.length + 1);
+    if (status === "held") {
+      const answers = await materializeNativeInteractionResponses({ db, companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
+        runId: after.run.id, interactionIds: (after.run.context?.interactionIds ?? []) as string[] });
+      expect(answers.map(answer => answer.interactionId)).toEqual([f.card.id]);
+      expect(JSON.stringify(answers[0]!.response)).toContain("cedar");
+      return;
+    }
+    expect(after.run.context?.interactionIds).toBeUndefined();
     expect(after.delivery).toEqual(before.delivery);
     expect(after.wakes.find(wake => wake.id === before.wakes[0]!.id)).toEqual(before.wakes[0]);
   }, 60_000);
 
-  it("doesn't take the turn of a message whose hold is settled", async () => {
+  it("settles the delivery and its wake once, including for a newer server", async () => {
+    const f = await seed("held");
+    await f.saveWake();
+    const { run, delivery, wakes } = await f.send();
+    expect(delivery[0]).toMatchObject({ status: "delivered", deliveryMode: "coalesced", targetRunId: run.id, acknowledgedAt: expect.any(Date) });
+    expect(wakes.find(w => w.idempotencyKey === delivery[0]!.correlationId)).toMatchObject({ status: "coalesced", runId: run.id, finishedAt: expect.any(Date) });
+    // The newer server reserves only a held row, even if it saw the hold before this turn.
+    expect(await db.execute(sql`update issue_question_response_deliveries set status = 'reserved'
+      where interaction_id = ${f.card.id} and status = 'held' and answering_user_id = ${f.userId} returning id`)).toHaveLength(0);
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    const next = await f.send();
+    expect(next.run.context?.interactionIds).toBeUndefined();
+    expect(next.delivery).toEqual(delivery);
+  });
+
+  it("a start cancelled before dispatch leaves the answer for the sender's next message", async () => {
+    const f = await seed("held");
+    await f.saveWake();
+    const { run } = await f.send();
+    await f.heartbeat.cancelRun(run.id, "Startup failed", { suppressImmediateRecovery: true });
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    const waiting = await f.state();
+    expect(waiting.runs).toHaveLength(2);
+    expect(waiting.delivery[0]).toMatchObject({ status: "held", targetRunId: null, acknowledgedAt: null });
+    expect(waiting.wakes.find(w => w.idempotencyKey === waiting.delivery[0]!.correlationId))
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    const next = await f.send();
+    expect(next.run.context?.savedInteractionIds).toEqual([f.card.id]);
+    expect(next.delivery[0]).toMatchObject({ status: "delivered", targetRunId: next.run.id });
+  });
+
+  it.each(["another person", "an agent", "after /new", "wake recreated after /new"])("leaves the answer alone: %s", async who => {
+    const f = await seed("held");
+    if (who !== "wake recreated after /new") await f.saveWake();
+    const other = randomUUID();
+    await db.insert(authUsers).values({ id: other, name: "Other", email: `${other}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
+    if (who.endsWith("after /new")) await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorType: "user", authorUserId: f.userId, body: "/new" });
+    if (who === "wake recreated after /new") await f.saveWake();
+    const before = await f.state();
+    const after = await f.send(who === "another person" ? other : who === "an agent" ? f.agentId : f.userId);
+    expect(after.run.context?.interactionIds).toBeUndefined();
+    expect(after.delivery).toEqual(before.delivery);
+    expect(after.wakes.find(w => w.id === before.wakes[0]!.id)).toEqual(before.wakes[0]);
+  });
+
+  it("doesn't take the turn of an earlier message whose hold is settled", async () => {
     const f = await seed("held");
     await f.saveWake();
     const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
