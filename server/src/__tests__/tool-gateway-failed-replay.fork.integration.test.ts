@@ -122,12 +122,12 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
     expect(f.server.state.saved).toEqual(["first note", "second note"]);
   }, 40_000);
 
-  it("runs once more after the provider refused an old sign-in and Paperclip renewed it", async () => {
+  it("is not sent again after the provider refused an old sign-in and Paperclip renewed it: a 401 does not say that nothing was done", async () => {
     const f = await fixture({ renewsSignIn: true });
-    await expect(f.save("a note")).rejects.toMatchObject({ reasonCode: "oauth_refreshed_retry_required" });
+    await expect(f.save("a note")).rejects.toMatchObject({ reasonCode: "oauth_refreshed_retry_required", message: expect.stringContaining("Look whether it went through") });
+    await expect(f.save("a note")).rejects.toMatchObject(notRepeated);
     expect(f.server.state.saved).toEqual([]);
-    await expect(f.save("a note")).resolves.toMatchObject({ status: "completed" });
-    expect(f.server.state.saved).toEqual(["a note"]);
+    await expect(f.save("a note, sent on purpose")).resolves.toMatchObject({ status: "completed" });
   }, 40_000);
 
   it.each(["breaks off after saving", "network goes away after saving", "app's own 404 after saving", "bad gateway"] as const)("never sends it twice when the call may have run (%s), and says so in words", async (trouble) => {
