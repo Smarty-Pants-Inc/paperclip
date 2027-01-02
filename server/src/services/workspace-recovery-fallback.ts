@@ -185,9 +185,11 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
     if (sibling) {
       const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
       const proof = await preTurnFailure(db, { companyId: run.companyId, issueId: issue.id, runId: run.id });
-      if (proof && "retiredLeases" in proof && proof.retiredLeases.some(l => l.id === reference.leaseId && l.providerLeaseId === reference.providerLeaseId)) {
-        return refuse(RETIRED_ATTACH_DEFERRED);
-      }
+      const { attachmentNeverLeft } = await import("./native-runtime/undelivered-attachment.fork.js");
+      if (proof && ("retiredLeases" in proof
+        ? proof.retiredLeases.some(l => l.id === reference.leaseId && l.providerLeaseId === reference.providerLeaseId)
+        // A start that never had a Runner has no stopped one to show. Its folder is as the last save left it.
+        : await attachmentNeverLeft(db, { companyId: run.companyId, runId: run.id }))) return refuse(RETIRED_ATTACH_DEFERRED);
     }
   }
   return { kind: "eligible" as const, issue, coordinator, run, action, system, reference, workspace, authority };
