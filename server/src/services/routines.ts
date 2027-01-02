@@ -80,6 +80,7 @@ import {
 } from "@paperclipai/shared";
 import { trackRoutineRun } from "@paperclipai/shared/telemetry";
 import { HttpError, badRequest, conflict, forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
+import { tellBefore } from "./locked-before.fork.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
@@ -3104,6 +3105,7 @@ export function routineService(
           .where(eq(routines.id, id))
           .then((rows) => rows[0] ?? null);
         if (!locked) return null;
+        tellBefore(locked);
         await assertAgentInteraction(tx, { companyId: locked.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId, operation: "assign",
           targetAgentId: patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId,
           parentIssueId: patch.parentIssueId === undefined ? locked.parentIssueId : patch.parentIssueId,
@@ -3394,17 +3396,12 @@ export function routineService(
         const txDb = tx as unknown as Db;
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${existing.routineId} for update`);
         const current = await txDb
-          .select({
-            signingMode: routineTriggers.signingMode,
-            enabled: routineTriggers.enabled,
-            archived: routineTriggers.archived,
-            setupPending: routineTriggers.setupPending,
-            lastWebhookDelivery: routineTriggers.lastWebhookDelivery,
-          })
+          .select()
           .from(routineTriggers)
           .where(eq(routineTriggers.id, id))
           .then((rows) => rows[0] ?? null);
         if (!current) return null;
+        tellBefore(current);
         if (existing.kind === "webhook" && current.signingMode !== "none") {
           assertAgentWebhookAuthenticated(actor, patch.signingMode);
         }
@@ -3801,6 +3798,7 @@ export function routineService(
           .where(eq(routines.id, existingRoutine.id))
           .then((rows) => rows[0] ?? null);
         if (!locked) throw notFound("Routine not found");
+        tellBefore(locked);
         if (
           options?.expectedLatestRevisionId &&
           locked.latestRevisionId !== options.expectedLatestRevisionId

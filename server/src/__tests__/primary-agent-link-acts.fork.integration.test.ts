@@ -21,10 +21,10 @@ import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it as everyCase, vi } from "vitest";
 import {
-  activityLog, agentApiKeys, agentRuntimeState, agentSessionGoalActions, agentTaskSessions, agentWakeupRequests, agents, approvalComments, approvals, authUsers, builtInManagedResources, channels, companySecretBindings,
+  activityLog, activityPluginCallers, agentApiKeys, agentRuntimeState, agentSessionGoalActions, agentTaskSessions, agentWakeupRequests, agents, approvalComments, approvals, authUsers, builtInManagedResources, channels, companySecretBindings,
   chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatMessageLinks,
   companies, companyMemberships, companySecretProposals, createDb, decisionEffectExecutions, decisions, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, primaryAgentLinkActs,
-  primaryAgentLinks, plugins, principalPermissionGrants, recordRequirements, responsibilityLinks, routines, routineTriggers, runIdentityContexts, toolActionRequests, toolApplications, toolConnections, toolInvocations, toolMcpAppViews, userCompanyPreferences, type Db,
+  primaryAgentLinkMessages, primaryAgentLinks, plugins, principalPermissionGrants, recordRequirements, responsibilityLinks, routines, routineTriggers, runIdentityContexts, toolActionRequests, toolApplications, toolConnections, toolInvocations, toolMcpAppViews, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { APPROVAL_STATUSES, ISSUE_THREAD_INTERACTION_KINDS, ISSUE_THREAD_INTERACTION_STATUSES } from "@paperclipai/shared";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
@@ -32,6 +32,7 @@ import { createApp } from "../app.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { setCloudRuntimeConfigSnapshot } from "../services/cloud-runtime-config-snapshot.js";
+import { issueService } from "../services/issues.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { finalizePublishedLowTrustPullRequest } from "../services/native-runtime/propose-pull-request-tool.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -299,7 +300,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const slotRun = randomUUID();
       await s.db.insert(heartbeatRuns).values({ id: slotRun, companyId, agentId: id, status: "running", invocationSource: "assignment",
         issueId: slotTask, startedAt: new Date(), contextSnapshot: { issueId: slotTask } });
-      await s.db.update(issues).set({ executionRunId: slotRun, checkoutRunId: slotRun }).where(eq(issues.id, slotTask));
+      await s.db.update(issues).set({ executionRunId: slotRun, checkoutRunId: slotRun }).where(and(eq(issues.companyId, companyId), eq(issues.id, slotTask)));
     }
     if (primaryFor) {
       await s.db.insert(userCompanyPreferences).values({ companyId, userId: primaryFor, primaryAgentId: id, primaryAgentInitialized: true })
@@ -309,7 +310,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }
   /** The run's own token, as the server gives it to the adapter when the run starts. */
   async function runToken(s: TestServer, companyId: string, agentId: string, runId: string, responsibleUserId: string) {
-    const [row] = await s.db.select({ adapterType: agents.adapterType }).from(agents).where(eq(agents.id, agentId));
+    const [row] = await s.db.select({ adapterType: agents.adapterType }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     return createLocalAgentJwt(agentId, companyId, row!.adapterType, runId, responsibleUserId)!;
   }
   /** A stored key of the agent's, which names a run only in a header. */
@@ -471,7 +472,7 @@ const support = await getEmbeddedPostgresTestSupport();
   async function quietLink(need: number, s: TestServer = b, half: string = w.pLinkB) {
     await vi.waitFor(async () => {
       const rows = await s.db.execute(sql`select count(*)::int as held from primary_agent_link_seen_statements
-        where link_id = ${half} and kind = 'act' and expires_at > now()`) as unknown as Array<{ held: number }>;
+        where company_id in ${companiesOn(s)} and link_id = ${half} and kind = 'act' and expires_at > now()`) as unknown as Array<{ held: number }>;
       expect((rows[0]?.held ?? 0) + need).toBeLessThanOrEqual(18);
     }, { timeout: 120_000, interval: 1_000 });
   }
@@ -479,12 +480,25 @@ const support = await getEmbeddedPostgresTestSupport();
   const list = (s: TestServer, run: Run) => request(s.origin).get("/api/agents/me/primary-agent-links").set(run.headers);
   const act = (s: TestServer, run: Run, linkId: string, input: { operation: string; arguments?: Record<string, unknown>; idempotencyKey: string }) =>
     request(s.origin).post(`/api/agents/me/primary-agent-links/${linkId}/acts`).set(run.headers).send(input);
-  async function inboundActs(linkId: string) {
-    return b.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.linkId, linkId), eq(primaryAgentLinkActs.direction, "inbound")));
+  /**
+   * Fixture: while `step` runs, the database does `body` (PL/pgSQL) before each write of `table` that meets `when`, so that a step is held up,
+   * goes missing or is an hour old in the first place. Nothing that was saved is changed afterwards.
+   */
+  async function whileDatabase<T>(s: TestServer, on: { table: string; write: string; when: string; body: string }, step: () => Promise<T>): Promise<T> {
+    const name = `step_${randomUUID().replaceAll("-", "")}`;
+    await s.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin ${on.body} return new; end $$`));
+    await s.db.execute(sql.raw(`create trigger ${name} before ${on.write} on ${on.table} for each row when (${on.when}) execute function ${name}()`));
+    try { return await step(); } finally { await s.db.execute(sql.raw(`drop trigger ${name} on ${on.table}; drop function ${name}()`)); }
+  }
+  /** The companies of a server that the cases share. A case with a company of its own names that. */
+  const companiesOn = (s: TestServer) => s === a ? [w.oa, w.oa2] : [w.ob];
+  async function inboundActs(linkId: string, companyId = w.ob) {
+    expect(await b.db.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(and(eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.id, linkId)))).toHaveLength(1);
+    return b.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.companyId, companyId), eq(primaryAgentLinkActs.linkId, linkId), eq(primaryAgentLinkActs.direction, "inbound")));
   }
   /** B's own activity rows the acting primary agent wrote while an act ran, by act id. */
-  async function activityOf(actId: string) {
-    return b.db.select().from(activityLog).where(sql`${activityLog.details}->'viaPrimaryAgentLink'->>'actId' = ${actId}`);
+  async function activityOf(actId: string, companyId = w.ob) {
+    return b.db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), sql`${activityLog.details}->'viaPrimaryAgentLink'->>'actId' = ${actId}`));
   }
 
   // ---- The world ----
@@ -716,11 +730,11 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(activity.map((row) => [row.action, row.actorType, row.actorId, (row.details as any).viaPrimaryAgentLink.origin]))
       .toEqual([["agent.updated", "agent", w.sbP, patOrigin()]]);
     // The model change ended SB-P's task sessions and runtime session state, as a change by hand does.
-    expect(await b.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, w.sbP))).toEqual([]);
-    const [runtime] = await b.db.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, w.sbP));
+    expect(await b.db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, w.ob), eq(agentTaskSessions.agentId, w.sbP)))).toEqual([]);
+    const [runtime] = await b.db.select().from(agentRuntimeState).where(and(eq(agentRuntimeState.companyId, w.ob), eq(agentRuntimeState.agentId, w.sbP)));
     expect(runtime?.sessionId ?? null).toBeNull();
     // The saved model is M2; the last run, from before the change, is still recorded as it ran, on M1.
-    const [earlierRun] = await b.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, earlier));
+    const [earlierRun] = await b.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.ob), eq(heartbeatRuns.id, earlier)));
     expect(earlierRun!.usageJson).toEqual({ model: M1 });
     // The answer went only into the calling run's record: nothing of it is in Pat's chat or any comment here.
     const comments = await a.db.select().from(issueComments).where(eq(issueComments.companyId, w.oa));
@@ -887,8 +901,8 @@ const support = await getEmbeddedPostgresTestSupport();
     // An instance admin on B pauses it, signed in (Pat's grants here are only the one this proof needs).
     const paused = await request(b.origin).post(`/api/agents/${w.sbP}/pause`).set(asPerson(w.adminB)).send({});
     expect(paused.status, JSON.stringify(paused.body)).toBe(200);
-    const pausedBefore = await b.db.select().from(agents).where(eq(agents.id, w.sbP));
-    const wakesBefore = (await b.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, w.sbP))).length;
+    const pausedBefore = await b.db.select().from(agents).where(and(eq(agents.companyId, w.ob), eq(agents.id, w.sbP)));
+    const wakesBefore = (await b.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, w.ob), eq(agentWakeupRequests.agentId, w.sbP)))).length;
     const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
     const readPaused = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "paused-read" });
     const other = await configuration(b, w.adminB, w.unowned);
@@ -899,10 +913,10 @@ const support = await getEmbeddedPostgresTestSupport();
       arguments: { model: M1, expectedConfigurationRevision: current.configurationRevision } });
     expect([readPaused.body.refusal?.code, otherPaused.body.refusal?.code]).toEqual(["receiver_agent_paused", "act_target_not_mapped"]);
     expect(changePaused.body).toMatchObject({ state: "settled", status: 200, result: { model: M1 } });
-    const [pausedAfter] = await b.db.select().from(agents).where(eq(agents.id, w.sbP));
+    const [pausedAfter] = await b.db.select().from(agents).where(and(eq(agents.companyId, w.ob), eq(agents.id, w.sbP)));
     expect({ status: pausedAfter!.status, budget: pausedAfter!.budgetMonthlyCents })
       .toEqual({ status: "paused", budget: pausedBefore[0]!.budgetMonthlyCents });
-    expect((await b.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, w.sbP))).length).toBe(wakesBefore);
+    expect((await b.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, w.ob), eq(agentWakeupRequests.agentId, w.sbP)))).length).toBe(wakesBefore);
     expect((await request(b.origin).post(`/api/agents/${w.sbP}/resume`).set(asPerson(w.adminB)).send({})).status).toBe(200);
   }, 300_000);
 
@@ -913,7 +927,7 @@ const support = await getEmbeddedPostgresTestSupport();
       .send({ body: "And read its model first.", clientRequestId: randomUUID(), chatDelivery: { mode: "steer", runId: quinn.runId } });
     expect(steer.status, JSON.stringify(steer.body)).toBe(201);
     // The server keeps the steered message's own request, asked for by Quinn.
-    const [joined] = await a.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, w.saQ),
+    const [joined] = await a.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, w.oa), eq(agentWakeupRequests.agentId, w.saQ),
       eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${steer.body.id}`)));
     // No agent runs here to take it, so it still waits. This is the record the server writes once the agent has it.
     await steers(quinn, steer.body.id);
@@ -925,10 +939,10 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("answers the same on both paths: two servers over HTTP, and two companies on one server in process", async () => {
     await quietLink(7);
-    type Path = { name: string; link: string; target: string; receiving: TestServer; receivingHalf: string };
+    type Path = { name: string; link: string; target: string; receiving: TestServer; receivingCompany: string; receivingHalf: string };
     const paths: Path[] = [
-      { name: "http", link: w.pLinkA, target: w.sbP, receiving: b, receivingHalf: w.pLinkB },
-      { name: "in_process", link: w.localLinkA, target: w.sa2P, receiving: a, receivingHalf: w.localLinkA2 },
+      { name: "http", link: w.pLinkA, target: w.sbP, receiving: b, receivingCompany: w.ob, receivingHalf: w.pLinkB },
+      { name: "in_process", link: w.localLinkA, target: w.sa2P, receiving: a, receivingCompany: w.oa2, receivingHalf: w.localLinkA2 },
     ];
     const outcomes: Record<string, unknown> = {};
     for (const path of paths) {
@@ -944,7 +958,7 @@ const support = await getEmbeddedPostgresTestSupport();
       let held!: () => void;
       const holding = new Promise<void>((resolve) => { held = resolve; });
       const holder = path.receiving.db.transaction(async (tx) => {
-        await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(eq(primaryAgentLinks.id, path.receivingHalf)).for("update");
+        await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(and(eq(primaryAgentLinks.companyId, path.receivingCompany), eq(primaryAgentLinks.id, path.receivingHalf))).for("update");
         held();
         await released;
       });
@@ -957,7 +971,7 @@ const support = await getEmbeddedPostgresTestSupport();
       // Once the half is free the receiving side runs and settles it; the sender learns it from a status query.
       await vi.waitFor(async () => {
         const [row] = await path.receiving.db.select().from(primaryAgentLinkActs).where(and(
-          eq(primaryAgentLinkActs.actId, slow.body.actId), eq(primaryAgentLinkActs.direction, "inbound")));
+          eq(primaryAgentLinkActs.companyId, path.receivingCompany), eq(primaryAgentLinkActs.actId, slow.body.actId), eq(primaryAgentLinkActs.direction, "inbound")));
         expect(row?.state).toBe("settled");
       }, { timeout: 30_000, interval: 250 });
       const settled = await act(a, pat, path.link, { operation: "agent.model.read", idempotencyKey: key("slow") });
@@ -1052,19 +1066,20 @@ const support = await getEmbeddedPostgresTestSupport();
       const read = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: `${key}-read` });
       expect(read.body.state, JSON.stringify(read.body)).toBe("settled");
       proxy.dropNextActAnswer();
-      const sent = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: key,
-        arguments: { model, expectedConfigurationRevision: read.body.result.configurationRevision } });
+      // B's process stops after the change committed and before the act settled: its settlement never reaches the database.
+      const sent = await whileDatabase(b, { table: "primary_agent_link_acts", write: "update", when: `old.company_id = '${w.ob}' and old.direction = 'inbound' and old.state = 'in_progress'`, body: "return null;" },
+        () => act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: key, arguments: { model, expectedConfigurationRevision: read.body.result.configurationRevision } }));
       expect(sent.body.state).toBe("outcome_unknown");
-      // B's process stopped after the change committed and before the act settled: the state that leaves behind.
-      const startedLongAgo = new Date(Date.now() - 2 * 60_000);
-      await b.db.update(primaryAgentLinkActs).set({ state: "in_progress", httpStatus: null, projection: null, settledAt: null, lastAttemptAt: startedLongAgo })
-        .where(and(eq(primaryAgentLinkActs.actId, sent.body.actId), eq(primaryAgentLinkActs.direction, "inbound")));
+      // Two minutes pass.
+      const [left] = await b.db.update(primaryAgentLinkActs).set({ lastAttemptAt: new Date(Date.now() - 2 * 60_000) })
+        .where(and(eq(primaryAgentLinkActs.companyId, w.ob), eq(primaryAgentLinkActs.actId, sent.body.actId), eq(primaryAgentLinkActs.direction, "inbound"))).returning();
+      expect([left!.state, left!.projection]).toEqual(["in_progress", null]);
       return { sent, args: { model, expectedConfigurationRevision: read.body.result.configurationRevision } };
     };
     // At the next repeat: past the bound, B reads it as outcome_unknown and runs nothing.
     const first = await crashed("crash-1", M3);
     const repeat = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "crash-1", arguments: first.args });
-    const [onB] = await b.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.actId, first.sent.body.actId),
+    const [onB] = await b.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.companyId, w.ob), eq(primaryAgentLinkActs.actId, first.sent.body.actId),
       eq(primaryAgentLinkActs.direction, "inbound")));
     const recordB = (await audit(b, w.adminB, w.ob, w.pLinkB)).events.find((event) => event.actId === first.sent.body.actId);
     // At server start: a restarted process finds the second one past its bound and records it as outcome_unknown.
@@ -1072,7 +1087,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const stopRestarted = await b.restart();
     try {
       await vi.waitFor(async () => {
-        const [row] = await b.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.actId, second.sent.body.actId),
+        const [row] = await b.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.companyId, w.ob), eq(primaryAgentLinkActs.actId, second.sent.body.actId),
           eq(primaryAgentLinkActs.direction, "inbound")));
         expect(row?.state).toBe("outcome_unknown");
       }, { timeout: 30_000, interval: 250 });
@@ -1121,7 +1136,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("keeps acts going across a planned rotation of A's link keys with no admin, and needs a re-issue after an emergency one", async () => {
     await quietLink(5);
-    const trustedOnB = async () => (await b.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, w.pLinkB)))[0]!.trustedKeys ?? [];
+    const trustedOnB = async () => (await b.db.select().from(primaryAgentLinks).where(and(eq(primaryAgentLinks.companyId, w.ob), eq(primaryAgentLinks.id, w.pLinkB))))[0]!.trustedKeys ?? [];
     const rotate = (step: string) => request(a.origin).post(`/api/companies/${w.oa}/primary-agent-links/key-rotation`).set(asPerson(w.adminA)).send({ step });
     const readNow = async (key: string) => act(a, await personMessageRun(a, w.oa, w.saP, w.pA), w.pLinkA, { operation: "agent.model.read", idempotencyKey: key });
     const before = (await trustedOnB()).map((key) => key.kid);
@@ -1268,7 +1283,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const raeAgent = await agent(b, w.ob, "Rae's primary agent", rae, true);
       const remoteRae = `remote-${randomUUID()}`;
       const linkId = await makeLink(b, w.adminB, w.ob, rae, { server: peer.base, companyId: peer.companyId, userId: remoteRae, companyName: "Juniper" });
-      const half = async () => (await b.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, linkId)))[0]!;
+      const half = async () => (await b.db.select().from(primaryAgentLinks).where(and(eq(primaryAgentLinks.companyId, w.ob), eq(primaryAgentLinks.id, linkId))))[0]!;
       const k1 = peer.keys()[0]!;
       const results: Record<string, unknown> = {};
       // First pairing: the make recorded the key set at the half's address.
@@ -1440,11 +1455,11 @@ const support = await getEmbeddedPostgresTestSupport();
   const readAct = (run: Run, linkId: string, actId: string) =>
     request(a.origin).get(`/api/agents/me/primary-agent-links/${linkId}/acts/${actId}`).set(run.headers);
   async function receiptsOf(s: TestServer, actId: string) {
-    return s.db.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.actId, actId));
+    return s.db.select().from(primaryAgentLinkActs).where(and(inArray(primaryAgentLinkActs.companyId, companiesOn(s)), eq(primaryAgentLinkActs.actId, actId)));
   }
-  async function auditRowsOf(s: TestServer, actId: string) {
+  async function auditRowsOf(s: TestServer, actId: string, companies = companiesOn(s)) {
     const rows = await s.db.execute(sql`select event, result, http_status from primary_agent_link_audit_events
-      where act_id = ${actId} order by event`) as unknown as Array<{ event: string; result: string; http_status: number | null }>;
+      where company_id in ${companies} and act_id = ${actId} order by event`) as unknown as Array<{ event: string; result: string; http_status: number | null }>;
     return rows.map((row) => [row.event, row.result, row.http_status]);
   }
 
@@ -1456,10 +1471,10 @@ const support = await getEmbeddedPostgresTestSupport();
     const actId = read.body.actId as string;
     const fresh = await readAct(pat, w.pLinkA, actId);
     // The receipt's stored expiry passes on both servers (dated back here; the clock-move run moves the servers' clock instead).
-    await a.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 24 * 60 * 60_000) }).where(eq(primaryAgentLinkActs.actId, actId));
-    await b.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 24 * 60 * 60_000) }).where(eq(primaryAgentLinkActs.actId, actId));
+    await a.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 24 * 60 * 60_000) }).where(and(eq(primaryAgentLinkActs.companyId, w.oa), eq(primaryAgentLinkActs.actId, actId)));
+    await b.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 24 * 60 * 60_000) }).where(and(eq(primaryAgentLinkActs.companyId, w.ob), eq(primaryAgentLinkActs.actId, actId)));
     const received = async () => (await b.db.execute(sql`select count(*)::int as n from primary_agent_link_audit_events
-      where link_id = ${w.pLinkB} and event = 'act_received'`) as unknown as Array<{ n: number }>)[0]!.n;
+      where company_id = ${w.ob} and link_id = ${w.pLinkB} and event = 'act_received'`) as unknown as Array<{ n: number }>)[0]!.n;
     const receivedBefore = await received();
     const auditBefore = [await auditRowsOf(a, actId), await auditRowsOf(b, actId)];
     const shape = (res: { status: number; body: any }) => [res.status, res.body.code ?? null, res.body.details?.state ?? res.body.state ?? null,
@@ -1506,7 +1521,7 @@ const support = await getEmbeddedPostgresTestSupport();
     let found: Array<{ actId: string; nextStatusAt: Date | null }>;
     try {
       found = await fresh.select({ actId: primaryAgentLinkActs.actId, nextStatusAt: primaryAgentLinkActs.nextStatusAt })
-        .from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.direction, "outbound"),
+        .from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.companyId, w.oa), eq(primaryAgentLinkActs.direction, "outbound"),
           eq(primaryAgentLinkActs.state, "outcome_unknown"), isNotNull(primaryAgentLinkActs.nextStatusAt),
           eq(primaryAgentLinkActs.actId, lost.body.actId)));
     } finally {
@@ -1517,7 +1532,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(due! - unknown!.updatedAt.getTime()).toBe(5_000);
     // The status query then settles it from B's receipt, and the change ran once.
     await vi.waitFor(async () => {
-      const [row] = await a.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.actId, lost.body.actId),
+      const [row] = await a.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.companyId, w.oa), eq(primaryAgentLinkActs.actId, lost.body.actId),
         eq(primaryAgentLinkActs.direction, "outbound")));
       expect(row?.state).toBe("settled");
     }, { timeout: 60_000, interval: 250 });
@@ -1589,6 +1604,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("keeps acts to their own company: a colliding act id, another company's comment and an unmapped person find nothing and write nothing", async () => {
     await quietLink(2);
+    // Every company's on purpose: nothing may have been written anywhere.
     const counts = async () => Promise.all([a, b].map(async (s) => (await s.db.execute(sql`select
       (select count(*)::int from primary_agent_link_acts) as receipts,
       (select count(*)::int from primary_agent_link_audit_events where act_id is not null) as audit`) as unknown as Array<Record<string, number>>)[0]));
@@ -1623,7 +1639,7 @@ const support = await getEmbeddedPostgresTestSupport();
       };
       const hello = JSON.stringify({ kind: "hello", generation: 0 });
       expect((await toCedar("hello", hello)).status).toBe(200);
-      const [half] = await b.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, cedarHalf));
+      const [half] = await b.db.select().from(primaryAgentLinks).where(and(eq(primaryAgentLinks.companyId, cedar), eq(primaryAgentLinks.id, cedarHalf)));
       const before = await counts();
       const status = JSON.stringify({ kind: "act", generation: 0, peerGeneration: half!.stopGeneration, actId: settled.body.actId,
         requestSha256: requestHash("agent.model.read"), attempt: "status" });
@@ -1670,7 +1686,7 @@ const support = await getEmbeddedPostgresTestSupport();
     // Seven days pass for this receipt on both servers (its stored expiry dated back; the clock-move run moves the
     // servers' clocks instead). Then each server starts again on its database, and no act is sent on the half.
     for (const s of [a, b]) {
-      await s.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 60_000) }).where(eq(primaryAgentLinkActs.actId, actId));
+      await s.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 60_000) }).where(and(eq(primaryAgentLinkActs.companyId, s === a ? w.oa : w.ob), eq(primaryAgentLinkActs.actId, actId)));
     }
     const stops: Array<() => Promise<void>> = [];
     try {
@@ -1749,12 +1765,12 @@ const support = await getEmbeddedPostgresTestSupport();
   const changesOf = async (actId: string) => (await activityOf(actId)).filter((row) => row.action === "agent.updated").length;
   /** Moves the act's last attempt back in A's database, past the time in which B could still accept it. */
   const age = (actId: string) => a.db.execute(sql`update primary_agent_link_acts set last_attempt_at = last_attempt_at - interval '125 seconds'
-    where act_id = ${actId} and direction = 'outbound'`);
+    where company_id = ${w.oa} and act_id = ${actId} and direction = 'outbound'`);
   /** The run and the person's message that each server's receipt and audit row name. B's rows name neither. */
   async function originsOf(s: TestServer, actId: string) {
     return await s.db.execute(sql`select r.source_run_id as receipt_run, e.run_id as audit_run, e.origin_comment_id as message
-      from primary_agent_link_acts r join primary_agent_link_audit_events e on e.act_id = r.act_id and e.link_id = r.link_id
-      where r.act_id = ${actId}`) as unknown as Array<Record<string, string | null>>;
+      from primary_agent_link_acts r join primary_agent_link_audit_events e on e.company_id = r.company_id and e.act_id = r.act_id and e.link_id = r.link_id
+      where r.company_id in ${companiesOn(s)} and r.act_id = ${actId}`) as unknown as Array<Record<string, string | null>>;
   }
   const from = (run: Run & { commentId: string }) => [{ receipt_run: run.runId, audit_run: run.runId, message: run.commentId }];
   const unnamed = [{ receipt_run: null, audit_run: null, message: null }];
@@ -2293,7 +2309,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(accepted!.trustedKeys?.map((key) => key.via)).toEqual(["first_pairing"]);
   }, 120_000);
 
-  it.each(["trusted", "unpaired"])("does not let a waiting hello replace the keys of a re-issue after emergency rotation: %s", async (initial) => {
+  it.each([["trusted", "hello"], ["unpaired", "hello"], ["trusted", "message"], ["unpaired", "message"]])(
+    "lets nothing that waited replace the keys of a re-issue after emergency rotation: %s half, a %s", async (initial, kind) => {
     // A company of its own: replacing its key cannot disturb another case's link.
     const sender = await company(a, "New key");
     const userA = await person(a, "Rotate");
@@ -2319,15 +2336,21 @@ const support = await getEmbeddedPostgresTestSupport();
       const reissue = request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${linkB}/reissue`)
         .set(asPerson(w.adminB)).send({}).then((res) => res.status);
       const reissuing = await waitBehind(linkB, locked!.pid);
-      const hello = request(a.origin).post(`/api/companies/${sender}/primary-agent-links/${linkA}/reissue`)
-        .set(asPerson(w.adminA)).send({}).then((res) => res.status);
+      const hello = kind === "hello" ? request(a.origin).post(`/api/companies/${sender}/primary-agent-links/${linkA}/reissue`)
+        .set(asPerson(w.adminA)).send({}).then((res) => res.status)
+        : request(a.origin).post(`/api/agents/me/primary-agent-links/${linkA}/messages`).set(run.headers).send({ body: "Are you there?", idempotencyKey: "waited" }).then((res) => res.status);
       await waitBehind(linkB, reissuing);
       const rotated = await request(a.origin).post(`/api/companies/${sender}/primary-agent-links/key-rotation`)
         .set(asPerson(w.adminA)).send({ step: "emergency" }).expect(200);
       return { reissue, hello, newKey: rotated.body.keyId };
     });
-    expect(await Promise.all([reissue, hello])).toEqual([200, 200]);
+    expect(await Promise.all([reissue, hello])).toEqual([200, kind === "hello" ? 200 : expect.any(Number)]);
     const [after] = await b.db.select().from(primaryAgentLinks).where(half);
+    if (kind === "message") {
+      // It was signed for the half as it was before, so it isn't delivered and its key isn't kept. What the re-issue read counts.
+      expect(await b.db.select({ state: primaryAgentLinkMessages.state }).from(primaryAgentLinkMessages)
+        .where(and(eq(primaryAgentLinkMessages.companyId, w.ob), eq(primaryAgentLinkMessages.linkId, linkB), eq(primaryAgentLinkMessages.direction, "inbound")))).toEqual([]);
+    }
     expect(shapeOf(await read("after-rotation"))).toEqual(["settled", 200, null]);
     expect(after!.trustedKeys?.map(({ kid, via }) => [kid === newKey, via])).toEqual([[true, "reissue"]]);
   }, 120_000);
@@ -2457,17 +2480,17 @@ const support = await getEmbeddedPostgresTestSupport();
    * Earlier acts' rows go straight into the test database: at 60 an hour, 50,000 of them take more than a month. A
    * company's limit is filled over three halves that ended, beside the one half that is already full.
    */
-  async function earlierActs(s: TestServer, linkId: string, limit: "half" | "company", room: number) {
+  async function earlierActs(s: TestServer, companyId: string, linkId: string, limit: "half" | "company", room: number) {
     const rows = (half: string, count: number) => s.db.execute(sql`insert into primary_agent_link_audit_events
       (company_id, link_id, event, direction, act_id, actor_type, actor_id, created_at)
       select company_id, id, 'act_received', 'inbound', gen_random_uuid(), 'agent', 'earlier', now() - interval '30 days'
-      from primary_agent_links cross join generate_series(1, ${count}::int) where id = ${half}`);
+      from primary_agent_links cross join generate_series(1, ${count}::int) where company_id = ${companyId} and id = ${half}`);
     if (limit === "half") return void await rows(linkId, 50_000 - room);
     for (const count of [50_000, 50_000, 50_000 - room]) {
       const [ended] = await s.db.execute(sql`insert into primary_agent_links
         (company_id, user_id, peer_server, peer_company_id, peer_user_id, checked_at, local_issuer, ended_at, ended_reason)
         select company_id, user_id, peer_server, gen_random_uuid(), peer_user_id, checked_at, local_issuer, now(), 'primary_agent_replaced'
-        from primary_agent_links where id = ${linkId} returning id`) as unknown as Array<{ id: string }>;
+        from primary_agent_links where company_id = ${companyId} and id = ${linkId} returning id`) as unknown as Array<{ id: string }>;
       await rows(ended!.id, count);
     }
   }
@@ -2499,7 +2522,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const linkA = await makeLink(a, w.adminA, companyA, userA, { server: b.origin, companyId: companyB, userId: userB, companyName: "There" });
       const linkB = await makeLink(b, w.adminB, companyB, userB, { server: a.origin, companyId: companyA, userId: userA, companyName: "Here" });
       // Room for two more acts.
-      await earlierActs(s, side === "receiver" ? linkB : linkA, limit, 2);
+      await earlierActs(s, companyId, side === "receiver" ? linkB : linkA, limit, 2);
       const run = await personMessageRun(a, companyA, agentA, userA);
       const change = async (idempotencyKey: string, model: string, expectedConfigurationRevision: string) =>
         (await act(a, run, linkA, { operation: "agent.model.update", idempotencyKey, arguments: { model, expectedConfigurationRevision } }));
@@ -2520,17 +2543,17 @@ const support = await getEmbeddedPostgresTestSupport();
       const asked = await read();
       const again = await change("late", M2, configurationRevision);
       const after = await held(s, companyId);
-      const receivedBefore = (await inboundActs(linkB)).length;
+      const receivedBefore = (await inboundActs(linkB, companyB)).length;
       const next = await change("next", M3, (await configuration(b, w.adminB, target)).configurationRevision);
       results[`${side} ${limit}`] = {
         firstAnswers: [late.body.state, missing.body.state, lost.body.state], delivered: [delivered.status, delivered.body.result, delivered.body.status],
         lostAnswer: [asked.body.actId === lost.body.actId, asked.body.state, asked.body.status, asked.body.result?.agentId === target],
         lateArrival: [again.body.actId === late.body.actId, again.body.state, again.body.status, again.body.result?.model],
-        audits: [await auditRowsOf(a, late.body.actId), await auditRowsOf(b, late.body.actId)],
-        changes: (await activityOf(late.body.actId)).filter((row) => row.action === "agent.updated").length,
+        audits: [await auditRowsOf(a, late.body.actId, [companyA]), await auditRowsOf(b, late.body.actId, [companyB])],
+        changes: (await activityOf(late.body.actId, companyB)).filter((row) => row.action === "agent.updated").length,
         acts: [before.acts, after.acts], added: [after.audit - before.audit, after.receipts - before.receipts],
         next: [next.status, next.body.state ?? null, next.body.status ?? null, next.body.refusal?.code ?? next.body.code],
-        nextAdded: JSON.stringify(await held(s, companyId)) === JSON.stringify(after), nextReceived: (await inboundActs(linkB)).length - receivedBefore,
+        nextAdded: JSON.stringify(await held(s, companyId)) === JSON.stringify(after), nextReceived: (await inboundActs(linkB, companyB)).length - receivedBefore,
         saved: (await configuration(b, w.adminB, target)).adapterConfig.model,
       };
     }
@@ -2560,18 +2583,18 @@ const support = await getEmbeddedPostgresTestSupport();
         return peer.post(peer.statement(peer.keys()[0]!, { toUser: rey, fromUser: remoteRey, kind, body }), body);
       };
       expect((await send("hello", {})).status).toBe(200);
-      const [half] = await b.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, linkId));
+      const [half] = await b.db.select().from(primaryAgentLinks).where(and(eq(primaryAgentLinks.companyId, w.ob), eq(primaryAgentLinks.id, linkId)));
       const peerGeneration = half!.stopGeneration;
       const run = (actId: string, args: Record<string, unknown> = {}) => send("act", { peerGeneration, actId, attempt: "run",
         operation: "agent.model.read", arguments: args, requestSha256: requestHash("agent.model.read", args) });
       const query = (actId: string) => send("act", { peerGeneration, actId, attempt: "status", requestSha256: requestHash("agent.model.read") });
       const shape = (res: { status: number; body: any }) => [res.status, res.body.code ?? res.body.result, res.body.status ?? null, res.body.replayed ?? null];
-      await earlierActs(b, linkId, "half", 1);
+      await earlierActs(b, w.ob, linkId, "half", 1);
       const known = randomUUID();
       const rows = async () => {
         const [row] = await b.db.execute(sql`select
-          (select count(*)::int from primary_agent_link_audit_events where link_id = ${linkId} and event = 'act_received') as acts,
-          (select count(*)::int from primary_agent_link_seen_statements where link_id = ${linkId} and kind = 'act') as statements`) as unknown as
+          (select count(*)::int from primary_agent_link_audit_events where company_id = ${w.ob} and link_id = ${linkId} and event = 'act_received') as acts,
+          (select count(*)::int from primary_agent_link_seen_statements where company_id = ${w.ob} and link_id = ${linkId} and kind = 'act') as statements`) as unknown as
           Array<{ acts: number; statements: number }>;
         return [row!.acts, row!.statements, (await inboundActs(linkId)).length];
       };
@@ -2583,7 +2606,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await step("a status query", query(known));
       await step("a new act", run(randomUUID()));
       // Its receipt goes after seven days (dated back here), and a server start purges it: the audit row alone still answers.
-      await b.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 60_000) }).where(eq(primaryAgentLinkActs.actId, known));
+      await b.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 60_000) }).where(and(eq(primaryAgentLinkActs.companyId, w.ob), eq(primaryAgentLinkActs.actId, known)));
       const stop = await b.restart();
       await vi.waitFor(async () => { expect(await inboundActs(linkId)).toEqual([]); }, { timeout: 30_000, interval: 250 });
       await stop();
@@ -2733,13 +2756,13 @@ const support = await getEmbeddedPostgresTestSupport();
       const res = await request(a.origin).post(`/api/agents/${zoe.agentA}/${route}`).set(key).send({ source: "on_demand", triggerDetail: "manual",
         reason: "issue_commented", idempotencyKey: `conversation-comment:${old.commentId}`,
         payload: { issueId: old.issueId, commentId: old.commentId, _paperclipWakeContext: { source: "issue.comment" }, manualUserWake: false }, ...more });
-      const [saved] = await a.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, zoe.agentA),
+      const [saved] = await a.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, w.oa), eq(agentWakeupRequests.agentId, zoe.agentA),
         gte(agentWakeupRequests.requestedAt, since))).orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
       return { status: res.status, saved };
     };
     const codes = async (run: Run) => [(await next.send(run)).body.code, (await lost.send(run)).body.code];
     // A message that waited behind another turn has a reason of its own, and so has the refusal.
-    const reason = (value: string) => a.db.update(agentWakeupRequests).set({ reason: value }).where(eq(agentWakeupRequests.runId, old.runId));
+    const reason = (value: string) => a.db.update(agentWakeupRequests).set({ reason: value }).where(and(eq(agentWakeupRequests.companyId, w.oa), eq(agentWakeupRequests.runId, old.runId)));
     await reason("issue_execution_promoted");
     const waited = await next.send(old);
     expect([waited.status, waited.body.code]).toEqual([403, "origin_not_person"]);
@@ -2748,15 +2771,15 @@ const support = await getEmbeddedPostgresTestSupport();
     // Joined to the person's live turn, as one more request of the run.
     const joined = await wake("wakeup");
     expect(joined.saved, `${joined.status}`).toBeDefined();
-    await a.db.update(agentWakeupRequests).set({ status: "claimed", reason: "issue_commented", runId: old.runId }).where(eq(agentWakeupRequests.id, joined.saved!.id));
+    await a.db.update(agentWakeupRequests).set({ status: "claimed", reason: "issue_commented", runId: old.runId }).where(and(eq(agentWakeupRequests.companyId, w.oa), eq(agentWakeupRequests.id, joined.saved!.id)));
     expect(await codes(old)).toEqual(["origin_mixed", "origin_mixed"]);
     // As the start of a run: from both wake routes, and as a retry of the old run, which may name no message.
     const started: Record<string, unknown> = {};
     for (const [name, route, more] of [["retry", "wakeup", { failedRunId: old.runId, reason: "retry_failed_run", payload: undefined, idempotencyKey: undefined }],
       ["wakeup", "wakeup", {}], ["invoke", "heartbeat/invoke", {}]] as const) {
       await a.db.update(heartbeatRuns).set({ status: name === "retry" ? "failed" : "succeeded", finishedAt: new Date() })
-        .where(and(eq(heartbeatRuns.issueId, old.issueId), inArray(heartbeatRuns.status, ["running", "queued"])));
-      await a.db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, old.issueId));
+        .where(and(eq(heartbeatRuns.companyId, w.oa), eq(heartbeatRuns.issueId, old.issueId), inArray(heartbeatRuns.status, ["running", "queued"])));
+      await a.db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(and(eq(issues.companyId, w.oa), eq(issues.id, old.issueId)));
       const { status, saved } = await wake(route, more);
       if (!saved) { started[name] = [status, "no request"]; continue; }
       const run = await startRun(a, { companyId: w.oa, agentId: zoe.agentA, issueId: old.issueId, responsibleUserId: zoe.userA, keyUserId: zoe.userA,
@@ -3013,7 +3036,7 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(JSON.stringify(res.body), name).toMatch(/other company's agent|its last run/);
       expect(JSON.stringify(res.body), name).not.toMatch(/sender_?credential/i);
     }
-    const [saved] = await a.db.select().from(issueComments).where(eq(issueComments.id, answers.send.body.id));
+    const [saved] = await a.db.select().from(issueComments).where(and(eq(issueComments.companyId, w.oa), eq(issueComments.id, answers.send.body.id)));
     expect(saved!.senderCredential).toBe("session");
   }, 120_000);
 
@@ -3323,7 +3346,7 @@ const support = await getEmbeddedPostgresTestSupport();
       if (by === "the person, who then deleted it") {
         await request(a.origin).delete(`/api/issues/${run.issueId}/comments/${id}`).set(asPerson(who.userA)).expect(200);
       } else {
-        await a.db.execute(sql`update issue_comments set created_at = (select created_at from issue_comments where id = ${run.commentId}) where id = ${id}`);
+        await a.db.execute(sql`update issue_comments set created_at = (select created_at from issue_comments where company_id = ${w.oa} and id = ${run.commentId}) where company_id = ${w.oa} and id = ${id}`);
       }
     }
     expect(outcomeOf(await (await who.change("weighed")).send(run))).toEqual(outcome);
@@ -3434,17 +3457,19 @@ const support = await getEmbeddedPostgresTestSupport();
     const who = await linkedPerson("Callback");
     const run = await who.message();
     const { hostname, port } = new URL(a.origin);
-    const get = (path: string) => withCloud(() => new Promise((resolve, reject) => {
-      httpRequest({ host: hostname, port, path, headers: cloud(who.userA, true) }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); })
+    const get = (path: string, as = who.userA) => withCloud(() => new Promise((resolve, reject) => {
+      httpRequest({ host: hostname, port, path, headers: cloud(as, true) }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); })
         .on("error", reject).end();
     }));
     await get(`/api/issues/${run.issueId}`);
     await get("/api/tools/oauth/callback-help");
     expect(await marksIn(run.issueId)).toEqual(["session"]);
     for (const path of ["/api/tools/oauth/callback?code=x", "http://paperclip.example/api/tools/oauth/callback?code=x", "/api/tools/oauth/callback#x"]) {
-      await a.db.update(issueComments).set({ senderCredential: "session" }).where(and(eq(issueComments.companyId, w.oa), eq(issueComments.issueId, run.issueId)));
-      await get(path);
-      expect([path, await marksIn(run.issueId)]).toEqual([path, ["session:changed"]]);
+      const next = await linkedPerson("Callback");
+      const turn = await next.message();
+      expect(await marksIn(turn.issueId)).toEqual(["session"]);
+      await get(path, next.userA);
+      expect([path, await marksIn(turn.issueId)]).toEqual([path, ["session:changed"]]);
     }
   }, 120_000);
 
@@ -3751,7 +3776,7 @@ const support = await getEmbeddedPostgresTestSupport();
         const card = await asking("request_confirmation", { ...confirmation, supersedeOnUserComment: true });
         const said = await says(who, run);
         await vi.waitFor(async () => {
-          const [row] = await a.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.split("/").at(-1)!));
+          const [row] = await a.db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, w.oa), eq(issueThreadInteractions.id, card.split("/").at(-1)!)));
           expect([row!.status, row!.resolvedByUserId]).toEqual(["expired", who.userA]);
         }, { timeout: 10_000 });
         if (did.includes("has read")) await steers(run, said);
@@ -3762,7 +3787,7 @@ const support = await getEmbeddedPostgresTestSupport();
           sourceRunId: run.runId, addresseeUserId: who.userA, continuationPolicy: "none", payload: { ...confirmation, supersedeOnUserComment: true } as never }).returning();
         if (did.startsWith("answers")) {
           await press(`/api/issues/${task!.id}/comments`, { body: "No, leave it." });
-          await vi.waitFor(async () => expect((await a.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.id)))[0]!.status).toBe("expired"), { timeout: 10_000 });
+          await vi.waitFor(async () => expect((await a.db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, w.oa), eq(issueThreadInteractions.id, card!.id))))[0]!.status).toBe("expired"), { timeout: 10_000 });
         } else await press(`/api/issues/${task!.id}/interactions/${card!.id}/${did.startsWith("rejects") ? "reject" : "accept"}`, {});
       } else if (did.includes("approval")) {
         const asked = await request(a.origin).post(`/api/companies/${w.oa}/approvals`).set(run.headers).send({ type: "request_board_approval", payload: { title: "Change the model?" } });
@@ -3828,15 +3853,15 @@ const support = await getEmbeddedPostgresTestSupport();
     } else {
       const { task, card } = await asksElsewhere(who, run);
       place = "task ";
-      const older = async () => {
-        const id = await writes(comments(task), me);
-        await a.db.update(issueComments).set({ createdAt: hourAgo(), updatedAt: hourAgo() }).where(eq(issueComments.id, id));
-        return id;
+      const older = async (changedTo?: string) => {
+        // Fixture: a comment from an hour ago. Changed since, it has the text and the time of the change.
+        const [row] = await a.db.insert(issueComments).values({ companyId: w.oa, issueId: task, authorType: "user", authorUserId: who.userA, senderCredential: "session",
+          createdAt: hourAgo(), updatedAt: changedTo ? new Date() : hourAgo(), body: changedTo ?? NO }).returning();
+        return row!.id;
       };
       if (what.startsWith("an older word")) {
-        const id = await older();
         await card();
-        await a.db.update(issueComments).set({ body: NO, updatedAt: new Date() }).where(eq(issueComments.id, id));
+        await older(NO);
       } else if (what.includes("from before")) {
         await older();
         await card();
@@ -3855,7 +3880,7 @@ const support = await getEmbeddedPostgresTestSupport();
           if (what.includes("deleted")) await request(a.origin).delete(`${comments(task)}/${id}`).set(me).expect(200);
         }
         if (what === "a word on the card's task") {
-          expect((await a.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, asked!.id)))[0]!.status).toBe("pending");
+          expect((await a.db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, w.oa), eq(issueThreadInteractions.id, asked!.id))))[0]!.status).toBe("pending");
         }
       }
     }
@@ -3935,7 +3960,7 @@ const support = await getEmbeddedPostgresTestSupport();
       } else if (what.includes("hire")) {
         const helper = await agent(a, w.oa, "Helper");
         await a.db.insert(principalPermissionGrants).values({ companyId: w.oa, principalType: "user", principalId: who.userA, permissionKey: "agents:create" });
-        await a.db.update(agents).set({ status: "pending_approval" }).where(eq(agents.id, helper));
+        await a.db.update(agents).set({ status: "pending_approval" }).where(and(eq(agents.companyId, w.oa), eq(agents.id, helper)));
         await a.db.insert(approvals).values({ companyId: w.oa, type: "hire_agent", status: "pending", requestedByAgentId: who.agentA, payload: { agentId: helper } });
         done(await request(a.origin).post(`/api/agents/${helper}/approve`).set(key).send({}));
       } else if (what.includes("file")) {
@@ -4003,8 +4028,8 @@ const support = await getEmbeddedPostgresTestSupport();
       }
       const saved = await who.saved();
       expect(shapeOf(await act(a, run, who.linkA, { operation: "agent.model.read", idempotencyKey: "still-there" }))).toEqual(["settled", 200, null]);
-      // The person's page calls the same service. Fixture: this chat keeps the message as waiting, so its row is marked as the route marks one that was read.
-      await a.db.update(issueComments).set({ deletedAt: new Date(), body: "" }).where(and(eq(issueComments.companyId, w.oa), eq(issueComments.id, gone)));
+      // The person's page calls the same service. This chat keeps the message as waiting, and for such a one the route has another way.
+      expect(await issueService(a.db).tombstoneComment(gone, { actorType: "user", userId: who.userA })).toMatchObject({ id: gone });
       const answers = [await (await who.change("deleted-new")).send(run), await lost.send(run)];
       expect(answers.map((res) => res.status)).toEqual([403, 403]);
       expect([await who.saved(), (await inboundActs(who.linkB)).length]).toEqual([saved, 1]);
@@ -4015,7 +4040,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const who = await linkedPerson("Takenback");
     const run = await joins(who, async (issueId) => {
       const id = await writeAs(a, asPerson(who.userA), issueId);
-      await a.db.update(issueComments).set({ deletedAt: new Date(Date.now() - 5_000), body: "" }).where(eq(issueComments.id, id));
+      await issueService(a.db).tombstoneComment(id, { actorType: "user", userId: who.userA });
       return id;
     });
     expect(shapeOf(await (await who.change("taken-back")).send(run))).toEqual(["settled", 200, null]);
@@ -4025,19 +4050,20 @@ const support = await getEmbeddedPostgresTestSupport();
 
   /** Fixture: the run is a live turn of the Pi runner that no process of this suite runs, in a session that the chat has. */
   async function piTurn(run: Run, events: string[]) {
-    await a.db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: new Date() }).where(eq(agentWakeupRequests.runId, run.runId));
+    await a.db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: new Date() }).where(and(eq(agentWakeupRequests.companyId, w.oa), eq(agentWakeupRequests.runId, run.runId)));
     const [row] = await a.db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: run.issueId, runtimeModeResolvedAt: new Date(),
-      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } as never }).where(eq(heartbeatRuns.id, run.runId)).returning();
+      // Beside what the run's profile holds already.
+      runnerProfileJson: sql`coalesce(nullif(${heartbeatRuns.runnerProfileJson}, 'null'::jsonb), '{}'::jsonb) || '{"nativeExecutionInput":{"provider":{"kind":"pi_rpc"}}}'::jsonb` }).where(and(eq(heartbeatRuns.companyId, w.oa), eq(heartbeatRuns.id, run.runId))).returning();
     await a.db.insert(agentTaskSessions).values({ companyId: w.oa, agentId: row!.agentId, adapterType: "process", taskKey: run.issueId, createdAt: row!.createdAt });
     for (const eventType of events) {
       await appendHeartbeatRunEvent(a.db, { companyId: w.oa, runId: run.runId, agentId: row!.agentId, eventType, payload: { prpEvent: { turnId: "turn-1", eventType, payload: {} } } });
     }
   }
   const stopKeys = async (run: Run) => {
-    const [row] = await a.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.runId));
+    const [row] = await a.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.oa), eq(heartbeatRuns.id, run.runId)));
     return { status: row!.status, marks: Object.keys(row!.resultJson ?? {}).filter((key) => key.startsWith("personStop")).length > 0 };
   };
-  const over = (run: Run) => a.db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.runId));
+  const over = (run: Run) => a.db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, w.oa), eq(heartbeatRuns.id, run.runId)));
 
   it.each([["one process", ["turn.started"], false, true], ["a worker of its own runs the turn", ["turn.started"], true, true],
     ["the interrupt finds no turn, so the run's mark goes away again", ["turn.started", "turn.completed"], false, false]] as const)(
@@ -4086,7 +4112,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const pressed = what === "the chat" ? press(`/api/issues/${run.issueId}/tree-holds`, { mode: "pause" }) : (async () => {
         await press(`/api/agents/${who.agentA}/pause`);
         await press(`/api/agents/${who.agentA}/resume`);
-        await a.db.update(agents).set({ status: "idle" }).where(eq(agents.id, who.agentA));
+        await a.db.update(agents).set({ status: "idle" }).where(and(eq(agents.companyId, w.oa), eq(agents.id, who.agentA)));
       })();
       // The chat's own pause waits for that worker, so only its press is awaited here.
       if (what === "the chat") await Promise.race([pressed, vi.waitFor(async () => expect(await marksIn(run.issueId)).toEqual(["session:stopped"]), { timeout: 60_000, interval: 25 })]);
@@ -4105,7 +4131,9 @@ const support = await getEmbeddedPostgresTestSupport();
     const outcomes: Record<string, unknown> = {};
     for (const mark of [...stops, ...later]) {
       const run = await who.message();
-      await a.db.update(heartbeatRuns).set({ resultJson: { [mark]: { requestedAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, run.runId));
+      // Beside what the run's record holds already, as the server adds a mark.
+      await a.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ [mark]: { requestedAt: new Date().toISOString() } })}::jsonb` })
+        .where(and(eq(heartbeatRuns.companyId, w.oa), eq(heartbeatRuns.id, run.runId)));
       outcomes[mark] = outcomeOf(await act(a, run, who.linkA, { operation: "agent.model.read", idempotencyKey: `mark-${mark}` }));
     }
     expect(outcomes).toEqual(Object.fromEntries([...stops.map((mark) => [mark, notTheirs]), ...later.map((mark) => [mark, ["settled", 200, null]])]));
@@ -4123,7 +4151,7 @@ const support = await getEmbeddedPostgresTestSupport();
         resolverPolicy: "anyone", requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone" } as never).returning();
       await buildHostServices(a.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never)
         .issues.respondInteraction({ issueId: task!.id, interactionId: card!.id, companyId: w.oa, action: "accept", actorUserId: name ? w.pA : who.userA } as never);
-      const [after] = await a.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.id));
+      const [after] = await a.db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, w.oa), eq(issueThreadInteractions.id, card!.id)));
       expect(after!.status).toBe("accepted");
       expect(outcomeOf(await (await who.change("after-plugin")).send(run))).toEqual(outcome);
     }, 120_000);
@@ -4177,7 +4205,7 @@ const support = await getEmbeddedPostgresTestSupport();
   const confirm = async (who: Who, run: Run) => {
     const issueId = await taskOf(who);
     await sends("post", `/api/issues/${issueId}/confirm`, run.headers, { prompt: "Shall I change the model there?" });
-    const [card] = await a.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+    const [card] = await a.db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, w.oa), eq(issueThreadInteractions.issueId, issueId)));
     expect([card!.sourceRunId, card!.createdByAgentId]).toEqual([null, who.agentA]);
     return card!;
   };
@@ -4246,7 +4274,7 @@ const support = await getEmbeddedPostgresTestSupport();
     return `${at}/record-requirements/${requirement}/review-decision`;
   };
   /** The approval behind such a review, which stands in the Inbox like any other. */
-  const reviewRow = async (decision: string) => (await a.db.select().from(recordRequirements).where(eq(recordRequirements.id, decision.split("/").at(-2)!)))[0]!;
+  const reviewRow = async (decision: string) => (await a.db.select().from(recordRequirements).where(and(eq(recordRequirements.companyId, w.oa), eq(recordRequirements.id, decision.split("/").at(-2)!))))[0]!;
   const reviewApproval = async (decision: string) => (await reviewRow(decision)).approvalId!;
   /** What the record's page sends for the requirement behind a review. */
   const setsRequirement = async (who: Who, decision: string, item: object) => {
@@ -4298,14 +4326,15 @@ const support = await getEmbeddedPostgresTestSupport();
   };
   /** Fixture: a record's review that was asked for and approved long before this message. Another requirement stands on the same record. */
   const oldReview = async (who: Who, run: Run) => {
-    const decision = await recordReview(who, run);
-    await sends("post", decision, me(who), { decision: "approved" });
-    const row = await reviewRow(decision);
+    const at = `'${minutesAgo(60).toISOString()}'::timestamptz`, ours = `new.company_id = '${w.oa}'`;
+    const row = await whileDatabase(a, { table: "activity_log", write: "insert", when: ours, body: `new.created_at := ${at};` }, () =>
+      whileDatabase(a, { table: "approvals", write: "insert or update", when: ours, body: `new.created_at := ${at}; if new.decided_at is not null then new.decided_at := ${at}; end if;` }, async () => {
+        const decision = await recordReview(who, run);
+        await sends("post", decision, me(who), { decision: "approved" });
+        return reviewRow(decision);
+      }));
     const [requirement] = await a.db.execute(sql`insert into requirements (company_id, owner_responsibility_id, owner_database_id, key, title, description, kind, strength, review_config)
-      select company_id, owner_responsibility_id, owner_database_id, 'second', 'Second', 'Another one.', kind, 'optional', review_config from requirements where id = ${row.requirementId} returning id`) as unknown as { id: string }[];
-    const at = minutesAgo(60).toISOString();
-    await a.db.execute(sql`update activity_log set created_at = ${at}::timestamptz where company_id = ${w.oa} and entity_id in (${row.recordId}, ${row.id})`);
-    await a.db.execute(sql`update approvals set created_at = ${at}::timestamptz, decided_at = ${at}::timestamptz where id = ${row.approvalId}`);
+      select company_id, owner_responsibility_id, owner_database_id, 'second', 'Second', 'Another one.', kind, 'optional', review_config from requirements where company_id = ${w.oa} and id = ${row.requirementId} returning id`) as unknown as { id: string }[];
     return { recordId: row.recordId, other: requirement!.id, asked: row.requirementId };
   };
   const setsOn = (who: Who, recordId: string, item: object) => sends("put", `/api/companies/${w.oa}/records/${recordId}/requirements`, me(who), { items: [item] });
@@ -4478,18 +4507,14 @@ const support = await getEmbeddedPostgresTestSupport();
     "skips a question with words": async (who, run) => press(who, await question(who, run), "skip", { reason: NO }),
     "cancels a question with words": async (who, run) => press(who, await question(who, run), "cancel", { reason: NO }),
     "rejects a card of an earlier turn": async (who) => press(who, await oldCard(who), "reject"),
-    // Fixture: the card to connect an app, opened again because the turn called the app again.
-    "refuses to connect an app, and the turn calls it again": async (who, run) => {
-      const card = await cardOf(who, run.runId);
-      await press(who, card, "reject");
-      await a.db.update(issueThreadInteractions).set({ status: "pending", result: null, resolvedAt: null, updatedAt: new Date() }).where(eq(issueThreadInteractions.id, card.id)); },
+    // Fixture: the card to connect an app, open again because the turn called the app again after their No. It still has their name.
+    "refuses to connect an app, and the turn calls it again": async (who, run) => cardOf(who, run.runId, { status: "pending", resolvedByUserId: who.userA }),
     "rejects an approval of an earlier turn": async (who) => sends("post", `/api/approvals/${await oldApproval(who)}/reject`, me(who)),
     "writes on an open approval of an earlier turn": async (who) => sends("post", `/api/approvals/${await oldApproval(who)}/comments`, me(who), { body: NO }),
-    // Fixture: what a record review leaves that is asked for again.
+    // Fixture: what a record review leaves that is asked for again: an open approval, and their answer only in the log.
     "rejects an approval that is then asked for again without a record": async (who) => {
       const id = await oldApproval(who);
-      await sends("post", `/api/approvals/${id}/reject`, me(who));
-      await a.db.update(approvals).set({ status: "pending", decidedByUserId: null, decidedAt: null, decisionNote: null }).where(eq(approvals.id, id)); },
+      return a.db.insert(activityLog).values({ companyId: w.oa, actorType: "user", actorId: who.userA, action: "approval.rejected", entityType: "approval", entityId: id, details: { type: "request_board_approval" } }); },
     "sends back a task that it gave to review": async (who, run) => sends("patch", `/api/issues/${await review(who, run)}`, me(who), { status: "in_progress", comment: NO }),
     "approves a task that it gave to review, which always takes a note": async (who, run) => sends("patch", `/api/issues/${await review(who, run)}`, me(who), { status: "done", comment: "Looks good." }),
     "writes on a task that it gave to review": async (who, run) => sends("post", `/api/issues/${await review(who, run)}/comments`, me(who), { body: NO }),
@@ -4518,7 +4543,7 @@ const support = await getEmbeddedPostgresTestSupport();
     "changes and takes away their own piece of work in the chat": async (who, run) => { const id = await product(run, me(who));
       await sends("patch", `/api/work-products/${id}`, me(who), { title: "My own" }); return sends("delete", `/api/work-products/${id}`, me(who)); },
     "writes on the task of a decision that had expired before the message": async (who, run) => { const { issueId, id } = await about(who, run);
-      await a.db.execute(sql`update decisions set status = 'expired', created_at = ${minutesAgo(60).toISOString()}::timestamptz, updated_at = ${minutesAgo(30).toISOString()}::timestamptz where id = ${id}`);
+      await a.db.execute(sql`update decisions set status = 'expired', created_at = ${minutesAgo(60).toISOString()}::timestamptz, updated_at = ${minutesAgo(30).toISOString()}::timestamptz where company_id = ${w.oa} and id = ${id}`);
       return sends("post", `/api/issues/${issueId}/comments`, me(who), { body: "How far is this?" }); },
     "moves and waives another requirement of a record whose review was over before the message": async (who, run) => { const { recordId, other } = await oldReview(who, run);
       await setsOn(who, recordId, { requirementId: other, position: 3 }); return setsOn(who, recordId, { requirementId: other, overrideOutcome: "waived", resolutionReason: "Not needed." }); },
@@ -4876,6 +4901,13 @@ const support = await getEmbeddedPostgresTestSupport();
   const unfiles = (who: Who, id: string, task: string) => sends("post", `/api/responsibilities/${id}/unfile`, me(who), { items: [{ kind: "task", id: task }] });
   const database = async (who: Who) => { await sends("patch", "/api/instance/settings/experimental", asPerson(w.adminA), { enableResponsibilities: true, enableRecords: true }); const mark = randomUUID().slice(0, 8);
     return (await sends("post", `/api/companies/${w.oa}/record-databases`, me(who), { path: `launches/${mark}`, name: `Launches ${mark}`, singularName: "Launch", columns: [{ key: "note", name: "Note", kind: "text" }] })).id as string; };
+  /** A trigger on records as it is saved whole, also to turn it on or off. */
+  const watchesWith = (id: string, headers: Record<string, string>, watchDatabaseId: string, more: object = {}) =>
+    sends("post", `/api/routines/${id}/event-triggers`, headers, { kind: "record_event", watchDatabaseId, eventTypes: ["created"], ...more }).then(({ eventTrigger }) => eventTrigger.id as string);
+  /** Two of them on the person's own routine: one is on, the other off. */
+  const watchesTwo = async (who: Who) => { const [id, base] = [await routine(who, me(who)), await database(who)];
+    return { id, base, one: await watchesWith(id, me(who), base), two: await watchesWith(id, me(who), base, { enabled: false }) }; };
+  type Watches = Awaited<ReturnType<typeof watchesTwo>>;
   const watches = async (who: Who, id: string) => (await sends("post", `/api/routines/${id}/event-triggers`, me(who), { kind: "record_event", watchDatabaseId: await database(who), eventTypes: ["created"] })).eventTrigger.id as string;
   /** The server needs its own address to name a webhook's. */
   const named = async <T,>(call: () => Promise<T>) => { const before = process.env.PAPERCLIP_API_URL; process.env.PAPERCLIP_API_URL = a.origin;
@@ -4902,19 +4934,20 @@ const support = await getEmbeddedPostgresTestSupport();
     await onRoutine(id, me(who), { responsibleUserId: who.userA }); await sends("post", `${COACH()}/routines/recent-agent-reflection/enable`, me(who)); return id; };
 
   /** The routine of a built-in agent, for which a newer version of the product is there. Fixture: the version that it was made from is an older one. */
-  const outdated = async (who: Who) => { const id = await builtIn(who); await a.db.update(routines).set({ title: "An older title" }).where(eq(routines.id, id));
+  const outdated = async (who: Who) => { const id = await builtIn(who); await a.db.update(routines).set({ title: "An older title" }).where(and(eq(routines.companyId, w.oa), eq(routines.id, id)));
     const { currentHash } = (await sends("get", `${COACH()}/status`, me(who))).resources.find((one: { resourceKind: string }) => one.resourceKind === "routine");
     await a.db.update(builtInManagedResources).set({ stockHash: currentHash }).where(and(eq(builtInManagedResources.companyId, w.oa), eq(builtInManagedResources.resourceId, id)));
     await a.db.insert(principalPermissionGrants).values({ companyId: w.oa, principalType: "agent", principalId: who.agentA, permissionKey: "agents:create" }); return id; };
   /** A routine that a plugin keeps, and the plugin's own calls for it. With a run, they are calls of a tool that this run's agent uses. */
-  const keptByPlugin = async (who: Who) => { const [pluginId, key] = [randomUUID(), `acorn.made-up-${randomUUID().slice(0, 8)}`];
+  const pluginOf = async (who: Who) => { const [pluginId, key] = [randomUUID(), `acorn.made-up-${randomUUID().slice(0, 8)}`];
     const manifest = { id: key, apiVersion: 1, version: "0.1.0", displayName: "Made up", description: "Made up", author: "Acorn", categories: ["automation"], capabilities: ["routines.managed"], entrypoints: { worker: "./worker.js" },
       routines: [{ routineKey: "look", title: "Look at the models", description: ASK, status: "active", triggers: [{ kind: "schedule", cronExpression: "0 3 * * *", timezone: "UTC", enabled: true }] }] } as never;
     await a.db.insert(plugins).values({ id: pluginId, pluginKey: key, packageName: `@acorn/${key}`, version: "0.1.0", apiVersion: 1, categories: ["automation"], manifestJson: manifest, status: "ready", installOrder: 1 } as never);
     const host = buildHostServices(a.db, pluginId, key, { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never, undefined, { manifest }).routines;
     const calls = <T,>(call: (host_: typeof host, on: { companyId: string; routineKey: string }) => Promise<T>, by?: Run) =>
       withPluginInteractionOrigin(by && { companyId: w.oa, agentId: who.agentA, runId: by.runId }, () => call(host, { companyId: w.oa, routineKey: "look" }));
-    return { id: (await calls((host_, on) => host_.managedReconcile({ ...on, assigneeAgentId: who.agentA }))).routineId!, calls }; };
+    return calls; };
+  const keptByPlugin = async (who: Who) => { const calls = await pluginOf(who); return { id: (await calls((host, on) => host.managedReconcile({ ...on, assigneeAgentId: who.agentA }))).routineId!, calls }; };
   type KeptByPlugin = Awaited<ReturnType<typeof keptByPlugin>>;
 
   /** Files a task, or takes it out, in one request with a record database that is not there. */
@@ -4941,27 +4974,25 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await a.db.select().from(responsibilityLinks).where(and(eq(responsibilityLinks.companyId, w.oa), eq(responsibilityLinks.issueId, task)))).toEqual([]); } },
     "takes out their task that the turn had filed together with a database that is gone": { first: async (who) => ({ id: await active(me(who)), task: await taskOf(who, { assigneeAgentId: null }) }), does: async (who, run, { id, task }: WithTask) => {
       await withGoneDatabase(id, "file", task, run.headers); expect(await linkOf(id, task)).toBeTruthy(); return unfiles(who, id, task); } },
-    "has the schedule on again that the turn had turned off on a routine of its plugin's": { does: async (who, run) => { const { calls } = await keptByPlugin(who); const kept = await calls((host, on) => host.managedGet(on)); await a.db.delete(routines).where(eq(routines.id, kept.routineId!));
-      const { routineId } = await calls((host, on) => host.managedReconcile({ ...on, assigneeAgentId: who.agentA }), run); const [trigger] = await a.db.select().from(routineTriggers).where(eq(routineTriggers.routineId, routineId!));
+    "has the schedule on again that the turn had turned off on a routine of its plugin's": { does: async (who, run) => { const calls = await pluginOf(who);
+      const { routineId } = await calls((host, on) => host.managedReconcile({ ...on, assigneeAgentId: who.agentA }), run); const [trigger] = await a.db.select().from(routineTriggers).where(and(eq(routineTriggers.companyId, w.oa), eq(routineTriggers.routineId, routineId!)));
       expect((await changesRoutine(who, run, routineId!, { schedule: null })).schedule).toEqual({ turnedOff: 1 }); return onSchedule(trigger!.id, me(who), { enabled: true }); } },
     "has the routine of a plugin on again that the turn's tool had paused": { first: keptByPlugin, does: async (who, run, { id, calls }: KeptByPlugin) => { await calls((host, on) => host.managedUpdate({ ...on, status: "paused" }), run); return onRoutine(id, me(who), { status: "active" }); } },
-    "has the routine of a plugin without a schedule again that the turn's tool had put back": { first: async (who) => { const made = await keptByPlugin(who); const [trigger] = await a.db.select().from(routineTriggers).where(eq(routineTriggers.routineId, made.id)); await sends("delete", `/api/routine-triggers/${trigger!.id}`, me(who)); return made; },
-      does: async (who, run, { id, calls }: KeptByPlugin) => { await calls((host, on) => host.managedReconcile(on), run); const [trigger] = await a.db.select().from(routineTriggers).where(eq(routineTriggers.routineId, id)); return sends("delete", `/api/routine-triggers/${trigger!.id}`, me(who)); } },
+    "has the routine of a plugin without a schedule again that the turn's tool had put back": { first: async (who) => { const made = await keptByPlugin(who); const [trigger] = await a.db.select().from(routineTriggers).where(and(eq(routineTriggers.companyId, w.oa), eq(routineTriggers.routineId, made.id))); await sends("delete", `/api/routine-triggers/${trigger!.id}`, me(who)); return made; },
+      does: async (who, run, { id, calls }: KeptByPlugin) => { await calls((host, on) => host.managedReconcile(on), run); const [trigger] = await a.db.select().from(routineTriggers).where(and(eq(routineTriggers.companyId, w.oa), eq(routineTriggers.routineId, id))); return sends("delete", `/api/routine-triggers/${trigger!.id}`, me(who)); } },
     "has their own routine without the turn's setting again by deleting the secret in it": { first: async (who) => ({ id: await routine(who, me(who)), secret: (await sends("post", `/api/companies/${w.oa}/secrets`, me(who), { name: `Made up ${randomUUID().slice(0, 8)}`, value: "made-up" })).id as string }),
       does: async (who, run, { id, secret }: { id: string; secret: string }) => {
         // Fixture: the agent holds the secret while it sets it on the routine, as after its person's yes to a proposal. It may set no other.
         const [held] = await a.db.insert(companySecretBindings).values({ companyId: w.oa, secretId: secret, targetType: "agent", targetId: who.agentA, configPath: "env.MADE_UP" }).returning();
         await onRoutine(id, run.headers, { env: { MADE_UP: { type: "secret_ref", secretId: secret, version: "latest" } } });
-        await a.db.delete(companySecretBindings).where(eq(companySecretBindings.id, held!.id));
+        await a.db.delete(companySecretBindings).where(and(eq(companySecretBindings.companyId, w.oa), eq(companySecretBindings.id, held!.id)));
         await sends("delete", `/api/secrets/${secret}`, me(who));
         expect((await sends("get", `/api/routines/${id}`, me(who))).env ?? {}).toEqual({}); } },
     "has their own schedule again, whichever way it was changed (1)": { first: (who) => scheduled(who, me(who)), does: async (who, run, { id, trigger }: { id: string; trigger: string }) => {
       expect((await changesRoutine(who, run, id, { schedule: null })).schedule).toEqual({ turnedOff: 1 }); return onSchedule(trigger, me(who), { enabled: true }); } },
     "has their own schedule again, whichever way it was changed (2)": { first: async (who) => { const one = await scheduled(who, me(who)); return { id: one.id, second: await schedule(one.id, me(who)) }; }, does: async (who, run, { id, second }: { id: string; second: string }) => {
       await changesRoutine(who, run, id, { schedule: WEEKLY }); return onSchedule(second, me(who), { enabled: true }); } },
-    "has their own schedule again, whichever way it was changed (3)": { first: async (who) => { const one = await scheduled(who, me(who)), second = await schedule(one.id, me(who)); await onSchedule(second, me(who), { enabled: false }); return { ...one, second }; },
-      does: async (who, run, { trigger, second }: { trigger: string; second: string }) => { await sends("delete", `/api/routine-triggers/${trigger}`, run.headers); return onSchedule(second, me(who), { enabled: true }); } },
-    "has their own schedule again, whichever way it was changed (4)": { first: async (who) => { const { id, trigger } = await scheduled(who, me(who)); await onSchedule(trigger, me(who), { enabled: false }); const { latestRevisionId } = await sends("get", `/api/routines/${id}`, me(who));
+    "has their own schedule again, whichever way it was changed (3)": { first: async (who) => { const { id, trigger } = await scheduled(who, me(who)); await onSchedule(trigger, me(who), { enabled: false }); const { latestRevisionId } = await sends("get", `/api/routines/${id}`, me(who));
       await onSchedule(trigger, me(who), { enabled: true }); return { id, trigger, version: latestRevisionId as string }; }, does: async (who, run, { id, trigger, version }: { id: string; trigger: string; version: string }) => {
       await putsBackVersion(id, version, run.headers); return onSchedule(trigger, me(who), { enabled: true }); } },
     "has an earlier turn's schedule again that a turn of the message had changed": { first: (who) => earlier(who, (old) => scheduled(who, old.headers)), does: async (who, run, { id, trigger }: { id: string; trigger: string }) => {
@@ -4983,6 +5014,8 @@ const support = await getEmbeddedPostgresTestSupport();
     "has their own routine in its folder again, whichever way it was changed (3)": { first: inFolder, does: async (who, run, { id, home }: InFolder) => { await onRoutine(id, run.headers, { folderId: null }); return movesTo(id, home, me(who)); } },
     "has their own trigger on records again, whichever way it was changed": { first: async (who) => { const id = await routine(who, me(who)); return { id, trigger: await watches(who, id) }; }, does: async (who, run, { id, trigger }: { id: string; trigger: string }) => {
       await changesRoutine(who, run, id, { deleteEventTriggerIds: [trigger] }); return watches(who, id); } },
+    "has their own trigger on records on again that the turn had turned off": { first: watchesTwo, does: async (_who, run, { id, base, one }: Watches) => { await watchesWith(id, run.headers, base, { triggerId: one, enabled: false });
+      return watchesWith(id, me(_who), base, { triggerId: one, enabled: true }); } },
     "has their own webhook again, whichever way it was changed": { first: async (who) => { const id = await routine(who, me(who)); return { trigger: await webhook(id, me(who)) }; }, does: async (who, run, { trigger }: { trigger: string }) => {
       await newHookKey(trigger, run.headers); return newHookKey(trigger, me(who)); } },
     "has the note on their own routine settled again, whichever way it was changed": { first: settledNote, does: async (who, run, note: Note) => { await onNote(note, run.headers, "open"); return onNote(note, me(who), "resolved"); } },
@@ -5070,7 +5103,10 @@ const support = await getEmbeddedPostgresTestSupport();
     "deletes an earlier turn's document without a word": { first: oldPlan, does: (who, _run, { issueId }: OldPlan) => deletesPlan(issueId, me(who)) },
     // Fixture: the moment between the deletion and its entry, and the entry of a server that does not name who had been there.
     "changes an earlier turn's document that another person deletes at this moment": { first: oldPlan, does: async (who, _run, { issueId, doc }: OldPlan) => {
-      await plan(me(who), issueId, NO, doc); await a.db.execute(sql`delete from issue_documents where document_id = ${doc.id}`); return a.db.execute(sql`delete from documents where id = ${doc.id}`); } },
+      await plan(me(who), issueId, NO, doc);
+      return whileDatabase(a, { table: "activity_log", write: "insert", when: `new.company_id = '${w.oa}' and new.entity_id = '${issueId}' and new.action = 'issue.document_deleted'`, body: "return null;" }, async () => {
+        await request(a.origin).delete(`/api/issues/${issueId}/documents/plan`).set(other());
+        expect(await a.db.execute(sql`select 1 from documents where company_id = ${w.oa} and id = ${doc.id}`)).toHaveLength(0); }); } },
     "sees a document deleted on an older server, which does not say who had been there": { does: async (who) => a.db.insert(activityLog).values({ companyId: w.oa, actorType: "user", actorId: w.pA, action: "issue.document_deleted",
       entityType: "issue", entityId: await taskOf(who, { assigneeAgentId: null }), details: { key: "plan" } }) },
     "writes on a task below one that a decision of the turn would cancel with everything under it": { does: async (who, run) => sends("post", `/api/issues/${await treeDecision(who, run)}/comments`, me(who), { body: NO }) },
@@ -5095,9 +5131,9 @@ const support = await getEmbeddedPostgresTestSupport();
     "takes away a piece of work that an earlier turn handed in in the chat": { first: oldWork, does: (who, _run, id: string) => sends("delete", `/api/work-products/${id}`, me(who)) },
     "takes away a file that an earlier turn handed in with the Runner's tool": { first: oldFile, does: (who, _run, { id }: { id: string }) => sends("delete", `/api/work-products/${id}`, me(who)) },
     "takes away only the file of such a piece": { first: oldFile, does: (who, _run, { file }: { file: string }) => sends("delete", `/api/attachments/${file}`, me(who)) },
-    // Fixture: the entry of such a file as an outside bot's session writes it, with the agent as the actor only.
-    "takes away a piece of work that an outside bot's session handed in": { first: async (who) => { const made = await oldFile(who);
-      await a.db.execute(sql`update activity_log set agent_id = null, run_id = null where company_id = ${w.oa} and details ->> 'workProductId' = ${made.id}`); return made; },
+    // Fixture: the entry that an outside bot's session writes when it hands in a piece of work, with the agent as the actor only.
+    "takes away a piece of work that an outside bot's session handed in": { first: async (who) => { const issueId = await taskOf(who, { assigneeAgentId: null }), id = await work(issueId, other());
+      await a.db.insert(activityLog).values({ companyId: w.oa, actorType: "agent", actorId: who.agentA, action: "issue.work_product_created", entityType: "issue", entityId: issueId, details: { workProductId: id } }); return { id }; },
       does: (who, _run, { id }: { id: string }) => sends("delete", `/api/work-products/${id}`, me(who)) },
     "changes only the title of such a piece": { first: oldFile, does: (who, _run, { id }: { id: string }) => sets(id, me(who), { title: NO }) },
     "closes the pull request that an earlier turn named when it completed a task": { first: (who) => earlier(who, async (old) => {
@@ -5138,7 +5174,7 @@ const support = await getEmbeddedPostgresTestSupport();
     "changes, sends back and takes away their own piece of work on a task where the agent has asked nothing": { first: theirPiece, does: async (who, run, { issueId, id }: Piece) => { await cardOf(who, run.runId); await sets(id, me(who), { summary: NO, title: NO });
       await sets(id, me(who), { reviewState: "changes_requested" }); await sends("delete", `/api/work-products/${id}`, me(who)); return work(issueId, me(who)); } },
     "sees another member change and take away their own piece of work on a card's task": { first: theirPiece, does: async (who, run, { issueId, id }: Piece) => { await asksOn(who, run, issueId, "card"); await sets(id, other(), { summary: NO }); return sends("delete", `/api/work-products/${id}`, other()); } },
-    "sorts their own routine after the turn reported a standing check on it": { first: async (who) => { const id = await routine(who, me(who)); await a.db.insert(routineTriggers).values({ companyId: w.oa, routineId: id, kind: "heartbeat", label: "Standing check" } as never); return id; },
+    "sorts their own routine after the turn reported a standing check on it": { first: async (who) => { await withResponsibilities(); const id = await routine(who, me(who)); await a.db.insert(routineTriggers).values({ companyId: w.oa, routineId: id, kind: "heartbeat", label: "Standing check" } as never); return id; },
       does: async (who, run, id: string) => { await sends("post", `/api/routines/${id}/standing-check-results`, run.headers, { outcome: "nothing_needed" }); return onRoutine(id, me(who), { priority: "high", status: "active" }); } },
     "had stopped a run before the message on a task where the turn then asks": { first: async (who) => { const issueId = await taskOf(who); await stops(await runOn(issueId), me(who)); return issueId; }, does: (_who, run, issueId: string) => sends("post", `/api/issues/${issueId}/comments`, run.headers, { body: ASK }) },
     "takes a task out of their own responsibility that an earlier turn had made there": { first: async (who) => { const id = await active(me(who)); return { id, task: await earlier(who, (old) => makesTaskUnder(who, old, id)) }; }, does: (who, _run, { id, task }: WithTask) => unfiles(who, id, task) },
@@ -5146,8 +5182,19 @@ const support = await getEmbeddedPostgresTestSupport();
       await onResponsibility(made.id, me(who), { sortOrder: 4 }); return files(made.id, "task", await taskOf(who, { assigneeAgentId: null }), me(who)); } },
     "sorts a responsibility that the turn made and gave a new task": { does: async (who, run) => { const id = await active(run.headers); await makesTaskUnder(who, run, id); return onResponsibility(id, me(who), { sortOrder: 4, status: "active" }); } },
     "turns the routine of a plugin on that the plugin had paused by itself": { first: keptByPlugin, does: async (who, _run, { id, calls }: KeptByPlugin) => { await calls((host, on) => host.managedUpdate({ ...on, status: "paused" })); return onRoutine(id, me(who), { status: "active" }); } },
-    "turns the routine of a plugin on that the turn's tool had the plugin make": { does: async (who, run) => { const { calls } = await keptByPlugin(who); const kept = await calls((host, on) => host.managedGet(on)); await a.db.delete(routines).where(eq(routines.id, kept.routineId!));
-      const { routineId } = await calls((host, on) => host.managedReconcile({ ...on, assigneeAgentId: who.agentA }), run); await a.db.update(routines).set({ status: "paused" }).where(eq(routines.id, routineId!)); return onRoutine(routineId!, me(who), { status: "active", priority: "high" }); } },
+    "turns the routine of a plugin on that the turn's tool had the plugin make": { does: async (who, run) => { const calls = await pluginOf(who);
+      const { routineId } = await calls((host, on) => host.managedReconcile({ ...on, assigneeAgentId: who.agentA }), run); await calls((host, on) => host.managedUpdate({ ...on, status: "paused" })); return onRoutine(routineId!, me(who), { status: "active", priority: "high" }); } },
+    "turns another schedule of their own routine on after the turn deleted one": { first: async (who) => { const one = await scheduled(who, me(who)), second = await schedule(one.id, me(who)); await onSchedule(second, me(who), { enabled: false }); return { ...one, second }; },
+      does: async (who, run, { trigger, second }: { trigger: string; second: string }) => { await sends("delete", `/api/routine-triggers/${trigger}`, run.headers); return onSchedule(second, me(who), { enabled: true }); } },
+    "turns another schedule of their own routine on after the turn left it without one": { first: async (who) => { const one = await scheduled(who, me(who)), second = await schedule(one.id, me(who)); await onSchedule(second, me(who), { enabled: false }); return { ...one, second }; },
+      does: async (who, run, { id, second }: { id: string; second: string }) => { expect((await changesRoutine(who, run, id, { schedule: null })).schedule).toEqual({ turnedOff: 1 }); return onSchedule(second, me(who), { enabled: true }); } },
+    "turns a schedule on that the turn had only added to their own routine": { first: (who) => routine(who, me(who)), does: async (who, run, id: string) => { const { trigger } = await sends("post", `/api/routines/${id}/triggers`, run.headers, { kind: "schedule", cronExpression: "0 9 * * 5", timezone: "UTC", enabled: false });
+      return onSchedule(trigger.id, me(who), { enabled: true }); } },
+    "turns another trigger on records on after the turn deleted one": { first: watchesTwo, does: async (who, run, { id, base, one, two }: Watches) => { await changesRoutine(who, run, id, { deleteEventTriggerIds: [one] }); return watchesWith(id, me(who), base, { triggerId: two, enabled: true }); } },
+    "turns another trigger on records on after the turn changed one, and saves that one as it is": { first: watchesTwo, does: async (who, run, { id, base, one, two }: Watches) => { const maxBatchSize = 7; await watchesWith(id, run.headers, base, { triggerId: one, maxBatchSize });
+      await watchesWith(id, me(who), base, { triggerId: two, enabled: true }); return watchesWith(id, me(who), base, { triggerId: one, maxBatchSize }); } },
+    "turns a trigger on records on that the turn had only added to their own routine": { first: async (who) => ({ id: await routine(who, me(who)), base: await database(who) }), does: async (who, run, { id, base }: { id: string; base: string }) => {
+      const triggerId = await watchesWith(id, run.headers, base, { enabled: false }); return watchesWith(id, me(who), base, { triggerId, enabled: true }); } },
     "turns the schedule of their own routine on that the turn had renamed": { first: async (who) => { const made = await scheduled(who, me(who)); await onSchedule(made.trigger, me(who), { enabled: false }); return made; }, does: async (who, run, { id, trigger }: { id: string; trigger: string }) => {
       await changesRoutine(who, run, id, { title: ASK }); return onSchedule(trigger, me(who), { enabled: true }); } },
     "changes one of their own routines and responsibilities after the turn changed another, and one before the turn changed it": { first: async (who) => ({ one: await scheduled(who, me(who)), two: await scheduled(who, me(who)), three: await withTask(who), four: await withTask(who) }),
@@ -5260,16 +5307,18 @@ const support = await getEmbeddedPostgresTestSupport();
       if (ends) expect(after.body.error).toContain(/deletes (an earlier|at|it$|that task)|deleted on/.test(what) ? "was deleted since this turn began" : "Read it there");
     }, 180_000);
 
-  // Fixture: only the owner can change a responsibility, an area or a Dashboard, so what they did there is put under another member's name.
-  it.each(Object.entries(endsOnItsOwnPage))("goes on when another member had done it: %s", async (_what, place) => {
+  // The rule goes by the name in the entry. Fixture: only the owner can change a responsibility, an area or a Dashboard, so the database writes another
+  // member's name into the entries of what the owner does here. That another member may do it isn't shown.
+  it.each(Object.entries(endsOnItsOwnPage))("goes on when the entry names another member: %s", async (_what, place) => {
     const who = await linkedPerson("Page");
     await a.db.update(companyMemberships).set({ membershipRole: "owner" }).where(and(eq(companyMemberships.companyId, w.oa), eq(companyMemberships.principalId, who.userA)));
     const made = await place.first?.(who);
     const run = await who.message();
     const change = await who.change("page");
-    await place.does(who, run, made);
-    const moved = await a.db.update(activityLog).set({ actorId: w.pA }).where(and(eq(activityLog.companyId, w.oa), eq(activityLog.actorType, "user"), eq(activityLog.actorId, who.userA))).returning();
-    expect(moved.length).toBeGreaterThan(0);
+    const theirs = async () => (await a.db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, w.oa), eq(activityLog.actorType, "user"), eq(activityLog.actorId, w.pA)))).length;
+    const had = await theirs();
+    await whileDatabase(a, { table: "activity_log", write: "insert", when: `new.company_id = '${w.oa}' and new.actor_type = 'user' and new.actor_id = '${who.userA}'`, body: `new.actor_id := '${w.pA}';` }, () => place.does(who, run, made));
+    expect(await theirs()).toBeGreaterThan(had);
     expect([outcomeOf(await change.send(run)), await who.saved()]).toEqual([["settled", 200, null], change.model]);
   }, 180_000);
 
@@ -5293,12 +5342,12 @@ const support = await getEmbeddedPostgresTestSupport();
         id = await routine(who, run.headers);
       }
       await onRoutine(id, run.headers, { schedule: { cronExpression: "0 9 * * 1", timezone: "UTC" } });
-      const [monday] = await a.db.select().from(routineTriggers).where(and(eq(routineTriggers.routineId, id),
+      const [monday] = await a.db.select().from(routineTriggers).where(and(eq(routineTriggers.companyId, w.oa), eq(routineTriggers.routineId, id),
         eq(routineTriggers.kind, "schedule"), eq(routineTriggers.enabled, true)));
       const target = which === "different trigger" ? (await sends("post", `/api/routines/${id}/triggers`, run.headers,
         { kind: "schedule", cronExpression: "0 9 * * 5", timezone: "UTC", enabled: false })).trigger.id : monday!.id;
       await onRoutine(id, run.headers, { schedule: null });
-      const [off] = await a.db.select().from(routineTriggers).where(eq(routineTriggers.id, monday!.id));
+      const [off] = await a.db.select().from(routineTriggers).where(and(eq(routineTriggers.companyId, w.oa), eq(routineTriggers.id, monday!.id)));
       expect(off?.enabled).toBe(false);
       expect(shapeOf(await act(a, run, who.linkA, { operation: "agent.model.read", idempotencyKey: "after-disable" }))).toEqual(["settled", 200, null]);
       expect(await onSchedule(target, me(who), { enabled: true })).toMatchObject({ id: target, enabled: true });
@@ -5307,6 +5356,121 @@ const support = await getEmbeddedPostgresTestSupport();
       expect([outcomeOf(await change.send(run)), await who.saved()]).toEqual(
         which === "different trigger" ? [["settled", 200, null], change.model] : [declined, saved]);
     }, 180_000);
+
+  /** Holds a lock of the database until it is let go, and says how many statements wait for it or behind it. */
+  const holds = async (lock: string) => {
+    let release!: () => void, locked!: (pid: number) => void;
+    const [released, ready] = [new Promise<void>((resolve) => { release = resolve; }), new Promise<number>((resolve) => { locked = resolve; })];
+    const done = a.db.transaction(async (tx) => { const [row] = await tx.execute(sql.raw(`select pg_backend_pid() as pid from (${lock}) as held`)) as unknown as [{ pid: number }]; locked(row.pid); await released; });
+    const pid = await ready;
+    const waiting = (count: number) => vi.waitFor(async () => {
+      const rows = await a.db.execute(sql`with recursive behind(pid) as (select ${pid}::int union select activity.pid from pg_stat_activity activity join behind on behind.pid = any(pg_blocking_pids(activity.pid))) select pid from behind`);
+      expect(rows.length - 1).toBe(count);
+    }, { timeout: 30_000, interval: 25 });
+    return { waiting, release: async () => { release(); await done; } };
+  };
+  const GATE = 7_316_204;
+
+  it("counts that the person turned a plugin's routine on again, also when their entry comes after the turn's tool paused it once more", async () => {
+    const who = await linkedPerson("Late");
+    await a.db.update(companyMemberships).set({ membershipRole: "owner" }).where(and(eq(companyMemberships.companyId, w.oa), eq(companyMemberships.principalId, who.userA)));
+    const { id, calls } = await keptByPlugin(who);
+    const run = await who.message();
+    const change = await who.change("late-entry");
+    const saved = await who.saved();
+    const pauses = () => calls((host, on) => host.managedUpdate({ ...on, status: "paused" }), run);
+    await pauses();
+    const gate = await holds(`select pg_advisory_xact_lock(${GATE})`);
+    await whileDatabase(a, { table: "activity_log", write: "insert", when: `new.entity_id = '${id}' and new.actor_id = '${who.userA}'`, body: `perform pg_advisory_xact_lock(${GATE});` }, async () => {
+      const on = onRoutine(id, me(who), { status: "active" });
+      await gate.waiting(1);
+      expect((await sends("get", `/api/routines/${id}`, me(who))).status).toBe("active");
+      await pauses();
+      await gate.release();
+      await on;
+    });
+    expect([outcomeOf(await change.send(run)), await who.saved()]).toEqual([declined, saved]);
+  }, 120_000);
+
+  it.each([["a trigger on records", true], ["a trigger on records", false], ["a schedule", true], ["a schedule", false], ["a routine", true], ["a routine", false]] as const)(
+    "counts what the person takes back of a change that the turn saved while their own save was waiting: %s, turned on: %s", async (what, turnsOn) => {
+      const who = await linkedPerson("Overlap");
+      await a.db.update(companyMemberships).set({ membershipRole: "owner" }).where(and(eq(companyMemberships.companyId, w.oa), eq(companyMemberships.principalId, who.userA)));
+      const id = await routine(who, me(who)), base = what === "a trigger on records" ? await database(who) : "";
+      const trigger = base ? await watchesWith(id, me(who), base, { enabled: !turnsOn }) : what === "a schedule" ? await schedule(id, me(who)) : "";
+      const puts = (headers: Record<string, string>, on: boolean): Promise<unknown> => base ? watchesWith(id, headers, base, { triggerId: trigger, enabled: on })
+        : trigger ? onSchedule(trigger, headers, { enabled: on }) : onRoutine(id, headers, { status: on ? "active" : "paused" });
+      if (!base) await puts(me(who), !turnsOn);
+      const run = await who.message();
+      const change = await who.change("overlap");
+      const saved = await who.saved();
+      const row = await holds(base ? `select id from routine_event_triggers where id = '${trigger}' for update` : `select id from routines where id = '${id}' for update`);
+      const gate = await holds(`select pg_advisory_xact_lock(${GATE})`);
+      const [table, key, state] = base ? ["routine_event_triggers", trigger, `new.enabled = ${!turnsOn}`] : trigger ? ["routine_triggers", trigger, `new.enabled = ${!turnsOn}`] : ["routines", id, `new.status = '${turnsOn ? "paused" : "active"}'`];
+      await whileDatabase(a, { table: table!, write: "update", when: `new.id = '${key}' and ${state}`, body: `perform pg_advisory_xact_lock(${GATE});` }, async () => {
+        // Both have read it as it was. The turn's save goes first and has its entry before theirs goes on.
+        const turns = puts(run.headers, turnsOn);
+        await row.waiting(1);
+        const theirs = puts(me(who), !turnsOn);
+        await row.waiting(2);
+        await row.release();
+        await turns;
+        await gate.waiting(1);
+        await gate.release();
+        await theirs;
+      });
+      expect([outcomeOf(await change.send(run)), await who.saved()]).toEqual([declined, saved]);
+    }, 120_000);
+
+  it("keeps few rows of whose turn made a plugin change a routine, lets every change through, and lets nothing go on that it can't tell any more", async () => {
+    const who = await linkedPerson("Page");
+    await a.db.update(companyMemberships).set({ membershipRole: "owner" }).where(and(eq(companyMemberships.companyId, w.oa), eq(companyMemberships.principalId, who.userA)));
+    const [one, two] = [await keptByPlugin(who), await keptByPlugin(who)];
+    const rows = async () => a.db.select({ page: activityLog.entityId, action: activityLog.action, at: activityLog.createdAt, runId: activityPluginCallers.runId }).from(activityPluginCallers)
+      .innerJoin(activityLog, and(eq(activityLog.companyId, w.oa), eq(activityLog.id, activityPluginCallers.activityId)))
+      .where(and(eq(activityPluginCallers.companyId, w.oa), eq(activityPluginCallers.agentId, who.agentA))).orderBy(activityLog.createdAt);
+    const entries = async (id: string) => (await a.db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, w.oa), eq(activityLog.action, "plugin.managed_routine.updated"), eq(activityLog.entityId, id)))).length;
+    const puts = ({ calls }: KeptByPlugin, run: Run, status: string) => calls((host, on) => host.managedUpdate({ ...on, status }), run);
+    /** Fixture: entries from before, each with its caller. */
+    const earlierOnes = async (count: number, action: string, at: ReturnType<typeof sql>, page: string) => void await a.db.execute(sql`with saved as (insert into activity_log
+      (company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at) select ${w.oa}, 'plugin', 'earlier', ${action}, 'routine', ${page}, ${JSON.stringify(action.endsWith("created") ? {} : { changedKeys: ["status"] })}::jsonb, ${at}
+      from generate_series(1, ${count}::int) as nth returning id) insert into activity_plugin_callers (activity_id, company_id, agent_id) select id, ${w.oa}, ${who.agentA} from saved`);
+
+    // One turn that calls the tool again and again keeps one row, the first, whatever the person does in between.
+    const run = await who.message();
+    for (let n = 0; n < 5; n += 1) { await puts(one, run, "paused"); await puts(one, run, "active"); }
+    await puts(one, run, "active");
+    expect([(await rows()).length, await entries(one.id)]).toEqual([1, 11]);
+    const [first] = await rows();
+    await onRoutine(one.id, me(who), { priority: "high" });
+    await puts(one, run, "paused");
+    expect(await rows()).toEqual([first]);
+
+    // After 30 days a change goes, and so does the making of a routine that is gone. That of one that is still there stays.
+    const old = sql`now() - interval '31 days'`, gone = randomUUID();
+    await earlierOnes(3, "plugin.managed_routine.updated", old, one.id);
+    await earlierOnes(1, "plugin.managed_routine.created", old, gone);
+    await earlierOnes(1, "plugin.managed_routine.created", old, two.id);
+    const second = await who.message();
+    await puts(one, second, "active");
+    expect((await rows()).map(({ page, action }) => [page, action.split(".").at(-1)])).toEqual([[two.id, "created"], [one.id, "updated"], [one.id, "updated"]]);
+
+    // At the limit the oldest rows make room, and the plugin's change goes through as before.
+    const turn = await who.message();
+    await puts(one, turn, "paused");
+    await earlierOnes(5_000, "plugin.managed_routine.updated", sql`clock_timestamp() + nth * interval '1 microsecond'`, two.id);
+    await puts(two, turn, "paused");
+    const kept = await rows();
+    expect([kept.length, kept[0]!.page, kept.filter(({ page }) => page === one.id).length, (await sends("get", `/api/routines/${two.id}`, me(who))).status]).toEqual([5_001, two.id, 0, "paused"]);
+    // That the turn had paused the first one stands in no row any more. So what the person then does there still counts.
+    await onRoutine(one.id, me(who), { status: "active" });
+    expect(outcomeOf(await (await who.change("no-row-left")).send(turn))).toEqual(declined);
+    // Their next message is newer than the oldest row, so the agent goes on, also after the plugin paused a routine by itself and they turned it on.
+    const next = await who.message();
+    await one.calls((host, on) => host.managedUpdate({ ...on, status: "paused" }));
+    await onRoutine(one.id, me(who), { status: "active" });
+    expect(outcomeOf(await (await who.change("newer-than-the-rows")).send(next))).toEqual(["settled", 200, null]);
+  }, 180_000);
 
   it("shows other members neither whose turn made a plugin act, nor a line on a routine that lost a setting with its secret", async () => {
     const who = await linkedPerson("Page");
@@ -5362,16 +5526,16 @@ const support = await getEmbeddedPostgresTestSupport();
     await a.db.update(companyMemberships).set({ membershipRole: "owner" }).where(and(eq(companyMemberships.companyId, w.oa), eq(companyMemberships.principalId, who.userA)));
     const run = await who.message();
     const below = await treeDecision(who, run);
-    const [{ top }] = await a.db.select({ top: issues.parentId }).from(issues).where(eq(issues.id, below)) as [{ top: string }];
+    const [{ top }] = await a.db.select({ top: issues.parentId }).from(issues).where(and(eq(issues.companyId, w.oa), eq(issues.id, below))) as [{ top: string }];
     const later = await taskOf(who, { assigneeAgentId: null, parentId: top });
     await sends("post", `/api/issues/${later}/comments`, me(who), { body: NO });
     const change = await who.change("later");
     expect([outcomeOf(await change.send(run)), await who.saved()]).toEqual([["settled", 200, null], change.model]);
     const [asked] = await a.db.select().from(decisions).where(and(eq(decisions.companyId, w.oa), eq(decisions.originAgentId, who.agentA)));
     await sends("post", `/api/decisions/${asked!.id}/decide`, me(who), { optionId: "yes" });
-    const [effect] = await a.db.select().from(decisionEffectExecutions).where(eq(decisionEffectExecutions.decisionId, asked!.id));
+    const [effect] = await a.db.select().from(decisionEffectExecutions).where(inArray(decisionEffectExecutions.decisionId, a.db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.companyId, w.oa), eq(decisions.id, asked!.id)))));
     expect([effect!.status, effect!.error]).toEqual(["skipped", "target_changed"]);
-    expect((await a.db.select({ status: issues.status }).from(issues).where(inArray(issues.id, [top, below, later]))).map(({ status }) => status)).toEqual(["in_progress", "in_progress", "in_progress"]);
+    expect((await a.db.select({ status: issues.status }).from(issues).where(and(eq(issues.companyId, w.oa), inArray(issues.id, [top, below, later])))).map(({ status }) => status)).toEqual(["in_progress", "in_progress", "in_progress"]);
   }, 180_000);
 
   it.each(["cancel", "pause"] as const)("counts the person's %s of a task above the chat also when the run itself can't be stopped at that moment", async (mode) => {
@@ -5380,10 +5544,10 @@ const support = await getEmbeddedPostgresTestSupport();
     const run = await who.message();
     const parent = await taskOf(who, { assigneeAgentId: null });
     // Fixture: the chat stands under a task of theirs, and the database refuses every change of the run while the press arrives.
-    await a.db.update(issues).set({ parentId: parent }).where(eq(issues.id, run.issueId));
+    await a.db.update(issues).set({ parentId: parent }).where(and(eq(issues.companyId, w.oa), eq(issues.id, run.issueId)));
     await a.db.execute(sql`create function refuse_run_change() returns trigger language plpgsql as $$ begin raise exception 'made-up outage'; end $$`);
     await a.db.execute(sql.raw(`create trigger refuse_run_change before update on heartbeat_runs for each row when (old.id = '${run.runId}') execute function refuse_run_change()`));
-    const refusals = () => a.db.select().from(activityLog).where(and(eq(activityLog.entityId, run.runId), eq(activityLog.action, "issue.tree_hold_run_interrupt_failed")));
+    const refusals = () => a.db.select().from(activityLog).where(and(eq(activityLog.companyId, w.oa), eq(activityLog.entityId, run.runId), eq(activityLog.action, "issue.tree_hold_run_interrupt_failed")));
     try {
       await request(a.origin).post(`/api/issues/${parent}/tree-holds`).set(me(who)).send({ mode });
       // The server says so when the run's own stop was refused. After a cancel that comes behind its answer.
@@ -5392,7 +5556,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await a.db.execute(sql`drop trigger refuse_run_change on heartbeat_runs`);
       await a.db.execute(sql`drop function refuse_run_change()`);
     }
-    expect((await a.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.runId)))[0]!.status).toBe("running");
+    expect((await a.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.oa), eq(heartbeatRuns.id, run.runId))))[0]!.status).toBe("running");
     const [change, saved] = [await who.change("above"), await who.saved()];
     const after = await change.send(run);
     expect([after.status, await who.saved()]).toEqual([403, saved]);
@@ -5458,14 +5622,14 @@ const support = await getEmbeddedPostgresTestSupport();
       const name = `${kind} ${status}${words ? " with words" : ""}`;
       found[name] = await goesOn();
       wanted[name] = stands(kind, status, words);
-      await a.db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id));
+      await a.db.delete(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, w.oa), eq(issueThreadInteractions.id, card.id)));
     }
     expect(found).toEqual(wanted);
     const approvalsFound: Record<string, unknown> = {};
     for (const status of APPROVAL_STATUSES) for (const note of [null, NO]) {
       const id = await oldApproval(who, status === "pending" ? { createdAt: new Date() } : { createdAt: new Date(), status, decidedByUserId: who.userA, decidedAt: new Date(), decisionNote: note });
       approvalsFound[`${status}${note ? " with words" : ""}`] = await goesOn();
-      await a.db.delete(approvals).where(eq(approvals.id, id));
+      await a.db.delete(approvals).where(and(eq(approvals.companyId, w.oa), eq(approvals.id, id)));
     }
     expect(approvalsFound).toEqual({ "pending": true, "pending with words": true, "revision_requested": false, "revision_requested with words": false, "approved": true, "approved with words": false,
       "rejected": false, "rejected with words": false, "cancelled": false, "cancelled with words": false });

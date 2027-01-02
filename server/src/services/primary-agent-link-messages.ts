@@ -863,7 +863,7 @@ async function inboundRefusal(tx: Db, link: PrimaryAgentLinkRow, messageId: stri
 
 registerPrimaryAgentLinkExchangeKind("message", (input) => withoutContent(() => receiveMessage(input)));
 
-async function receiveMessage({ db, link: verified, claims, envelope }: Parameters<PrimaryAgentLinkExchangeHandler>[0]): Promise<PrimaryAgentLinkExchangeAnswer> {
+async function receiveMessage({ db, link: verified, claims, envelope, noteKey }: Parameters<PrimaryAgentLinkExchangeHandler>[0]): Promise<PrimaryAgentLinkExchangeAnswer> {
   const messageId = envelope.messageId;
   const body = envelope.body;
   if (!messageId || typeof body !== "string" || !body.trim() || body.length > PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS
@@ -904,6 +904,7 @@ async function receiveMessage({ db, link: verified, claims, envelope }: Paramete
     // For good, and the message is named: its sender ends it as refused instead of trying again.
     if (limit === "all") return { answer: { status: 409, json: { error: "This link holds as many messages as this server keeps for one link.", code: CODES.linkLimit, messageId } } };
     if (limit === "hour") return { answer: { status: 429, json: { error: "Too many messages on this link in the last hour.", code: "link_rate_limited" } } };
+    await noteKey?.(tx, link);
     const thread = await ensureThread(tx, link, evaluation.primaryAgentId, true);
     const comment = await addThreadComment(tx, {
       thread, body, authorAgentId: null, marker: { linkId: link.id, messageId, inReplyToMessageId: inReplyTo, direction: "inbound",

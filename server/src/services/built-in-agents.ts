@@ -10,6 +10,7 @@ import type { Db } from "@paperclipai/db";
 import { activityLog, agents, builtInManagedResources, companies, issueThreadInteractions, issues, routines, routineTriggers, fileStorageDb } from "@paperclipai/db";
 import { agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, syncRoutineVariablesWithTemplate, type AgentRunnerChoice } from "@paperclipai/shared";
 import type { Agent, Approval, CompanySkill, PermissionKey, Routine, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
+import { withBefore } from "./locked-before.fork.js";
 import { conflict, HttpError, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { adoptAgentFiles, agentFilePath, fileHash, readAgentFile, snapshotAgentFiles } from "./agent-file-store.js";
@@ -2064,20 +2065,21 @@ export function builtInAgentService(db: Db) {
   ) {
     const { definition, agent, routine, schedule } = await requireBundleRoutine(companyId, key, routineKey);
     if (!schedule) throw notFound("Built-in routine schedule not found");
+    const before: { status: string; enabled: boolean } = { status: routine.status, enabled: schedule.enabled };
     if (enabled) {
       await ensureBuiltInAgentAssignable(agent);
-      await routineSvc.update(routine.id, { status: "active" }, actor);
-      await routineSvc.updateTrigger(schedule.id, { enabled: true }, actor);
+      before.status = (await withBefore(routine, () => routineSvc.update(routine.id, { status: "active" }, actor))).before.status;
+      before.enabled = (await withBefore(schedule, () => routineSvc.updateTrigger(schedule.id, { enabled: true }, actor))).before.enabled;
     } else {
-      await routineSvc.updateTrigger(schedule.id, { enabled: false }, actor);
-      await routineSvc.update(routine.id, { status: "paused" }, actor);
+      before.enabled = (await withBefore(schedule, () => routineSvc.updateTrigger(schedule.id, { enabled: false }, actor))).before.enabled;
+      before.status = (await withBefore(routine, () => routineSvc.update(routine.id, { status: "paused" }, actor))).before.status;
     }
     // Fork: the entries that the routine's own page writes for the same change (person-decided-since.ts).
     const status = enabled ? "active" : "paused";
     const changed = (action: string, details: Record<string, unknown>) => logActivity(db, { companyId, actorType: actor.agentId ? "agent" : "user", actorId: actor.agentId ?? actor.userId ?? "board",
       agentId: actor.agentId ?? null, runId: actor.runId ?? null, action, entityType: "routine", entityId: routine.id, details });
-    if (routine.status !== status) await changed("routine.updated", { title: routine.title, changedKeys: ["status"], previousStatus: routine.status, status });
-    if (schedule.enabled !== enabled) await changed("routine.trigger_updated", { triggerId: schedule.id, kind: schedule.kind, changedKeys: ["enabled"], enabled });
+    if (before.status !== status) await changed("routine.updated", { title: routine.title, changedKeys: ["status"], previousStatus: before.status, status });
+    if (before.enabled !== enabled) await changed("routine.trigger_updated", { triggerId: schedule.id, kind: schedule.kind, changedKeys: ["enabled"], enabled });
     return state(definition, await agentSvc.getById(agent.id) as Agent);
   }
 

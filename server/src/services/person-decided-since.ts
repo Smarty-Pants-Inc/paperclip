@@ -31,6 +31,7 @@ import {
   toolActionRequests,
   type Db,
 } from "@paperclipai/db";
+import { pluginCallersKeptSince } from "./activity-plugin-callers.js";
 
 type AskedCard = { kind: string; status: string; dismissedAt: Date | null; resolvedByUserId: string | null; outcome: string | null;
   answerIsHere: boolean; itemDecided: boolean; closedWithWords: boolean; reopened: boolean; expiredByThem: boolean; closedByMessage: boolean };
@@ -128,6 +129,7 @@ function leavesItsPage(entry: Entry): SQL {
     or (${entry.action} = 'routine.updated' and ${only("status", "priority", "folderId")} and ${unless("status", sql`${entry.details} ->> 'status' = 'active'`)})
     or (${entry.action} like 'routine.trigger_%' and ${only("enabled", "archived", "setupPending")} and ${unless("enabled", sql`${entry.details} ->> 'enabled' = 'true'`)}
       and ${unless("archived", sql`${entry.details} ->> 'archived' = 'false'`)} and ${unless("setupPending", sql`${entry.details} ->> 'setupPending' = 'false'`)})
+    or (${entry.action} = 'routine.event_trigger_upserted' and ${only("enabled")} and ${unless("enabled", sql`${entry.details} ->> 'enabled' = 'true'`)})
     or (${entry.action} in ('responsibility.updated', 'responsibility_area.updated') and ${only("status", "sortOrder")}
       and coalesce(not ${entry.details} -> 'fields' ? 'status' or ${entry.details} ->> 'toStatus' = 'active', false))
     or (${entry.action} = 'responsibility.metric_updated' and ${entry.details} -> 'from' is not distinct from ${entry.details} -> 'to'))`;
@@ -138,7 +140,7 @@ function leavesItsPage(entry: Entry): SQL {
  */
 const STOPS = ["heartbeat.cancelled", "heartbeat.stop_requested", "chat.stop_requested", "chat.slack_session_stopped", "chat.slack_session_stop_filtered"];
 
-type PageEntry = Pick<typeof activityLog.$inferSelect, "action" | "entityType" | "entityId" | "details" | "createdAt">;
+type PageEntry = Pick<typeof activityLog.$inferSelect, "action" | "actorType" | "entityType" | "entityId" | "details" | "createdAt">;
 
 /** What stands on a page of its own. A routine's trigger stands on the routine's. */
 const PAGES = ["routine", "routine_trigger", "responsibility", "responsibility_area"];
@@ -182,17 +184,30 @@ const shareOne = (some: string[] | null, others: string[] | null) => Boolean(oth
 /** Whether both entries name the same field, of the same trigger if it is one of a trigger. */
 const sameField = (one: ReadEntry, other: ReadEntry) => shareOne(one.fields, other.fields) && (one.details?.triggerId ?? null) === (other.details?.triggerId ?? null);
 
+/** The one trigger that an entry of a routine is about. None when the routine was changed as a whole, and its entry names no trigger. */
+function triggerOf({ action, entityType, entityId, details }: PageEntry): string | null {
+  if (!/^routine\.(event_)?trigger_/.test(action)) return null;
+  return entityType === "routine_trigger" ? entityId : typeof details?.triggerId === "string" ? details.triggerId : null;
+}
+
+/** Whether the agent changed the routine as a whole by it, so that the version it saved says what became of each trigger. A plugin saves none in its name. */
+const changedAsAWhole = ({ action, actorType }: ReadEntry) => actorType === "agent" && ["routine.updated", "routine.revision_restored"].includes(action);
+
 /** A task or a routine also comes under a responsibility with its project. */
 const comesWith = (some: string[], others: string[]) => some.some((name) => name.startsWith("filed project ")) && others.some((name) => /^filed (issue|routine) /.test(name));
 
 /**
  * Whether the person may have changed back what a turn of their message had changed on the same page. It is only certain that they did not
  * when both entries say what changed and none of it is the same. An entry that is added later and does not say it counts until it does.
+ * Each trigger of a routine stands for itself: turning one on says nothing about another, whatever the turn did with that one. A trigger
+ * that the turn added was not there before, so turning it on changes nothing back. (Adding one is never read here: it always counts.)
  */
 function mayChangeBack(turn: ReadEntry, person: ReadEntry): boolean {
   if (person.action === "routine.document_annotation_thread_resolved") {
     return turn.action === "routine.document_annotation_thread_reopened" && turn.details?.threadId === person.details?.threadId;
   }
+  const [one, theirs] = [triggerOf(turn), triggerOf(person)];
+  if (one && theirs && (one !== theirs || turn.action === "routine.trigger_created" || turn.details?.created === true)) return false;
   const [was, is] = [turn.changed, person.changed];
   if (was?.length === 0 || is?.length === 0) return false;
   return !was || !is || shareOne(was, is) || comesWith(was, is) || comesWith(is, was);
@@ -573,9 +588,13 @@ export async function decidedSince(
   const onThatPage = and(eq(agentsPart.companyId, input.companyId), sql`${agentsPart.entityId} = ${page}`,
     sql`${agentsPart.entityType} = ${kind}`);
   const made = inArray(agentsPart.action, MAKES_A_PAGE);
-  // Whose tool call made a plugin write its entry stands apart from the entry (activity_plugin_callers), because others read that.
-  const byPluginFor = (more?: SQL) => and(eq(agentsPart.actorType, "plugin"), exists(db.select({ id: activityPluginCallers.activityId }).from(activityPluginCallers).where(and(
-    eq(activityPluginCallers.companyId, input.companyId), eq(activityPluginCallers.activityId, agentsPart.id), eq(activityPluginCallers.agentId, input.agentId), more))));
+  // Whose tool call made a plugin write its entry stands apart from the entry (activity_plugin_callers), because others read that. It is
+  // kept for a while only (activity-plugin-callers.ts). For an older message a plugin's entry that names no caller counts as the turn's.
+  const callersMayBeGone = first.at <= await pluginCallersKeptSince(db, input);
+  const callerOf = (entryId: PgColumn, more?: SQL) => db.select({ id: activityPluginCallers.activityId }).from(activityPluginCallers)
+    .where(and(eq(activityPluginCallers.companyId, input.companyId), eq(activityPluginCallers.activityId, entryId), more));
+  const byPluginFor = (more?: SQL) => and(eq(agentsPart.actorType, "plugin"), or(exists(callerOf(agentsPart.id, and(eq(activityPluginCallers.agentId, input.agentId), more))),
+    callersMayBeGone ? notExists(callerOf(agentsPart.id)) : undefined));
   const byAgentItself = and(eq(agentsPart.actorType, "agent"), eq(agentsPart.actorId, input.agentId));
   const before = sql`${agentsPart.createdAt} <= ${activityLog.createdAt}`;
   /** Made by their yes to a card of the agent's. */
@@ -604,16 +623,17 @@ export async function decidedSince(
 
   // What a turn of the message changed on such a page they can also change back, whichever way either of them takes: then turning it on, sorting
   // it or filing something counts too (mayChangeBack). What that turn made itself was not theirs before, so there only the same field counts.
-  const pageEntry = { action: activityLog.action, entityType: activityLog.entityType, entityId: activityLog.entityId, details: activityLog.details, createdAt: activityLog.createdAt };
+  const pageEntry = { action: activityLog.action, actorType: activityLog.actorType, entityType: activityLog.entityType, entityId: activityLog.entityId, details: activityLog.details, createdAt: activityLog.createdAt };
   // The turns are read first: as values, so that the database can use its index on the runs.
   const turnIds = onItsPage ? [] : (await turns).map(({ id }) => id);
   const inTheTurns = (runId: PgColumn, at: PgColumn = activityLog.createdAt) => or(inArray(runId, turnIds), and(isNull(runId), gte(at, firstMessage)));
   const ofTheTurns = onItsPage ? [] : [
     ...await db.select(pageEntry).from(activityLog).where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.agentId, input.agentId),
       eq(activityLog.actorType, "agent"), inArray(activityLog.entityType, PAGES), inTheTurns(activityLog.runId))),
-    ...await db.select(pageEntry).from(activityLog).innerJoin(activityPluginCallers, and(eq(activityPluginCallers.companyId, input.companyId), eq(activityPluginCallers.activityId, activityLog.id)))
-      .where(and(eq(activityLog.companyId, input.companyId), eq(activityPluginCallers.agentId, input.agentId), eq(activityLog.actorType, "plugin"),
-        inArray(activityLog.entityType, PAGES), inTheTurns(activityPluginCallers.runId))),
+    ...await db.select(pageEntry).from(activityLog).leftJoin(activityPluginCallers, and(eq(activityPluginCallers.companyId, input.companyId), eq(activityPluginCallers.activityId, activityLog.id)))
+      .where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.actorType, "plugin"), inArray(activityLog.entityType, PAGES),
+        or(and(eq(activityPluginCallers.agentId, input.agentId), inTheTurns(activityPluginCallers.runId)),
+          callersMayBeGone ? and(isNull(activityPluginCallers.activityId), gte(activityLog.createdAt, firstMessage)) : undefined))),
   ].map(readEntry);
   const turnsPages = [...new Set(ofTheTurns.map(({ page: id }) => id))];
   // A routine that a plugin made for the turn is the plugin's, so there any change back counts, as on one of the person's own.
@@ -622,10 +642,31 @@ export async function decidedSince(
   const afterwards = turnsPages.length === 0 ? [] : [
     ...await db.select(pageEntry).from(activityLog).where(and(byThePerson, inArray(activityLog.entityType, PAGES), inArray(activityLog.entityId, turnsPages))),
     ...(await db.select({ routineId: page, createdAt: activityLog.createdAt }).from(activityLog).innerJoin(lostWithSecret, sql`true`).where(and(byThePerson, ofSecret, inArray(page, turnsPages))))
-      .map(({ routineId, createdAt }) => ({ action: "routine.updated", entityType: "routine", entityId: routineId, details: { changedKeys: ["env"] }, createdAt })),
+      .map(({ routineId, createdAt }) => ({ action: "routine.updated", actorType: "user", entityType: "routine", entityId: routineId, details: { changedKeys: ["env"] }, createdAt })),
   ].map(readEntry);
-  const changedBack = afterwards.find((person) => ofTheTurns.some((turn) => turn.page === person.page && turn.createdAt <= person.createdAt
-    && (sameField(turn, person) || (!madeByTurn.has(person.page) && mayChangeBack(turn, person)))));
+  const mayBeBack = afterwards.flatMap((person) => {
+    const turnsPart = ofTheTurns.filter((turn) => turn.page === person.page && turn.createdAt <= person.createdAt
+      && (sameField(turn, person) || (!madeByTurn.has(person.page) && mayChangeBack(turn, person))));
+    return turnsPart.length === 0 ? [] : [{ person, triggerId: turnsPart.every(changedAsAWhole) && UUID_RE.test(person.page) ? triggerOf(person) : null }];
+  });
+  // An entry of a routine that the turn changed as a whole does not say which of its triggers changed. The versions that the turn saved do.
+  // Without one it stays open, and it counts.
+  const ofOneTrigger = mayBeBack.filter(({ triggerId }) => triggerId);
+  const certain = mayBeBack.find(({ triggerId }) => !triggerId)?.person;
+  const byVersion = certain || ofOneTrigger.length === 0 ? [] : await (() => {
+    const earlier = alias(routineRevisions, "earlier_version");
+    const turnedOn = sql`unnest(
+      ${sql.param(ofOneTrigger.map(({ person }) => person.page))}::uuid[], ${sql.param(ofOneTrigger.map(({ triggerId }) => triggerId))}::text[],
+      ${sql.param(ofOneTrigger.map(({ person }) => person.createdAt.toISOString()))}::text[]::timestamptz[]
+    ) with ordinality as turned_on(routine_id, trigger_id, at_time, nth)`;
+    const inVersion = (snapshot: PgColumn) => sql`jsonb_path_query_first(${snapshot}, '$.triggers[*] ? (@.id == $id)', jsonb_build_object('id', turned_on.trigger_id))`;
+    return db.select({ nth: sql<number>`turned_on.nth::int`, counts: sql<boolean>`bool_or(${inVersion(routineRevisions.snapshot)} is distinct from ${inVersion(earlier.snapshot)})` })
+      .from(routineRevisions).innerJoin(turnedOn, sql`turned_on.routine_id = ${routineRevisions.routineId}`)
+      .innerJoin(earlier, and(eq(earlier.companyId, input.companyId), eq(earlier.routineId, routineRevisions.routineId), eq(earlier.revisionNumber, sql`${routineRevisions.revisionNumber} - 1`)))
+      .where(and(eq(routineRevisions.companyId, input.companyId), eq(routineRevisions.createdByAgentId, input.agentId), inTheTurns(routineRevisions.createdByRunId, routineRevisions.createdAt),
+        sql`${routineRevisions.createdAt} < turned_on.at_time + interval '1 millisecond'`)).groupBy(sql`turned_on.nth`);
+  })();
+  const changedBack = certain ?? ofOneTrigger.find((_, index) => byVersion.find(({ nth }) => nth === index + 1)?.counts ?? true)?.person;
   const onAPage = onItsPage?.kind ?? changedBack?.entityType;
   if (onAPage) {
     return { responsibility: "a responsibility that you proposed or changed", responsibility_area: "an area that you made or changed",

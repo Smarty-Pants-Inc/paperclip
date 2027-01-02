@@ -1,11 +1,13 @@
 import { Router, type Request, type Response } from "express";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { withBefore } from "../services/locked-before.fork.js";
 import { triggerUpdateActivityAction } from "../services/routine-trigger-update-plan.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
 import type { Db } from "@paperclipai/db";
 import { logRoutineRevisionCreated, resolveRoutineSourceIssueId } from "./routine-revision-activity.js";
 import {
+  ROUTINE_TRIGGER_KINDS,
   createRoutineSchema,
   createDocumentAnnotationCommentSchema,
   createDocumentAnnotationThreadSchema,
@@ -57,7 +59,10 @@ export function routineRoutes(
   const access = accessService(db);
   const routineDocumentKey = "description";
 
-  /** Fork: which of the fields that were sent are different now, for the activity log (person-decided-since.ts). */
+  /**
+   * Fork: which of the fields that were sent are different now, for the activity log (person-decided-since.ts). `before` is the row under the
+   * lock of the save: one that was read earlier can have changed since, and then a save that takes back that change looked like none.
+   */
   function changedKeys(sent: object, before: object | null | undefined, after: object | null | undefined) {
     const [was, is] = [before ?? {}, after ?? {}] as Record<string, unknown>[];
     return Object.keys(sent).filter((key) => (key in was! || key in is!) && !isDeepStrictEqual(was![key], is![key])).sort();
@@ -572,11 +577,11 @@ export function routineRoutes(
     await options.primaryPolicy?.checkRoutineTargets(req, routine.companyId, routine.assigneeAgentId);
     if (assigneeWillChange) await options.primaryPolicy?.checkRoutineAssignment(req, routine.companyId, req.body.assigneeAgentId);
     const actsFor = req.actor.type === "agent" ? await agentActsForRoutinePerson(req, routine) : null;
-    const updated = await svc.update(routine.id, req.body, {
+    const { saved: updated, before } = await withBefore(routine, () => svc.update(routine.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
       runId: req.actor.runId ?? null,
-    });
+    }));
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: routine.companyId,
@@ -593,9 +598,9 @@ export function routineRoutes(
         ...(actsFor ? { onBehalfOfUserId: actsFor } : {}),
         // Fork: read by person-decided-since.ts. The row keeps only its last state. The schedule is no field of it; the version is. A routine
         // without an agent is paused, so its status can change along with the agent.
-        changedKeys: [...changedKeys({ ...req.body, status: req.body.status }, routine, updated),
-          ...(req.body.schedule !== undefined && updated && updated.latestRevisionId !== routine.latestRevisionId ? ["schedule"] : [])],
-        ...(req.body.status !== undefined ? { previousStatus: routine.status, status: updated?.status ?? routine.status } : {}),
+        changedKeys: [...changedKeys({ ...req.body, status: req.body.status }, before, updated),
+          ...(req.body.schedule !== undefined && updated && updated.latestRevisionId !== before.latestRevisionId ? ["schedule"] : [])],
+        ...(req.body.status !== undefined ? { previousStatus: before.status, status: updated?.status ?? routine.status } : {}),
         ...(req.body.responsibleUserId !== undefined ? {
           previousResponsibleUserId: updated?.previousResponsibleUserId,
           responsibleUserId: updated?.responsibleUserId,
@@ -663,12 +668,12 @@ export function routineRoutes(
     };
     const revisionId = req.params.revisionId as string;
     const restoreOptions = options.primaryPolicy?.restoreOptions(req, routine.companyId);
-    const result = expectedLatestRevisionId || restoreOptions
-      ? await svc.restoreRevision(routine.id, revisionId, restoreActor, {
+    const { saved: result, before } = await withBefore(routine, () => expectedLatestRevisionId || restoreOptions
+      ? svc.restoreRevision(routine.id, revisionId, restoreActor, {
           ...restoreOptions,
           ...(expectedLatestRevisionId ? { expectedLatestRevisionId } : {}),
         })
-      : await svc.restoreRevision(routine.id, revisionId, restoreActor);
+      : svc.restoreRevision(routine.id, revisionId, restoreActor));
     const actor = getActorInfo(req);
     const sourceIssueId = await resolveRoutineSourceIssueId(db, req, routine.companyId);
     const {
@@ -697,6 +702,8 @@ export function routineRoutes(
         restoredFromRevisionId: result.restoredFromRevisionId,
         restoredFromRevisionNumber: result.restoredFromRevisionNumber,
         triggerCount: result.revision.snapshot.triggers.length,
+        // Fork: read by person-decided-since.ts. Any of its triggers can have changed with it. Which ones, the saved versions say.
+        changedKeys: [...changedKeys(result.revision.snapshot.routine, before, result.routine), ...ROUTINE_TRIGGER_KINDS],
       },
     });
     await remapRoutineDescriptionAnnotations(req, routine.id);
@@ -777,11 +784,11 @@ export function routineRoutes(
     await assertBoardCanAssignTasks(req, routine.companyId);
     await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
     await options.primaryPolicy?.checkRoutineTargets(req, routine.companyId, routine.assigneeAgentId);
-    const updated = await svc.updateTrigger(trigger.id, req.body, {
+    const { saved: updated, before } = await withBefore(trigger, () => svc.updateTrigger(trigger.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
       runId: req.actor.runId ?? null,
-    });
+    }));
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: routine.companyId,
@@ -795,7 +802,7 @@ export function routineRoutes(
       entityId: routine.id,
       details: { triggerId: trigger.id, kind: updated?.trigger.kind ?? trigger.kind,
         // Fork: read by person-decided-since.ts. Whether it was turned on or off.
-        changedKeys: changedKeys(req.body, trigger, updated?.trigger),
+        changedKeys: changedKeys(req.body, before, updated?.trigger),
         ...(updated ? { enabled: updated.trigger.enabled, archived: updated.trigger.archived, setupPending: updated.trigger.setupPending } : {}) },
     });
     if (updated) {
