@@ -26,9 +26,11 @@ async function seedCompany(db: Db, companyId: string, issuePrefix: string) {
   await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
 }
 
+interface RefusedTask { issueId: string; agentId: string }
+
 // Seed a completed turn, including the real decision → assessment → result
 // links. Only the decision clock is backdated; the open page gets no mutation.
-async function seedRefusal(db: Db, companyId: string, issuePrefix: string, due: number) {
+async function seedRefusal(db: Db, companyId: string, issuePrefix: string, due: number): Promise<RefusedTask> {
   const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
   const contractId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID();
   const appliedAt = new Date(due - 60 * 60_000);
@@ -50,6 +52,7 @@ async function seedRefusal(db: Db, companyId: string, issuePrefix: string, due: 
   await db.insert(statusDecisions).values({ companyId, issueId, runId, assessmentId, decisionVersion: 1, policyVersion: "1",
     fromStatus: "in_progress", toStatus: "blocked", reasonCode: "provider_policy_refusal", decisionJson: { unblockDescriptor },
     decisionDigest: randomUUID(), applicationState: "applied", createdAt: appliedAt, appliedAt });
+  return { issueId, agentId };
 }
 
 const COMPANIES = process.env.PAPERCLIP_E2E_REFUSAL_COMPANIES!.split(",");
@@ -68,6 +71,7 @@ interface Flow {
   page: Page;
   badge: Locator;
   companyId: string;
+  task: RefusedTask;
   /** When the refused task's hour ends. */
   due: number;
   /** Whether the page reads the Inbox or its number. */
@@ -95,7 +99,7 @@ async function openPage(page: Page, url: string, clockAheadMs: number, movableCl
   await page.goto(url);
 }
 
-async function runFlow(page: Page, width: number, companyId: string, due: number, onInbox: boolean, run: (flow: Flow) => Promise<void>) {
+async function runFlow(page: Page, width: number, companyId: string, task: RefusedTask, due: number, onInbox: boolean, run: (flow: Flow) => Promise<void>) {
   const badge = page.getByRole("navigation", { name: width === 393 ? "Mobile navigation" : "Workspace navigation" })
     .getByRole("link", { name: /^Inbox\b/ }).locator('[data-slot="badge"], [data-slot="mobile-nav-badge"]');
   const card = page.locator("[data-attention-card]").filter({ hasText: "Prepare the weekly report" });
@@ -134,15 +138,14 @@ async function runFlow(page: Page, width: number, companyId: string, due: number
         description: JSON.stringify({ ...seen, reads: reads.map((time) => time - at) }) });
     };
   };
-  await run({ page, badge, companyId, due, isRead, reads, readAgain, hears });
+  await run({ page, badge, companyId, task, due, isRead, reads, readAgain, hears });
 }
 
 /** More failed runs than the History shows at once. */
-async function seedOlderRuns(companyId: string) {
+async function seedOlderRuns(companyId: string, { issueId, agentId }: RefusedTask) {
   await withDb(async (db) => {
-    const task = (await db.select().from(issues)).find((issue) => issue.companyId === companyId && issue.title === "Prepare the weekly report");
-    await db.insert(heartbeatRuns).values(Array.from({ length: 105 }, (_, index) => ({ companyId, agentId: task!.createdByAgentId!, status: "failed",
-      scopeKind: "issue", issueId: task!.id, contextSnapshot: { issueId: task!.id }, finishedAt: new Date(Date.now() - (index + 1) * MINUTE_MS) })));
+    await db.insert(heartbeatRuns).values(Array.from({ length: 105 }, (_, index) => ({ companyId, agentId, status: "failed",
+      scopeKind: "issue" as const, issueId, contextSnapshot: { issueId }, finishedAt: new Date(Date.now() - (index + 1) * MINUTE_MS) })));
   });
 }
 
@@ -178,8 +181,9 @@ function flow(name: string, { clockAheadMs = 0, dueInMs = 8_000, path = "decisio
       if (path === "decisions") await expect(page.getByText(/^You[’']re caught up\./)).toBeVisible({ timeout: 25_000 });
     }));
     const due = Date.now() + dueInMs;
-    await withDb(async (db) => { for (const { companyId, prefix } of windows) await seedRefusal(db, companyId, prefix, due); });
-    const results = await Promise.allSettled(windows.map(({ width, page, companyId }) => runFlow(page, width, companyId, due, endsInInbox, run)
+    const tasks = new Map<string, RefusedTask>();
+    await withDb(async (db) => { for (const { companyId, prefix } of windows) tasks.set(companyId, await seedRefusal(db, companyId, prefix, due)); });
+    const results = await Promise.allSettled(windows.map(({ width, page, companyId }) => runFlow(page, width, companyId, tasks.get(companyId)!, due, endsInInbox, run)
       .catch((error: Error) => { throw new Error(`${width}px: ${error.message}`, { cause: error }); })));
     await Promise.all(windows.map(({ page }) => page.close()));
     const failed = results.flatMap((result) => result.status === "rejected" ? [(result.reason as Error).message] : []);
@@ -350,8 +354,8 @@ flow("the Inbox receives it when each of its reads takes longer than three minut
   await arrives(Date.now());
 });
 
-flow("older runs arrive while the Inbox and its number have had no answer for a minute", { path: "issues", endsInInbox: false, movableClock: true }, async ({ page, companyId, isRead }) => {
-  await seedOlderRuns(companyId);
+flow("older runs arrive while the Inbox and its number have had no answer for a minute", { path: "issues", endsInInbox: false, movableClock: true }, async ({ page, companyId, task, isRead }) => {
+  await seedOlderRuns(companyId, task);
   const { origin, pathname } = new URL(page.url());
   const way = await holdReplies(origin, isRead);
   try {
@@ -372,8 +376,8 @@ flow("older runs arrive while the Inbox and its number have had no answer for a 
   }
 });
 
-flow("older runs that the person asks for stay while the page reads again after the hour", { dueInMs: 15_000, endsInInbox: false, movableClock: true }, async ({ page, companyId, due, isRead, hears }) => {
-  await seedOlderRuns(companyId);
+flow("older runs that the person asks for stay while the page reads again after the hour", { dueInMs: 15_000, endsInInbox: false, movableClock: true }, async ({ page, companyId, task, due, isRead, hears }) => {
+  await seedOlderRuns(companyId, task);
   await page.goto(`${page.url()}?folder=history`);
   const rows = page.locator(".inbox-run-table tbody tr");
   const older = page.getByRole("button", { name: "Show older runs" });

@@ -22,8 +22,6 @@ process.env.PAPERCLIP_CONFIG = PAPERCLIP_CONFIG;
 // Worker processes reload this config; retain the main process's server path
 // for specs that seed historical database state in the throwaway instance.
 process.env.PAPERCLIP_E2E_SERVER_CONFIG ??= PAPERCLIP_CONFIG;
-// The refusal flows need their company IDs before the server starts, one for each flow and width.
-process.env.PAPERCLIP_E2E_REFUSAL_COMPANIES ??= Array.from({ length: 34 }, () => crypto.randomUUID()).join(",");
 // Specs that mint agent JWTs in-process (via createLocalAgentJwt) must derive
 // the same per-instance signing key as the webServer, or verification fails
 // with a 401 instead of authenticating as the agent.
@@ -186,7 +184,6 @@ export default defineConfig({
       ...process.env,
       NODE_ENV: "test",
       PAPERCLIP_E2E_BUILD_UI: SKIP_UI_BUILD ? "0" : "1",
-      PAPERCLIP_REFUSED_TASK_CARD_DELAY_COMPANY_IDS: process.env.PAPERCLIP_E2E_REFUSAL_COMPANIES,
       PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
       HEARTBEAT_SCHEDULER_INTERVAL_MS: process.env.HEARTBEAT_SCHEDULER_INTERVAL_MS ?? "10000",
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.resolve(import.meta.dirname, "fixtures/agent-chat-github.mjs")} --import=${path.resolve(import.meta.dirname, "fixtures/ai-connection-provider.mjs")}`,

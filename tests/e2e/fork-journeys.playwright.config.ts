@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { defineConfig, type ReporterDescription } from "@playwright/test";
 import base from "./playwright.config";
@@ -17,8 +18,16 @@ const RUN = (process.env.FORK_JOURNEYS_RUN ?? "all").replace(/[^a-z0-9-]/gi, "")
 const reporter = (Array.isArray(base.reporter) ? base.reporter : []).map((entry): ReporterDescription =>
   entry[0] === "html" ? ["html", { open: "never", outputFolder: `./playwright-report-fork-${RUN}` }] : entry);
 
+// refused-task-card.fork.journey.ts needs its company IDs before the server starts, one for each flow and width.
+// Worker processes reload this config and get the IDs of the main process.
+const refusalCompanies = process.env.PAPERCLIP_E2E_REFUSAL_COMPANIES ??= Array.from({ length: 34 }, () => randomUUID()).join(",");
+const webServer = [base.webServer ?? []].flat().map((server) => ({
+  ...server, env: { ...server.env, PAPERCLIP_REFUSED_TASK_CARD_DELAY_COMPANY_IDS: refusalCompanies },
+}));
+
 export default defineConfig({
   ...base,
+  webServer,
   testMatch: "**/*.fork.journey.ts",
   workers,
   fullyParallel: workers > 1,
