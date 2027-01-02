@@ -5817,7 +5817,7 @@ export function environmentRuntimeService(
                 // Before the close starts, record on this exact lease, as read, that its close
                 // is owed: the next run of this task waits for this sandbox (and resumes it)
                 // while the close runs, is busy or is retried. Its row is the stop's snapshot.
-                const borrowedCloseRunId = peer?.runId ?? (borrowedClose ? await sessionRunOnBox(db, leaseRow) : null);
+                const borrowedCloseRunId = peer?.runId ?? (borrowedClose || closesElsewhere ? await sessionRunOnBox(db, leaseRow) : null);
                 owed = { leaseId: leaseRow.id, since: closesElsewhere ? waited!.since : new Date().toISOString(), failedCloses: 0,
                   ...(closesElsewhere ? { borrowedCloseBootId: closesElsewhere }
                     : borrowedClose || peer ? { borrowedCloseBootId: peer?.controllerBootId ?? currentControllerBootId() } : {}),
@@ -5847,7 +5847,7 @@ export function environmentRuntimeService(
                 leaseRow = marked;
                 leaseSnapshot = toEnvironmentLeaseSnapshot(marked);
                 if (peer) {
-                  logger.info({ leaseId: leaseRow.id, runId: heartbeatRunId, ownerRunId: peer.runId, providerLeaseId },
+                  logger.info({ leaseId: leaseRow.id, runId: heartbeatRunId, ownerRunId: peer.runId },
                     "kept sandbox running until the peer controller that holds its warm session closes it");
                   continue;
                 }

@@ -5,7 +5,7 @@
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
-import { afterEach, beforeAll, expect } from "vitest";
+import { afterEach, beforeAll, expect, vi } from "vitest";
 import { environmentLeases, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -72,9 +72,11 @@ describeEmbeddedPostgres("a waiting run that ends while the other server closes 
     return request(app);
   }
 
-  /** One turn on the other server, which keeps the session warm. Then a comment starts a run here, and it waits. */
-  async function commentWaits() {
+  /** One turn on the other server, which keeps the session warm. Then a comment starts a run here. */
+  async function commentAfterTurn(unsaved = false) {
     await setup();
+    // As on a server that saves a turn only when its session closes.
+    if (unsaved) vi.stubEnv("PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT", "");
     const other = await t.otherServer();
     await t.say("Check March.", {}, other.wakeup);
     const [first] = await t.drain();
@@ -85,16 +87,20 @@ describeEmbeddedPostgres("a waiting run that ends while the other server closes 
       if (input[1] === "environmentStopLease") stops.push(await closed(first!.id));
       return call(...input);
     };
+    return { first: first!, stops };
+  }
+  /** That run waits. */
+  async function commentWaits() {
+    const { first, stops } = await commentAfterTurn();
     await t.say(WORDS);
     await startWorkers();
-    await expect.poll(async () => {
-      const [waiting] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, (await t.runs())[1]!.id));
-      return waiting?.failureDetail?.waitingForOwner;
-    }, { timeout: 40_000, interval: 20 }).toMatchObject({ runId: first!.id });
-    const second = (await t.runs())[1]!;
-    return { first: first!, second, stops };
+    await expect.poll(async () => waitOf((await t.runs())[1]!.id), { timeout: 40_000, interval: 20 }).toMatchObject({ runId: first.id });
+    return { first, second: (await t.runs())[1]!, stops };
   }
-  const closed = async (runId: string) => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!.failureDetail?.warmSessionClosed != null;
+  const coordinatorOf = async (runId: string) => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0];
+  const waitOf = async (runId: string) => (await coordinatorOf(runId))?.failureDetail?.waitingForOwner;
+  const leaseOf = async (runId: string) => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, runId)))[0];
+  const closed = async (runId: string) => (await coordinatorOf(runId))!.failureDetail?.warmSessionClosed != null;
 
   boxIt("lets the other server close its session after a Stop, and the next message is answered in the same conversation", async () => {
     const { first, second, stops } = await commentWaits();
@@ -122,5 +128,49 @@ describeEmbeddedPostgres("a waiting run that ends while the other server closes 
     expect(stops).not.toContain(false);
     const opens = await t.opens();
     expect(opens.slice(1), "the same conversation").toEqual([{ event: "resume", thread: opens[0]!.thread }]);
+  }, 260_000);
+
+  /** The sandbox answers the run's next order only when it is told to: the run has its conversation's record by then, and no wait yet. */
+  async function stopBeforeTheWait(firstId: string, by: "a person" | "a budget") {
+    let reached!: () => void, goOn!: () => void;
+    const atOrder = new Promise<void>(resolve => { reached = resolve; }), stopped = new Promise<void>(resolve => { goOn = resolve; });
+    t.provider.before = async () => {
+      const [, second] = await t.runs();
+      if (second?.runtimeMode !== "native") return;
+      reached();
+      await stopped;
+    };
+    await startWorkers();
+    await t.say(WORDS);
+    await atOrder;
+    const [first, second] = await t.runs();
+    expect(first!.id).toBe(firstId);
+    // It carries the number of the first run's Runner, and has started none.
+    expect(second!.processPid).toBe(first!.processPid);
+    expect(second!.processPid).not.toBeNull();
+    const stopping = by === "a budget" ? t.heartbeat.cancelBudgetScopeWork({ companyId: t.companyId, scopeType: "agent", scopeId: t.agentId })
+      : api(person()).post(`/api/heartbeat-runs/${second!.id}/cancel`).send({}).expect(200).then(() => undefined);
+    await expect.poll(async () => JSON.stringify((await t.runs())[1]!.resultJson ?? {}), { timeout: 20_000, interval: 20 }).toMatch(/ancellation/);
+    t.provider.before = undefined;
+    goOn();
+    await stopping;
+    expect(await waitOf(second!.id), "the Stop came before the wait was recorded").toBeUndefined();
+    return second!;
+  }
+
+  // A budget's stop waits as it does when the wait is recorded: the other server's turn is saved first.
+  boxIt.each(["a person", "a budget"] as const)("lets the other server close its session when %s stops the run before its wait is recorded", async by => {
+    const { first, stops } = await commentAfterTurn(true);
+    const second = await stopBeforeTheWait(first.id, by);
+    await expect.poll(() => closed(first.id), { timeout: 60_000, interval: 100 }).toBe(true);
+    await expect.poll(async () => (await leaseOf(second.id))?.status, { timeout: 60_000, interval: 250 }).toBe("released");
+    expect(stops).toEqual([true]);
+    if (by === "a budget") return;
+    await t.say("And May.");
+    await expect.poll(() => t.heard("And May."), { timeout: 60_000, interval: 250 }).toBe(1);
+    const opens = await t.opens();
+    expect(opens.slice(1), "the same conversation").toEqual([{ event: "resume", thread: opens[0]!.thread }]);
+    expect((await t.turns()).at(-1)!.before, "with the last turn in it").toBe(1);
+    expect(t.boxes.size).toBe(1);
   }, 260_000);
 });

@@ -345,11 +345,13 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       )).limit(1);
       if (!accepted) return;
     }
-    // Fork: a person's Stop ended this start before it asked for a Runner, and its row is not closed yet. Nothing is recorded
-    // for an open row: the teardown under the closed one comes right after, and hands the folder on by the proof below, or
-    // records the save there.
-    if (options.allowPreterminal && !claim && !coordinator.resultId && run.status === "running" && hasRecordedUserStopRequest(run)
-      && await nativeRunAskedForNoRunner(tx, { companyId: run.companyId, runId: run.id })) return;
+    // Fork: a Stop ended this start before it asked for a Runner, and its row is not closed yet: a person's, or one that the
+    // server recorded for a start, such as a budget's. Nothing is recorded for an open row: the teardown under the closed one
+    // comes right after, and hands the folder on by the proof below, or records the save there. A save recorded here would stop
+    // the sandbox at once, also under another server that still has to save the turn before this start in it. That teardown waits for it.
+    if (options.allowPreterminal && !claim && !coordinator.resultId && run.status === "running"
+      && (hasRecordedUserStopRequest(run) || run.resultJson?.startupCancellation != null)
+      && await nativeRunAskedForNoRunner(tx, { companyId: run.companyId, runId: run.id, unclaimedToo: true })) return;
     // A run that ended without changing its files has nothing to keep: its
     // workspace is handed on at the saved version it started from. A warm
     // follow-up whose turn the controller refused unsent first records that proof,

@@ -1,6 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { LEASE_RELEASE_DEFERRAL_KEY } from "./environment-lease-release-deferral.js";
+import { LEASE_RELEASE_DEFERRAL_KEY, LEASE_RELEASE_DUE_NOW } from "./environment-lease-release-deferral.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
 
@@ -42,7 +42,7 @@ export async function giveBackWaitersSandbox(db: Db, input: { companyId: string;
       and held.provider = ${environmentLeases.provider} and held.provider_lease_id = ${environmentLeases.providerLeaseId})`));
   if (waiting.length) await db.transaction(async tx => {
     // Our own first look at that sandbox set the next one 30 seconds later.
-    await tx.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, ${`{${LEASE_RELEASE_DEFERRAL_KEY},retryAt}`}::text[], to_jsonb(${new Date().toISOString()}::text))` })
+    await tx.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, ${`{${LEASE_RELEASE_DEFERRAL_KEY},retryAt}`}::text[], to_jsonb(${LEASE_RELEASE_DUE_NOW}::text))` })
       .where(and(eq(environmentLeases.status, "active"), inArray(environmentLeases.id, waiting.map(lease => lease.id))));
     // The worker reads the same hint only once in 30 seconds. This one names the close, so it is a new one.
     for (const lease of waiting) await notifyDeliveryWork(tx, DELIVERY_QUEUES.orphanActiveLeases,
