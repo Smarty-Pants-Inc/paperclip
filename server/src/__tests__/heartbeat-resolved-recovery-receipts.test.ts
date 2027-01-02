@@ -129,7 +129,7 @@ describe("resolved-action saved person receipt admission (real PostgreSQL)", () 
       { status: "deferred_issue_execution", runId: null }, { status: "deferred_issue_execution", runId: null }]);
     const notices = await db.select().from(issueComments).where(and(eq(issueComments.companyId, f.companyId), sql`${issueComments.presentation}->>'kind' = 'system_notice'`));
     expect(notices).toHaveLength(1);
-    expect(notices[0]!.body).toMatch(/Couldn't answer.*message is saved.*press Retry/s);
+    expect(notices[0]!.body).toMatch(/Couldn't answer.*message is saved\.$/s); // a person's Stop: no Retry is offered
     console.info("cs0406 remaining-hold notice evidence", JSON.stringify({ actionId: f.actionId, noticeId: notices[0]!.id, body: notices[0]!.body }));
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
   }, 30_000);

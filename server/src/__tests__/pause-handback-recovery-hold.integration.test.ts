@@ -150,9 +150,9 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     const stop = subscribeDatabaseWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, event => { events.push(event); });
     return { events, stop };
   };
-  /** "Couldn't answer your message ... press Retry" notices in the chat. */
+  /** "Couldn't answer your message" notices in the chat. No Retry is offered in these cases, so none says to press it. */
   const retryNotices = async (f: Chat) => (await db.select().from(issueComments).where(and(
-    eq(issueComments.companyId, f.companyId), sql`${issueComments.body} like '%press Retry%'`))).map(comment => comment.body);
+    eq(issueComments.companyId, f.companyId), sql`${issueComments.body} like 'Couldn''t answer your message%'`))).map(comment => comment.body);
   const resume = async (f: Chat) => {
     await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
     await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
@@ -216,8 +216,8 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     expect(await waits()).toEqual(settled);
     expect(settled.length).toBeLessThanOrEqual(2);
     expect(signals.events.length).toBe(signalled);
-    // The files are saved and the hold still stands: the person is told to press Retry, once.
-    expect(await retryNotices(f)).toHaveLength(1);
+    // The files are saved and the hold still stands: the person is told, once.
+    expect(await retryNotices(f)).toEqual([expect.stringMatching(/Your message is saved\.$/)]);
   }, 60_000);
 
   // Only a receipt that keeps the Resume's claim is selected again; any other one is not
@@ -408,15 +408,15 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     console.info("window: runs after the save", JSON.stringify(runs.map(run => ({ id: run.id, wakeCommentIds: run.contextSnapshot?.wakeCommentIds }))),
       "hand-back", JSON.stringify((await handBack(f))?.payload?.executionWait));
     expect(runs.filter(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(f.firstId))).toHaveLength(1);
-    // Nothing told the person to press Retry for a message that was then sent.
+    // Nothing told the person that a message was stuck which was then sent.
     expect(await retryNotices(f)).toEqual([]);
   }, 60_000);
 
-  // The person is told to press Retry when nothing will send the message on its own: the
+  // The person is told when nothing will send the message on its own: the
   // saved-work recovery gave up, it ran past its own deadline, or the receipt has no Pause claim.
   it.each(["recovery-exhausted", "recovery-past-deadline", "recovery-past-window", "first-attempt-heartbeating-past-window",
     "not-adopted-past-window", "no-pause-claim"] as const)
-  ("posts the press-Retry notice once while the hold stands (%s)", async shape => {
+  ("posts the notice once while the hold stands (%s)", async shape => {
     const f = await seedPausedChat();
     await requeueNativePreDispatchInput(db, { id: f.runId, companyId: f.companyId });
     const action = await recordSavedNoReplayHold(f, { saved: false });
@@ -453,9 +453,9 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     await resume(f);
     for (let count = 0; count < 3; count += 1) await agedPass(f);
     expect(await runsAfterStop(f)).toEqual([]);
-    expect(await retryNotices(f)).toHaveLength(1);
+    expect(await retryNotices(f)).toEqual([expect.stringMatching(/Your message is saved\.$/)]);
     for (let count = 0; count < 2; count += 1) await agedPass(f);
-    expect(await retryNotices(f)).toHaveLength(1);
+    expect(await retryNotices(f)).toEqual([expect.stringMatching(/Your message is saved\.$/)]);
   }, 60_000);
 
   it("waits while the hold's owed files are not yet adopted by recovery, within the window", async () => {
@@ -470,7 +470,7 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     expect(await retryNotices(f)).toEqual([]);
   }, 60_000);
 
-  it("posts the press-Retry notice exactly once when the recovery finishes and the hold still stands", async () => {
+  it("posts the notice exactly once when the recovery finishes and the hold still stands", async () => {
     const f = await seedPausedChat();
     await requeueNativePreDispatchInput(db, { id: f.runId, companyId: f.companyId });
     const action = await recordSavedNoReplayHold(f, { saved: false });
@@ -479,15 +479,15 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     await resume(f);
     await agedPass(f);
     await agedPass(f);
-    // In flight: nothing tells the person to press Retry yet.
+    // In flight: nothing tells the person yet.
     expect(await retryNotices(f)).toEqual([]);
     await saveFiles(f, (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id)))[0]!);
     // The files are saved, but a Runner had started: the hold stands, so now the person is told, once.
     expect((await getExecutionBlocker(db, f.companyId, f.issueId))?.recoveryActionId).toBe(action.id);
     for (let count = 0; count < 2; count += 1) await agedPass(f);
-    expect(await retryNotices(f)).toHaveLength(1);
+    expect(await retryNotices(f)).toEqual([expect.stringMatching(/Your message is saved\.$/)]);
     for (let count = 0; count < 2; count += 1) await agedPass(f);
-    expect(await retryNotices(f)).toHaveLength(1);
+    expect(await retryNotices(f)).toEqual([expect.stringMatching(/Your message is saved\.$/)]);
     expect(await runsAfterStop(f)).toEqual([]);
   }, 60_000);
 

@@ -140,7 +140,7 @@ describeEmbeddedPostgres("a stopped turn that came to a proper end", () => {
     expect.soft(opens.at(-1), seen).toEqual({ event: "resume", thread: opens[0]!.thread });
     expect.soft(last.before, "what the conversation knows, the stopped turn as well").toBe(how.saved ? earlier + 1 : earlier);
     expect.soft(told.filter(body => body === CUT || body === ENDED || body.startsWith("New session")), JSON.stringify(told)).toEqual(how.saved ? [] : [ENDED]);
-    expect.soft(told.filter(body => body.includes("press Retry")), "nothing asks for a Retry that isn't needed").toEqual([]);
+    expect.soft(told.filter(body => body.includes("press Retry") || body.startsWith("Couldn't answer your message")), "nothing asks for a Retry that isn't needed").toEqual([]);
     // Never two at once: the old Runner's sandbox was stopped before the conversation opened again, and nothing of it is left.
     expect(t.stops[0]!.at).toBeLessThan((await t.openedAt()).at(-1)!);
     expect(hung.filter(alive)).toEqual([]);

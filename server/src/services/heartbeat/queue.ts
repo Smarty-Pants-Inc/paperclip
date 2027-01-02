@@ -122,6 +122,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import { STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON, taskInterruptionPresentations } from "../task-interruption-presentation.js";
 import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
@@ -175,7 +176,6 @@ import {
   isNotNull,
   isNull,
   lte,
-  lt,
   ne,
   notInArray,
   or,
@@ -3851,14 +3851,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         });
         // Refusal is a saved head, never permission to launch a later receipt.
         await db.transaction(async tx => {
-          const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
+          const [issue] = await tx.select().from(issues).where(and(
             eq(issues.companyId, hinted.companyId), eq(issues.id, issueId))).for("update");
           if (!issue) return;
           const [current] = await tx.select().from(issueRecoveryActions).where(and(
             eq(issueRecoveryActions.companyId, hinted.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
             eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "resolved"))).for("update");
-          if (!current || current.evidence.savedPersonWakeNoticeCommentId ||
-              !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
+          if (!current || current.evidence.savedPersonWakeNoticeCommentId) return;
+          const hold = await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId);
+          if (!hold) return;
           // A message a Pause saved is sent once its hold clears. While this hold's saved-work
           // recovery may still clear it, the person is not told to press Retry until it settles.
           // Fork: the files can have been saved since the message was refused above. It has not been tried on them yet: the next pass does that.
@@ -3871,8 +3872,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
           // Fork: refused for something else by now, such as a question that is open, it has other words of its own.
           if (!pending || inSilence && !WAITS_FOR_ITS_END.includes(String(parseObject(pending.payload?.executionWait).reason))) return;
+          // Fork: "press Retry" only where the task page offers it: its verdict, after a person's Stop the hold's too, and never for
+          // another agent's run. Read 10 s on, as a message just sent hides Retry that long.
+          const page = (await taskInterruptionPresentations(tx as unknown as Db, hinted.companyId, [issue], { now: Date.now() + 10_000, setupWaits: false })).get(issueId);
+          const retry = page?.canRetry && (!hold.agentId || hold.agentId === issue.assigneeAgentId)
+            && (!page.observedRunPersonStopped || hold.canRetry || page.retryWait?.reason === STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON);
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
-            body: "Couldn't answer your message because execution recovery is still holding this task. Your message is saved; press Retry to continue.",
+            body: `Couldn't answer your message because execution recovery is still holding this task. Your message is saved${retry ? "; press Retry to continue" : ""}.`,
             presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
           await tx.update(issueRecoveryActions).set({ evidence: {
             ...current.evidence, savedPersonWakeNoticeCommentId: notice!.id,
