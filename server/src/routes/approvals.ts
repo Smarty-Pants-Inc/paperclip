@@ -369,7 +369,10 @@ export function approvalRoutes(
     const issueIds = linkedIssues.map((issue) => issue.id);
     // Dispatch cancels a task run for a different assignee. Keep all links, but
     // send a standalone decision if the requester owns none of the tasks.
-    const issueId = linkedIssues.find((issue) => issue.assigneeAgentId === agentId)?.id ?? null;
+    // A task that lost its review path comes first: it needs a start of its own
+    // in any case, so the decision goes with it instead of starting one more run.
+    const ownedIssues = linkedIssues.filter((issue) => issue.assigneeAgentId === agentId);
+    const issueId = (ownedIssues.find((issue) => lostIssueIds.has(issue.id)) ?? ownedIssues[0])?.id ?? null;
     const lostReviewPath = issueId !== null && lostIssueIds.has(issueId);
     const wakeReason = `approval_${approvalStatus}`;
     const payload = {
@@ -382,11 +385,13 @@ export function approvalRoutes(
     const details = { requesterAgentId: agentId, linkedIssueIds: issueIds };
     try {
       // A resubmission can be sent back again, so the approval ID is not a decision key.
+      // Each decision keeps its own start, also while an earlier one still waits for a run to end.
       const run = await heartbeat.wakeup(agentId, {
         source: "automation",
         triggerDetail: "system",
         reason: wakeReason,
         approvalDecisionWake: true,
+        allowRunCoalescing: false,
         payload,
         requestedByActorType: "user",
         requestedByActorId: userId,
