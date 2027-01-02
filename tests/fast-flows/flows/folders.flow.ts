@@ -62,8 +62,7 @@ const close: Steps = async (x) => {
 const SERVICE = `node -e "require('http').createServer((q, r) => r.end('ok')).listen(process.env.PORT, '127.0.0.1'); setTimeout(() => process.exit(), 300000)"`, at = 'http://127.0.0.1:{{port}}';
 const folder = async ({ maker, world, state }: Make) => {
   // in the server's state, which goes to every machine; and not inside a checkout, where the server would ask Git about it
-  const folders = path.join(state, 'folders'); fs.mkdirSync(folders, { recursive: true });
-  const cwd = fs.mkdtempSync(path.join(folders, 'leaflets-'));
+  const cwd = path.join(state, 'folders', `leaflets-${world.company.issuePrefix}`); fs.mkdirSync(cwd, { recursive: true });
   const made = await maker.post(`/api/projects/${world.project.id}/workspaces`, { name: NAME.folder, sourceType: 'local_path', cwd, isPrimary: true, runtimeConfig: { workspaceRuntime: { commands: [{ id: 'press', name: 'The press', kind: 'service', lifecycle: 'shared', command: SERVICE, cwd: '.', port: { type: 'auto' }, readiness: { type: 'http', urlTemplate: at, timeoutSec: 30 }, expose: { type: 'url', urlTemplate: at } }] } } });
   return { folder: made.id };
 };

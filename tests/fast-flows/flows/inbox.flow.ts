@@ -1,6 +1,6 @@
 // The Inbox and its question cards.
 import { expect } from 'e2e';
-import { button, readsWhy, visible, type Make, type PaperclipFlow, type Steps, type Task, type X } from '../product.ts';
+import { LOOKS, button, readsWhy, visible, type Make, type PaperclipFlow, type Steps, type Task, type X } from '../product.ts';
 
 const NAME = {
   search: 'Search decisions', nothing: "You're caught up.", inbox: /^Inbox/, close: 'Close…', archive: 'Archive for me', restore: /^Restore/, notHidden: 'Could not hide this card', view: 'View', archived: /^Archived/,
@@ -94,7 +94,7 @@ const ownWords: Steps = async (x) => {
   await x.go('/decisions');
   await x.step('one waits', () => x.see(COLOUR));
   await x.step('own words', async () => { await choose(x, NAME.other); await x.main.getByPlaceholder(NAME.ownAnswer).tap(); await x.main.getByRole('textbox', { name: NAME.words, ...visible }).last().fill('Yellow, like the old ones'); await x.see('Yellow, like the old ones'); });
-  await x.step('answered', async () => { await button(x.main, NAME.submit).click(); await expect.poll(async () => JSON.stringify((await stored(x, x.extra.colour)).result ?? '')).toContain('Yellow, like the old ones'); await x.see(NAME.nothing); });
+  await x.step('answered', async () => { await button(x.main, NAME.submit).click(); await expect.poll(async () => JSON.stringify((await stored(x, x.extra.colour)).result ?? '')).toContain('Yellow, like the old ones'); await x.see(NAME.nothing); await waiting(x, 0); });
 };
 const several: Steps = async (x) => {
   await x.go('/decisions');
@@ -103,18 +103,18 @@ const several: Steps = async (x) => {
   await x.step('both answered at once', async () => {
     await choose(x, 'Small'); await button(x.main, NAME.submit).click();
     await expect.poll(async () => (await stored(x, x.extra.form)).result?.answers).toEqual([{ questionId: 'colour', optionIds: ['blue'] }, { questionId: 'size', optionIds: ['small'] }]);
-    await x.see(NAME.nothing);
+    await x.see(NAME.nothing); await waiting(x, 0);
   });
 };
 const yes: Steps = async (x) => {
   await x.go('/decisions');
   await x.step('one waits', () => x.see(PRINT));
-  await x.step('yes', async () => { await button(x.main, NAME.yes).click(); await expect.poll(() => status(x, x.extra.print)).toBe('accepted'); await gone(x, PRINT); await x.see(NAME.nothing); });
+  await x.step('yes', async () => { await button(x.main, NAME.yes).click(); await expect.poll(() => status(x, x.extra.print)).toBe('accepted'); await gone(x, PRINT); await x.see(NAME.nothing); await waiting(x, 0); });
 };
 const no: Steps = async (x) => {
   await x.go('/decisions');
   await x.step('one waits', () => x.see(PRINT));
-  await x.step('no', async () => { await button(x.main, NAME.no).click(); await expect.poll(() => status(x, x.extra.print)).toBe('rejected'); await gone(x, PRINT); await x.see(NAME.nothing); });
+  await x.step('no', async () => { await button(x.main, NAME.no).click(); await expect.poll(() => status(x, x.extra.print)).toBe('rejected'); await gone(x, PRINT); await x.see(NAME.nothing); await waiting(x, 0); });
 };
 const link: Steps = async (x) => {
   const inFocus = () => x.browser.evaluate(() => (document.activeElement as HTMLElement | null)?.innerText ?? '');
@@ -152,7 +152,7 @@ const hire: Steps = async (x) => {
 };
 const waitingHire = async ({ admin, me, world }: Make) => {
   await admin.patch(`/api/companies/${world.company.id}`, { requireBoardApprovalForNewAgents: true });
-  return me.post(`/api/companies/${world.company.id}/agent-hires`, { name: 'Gamma', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['-e', ''] } });
+  return me.post(`/api/companies/${world.company.id}/agent-hires`, { name: 'Gamma', appearance: LOOKS, adapterType: 'process', adapterConfig: { command: process.execPath, args: ['-e', ''] } });
 };
 
 const asked = (does: Steps) => ({ owner: does, operator: does });

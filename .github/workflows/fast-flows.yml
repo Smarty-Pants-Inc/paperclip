@@ -223,13 +223,20 @@ jobs:
       - name: The flows
         working-directory: tests/fast-flows
         run: node run.ts share "$STATE" "$RUNNER_TEMP/results" --run "${{ needs.prepare.outputs.run }}" --share "${{ matrix.share }}" --measure
-      # the pictures of red flows only: a green one's are the same as the last time
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
         with:
           name: result-${{ matrix.share }}
           path: ${{ runner.temp }}/results/*.result.json
           retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: pictures-${{ matrix.share }}
+          path: ${{ runner.temp }}/results/pictures/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: failure()
         with:
@@ -270,3 +277,70 @@ jobs:
           path: ${{ runner.temp }}/results
       - name: Score flow results
         run: node -e 'import("./tests/fast-flows/kit/sum.ts").then((m) => process.exit(m.sum(...process.argv.slice(1))))' "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/results" "${{ needs.prepare.outputs.run }}"
+
+  # Which steps look different from the last run on the main line. It only reports, and the verdict doesn't wait for it.
+  pictures:
+    name: Flow ${{ matrix.result }}
+    strategy:
+      matrix:
+        result: [pictures]
+    needs: [prepare, flows]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      LINE: future-line
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/fast-flows
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: tests/fast-flows
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: "{result,pictures}-*"
+          merge-multiple: true
+          path: ${{ runner.temp }}/results
+      - name: The pictures of the main line
+        id: line
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=album&per_page=100" --jq "[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == \"$LINE\" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0] | select(.) | \"run=\(.workflow_run.id)\"" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        if: steps.line.outputs.run
+        with:
+          name: album
+          run-id: ${{ steps.line.outputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/line
+      - name: Compare
+        working-directory: tests/fast-flows
+        run: node run.ts pictures "$RUNNER_TEMP/results" "$RUNNER_TEMP/line" "$RUNNER_TEMP/out" --commit "$GITHUB_SHA"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        id: page
+        with:
+          path: ${{ runner.temp }}/out/changes.html
+          archive: false
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: The list
+        env:
+          PAGE: ${{ steps.page.outputs.artifact-url }}
+        run: |
+          if [ -n "$PAGE" ]; then echo "[Before and after, side by side]($PAGE)" >> "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; fi
+          cat "$RUNNER_TEMP/out/list.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: github.event_name == 'push'
+        with:
+          name: album
+          path: ${{ runner.temp }}/out/album/
+          compression-level: 0
+          retention-days: 90

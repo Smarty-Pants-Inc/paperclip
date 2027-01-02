@@ -4,5 +4,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 P=$PWD/node_modules/.pnpm; X=()
-for n in '@openai+codex@*-linux*' '@anthropic-ai+claude-agent-sdk-linux*' 'opencode-linux*' '@github+copilot-linux*' 'onnxruntime-*' '@turbo+*' 'storybook@*' '@typescript+*' '@rolldown+*' '*-linuxmusl-*' '@cursor+sdk-linux*' 'mermaid@*' 'googleapis@*' 'lucide-react@*' 'three@*' '@types+*' '@base-ui+*' '@assistant-ui+*' 'caniuse-lite@*'; do X+=("--exclude=${P#/}/$n"); done
+for n in '@openai+codex@*-linux*' '@anthropic-ai+claude-agent-sdk-linux*' 'opencode-linux*' '@github+copilot-linux*' 'onnxruntime-*' '@turbo+*' 'storybook@*' '@typescript+*' '@rolldown+*' '*-linuxmusl-*' '@cursor+sdk-linux*' 'mermaid@*' 'googleapis@*' 'lucide-react@*' '@types+*' '@base-ui+*' '@assistant-ui+*' 'caniuse-lite@*'; do X+=("--exclude=${P#/}/$n"); done
 tar -cf - -C / "${X[@]}" --exclude="${PWD#/}/.git" --exclude="${PWD#/}/tests/fast-flows/.e2e" --exclude="${PWD#/}/*.map" --exclude="${PWD#/}/*.d.[cm]ts" --exclude="${PWD#/}/*.d.ts" --exclude='chromium-*' "${PWD#/}" "${STATE#/}" "${PLAYWRIGHT_BROWSERS_PATH#/}" | zstd -q -T0 -3 -f -o "$1"
