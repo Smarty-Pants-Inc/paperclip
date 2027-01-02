@@ -1,15 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { and, eq, like } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, assets, companyMemberships, heartbeatRuns, issueComments, issues, plugins, toolRuntimeMetricCounters as counters } from "@paperclipai/db";
+import { activityLog, agents, assets, companyMemberships, heartbeatRuns, issueComments, issues, plugins, projects, toolRuntimeMetricCounters as counters } from "@paperclipai/db";
 import { pluginAppSlug, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { aiConnectionService } from "../ai-connections.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { buildPaperclipRuntimeMcpServers } from "../heartbeat/run-preparation.js";
+import { RUNNER_API_COMPLETED_ACTION } from "../recovery-effect-receipts.js";
 import { reserveSteeredIdentity } from "../run-identity.js";
 import { setPluginConnectorWorkers } from "../plugin-connector-runtime.js";
 import { createPluginWorkerManager } from "../plugin-worker-manager.js";
 import { toolAccessService } from "../tool-access.js";
+import { registerToolRefusalRetentionWork } from "../tool-refusals.js";
+import { createArtifactInstaller } from "./artifact-transfer.js";
 import { CALL_TOOL, createAssignedMcpTools, getAssignedMcpGateway, SEARCH_TOOL } from "./assigned-mcp-tools.js";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
@@ -195,6 +202,161 @@ describe("daily tool refusals through the runner and authenticated HTTP", () => 
     ] });
   }, 60_000);
 
+  /** The way to the server, over a real connection that is cut in place of each answer that `lost` names. */
+  async function connection(lost: (request: string) => boolean) {
+    const http = createServer(async (req, res) => {
+      const body: Buffer[] = [];
+      for await (const chunk of req) body.push(chunk as Buffer);
+      const { host: _host, connection: _connection, "content-length": _length, ...headers } = req.headers;
+      const answer = await fetch(server.apiUrl + req.url, { method: req.method, headers: headers as Record<string, string>,
+        ...(body.length ? { body: Buffer.concat(body) } : {}) });
+      const bytes = Buffer.from(await answer.arrayBuffer());
+      if (lost(`${req.method} ${req.url}`)) { res.destroy(); return; }
+      res.writeHead(answer.status, { "content-type": answer.headers.get("content-type") ?? "text/plain" }).end(bytes);
+    });
+    await new Promise<void>(resolve => http.listen(0, "127.0.0.1", resolve));
+    return { apiUrl: `http://127.0.0.1:${(http.address() as AddressInfo).port}`,
+      close: () => { http.closeAllConnections(); return new Promise(resolve => http.close(resolve)); } };
+  }
+
+  it("counts no write whose answer got lost, but each read that failed and each write that was refused or never sent", async () => {
+    const fixture = await server.fixture();
+    const { companyId, agentId, issueId, runId, projectId } = fixture;
+    const day = today();
+    const create = "POST /api/companies/{companyId}/projects";
+    let cut = true;
+    const line = await connection(() => cut);
+    try {
+      const through = (run: string) => new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, runId: run, apiUrl: line.apiUrl });
+      const authority = through(runId);
+      const write = { tool: "call_api", callId: randomUUID(), arguments: { operationId: create, body: { name: "By API" } } };
+      expect(await authority.execute(write)).toMatchObject({ ok: false, error: "api_transport_failure", outcome: "unknown" });
+      expect(await authority.execute(write)).toMatchObject({ ok: false, error: "api_transport_failure", outcome: "unknown" });
+      await expect(authority.execute({ tool: "create_project", callId: randomUUID(), arguments: { name: "By tool", idempotencyKey: "one" } }))
+        .rejects.toThrow("fetch failed");
+      // The server has done both.
+      const made = await server.db.select({ name: projects.name }).from(projects).where(eq(projects.companyId, companyId));
+      expect(made.map(row => row.name).sort()).toEqual(["Aurora", "By API", "By tool"]);
+      expect(await api(authority, project, { pathParams: { id: projectId } })).toMatchObject({ error: "api_transport_failure", outcome: "read_failed" });
+      await expect(authority.execute({ tool: "list_projects", callId: randomUUID(), arguments: { limit: 10 } })).rejects.toThrow("fetch failed");
+      cut = false;
+      expect(await api(authority, create, { body: { name: "" } })).toMatchObject({ ok: false, status: 400 });
+      await authority.close();
+
+      // The server went away before it noted that the first write was done. The next run of the task may not repeat it.
+      await server.db.delete(activityLog).where(and(eq(activityLog.runId, runId), eq(activityLog.action, RUNNER_API_COMPLETED_ACTION)));
+      await server.db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      const retryId = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id: retryId, companyId, agentId, status: "running", runtimeMode: "native",
+        nativeIssueId: issueId, retryOfRunId: runId, contextSnapshot: { issueId } });
+      await server.db.update(issues).set({ executionRunId: retryId }).where(eq(issues.id, issueId));
+      const retry = through(retryId);
+      expect(await api(retry, create, { body: { name: "By API" } }))
+        .toMatchObject({ ok: false, error: "api_outcome_unknown", outcome: "unknown", priorRunId: runId });
+      await retry.close();
+      const reader = { ...fixture, runId: retryId };
+      expect(await (await get(reader, companyId, `day=${day}`)).json()).toEqual({ day, groups: [
+        { tool: "call_api", route: project, status: null, code: "api_transport_failure", calls: 1, runs: 1 },
+        { tool: "call_api", route: create, status: 400, code: "other", calls: 1, runs: 1 },
+        { tool: "call_api", route: create, status: null, code: "api_outcome_unknown", calls: 1, runs: 1 },
+        { tool: "list_projects", route: null, status: null, code: "other", calls: 1, runs: 1 },
+      ] });
+    } finally {
+      await line.close();
+    }
+  }, 60_000);
+
+  it("counts no picture or file that may be there all the same, but each one that was refused", async () => {
+    const fixture = await server.fixture({ conversation: true });
+    const { companyId, agentId, issueId, runId, artifactId, workspace } = fixture;
+    const responsibleUserId = fixture.responsibleUserId!;
+    const day = today();
+    await server.db.update(issues).set({ conversationAgentId: null, conversationUserId: null, conversationState: null }).where(eq(issues.id, issueId));
+    const account = await aiConnectionService(server.db).save(companyId, responsibleUserId, { provider: "openai", method: "api_key",
+      name: "OpenAI", ownership: "shared", apiKey: "sk-made-up", agentIds: [], allAgents: true } as never, "sk-made-up");
+    const imageGeneration = { connectionId: account.connectionId, grantId: account.grantId };
+    await server.db.update(heartbeatRuns).set({ contextSnapshot: { issueId, aiConnection: { ...imageGeneration, provider: "openai",
+      method: "api_key", mode: "shared", responsibleUserId } } }).where(eq(heartbeatRuns.id, runId));
+    // The machine with the agent's files is gone while it puts a file in place; before, it says that another file is there.
+    let gone = true;
+    const installRemoteArtifact = createArtifactInstaller(workspace, { execute: async input => {
+      const committing = JSON.parse(input.args!.at(-1)!).phase === "commit";
+      if (committing && gone) throw new Error("connection lost");
+      return { exitCode: committing ? 1 : 0, signal: null, timedOut: false, stdout: committing ? "" : "ok",
+        stderr: committing ? "artifact_install_conflict" : "", pid: null, startedAt: null };
+    } });
+    const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, workspaceRoot: workspace,
+      executionTargetKind: "remote", installRemoteArtifact, imageGeneration });
+    const [asset] = await server.db.select().from(assets).where(eq(assets.id, artifactId));
+    const file = () => authority.execute({ tool: "download_artifact", callId: randomUUID(),
+      arguments: { artifactId, byteSize: asset!.byteSize, sha256: asset!.sha256, destination: "sample-copy.txt" } });
+    await expect(file()).rejects.toThrow("artifact_install_unconfirmed");
+    gone = false;
+    await expect(file()).rejects.toThrow("artifact_install_conflict");
+
+    // OpenAI takes its time, loses its answer, and refuses.
+    const fetchActual = globalThis.fetch;
+    let answer: (response: Promise<Response>) => void = () => undefined;
+    const asked: (() => void)[] = [];
+    const network = vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => String(url).startsWith("https://api.openai.com/")
+      ? new Promise<Response>(resolve => { answer = resolve; asked.shift()?.(); }) : fetchActual(url, init));
+    try {
+      const draw = async (callId: string, reply: () => Promise<Response>, meanwhile = async () => {}) => {
+        const sent = new Promise<void>(resolve => asked.push(resolve));
+        const call = authority.execute({ tool: "generate_image", callId, arguments: { prompt: "A cake" } });
+        const settled = call.catch((error: unknown) => error);
+        await Promise.race([sent, settled]);
+        await meanwhile();
+        answer(reply());
+        return settled;
+      };
+      const callId = randomUUID();
+      expect(await draw(callId, () => Promise.reject(new TypeError("fetch failed")), () => expect(
+        authority.execute({ tool: "generate_image", callId, arguments: { prompt: "A cake" } })).rejects.toMatchObject({ code: "semantic_tool_outcome_unknown" })))
+        .toMatchObject({ status: 400, message: expect.stringContaining("may have been billed") });
+      expect(await draw(randomUUID(), async () => Response.json({ error: { message: "Not this picture" } }, { status: 400 })))
+        .toMatchObject({ status: 400, message: expect.stringContaining("Not this picture") });
+    } finally {
+      network.mockRestore();
+    }
+    await authority.close();
+    const reader = { ...fixture, agentId, runId: (await anotherRun(fixture)).binding.runId };
+    expect(await (await get(reader, companyId, `day=${day}`)).json()).toEqual({ day, groups: [
+      { tool: "download_artifact", route: null, status: null, code: "other", calls: 1, runs: 1 },
+      { tool: "generate_image", route: null, status: 400, code: "other", calls: 1, runs: 1 },
+    ] });
+  }, 60_000);
+
+  it("deletes the rows of a day 90 days after it, and nothing else that the table holds", async () => {
+    const { companyId, authority } = await server.fixture();
+    const other = await server.fixture();
+    const dayMs = 86_400_000;
+    const ago = (days: number) => new Date(Date.parse(today()) - days * dayMs);
+    await server.db.insert(counters).values([
+      ...[0, 90, 91, 400].map(days => ({ companyId, metric: "refusal:calls:[]", bucketStartAt: ago(days), count: 1 })),
+      { companyId, metric: "audit_write_failed", bucketStartAt: ago(400), count: 1 },
+      { companyId: other.companyId, metric: "refusal:runs:[]", bucketStartAt: ago(91), count: 1 },
+    ]);
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: server.db, canRun: () => true, onError: error => errors.push(error) });
+    try {
+      await registerToolRefusalRetentionWork(coordinator, server.db, () => true).ready;
+      const left = async (id: string) => (await server.db.select().from(counters).where(eq(counters.companyId, id))
+        .orderBy(counters.metric, counters.bucketStartAt)).map(row => [row.metric, row.bucketStartAt]);
+      expect(await left(companyId)).toEqual([
+        ["audit_write_failed", ago(400)], ["refusal:calls:[]", ago(90)], ["refusal:calls:[]", ago(0)],
+      ]);
+      expect(await left(other.companyId)).toEqual([]);
+      // It sleeps until the oldest row is due, at the end of today.
+      expect(new Date(coordinator.nextWakeAt()!)).toEqual(ago(-1));
+      expect(errors).toEqual([]);
+    } finally {
+      await coordinator.stop();
+      await authority.close();
+      await other.authority.close();
+    }
+  });
+
   it("drops a failed batch as a whole and still returns the original tool result", async () => {
     const fixture = await server.fixture();
     const { authority, companyId } = fixture;
@@ -227,8 +389,9 @@ describe("daily tool refusals through the runner and authenticated HTTP", () => 
         categories: ["developer"], branding: { logoUrl: "/brands/apps/api-key-generic.svg" }, urlPatterns: [],
         methods: [{ key: "none", transport: "plugin", auth: "none", ownershipModes: ["customer"],
           whenToUse: "No sign-in.", guidanceMd: "No setup.", riskTier: "S1",
-          tools: { kind: "static", list: [{ name: "check_stock", description: "Check stock.", risk: "read",
-            parametersSchema: { type: "object", properties: { answer: { type: "object" } } } }] } }] }],
+          tools: { kind: "static", list: (["read", "write"] as const).map(risk => ({
+            name: risk === "read" ? "check_stock" : "move_stock", description: "Work with stock.", risk, timeoutMs: 1_000,
+            parametersSchema: { type: "object", properties: { answer: { type: "object" } } } })) } }] }],
     };
     const [plugin] = await server.db.insert(plugins).values({ pluginKey: manifest.id, packageName: `@test/${manifest.id}`,
       version: manifest.version, manifestJson: manifest, status: "ready" }).returning();
@@ -238,6 +401,7 @@ describe("daily tool refusals through the runner and authenticated HTTP", () => 
         const { id, method, params } = JSON.parse(line);
         const result = method === "initialize" ? { ok: true, supportedMethods: ["executeTool"] }
           : method === "executeTool" ? params.parameters.answer : {};
+        if (!result) return;
         console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
         if (method === "shutdown") process.exit(0);
       });
@@ -263,11 +427,13 @@ describe("daily tool refusals through the runner and authenticated HTTP", () => 
         delivery: direct ? undefined : "on_demand" });
       const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, assignedMcpTools });
       const tools = direct ? assignedMcpTools.definitions() : (await authority.execute({
-        tool: SEARCH_TOOL, callId: randomUUID(), arguments: { query: "check_stock" },
+        tool: SEARCH_TOOL, callId: randomUUID(), arguments: { query: "stock" },
       }) as { tools: { name: string }[] }).tools;
-      const name = String(tools.find(tool => String(tool.name).includes("check_stock"))!.name);
-      const invoke = (answer: object) => authority.execute({ callId: randomUUID(), tool: direct ? name : CALL_TOOL,
-        arguments: direct ? { answer } : { name, arguments: { answer } } });
+      const invoke = (answer?: object, action = "check_stock") => {
+        const name = String(tools.find(tool => String(tool.name).includes(action))!.name);
+        return authority.execute({ callId: randomUUID(), tool: direct ? name : CALL_TOOL,
+          arguments: direct ? { answer } : { name, arguments: { answer } } });
+      };
       const day = today();
       for (const reply of [
         { ok: false, code: "stock_reserved" },
@@ -281,11 +447,16 @@ describe("daily tool refusals through the runner and authenticated HTTP", () => 
         .rejects.toMatchObject({ status: 403, reasonCode: "github_access_denied" });
       await expect(invoke({ isError: true, code: "reserved", content: "Unavailable" }))
         .rejects.toMatchObject({ status: 422, reasonCode: "tool_error" });
+      // No answer in time: the write may be done, the read has only failed.
+      await Promise.all(["move_stock", "check_stock"].map(action => expect(invoke(undefined, action))
+        .rejects.toMatchObject({ status: 504, reasonCode: "tool_timeout" })));
+      await expect(invoke({ isError: true, content: "Unavailable" }, "move_stock")).rejects.toMatchObject({ status: 422 });
       await authority.close();
       const tool = direct ? "assigned_mcp_tool" : CALL_TOOL;
       const groups = [
         { tool, route: null, status: 403, code: "other", calls: 1, runs: 1 },
-        { tool, route: null, status: 422, code: "tool_error", calls: 1, runs: 1 },
+        { tool, route: null, status: 422, code: "tool_error", calls: 2, runs: 1 },
+        { tool, route: null, status: 504, code: "tool_timeout", calls: 1, runs: 1 },
         { tool, route: null, status: null, code: "other", calls: 4, runs: 1 },
       ];
       const rows = await server.db.select({ metric: counters.metric, count: counters.count }).from(counters)

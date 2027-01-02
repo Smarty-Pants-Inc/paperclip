@@ -1153,7 +1153,8 @@ export class PaperclipRunnerToolAuthority {
     call: { tool: string; callId: string; arguments: unknown },
     options?: { forceScriptReadOnly?: boolean; signal?: AbortSignal },
   ) {
-    return this.#refusals.observe(() => this.#dispatch(call, options), () => this.#refusalLabels(call));
+    return this.#refusals.observe(() => this.#dispatch(call, options), () => this.#refusalLabels(call),
+      () => this.#isScriptToolCallReadOnly(call.tool, call.arguments));
   }
 
   /** Taken when a call is accepted: the totals of this run are written only after the returned release. */
@@ -2493,6 +2494,7 @@ export class PaperclipRunnerToolAuthority {
           error: message,
         }).catch(() => undefined);
       } else if (publishStarted && uncertainPayload) {
+        this.#refusals.leaveOpen(error);
         await this.#writeProposePullRequestReceipt(key, digest, {
           state: "uncertain",
           payload: uncertainPayload,
@@ -2597,7 +2599,7 @@ export class PaperclipRunnerToolAuthority {
         const recorded = await this.#recordImageCharge(key, charge).then(() => true, () => false);
         if (recorded) await setReceipt({ state: "failed", charge, error: `The image request may have been billed but returned no usable image: ${message}` }).catch(() => undefined);
         await audit("unconfirmed", { error: message }).catch(() => undefined);
-        throw badRequest(`The image request may have been billed but returned no usable image: ${message}`);
+        throw this.#refusals.leaveOpen(badRequest(`The image request may have been billed but returned no usable image: ${message}`));
       }
       await setReceipt({ state: "failed", error: message }).catch(() => undefined);
       await audit("failed", { error: message }).catch(() => undefined);
@@ -2661,7 +2663,7 @@ export class PaperclipRunnerToolAuthority {
       resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{imageToolReceipts}',
         coalesce(${heartbeatRuns.resultJson} -> 'imageToolReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { ...receipt, state: "failed", error: message } })}::jsonb)`,
     }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId)));
-    throw badRequest(message);
+    throw this.#refusals.leaveOpen(badRequest(message));
   }
 
   async #readToolResult(value: unknown): Promise<unknown> {

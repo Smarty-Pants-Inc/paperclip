@@ -13629,7 +13629,8 @@ registerCurrentRoute({
     + "Only listed gateway, runner bridge and API client reasons are named. Tool replies, HTTP bodies and unknown reasons count as other. "
     + "Counts appear when the tool authority closes. A crash loses open counts, a failed write drops a batch, and a run moved to another server can count twice. "
     + "Excludes local refusals before dispatch (wrong field or value above a schema maximum), refusals in shell output (public text gate or gh), "
-    + "reads refused because the answer belongs to a private thread, and calls that a restart cut off with an unknown outcome.",
+    + "reads refused because the answer belongs to a private thread, and calls with an unknown outcome (a restart cut them off, or the answer to a write got lost). "
+    + "A day is deleted 90 days after it ends.",
   query: z.object({ day: z.iso.date() }),
   responses: { 200: r.ok(z.object({
     day: z.iso.date(),

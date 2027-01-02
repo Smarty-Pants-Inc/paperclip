@@ -243,12 +243,18 @@ The server counts thrown errors and replies with `outcome: "failed"`, `isError: 
 `ok: false`. This does not change the timing report. It cannot see calls rejected locally
 before dispatch (such as a wrong field or a value above a schema maximum), or refusals in
 shell output (such as a public text check or `gh`). A read that is refused because its answer
-belongs to a person's private thread leaves no row. A call that a restart cut off, with an
-unknown outcome, is not a refusal.
+belongs to a person's private thread leaves no row.
 
-Counts use the UTC day of the refusal. They appear when the run's tool authority closes.
+A call with an unknown outcome is not a refusal. A restart cut it off, or its answer got lost
+when the work can already be done. A read that failed counts. A write that the server did not
+send, because an earlier write has an unknown outcome, counts with code `api_outcome_unknown`.
+A server error counts when the tool reports it as a failure.
+
+Counts use the UTC day of the refusal. They appear when the run's tool authority closes. If the
+agent process stays warm after a run, that is when it starts its next run or stops.
 A server crash loses open counts. A failed write drops that batch. A run that moves to
-another server or gets a replacement authority can count twice.
+another server or gets a replacement authority can count twice. The server deletes the counts
+of a day 90 days after the day ends.
 
 ## Company Fields
 

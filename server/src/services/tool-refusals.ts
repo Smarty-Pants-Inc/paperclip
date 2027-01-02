@@ -1,8 +1,15 @@
 import { toolRuntimeMetricCounters as counters, type Db } from "@paperclipai/db";
-import { and, eq, like, sql } from "drizzle-orm";
+import { and, eq, like, lte, min, sql } from "drizzle-orm";
+import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { registerDeadlineWork } from "./deadline-work.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { ToolGatewayHttpError } from "./tool-gateway.js";
 
+const DAY_MS = 86_400_000;
+/** A row goes 90 days after its UTC day has ended. */
+const KEPT_MS = 91 * DAY_MS;
 const callsPrefix = "refusal:calls:";
 const runsPrefix = "refusal:runs:";
 type Labels = { tool: string; route: string | null };
@@ -76,6 +83,29 @@ const bridgeReasons = [
   "runner_workspace_protection_scan_limit", "runner_workspace_symlink_denied",
 ];
 
+/** The app got the call, but no usable answer came back. */
+const lostAppAnswers = [
+  "tool_timeout", "mcp_remote_fetch_failed", "mcp_remote_invalid_json", "mcp_remote_response_too_large",
+  "remote_mcp_malformed_response", "local_stdio_process_exited", "local_stdio_protocol_error",
+];
+
+/** The error itself says that its call may have done its work. A tool can put its own advice around such an error. */
+function saysOutcomeUnknown(error: unknown) {
+  return [error, error instanceof Error ? error.cause : undefined].some(each => each instanceof Error
+    && ("code" in each && each.code === "semantic_tool_outcome_unknown"
+      || each instanceof HttpError && fields(each.details).delivery === "unconfirmed"));
+}
+
+/** The answer got lost on its way. What was asked for may be done; only for a read is this no more than a failure. */
+function answerLost(error: unknown) {
+  if (error instanceof ToolGatewayHttpError) {
+    const status = error.reasonCode === "mcp_remote_status" ? Number(error.details.status) : 0;
+    return lostAppAnswers.includes(error.reasonCode) || status >= 500 || status === 408;
+  }
+  // What fetch() throws for its time limit, and for a connection that fails before or during the answer.
+  return error instanceof Error && ["TimeoutError", "AbortError", "TypeError"].includes(error.name);
+}
+
 /**
  * The API client refuses some reads because their answer belongs to a person's private thread. Everyone in the company
  * can read these totals, so such a refusal leaves no row: any row for it, whatever its code, would show that a thread exists.
@@ -105,6 +135,7 @@ function fields(value: unknown): Record<string, unknown> {
 export class RunToolRefusals {
   #calls = new Map<string, number>();
   #counted = new WeakSet<object>();
+  #leftOpen = new WeakSet<object>();
   #held = 0;
   #drained?: () => void;
   #closing?: Promise<void>;
@@ -121,14 +152,20 @@ export class RunToolRefusals {
     };
   }
 
-  async observe(work: () => Promise<unknown>, labels: () => Source) {
+  /** For an ordinary error of a call that may have done its work all the same: only its tool knows that. */
+  leaveOpen<T>(error: T) {
+    if (error instanceof Object) this.#leftOpen.add(error);
+    return error;
+  }
+
+  async observe(work: () => Promise<unknown>, labels: () => Source, isRead: () => Promise<boolean>) {
     const release = this.hold();
     try {
       const result = await work();
       this.record(result, false, labels);
       return result;
     } catch (error) {
-      this.record(error, true, labels);
+      if (!answerLost(error) || await isRead().catch(() => false)) this.record(error, true, labels);
       throw error;
     } finally {
       release();
@@ -145,6 +182,10 @@ export class RunToolRefusals {
     try {
       const reply = fields(value);
       if (!threw && reply.ok !== false && reply.outcome !== "failed" && reply.isError !== true) return;
+      // Nobody knows whether this call did its work, so it is no refusal. With `priorRunId` the doubt is about a call of
+      // an earlier run: this one was stopped because of it and never sent.
+      if (threw ? saysOutcomeUnknown(value) || value instanceof Object && this.#leftOpen.has(value)
+        : reply.outcome === "unknown" && reply.priorRunId === undefined) return;
       const source = labels();
       if (belongsToPrivateThread(reply, source)) return;
       if (threw && value instanceof Object) this.#counted.add(value);
@@ -190,6 +231,24 @@ export class RunToolRefusals {
       this.#calls.clear();
     }
   }
+}
+
+/**
+ * Deletes each day's rows when they are due. The table also holds other counters, and those stay. A row written later is
+ * never due before the rows of today, so a write has nobody to wake, on this server or on another.
+ */
+export function registerToolRefusalRetentionWork(
+  coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">, db: Db, canRun: () => boolean,
+) {
+  const refusals = like(counters.metric, "refusal:%");
+  return registerDeadlineWork(coordinator, DELIVERY_QUEUES.toolRefusalRetention, {
+    run: () => db.delete(counters).where(and(refusals, lte(counters.bucketStartAt, new Date(Date.now() - KEPT_MS)))),
+    next: async () => {
+      const [first] = await db.select({ day: min(counters.bucketStartAt) }).from(counters).where(refusals);
+      return (first?.day?.getTime() ?? Math.floor(Date.now() / DAY_MS) * DAY_MS) + KEPT_MS;
+    },
+    canRun, retryMs: 60_000,
+  });
 }
 
 export async function toolRefusalReport(db: Db, companyId: string, day: string) {
