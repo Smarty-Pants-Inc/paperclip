@@ -26,7 +26,7 @@ function savingFiles() {
   const stopCheckWait = sql`(${ownerType} = 'system' and ${state} = 'exhausted' and ${undecided}
     and ${evidence}#>>'{systemRecovery,failure,code}' = 'agent_stop_unconfirmed')`;
   const adoptedExport = sql`(${status} = 'active' and (${activeSave} or ${stopCheckWait})
-    and ${cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted'))`;
+    and ${cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted', 'native_continuation_requires_reconciliation'))`;
   const afterSave = sql`(${undecided} and (
       (${ownerType} = 'system' and ${state} = 'complete' and ${evidence} ? 'freshContinuationCheck')
       or (${ownerType} in ('system', 'board') and ${state} = 'exhausted'
@@ -95,10 +95,17 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
       // The save ended. Give only its due continuation the ordinary start window, measured from due time.
       return check !== null && check <= nowMs && nowMs - check < SAVED_WORK_RECOVERY_START_BOUND_MS;
     }
-    if (recovery.state === "awaiting_evidence" && (recovery.deadlineAt === null || recovery.deadlineAt <= nowMs)) return false;
+    if (recovery.state === "awaiting_evidence" && recovery.deadlineAt === null) return false;
     // The disposition worker can keep checking an idle save. Its checks are not save progress.
-    return savedWorkRecoveryPending({ ...row, state: recovery.state, nextAttemptAt: recovery.nextAttemptAt,
+    const inTime = savedWorkRecoveryPending({ ...row, state: recovery.state, nextAttemptAt: recovery.nextAttemptAt,
       activeAt: typeof row.activeAt === "number" && Number.isFinite(row.activeAt) ? row.activeAt : null }, now);
+    // Past its deadline this save gets no further try. One that is running may still end. Otherwise the scheduled check can go on
+    // without these files, under the same terms as after a back-off.
+    if (recovery.state !== "running" && recovery.deadlineAt !== null && recovery.deadlineAt <= nowMs) {
+      if (inTime) backedOff.push(row);
+      return false;
+    }
+    return inTime;
   }).map(row => row.issueId);
   return backedOff.length ? [...saving, ...await failureOwnedBlocks(db, companyId, backedOff)] : saving;
 }
@@ -107,17 +114,26 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
  * decision can block the task anew meanwhile. That block is not the check's to lift, so it must show. The check asks the same. */
 async function failureOwnedBlocks(db: Db, companyId: string, waiting: { issueId: string; runId: string }[]) {
   const { failureOwnsBlock } = await import("./fresh-continuation-eligibility.js");
+  const { holdOwnsBlockedStatus } = await import("./recovery-hold-blocked-status.js");
   const { evidence } = issueRecoveryActions;
-  const rows = await db.select({ run: { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt },
+  const ofRun = sql<boolean>`coalesce(${evidence}->>'runId' = ${heartbeatRuns.id}::text or ${evidence}->>'sourceRunId' = ${heartbeatRuns.id}::text, false)`;
+  // The run notes its block on the hold that is open then. That can be the hold of the run before it.
+  const notesBlock = sql<boolean>`coalesce(${evidence}#>>'{nativeFailureBlock,runId}' = ${heartbeatRuns.id}::text, false)`;
+  const rows = await db.select({ run: { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, errorCode: heartbeatRuns.errorCode },
     issue: { id: issues.id, status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId,
-      blockedTransitionAt: issues.blockedTransitionAt }, hold: issueRecoveryActions,
+      blockedTransitionAt: issues.blockedTransitionAt }, hold: issueRecoveryActions, ofRun, notesBlock,
   }).from(issueRecoveryActions).innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, waiting.map(row => row.runId)),
-      or(sql`${evidence}->>'runId' = ${heartbeatRuns.id}::text`, sql`${evidence}->>'sourceRunId' = ${heartbeatRuns.id}::text`)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, waiting.map(row => row.runId)), or(ofRun, notesBlock)))
     // The tasks' ids let the index on company and source task serve this.
     .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, waiting.map(row => row.issueId))));
-  return rows.filter(row => failureOwnsBlock(rows.filter(other => other.issue.id === row.issue.id && other.run.id === row.run.id)
-    .map(other => other.hold), row.issue, row.run)).map(row => row.issue.id);
+  return waiting.filter(({ issueId, runId }) => {
+    const about = rows.filter(row => row.issue.id === issueId && row.run.id === runId), holds = about.filter(row => row.ofRun).map(row => row.hold);
+    // The check decides for the run as a whole and writes that on one of its holds. Only its newest word counts.
+    const checks = holds.map(hold => hold.evidence.freshContinuationCheck as { kind?: unknown; checkedAt?: unknown } | undefined);
+    const newest = checks.reduce((a, b) => Number(b?.checkedAt ?? 0) > Number(a?.checkedAt ?? 0) ? b : a, undefined);
+    return about.length > 0 && newest?.kind !== "person_owned" && (failureOwnsBlock(holds, about[0]!.issue, about[0]!.run)
+      || about.some(row => row.notesBlock && holdOwnsBlockedStatus(row.hold, row.issue, row.run)));
+  }).map(row => row.issueId);
 }
 
 // The summary projection and the direct probe need only existence. The graph

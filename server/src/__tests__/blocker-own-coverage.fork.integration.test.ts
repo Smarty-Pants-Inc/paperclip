@@ -21,7 +21,7 @@ import { SAVED_WORK_RECOVERY_START_BOUND_MS } from "../services/recovery/assigne
 import { NATIVE_TERMINAL_HOLD_CAUSE } from "../services/native-runtime/native-terminal-hold.js";
 import { adoptSystemRecovery, nextWorkspaceRecoveryAt, updateSystemRecovery } from "../services/system-recovery.js";
 import { failSystemRecovery, readStopProofRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure,
-  STOP_PROOF_MAX_REARMS, SYSTEM_RECOVERY_MAX_RETRIES } from "../services/system-recovery-state.js";
+  STOP_PROOF_MAX_REARMS, SYSTEM_RECOVERY_MAX_RETRIES, SYSTEM_RECOVERY_WINDOW_MS } from "../services/system-recovery-state.js";
 import { rearmExhaustedStopProof } from "../services/workspace-recovery-stop-proof.js";
 import { retainedWorkspaceCandidates } from "../services/workspace-recovery.js";
 import { continueHeldExecutions, recordFreshContinuationCheck, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
@@ -403,6 +403,144 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     await checkSave(f, !overdue);
   });
 
+  /** The receipt that a failed run leaves when it blocks its task itself. */
+  async function blockReceipt(f: Save) {
+    const [task] = await h.db.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, f.issueId));
+    return { nativeFailureBlock: { runId: f.runId, statusVersion: Number(task!.statusVersion) } };
+  }
+
+  /** The receipt goes onto the hold that is open when the run fails. That can still be the hold of the run before it. */
+  async function blockNotedOnOlderHold(f: Save) {
+    const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const before = new Date(run!.createdAt.getTime() - 60_000), { companyId, issueId } = f;
+    const [older] = await h.db.insert(heartbeatRuns).values({ companyId, issueId, agentId: run!.agentId, scopeKind: "issue", runtimeMode: "native",
+      nativeIssueId: issueId, nativePhase: "terminal_failure", status: "failed", errorCode: "native_session_interrupted",
+      contextSnapshot: { issueId }, createdAt: before, finishedAt: before }).returning();
+    await h.db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", ownerType: "system",
+      returnOwnerAgentId: run!.agentId, cause: "native_session_interrupted", fingerprint: `native-session:${older!.id}`, createdAt: before,
+      nextAction: "Continue the interrupted task.", evidence: { runId: older!.id, ...await blockReceipt(f) } });
+  }
+
+  /** The first try failed, and its retry came due two minutes ago. The worker starts no retry past the deadline.
+   * One that it started in time may still end. */
+  async function dueRetry(f: Save, actionId: string, deadlineIn: number) {
+    const now = Date.now(), dueAt = now - 2 * 60_000, source = { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId };
+    const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId));
+    const failedAt = now - SYSTEM_RECOVERY_WINDOW_MS + deadlineIn;
+    const first = readSystemRecovery(hold!.evidence)!, trying = reserveSystemRecoveryAttempt(first, failedAt)!;
+    const retry = failSystemRecovery(trying, new SystemRecoveryFailure("provider_unavailable", "retry_transient"), { now: failedAt, retryAfterAt: dueAt });
+    expect(retry).toMatchObject({ state: "scheduled", nextAttemptAt: dueAt, deadlineAt: now + deadlineIn });
+    expect(await updateSystemRecovery(h.db, source, first, trying)).toBe(true);
+    expect(await updateSystemRecovery(h.db, source, trying, retry)).toBe(true);
+    expect(reserveSystemRecoveryAttempt(retry, now) === null).toBe(deadlineIn < 0);
+    return { source, retry, dueAt, now };
+  }
+
+  /** The card says what the system's own check does next: it goes on without these files only if the failure still owns the block. */
+  async function checkGoesOn(f: Save, goesOn: boolean) {
+    expect(await continueHeldExecutions(h.db)).toEqual({ checked: 1, continued: goesOn ? 1 : 0 });
+    const [task] = await h.db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId));
+    expect(task!.status).toBe(goesOn ? "todo" : "blocked");
+    const checks = (await h.db.select().from(issueRecoveryActions).where(holdScope(f))).map(hold => hold.evidence.freshContinuationCheck);
+    if (!goesOn) expect(checks).toContainEqual(expect.objectContaining({ kind: "person_owned", reason: "blocked_by_another_decision" }));
+  }
+
+  it.each(["the failure's", "the failure's, noted on an older hold", "somebody else's"])("the run's own save past its deadline, with a block that is %s", async block => {
+    const f = await fileRecovery("scheduled", { finishedAt: Date.now() - SYSTEM_RECOVERY_WINDOW_MS - 5 * 60_000 });
+    const files = await readHold(f);
+    if (block.endsWith("older hold")) await blockNotedOnOlderHold(f);
+    else if (block === "the failure's") await h.db.update(issueRecoveryActions).set({
+      evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(await blockReceipt(f))}::jsonb` }).where(eq(issueRecoveryActions.id, files.id));
+    await dueRetry(f, files.id, -60_000);
+    await checkSave(f, block !== "somebody else's");
+    await checkGoesOn(f, block !== "somebody else's");
+  });
+
+  it.each(["scheduled", "running", "awaiting_evidence", "between stop checks", "exhausted", "not adopted", "overdue", "complete", "ambiguous allocation",
+    "retry before its deadline", "retry past its deadline", "retry running past its deadline",
+    "retry past its deadline, blocked by the failure", "retry past its deadline, blocked by the failure and noted on an older hold",
+    "retry past its deadline, left to a person", "retry past its deadline, left to a person on the files' hold"])(
+    "checks a continuation hold's own file save alongside a spent save: %s", async phase => {
+      const retried = phase.startsWith("retry");
+      const f = await fileRecovery("none", phase === "overdue" ? { finishedAt: Date.now() - SAVED_WORK_RECOVERY_START_BOUND_MS - 60_000 }
+        : retried ? { finishedAt: Date.now() - SYSTEM_RECOVERY_WINDOW_MS - 5 * 60_000 } : {});
+      const { companyId, issueId, runId } = f;
+      const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const [lease] = await h.db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
+        provider: "daytona", providerLeaseId: randomUUID(), status: "active", leasePolicy: "retain_on_failure",
+        metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } }).returning();
+      if (phase.endsWith("older hold")) await blockNotedOnOlderHold(f);
+      // Pin the historical backfill's source. Changing which incident a future
+      // backfill chooses cannot remove the work already adopted by this one.
+      const action = await issueRecoveryActionService(h.db).upsertSourceScoped({
+        companyId, sourceIssueId: issueId, returnOwnerAgentId: run.agentId, kind: "active_run_watchdog", ownerType: "system",
+        cause: NATIVE_TERMINAL_HOLD_CAUSE, fingerprint: `native-continuation:${runId}`,
+        evidence: { runId, originalFailureCode: run.errorCode, ...(phase === "not adopted" ? {} : {
+          historicalWorkspaceSource: { schema: "paperclip.historical-workspace-source.v1", runId, leaseIds: [lease.id] },
+        }) }, nextAction: "The run stopped before it finished.", maxAttempts: 3, wakePolicy: null, supersedeOnIdentityChange: true,
+      });
+      if (phase !== "not adopted") await adoptSystemRecovery(h.db, { companyId, issueId, runId, actionId: action.id });
+      const read = async (id: string) => (await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)))[0]!;
+      const continuation = await read(action.id);
+      expect(continuation).toMatchObject({ status: "active", ownerType: "system", cause: NATIVE_TERMINAL_HOLD_CAUSE });
+      if (phase === "not adopted") expect(continuation.evidence).not.toHaveProperty("systemRecovery");
+      else expect(continuation.evidence).toMatchObject({ systemRecovery: { state: "scheduled", sourceRunId: runId },
+        historicalWorkspaceSource: { runId, leaseIds: [lease.id] } });
+      await recordRequiredWorkspaceRestoreFailure(h.db, run, { workspaceRestoreFailure: "restore_failed" }, lease, { ownedBySystem: true });
+      const [files] = await h.db.select().from(issueRecoveryActions).where(and(holdScope(f),
+        eq(issueRecoveryActions.fingerprint, `native-workspace:${runId}`)));
+      async function advance(id: string, target: "running" | "awaiting_evidence" | "exhausted" | "complete") {
+        const source = { companyId, issueId, runId, actionId: id };
+        const scheduled = readSystemRecovery((await read(id)).evidence)!;
+        const running = reserveSystemRecoveryAttempt(scheduled)!;
+        expect(await updateSystemRecovery(h.db, source, scheduled, running)).toBe(true);
+        if (target === "running") return;
+        const next = target === "complete" ? { ...running, revision: running.revision + 1, state: "complete" as const }
+          : failSystemRecovery(running, target === "exhausted"
+            ? new SystemRecoveryFailure("allocation_ownership_ambiguous", "service_required")
+            : new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"));
+        expect(next.state).toBe(target);
+        expect(await updateSystemRecovery(h.db, source, running, next)).toBe(true);
+      }
+      if (phase === "ambiguous allocation") await advance(files.id, "exhausted");
+      else {
+        // An unconfirmed stop has its own re-arm coverage. Exhaust a provider
+        // failure instead, so the separate save cannot explain the result.
+        const { state } = await exhaustSave(f, files, new SystemRecoveryFailure("provider_unavailable", "retry_transient"), Date.now());
+        expect(state).toMatchObject({ attempts: 6, failure: { code: "provider_unavailable" } });
+      }
+      expect(await read(files.id)).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "board" });
+      if (phase === "running" || phase === "awaiting_evidence" || phase === "exhausted" || phase === "complete") await advance(action.id, phase);
+      if (phase === "exhausted" || phase === "not adopted") {
+        // Nothing saves under this hold: its own save is spent too, or it never had one and the spent save took it to the board.
+        expect(await read(action.id)).toMatchObject({ status: "active", ownerType: "board" });
+        expect(await cards(companyId)).toMatchObject([{ sourceKind: "recovery_action", subject: { id: action.id } }]);
+        return;
+      }
+      if (phase === "between stop checks") {
+        await exhaustSave(f, await read(action.id), new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"), Date.now());
+        expect(await read(action.id)).toMatchObject({ status: "active", ownerType: "system", evidence: { systemRecovery: { state: "exhausted" } } });
+      }
+      if (retried) {
+        const { source, retry, dueAt, now } = await dueRetry(f, action.id, phase === "retry before its deadline" ? 60_000 : -60_000);
+        if (phase === "retry running past its deadline") {
+          expect(await updateSystemRecovery(h.db, source, retry, reserveSystemRecoveryAttempt(retry, dueAt)!)).toBe(true);
+          await h.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+            '{systemRecoveryActiveAt}', to_jsonb(${now}::bigint))` }).where(eq(issueRecoveryActions.id, action.id));
+        }
+      }
+      if (phase.startsWith("retry past its deadline, ")) {
+        if (!phase.endsWith("older hold")) await h.db.update(issueRecoveryActions).set({
+          evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(await blockReceipt(f))}::jsonb` }).where(eq(issueRecoveryActions.id, action.id));
+        // The check writes its verdict on the one hold that it picked, for the run as a whole.
+        if (phase.includes("left to a person")) await recordFreshContinuationCheck(h.db, { companyId, actionId: phase.endsWith("files' hold") ? files.id : action.id },
+          { kind: "person_owned", reason: "question_pending" });
+      }
+      const goesOn = phase.startsWith("retry past its deadline, blocked by the failure");
+      await checkSave(f, goesOn || !["overdue", "complete"].includes(phase) && !phase.startsWith("retry past its deadline"));
+      if (goesOn || phase === "retry past its deadline") await checkGoesOn(f, goesOn);
+    });
+
   it.each(["scheduled", "running", "awaiting evidence", "complete", "different run"])(
     "an adopted active export covers only its own pending save: %s", async phase => {
       const f = await fileRecovery(phase, { exportHold: true });
@@ -476,14 +614,17 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
   // Exercise the recovery writer, not a fixture's guess at the remaining budget. Advance its
   // logical clock to each persisted due time; the attention reads use the ordinary wall clock.
   async function exhaustStopProof(f: Save, now: number) {
-    const hold = await readHold(f);
+    return exhaustSave(f, await readHold(f), new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"), now);
+  }
+
+  async function exhaustSave(f: Save, hold: typeof issueRecoveryActions.$inferSelect, failure: SystemRecoveryFailure, now: number) {
     const source = { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: hold.id };
     let state = readSystemRecovery(hold.evidence)!;
     for (let i = 0; i <= SYSTEM_RECOVERY_MAX_RETRIES; i++) {
       const at = state.nextAttemptAt ?? now;
       const running = reserveSystemRecoveryAttempt(state, at)!;
       expect(await updateSystemRecovery(h.db, source, state, running)).toBe(true);
-      state = failSystemRecovery(running, new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"), { now: at });
+      state = failSystemRecovery(running, failure, { now: at });
       expect(await updateSystemRecovery(h.db, source, running, state)).toBe(true);
     }
     expect(state.state).toBe("exhausted");
