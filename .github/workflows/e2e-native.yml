@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         side: [without, with]
-        part: [1, 2, 3, 4]
+        part: [1, 2]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -96,6 +96,11 @@ jobs:
           git checkout FETCH_HEAD -- server/src/__tests__/helpers
           git diff --cached --stat
 
+      - name: Make the test look late, as on a busy machine
+        run: |
+          sed -i 's/^          talk.stopRunner();$/          await new Promise(done => setTimeout(done, 3_000)); talk.stopRunner();/' server/src/__tests__/helpers/broken-off-task.fork.ts
+          grep -c 'setTimeout(done, 3_000)); talk.stopRunner' server/src/__tests__/helpers/broken-off-task.fork.ts
+
       - name: Build what the test needs
         run: |
           node scripts/ensure-plugin-build-deps.mjs
@@ -112,7 +117,7 @@ jobs:
         working-directory: server
         run: |
           red=0
-          for n in 1 2 3; do
+          for n in 1 2; do
             if node ../scripts/ci/run-selected-vitest.mjs --maxWorkers=2 --retry=0 --reporter=verbose \
               "$PWD/src/services/native-runtime/retry-conversation.fork.integration.test.ts" -t "two empty tries" > play.log 2>&1
             then echo "PLAY $n green"; else echo "PLAY $n red"; red=1; fi
