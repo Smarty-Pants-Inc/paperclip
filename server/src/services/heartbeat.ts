@@ -6093,7 +6093,14 @@ export function heartbeatService(
     return promoteDueScheduledRetries(...args);
   }
 
-  async function agentInvocationStopBlocker(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {
+  async function agentInvocationStopBlocker(agentIds: string[], reason: string, options: StopInvocationOptions & { companyId?: string } = {}) {
+    const { companyId } = options;
+    if (companyId !== undefined) {
+      // The lifecycle driver can include descendants. Reject a mixed scope before cancelling any work.
+      const scoped = await db.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds)));
+      if (scoped.length !== new Set(agentIds).size) return "agent_stop_scope_mismatch";
+    }
     await cancelInvocationsForAgentsInternal(agentIds, reason, options);
     const runs = await withoutQueuedRunsKeptForCompanyPause(db, await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds)), options);
     const leasesToRelease = await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
@@ -6132,11 +6139,11 @@ export function heartbeatService(
       }
     }
     blocker ??= await agentExecutionStopBlocker(db, agentIds, options);
-    if (blocker !== "run_process_alive") return blocker;
+    if (blocker !== "run_process_alive" || !companyId) return blocker;
     // Fork: every run has ended, so the live process can be a Runner that waits for a next turn. A stopped agent gets none:
     // save and close it now, not when its idle time is over. One that can't close yet holds the stop until a later pass.
     const { closeLocalWarmNativeSessionsOfAgents } = await import("./native-runtime/native-session-executor.js");
-    const { closed } = await closeLocalWarmNativeSessionsOfAgents({ agentIds, reason: "agent stopped", db });
+    const { closed } = await closeLocalWarmNativeSessionsOfAgents({ companyId, agentIds, reason: "agent stopped", db });
     return closed > 0 ? agentExecutionStopBlocker(db, agentIds, options) : blocker;
   }
 
