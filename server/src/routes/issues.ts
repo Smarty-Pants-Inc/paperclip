@@ -446,7 +446,7 @@ import {
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
 import { describeTaskCancellation, shouldWakeAssigneeForIssueComment, waitForClosedTaskNote, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
-import { refusedTaskAwaitsPerson } from "../services/refused-task-hold.fork.js";
+import { holdsRefusedTasks, refusedTaskAwaitsPerson } from "../services/refused-task-hold.fork.js";
 import { RepeatedTaskTextSave, taskTextSave } from "../services/task-text-save.fork.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
@@ -7985,7 +7985,7 @@ export function issueRoutes(
   ) {
     if (req.actor.type !== "agent" || issue.status !== "blocked" || isClosedIssueStatus(nextStatus)) return true;
     // Fork: only a person continues a task the provider refused. The turn a person started may still move its own task.
-    if ((nextStatus !== "blocked" || startsOtherwise) && !(req.actor.runId && issue.executionRunId === req.actor.runId) &&
+    if (holdsRefusedTasks() && (nextStatus !== "blocked" || startsOtherwise) && !(req.actor.runId && issue.executionRunId === req.actor.runId) &&
         await refusedTaskAwaitsPerson(db, issue)) {
       res.status(409).json({
         error: "The AI provider refused this task, so only a person can continue it. Leave a comment: it is in the task's next turn.",

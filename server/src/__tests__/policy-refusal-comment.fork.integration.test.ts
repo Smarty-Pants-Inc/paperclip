@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { eq, ne } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect } from "vitest";
+import { afterAll, beforeAll, expect } from "vitest";
 import { agentApiKeys, agents, agentWakeupRequests, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues, issueThreadInteractions,
   statusDecisions } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -22,6 +22,9 @@ import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "./hel
 import { piCrashFixture } from "./helpers/pi-crash-continuation.fork.js";
 
 describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", () => {
+  // Fork: these cases are about the hold, which is off unless it is asked for.
+  beforeAll(() => { process.env.PAPERCLIP_HOLD_REFUSED_TASKS = "true"; });
+  afterAll(() => { delete process.env.PAPERCLIP_HOLD_REFUSED_TASKS; });
   const task = piCrashFixture();
 
   type Task = Awaited<ReturnType<typeof task>>;

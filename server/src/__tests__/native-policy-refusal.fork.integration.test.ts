@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -38,6 +38,9 @@ const failures = {
 const flag = "This content was flagged for possible cybersecurity risk.";
 
 describeEmbeddedPostgres("a provider refused a task turn", () => {
+  // Fork: these cases are about the hold, which is off unless it is asked for.
+  beforeAll(() => { process.env.PAPERCLIP_HOLD_REFUSED_TASKS = "true"; });
+  afterAll(() => { delete process.env.PAPERCLIP_HOLD_REFUSED_TASKS; });
   const fixture = nativeRestartFixture();
   afterEach(() => { vi.unstubAllEnvs(); });
   const continues = ["flag after output", "ordinary", "overload", "other turn"] as const;

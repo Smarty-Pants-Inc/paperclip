@@ -8,6 +8,11 @@ import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON, ISSUE_CHILDREN_COMPLETED_WAKE_REASON } from "./issue-dependency-wakeups.js";
 import { PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 
+/** Fork: whether only a person continues a refused task. Off unless PAPERCLIP_HOLD_REFUSED_TASKS is "true", until an agent may hand such
+ * a task to another provider. Off, a refusal is treated as before this hold: one at the first request stops the task, and an agent's note
+ * doesn't restart it; one after some work goes on by itself once; and any agent may hand the task on. */
+export const holdsRefusedTasks = () => process.env.PAPERCLIP_HOLD_REFUSED_TASKS === "true";
+
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "conversationAgentId">;
 
 /** The agent whose turn the provider refused, while that is the last turn this agent finished on the task. */
@@ -66,7 +71,7 @@ export async function holdsPersonsMessage(tx: Pick<Db, "select">, companyId: str
 /** What finished subtasks and other agents' answers had to say while the task waited goes into the turn a person started.
  * A turn of their own behind it would be dropped when that turn finishes the task. */
 export async function carrySavedStarts(tx: Db, run: { id: string; companyId: string; agentId: string }, issueId: string): Promise<void> {
-  if (await lastTurnRefusedFor(tx, run.companyId, issueId) !== run.agentId) return;
+  if (!holdsRefusedTasks() || await lastTurnRefusedFor(tx, run.companyId, issueId) !== run.agentId) return;
   const childResults = sql`${agentWakeupRequests.payload}->${DEFERRED_WAKE_CONTEXT_KEY}::text->'childIssueSummaries'`;
   const saved = (await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(and(
