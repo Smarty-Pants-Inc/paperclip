@@ -46,6 +46,21 @@ function openCodeModelProvider(model: unknown): string | undefined {
   return model.slice(0, slash).trim().toLowerCase() || undefined;
 }
 
+/**
+ * Whether these variables sign a native Pi agent in to its model's provider. `paperclip/` models exist only through a
+ * connection. An unknown provider counts as signed in with any key-like variable.
+ */
+export function hasPiModelSignIn(model: unknown, env: unknown): boolean {
+  const variables = env && typeof env === "object" && !Array.isArray(env) ? env as Record<string, unknown> : {};
+  const provider = openCodeModelProvider(model);
+  const has = (keys: readonly string[]) => keys.some((key) => hasNonEmptyEnvBinding(variables[key]));
+  if (has(["PAPERCLIP_PI_PROVIDERS"])) return true;
+  if (provider === "paperclip") return false;
+  const known = AI_PROVIDERS.find((candidate) => candidate === provider);
+  if (known) return has([...PROVIDER_AUTH_ENV_KEYS[known], ...(known === "anthropic" ? ["ANTHROPIC_OAUTH_TOKEN"] : [])]);
+  return has(Object.keys(variables).filter((key) => /KEY|TOKEN|CREDENTIALS|PROFILE/.test(key)));
+}
+
 /** A hire inherits a connection choice, never its manager's credentials or identity. */
 export function defaultAiConnectionForHire(
   adapterType: string,

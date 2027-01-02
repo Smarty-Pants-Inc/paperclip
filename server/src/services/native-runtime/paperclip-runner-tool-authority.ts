@@ -538,7 +538,11 @@ function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Bindi
 }
 
 function hireAgentResult(value: unknown, provider: unknown) {
-  return { ...apiToolResult(value), ...(provider === "openai_dot" ? { setupRequired: "This creates a separate Paperclip Dot agent. Its operator must pair a separate OpenAI Dot before it can run. The existing Dot binding and workspace permission are never inherited." } : {}) };
+  // Fork: a new agent that cannot start yet says so beside the result, where the hiring agent reads it first.
+  const warnings = record(record(record(value).data).agent).configurationWarnings;
+  const noConnection = Array.isArray(warnings) ? warnings.map(record).find(warning => warning.code === "ai_connection_missing") : undefined;
+  return { ...apiToolResult(value), ...(typeof noConnection?.message === "string"
+    ? { setupRequired: `${noConnection.message} Tell the person this; don't report the new agent as ready.` } : {}), ...(provider === "openai_dot" ? { setupRequired: "This creates a separate Paperclip Dot agent. Its operator must pair a separate OpenAI Dot before it can run. The existing Dot binding and workspace permission are never inherited." } : {}) };
 }
 
 type FullContextSnapshot = {
