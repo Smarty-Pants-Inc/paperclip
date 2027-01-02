@@ -201,6 +201,12 @@ createInterface({ input: process.stdin }).on('line', async line => {
     const settingMatches = existsSync(root + '/expected-setting') && process.env.DEPLOY_TOKEN === readFileSync(root + '/expected-setting', 'utf8');
     record({ kind: 'open', method, threadId, tools, offered: tools.includes('read_previous_session'), restored, settingMatches });
     await gate('open');
+    if (method === 'thread/resume' && existsSync(root + '/forgets')) {
+      // The Pi driver's word for a conversation that it can't open.
+      const message = 'pi_startup_refused: Pi requires a settled, complete owned session identity';
+      return send({ id, error: { code: -32000, message, data: { providerFailure: { schema: 'paperclip.provider-failure.v1', provider: 'pi_rpc', phase: 'startup',
+        category: 'unknown', retryability: 'unknown', message } } } });
+    }
     if (!existsSync(root + '/transcripts/' + threadId + '.jsonl')) transcript({ type: 'session', id: threadId });
     send({ id, result: { thread: { id: threadId, sessionId: threadId, cwd: params?.cwd }, model: params?.model ?? 'stand-in', modelProvider: 'stand-in' } });
   } else if (method === 'thread/read') {
@@ -448,7 +454,7 @@ describe("previous session on a fresh native turn", () => {
     targetObject = undefined;
     versioned = false;
     for (const name of ["silent", "full", "away"]) await rm(join(root, "boxes", name), { force: true });
-    for (const name of ["refuses", "raises", "says", "unheard", "unwilling", "answering", "expected-setting", "read-once", "measure", "whole-page"]) await rm(join(root, name), { force: true });
+    for (const name of ["refuses", "raises", "says", "unheard", "unwilling", "answering", "expected-setting", "read-once", "measure", "whole-page", "forgets"]) await rm(join(root, name), { force: true });
     // A case that stopped half way must not leave a gate to the next one.
     for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn", "review", "ending",
       "before-read", "page-0", "page-1", "page-2", "page-3"]) {
@@ -1617,15 +1623,35 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     await verifyDenied(c, next, runs.slice(0, -1), history);
   }, CASE_MS);
 
+  /** The agent's page keeps a connection that an update does not name. So the case takes it off the row, as it also made the row. */
+  const withoutConnection = (c: Company) => db.update(agents).set({ runtimeConfig: sql`${agents.runtimeConfig} - 'aiConnection'` }).where(eq(agents.id, c.agentId));
+
   it.each(histories)("an agent without an AI connection names no account on its runs, so nothing is read (%s history)", async history => {
     const c = await company();
-    // The agent's page keeps a connection that an update does not name. So the case takes it off the row, as it also made the row.
-    await db.update(agents).set({ runtimeConfig: sql`${agents.runtimeConfig} - 'aiConnection'` }).where(eq(agents.id, c.agentId));
+    await withoutConnection(c);
     const first = await c.firstTurn();
     await askInTurn(c, history, () => c.comment("Check the second span."));
     const next = await c.ended(c.issueId, 2);
     for (const run of [first, next]) expect(run.contextSnapshot).not.toHaveProperty("aiConnection");
     await verifyDenied(c, next, [first], history);
+  }, CASE_MS);
+
+  // The server's own next try starts with a copy of the record of the try before it. That one's account must not pass for its own.
+  it("a run without an AI connection does not keep the account that its copied record names, so nothing is read", async () => {
+    const c = await company(), first = await c.firstTurn(), away = join(root, "boxes", "away");
+    await writeFile(away, "");
+    await c.comment("Check the second span.");
+    await waitForCondition("the server's own next try", async () => (await c.runs(c.issueId))[2]?.status === "scheduled_retry", STEP_MS);
+    const [, fell, retry] = await c.runs(c.issueId);
+    expect(retry!.retryOfRunId).toBe(fell!.id);
+    expect(retry!.contextSnapshot?.aiConnection, "the copy names the account of the run before").toEqual(first.contextSnapshot?.aiConnection);
+    await withoutConnection(c);
+    await rm(away);
+    await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date() }).where(eq(heartbeatRuns.id, retry!.id)); // It would wait for a minute.
+    const next = await c.ended(c.issueId, 3);
+    expect(next.id).toBe(retry!.id);
+    expect(next.contextSnapshot).not.toHaveProperty("aiConnection");
+    await verifyRefused(c, next, [first]);
   }, CASE_MS);
 
   it("another model of the same provider on the same login still reads the earlier session", async () => {
@@ -2112,6 +2138,55 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     expect(handoff.includes(anyReason)).toBe(false);
     await verifyRefused(c, next, [first]);
   }, CASE_MS);
+
+  /** The reason that the person reads on the page, beside the line that a new session began. */
+  const reasonOnPage = async (c: Company, run: Run) => {
+    const lines = await db.select().from(issueComments).where(and(eq(issueComments.issueId, c.issueId), eq(issueComments.authorType, "system")));
+    const line = lines.find(comment => (comment.metadata as { sourceRunId?: string } | null)?.sourceRunId === run.id);
+    return (line?.metadata as { sections?: { rows: { label?: string; value?: string }[] }[] } | null | undefined)?.sections?.flatMap(section => section.rows).find(row => row.label === "Reason")?.value ?? null;
+  };
+
+  it("a turn that could not be saved is no reason for an agent without an AI connection, and the person reads why", async () => {
+    const c = await company();
+    await withoutConnection(c);
+    const first = await unsavedTurn(c);
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    expect(await reasonOnPage(c, next)).toBe("your last turn could not be saved, so this answer comes in a new conversation");
+    await verifyRefused(c, next, [first]);
+  }, CASE_MS);
+
+  // A start that fell before its turn keeps the saved conversation for the next try. When the provider can't open it then, that try ends too,
+  // and the person's next message is answered in a new conversation.
+  it.each([["an agent that may read the earlier session", true], ["an agent without an AI connection", false]] as const)("the saved conversation can't be opened any more: %s", async (_, connected) => {
+    const c = await company(), away = join(root, "boxes", "away");
+    if (!connected) await withoutConnection(c);
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1), { markers } = await records(first.id);
+    await writeFile(away, "");
+    await c.comment("Check the second span.");
+    await waitForCondition("the server's own next try", async () => (await c.runs(c.issueId))[2]?.status === "scheduled_retry", STEP_MS);
+    await writeFile(join(root, "forgets"), "");
+    await rm(away);
+    await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date() }).where(eq(heartbeatRuns.id, (await c.runs(c.issueId))[2]!.id)); // It would wait for a minute.
+    await waitForCondition("the try that can't open it", async () => {
+      // The server looks at such a run again by itself. It would wait longer each time.
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date() }).where(and(eq(nativeRunFinalizations.companyId, c.companyId), eq(nativeRunFinalizations.phase, "retryable_failure")));
+      return (await c.runs(c.issueId))[2]!.status === "failed";
+    }, STEP_MS);
+    const tried = (await c.runs(c.issueId))[2]!;
+    expect(tried.nativeSessionId, "it tried the saved one").toBe(first.nativeSessionId);
+    expect((await records(tried.id)).opens.map(open => open.method)).toContain("thread/resume");
+    await c.comment("Please go on.");
+    const next = await c.ended(c.issueId, 4);
+    expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await reasonOnPage(c, next)).toBe("the saved conversation could not be continued");
+    if (!connected) return verifyRefused(c, next, [first, tried]);
+    const { inputs, opens, reads } = await records(next.id);
+    expect(opens.map(open => [open.method, open.offered])).toEqual([["thread/start", true]]);
+    expect(handoffOf(inputs[0]!.text!)).toContain(anyReason + ": the saved one could not be continued.");
+    expect(reads[0]!.result).toMatchObject({ entries: [{ role: "user" }, { role: "assistant", text: markers!.first }] });
+  }, 2 * CASE_MS);
 
   /** The Runner stays for the next turn, so the next run of a new conversation waits until the last one is saved. The store refuses that
    * for as long as it waits. If the sandbox does not answer either, the run ends before it opens anything, and the server starts another
