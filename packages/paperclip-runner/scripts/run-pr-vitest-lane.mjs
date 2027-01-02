@@ -104,9 +104,29 @@ const nativeServerShardArgs = nativeLaneCount !== null && nativeLaneCount > 1
   ? ["--shard-index", String(nativeLaneIndex - 1), "--shard-count", String(nativeLaneCount)]
   : [];
 
+// Only pushes to the line have the full package matrix. Reuse its debug
+// binaries rather than compile a second Runner or send fixtures between jobs.
+const linePush = process.env.GITHUB_EVENT_NAME === "push" && process.env.GITHUB_REF === "refs/heads/future-line";
 const plannedCommands = [
   { command: "pnpm", args: ["run", "ensure:eval-build-deps"], cwd: packageRoot },
   { command: "pnpm", args: ["run", "build:rust"], cwd: packageRoot },
+  ...(linePush && laneIndex === 1 ? [{
+    command: process.execPath,
+    args: ["--import", "./packages/db/node_modules/tsx/dist/loader.mjs", "scripts/ci/line-warm-transition.mjs"],
+    cwd: workspaceRoot,
+    lineIntegration: true,
+  }] : []),
+  // The other eleven lifecycle integration files already run in the server lanes.
+  ...(linePush && laneIndex === Math.min(2, laneCount) ? [{
+    command: process.execPath,
+    args: [
+      "node_modules/vitest/vitest.mjs", "run", "--config", "tests/lifecycle-baseline/vitest.config.ts",
+      "server/test-baselines/lifecycle-heartbeat.test.ts", "--maxWorkers=2", "--retry=0",
+    ],
+    cwd: workspaceRoot,
+    env: { LIFECYCLE_BASELINE_LAYER: "integration" },
+    lineIntegration: true,
+  }] : []),
   ...(runPackageTests
     ? [{ command: "pnpm", args: ["exec", "vitest", "run", ...packageArgs], cwd: packageRoot }]
     : []),
@@ -139,11 +159,14 @@ for (const planned of plannedCommands) {
   const result = spawnSync(planned.command, planned.args, {
     cwd: planned.cwd,
     stdio: "inherit",
-    env: planned.args[0] === "exec" && planned.args[1] === "vitest" ? invocationEnv("vitest")
+    env: planned.env ? { ...process.env, ...planned.env }
+      : planned.args[0] === "exec" && planned.args[1] === "vitest" ? invocationEnv("vitest")
       // This lane has Runner binaries, so the fork's native suites join it (scripts/run-vitest-stable.mjs).
       : planned.args.includes("general-server-native-runner") ? { ...process.env, PAPERCLIP_CI_NATIVE_RUNNER_LANE: "1" } : process.env,
   });
   if (result.status !== 0) {
-    process.exit(result.status ?? 1);
+    // A failed line-only check must fail the job without suppressing its package tests.
+    if (planned.lineIntegration) process.exitCode = result.status ?? 1;
+    else process.exit(result.status ?? 1);
   }
 }

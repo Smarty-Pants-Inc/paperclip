@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "allowImportingTsExtensions": true, "erasableSyntaxOnly": true, "lib": ["ES2023", "DOM", "DOM.Iterable"], "module": "ESNext", "moduleResolution": "Bundler", "noEmit": true, "rootDir": "../..", "skipLibCheck": true, "types": ["node"], "typeRoots": ["../../server/node_modules/@types"] },
+  "include": ["*.ts", "kit/*.ts", "flows/*.ts", "example/**/*.ts"]
+}
