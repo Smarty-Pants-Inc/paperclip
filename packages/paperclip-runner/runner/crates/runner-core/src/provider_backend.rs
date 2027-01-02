@@ -3719,20 +3719,14 @@ impl CodexCommandExecutor {
                         state.runner_interrupted_provider_turn_id.as_ref() != Some(turn_id)
                     });
                 if ambiguous_start_never_created {
-                    // Fork
-                    let (code, found) = if provider.cut_off_turn_was_lost() {
-                        ("ambiguous_turn_start_lost", "had begun a turn that ended with its process; the next start goes on with its input")
-                    } else {
-                        ("ambiguous_turn_start_not_created", "never created a turn")
-                    };
                     state.ambiguous_turn_start_pending = false;
                     state.push_event(NormalizedProviderEvent {
                         event_type: "harness.diagnostic".to_owned(),
                         priority: EventPriority::P0,
                         payload: json!({
                             "provider": provider_label,
-                            "code": code,
-                            "message": format!("{provider_name} recovery proved from the resumed thread's history that the turn start a process loss interrupted {found}"),
+                            "code": "ambiguous_turn_start_not_created",
+                            "message": format!("{provider_name} recovery proved from the resumed thread's history that the turn start a process loss interrupted never created a turn"),
                             "paperclipAccepted": false,
                         }),
                     })?;
