@@ -1,12 +1,12 @@
 // Fork: a turn has ended and the person has the answer, but its save never reached the store. Then the newest state of the conversation lay on
 // a server's disk alone until somebody wrote again, and when the disk was gone first, the conversation went on without that turn. Real queue,
 // PostgreSQL, store boundary, executor and Runner, and server processes that are killed. The sandbox provider and the model are stand-ins.
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cp } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
@@ -64,7 +64,7 @@ describeEmbeddedPostgres("a finished turn whose save never reached the store", (
   const saves = async () => { const ids = (await t.runs()).map(run => run.id);
     return (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => `${ids.indexOf(row.runId) + 1} ${row.status}`).sort(); };
   const folders = (controller = t.controller) => existsSync(controller) ? readdirSync(controller, { recursive: true }).map(String).filter(name => /failover-backups\/(?:warm\/)?[^/]+$/.test(name) && !name.endsWith("/warm")) : [];
-  const leftOver = (controller?: string) => folders(controller).filter(name => name.includes("/.pending-"));
+  const leftOver = (controller?: string) => folders(controller).filter(name => name.includes("/.pending-") && !name.endsWith("-just-begun"));
   /** The copies of the newest turn on this disk: what was ready for the store, and the private one it was made from. */
   const copies = (controller = t.controller) => [...leftOver(controller), ...folders(controller).filter(name => name.endsWith("/warm/current"))].map(name => join(controller, name));
   const before = async () => (await t.turns()).map(turn => turn.before);
@@ -112,11 +112,15 @@ describeEmbeddedPostgres("a finished turn whose save never reached the store", (
     const other = await t.otherServer({ sameDisk: true });
     await looks();
     await lostSave(other);
+    // A server that has just begun to write a copy: nobody can say yet whose it is.
+    const begun = join(t.controller, leftOver()[0]!, "../warm/.pending-just-begun");
+    mkdirSync(join(begun, "runner"), { recursive: true });
     // Nobody writes.
     await expect.poll(saves, { timeout: 90_000 }).toEqual(["1 superseded", "2 current", "2 upload_failed"]);
     await expect.poll(() => leftOver(), { timeout: 10_000 }).toEqual([]);
     expect(uploads, "uploads").toHaveLength(1);
     expect(await t.runs(), "no run was needed").toHaveLength(2);
+    expect(existsSync(begun), "the folder that isn't known to be of this turn").toBe(true);
     disksAreGone();
     await answered(THIRD);
     expect(await before(), "turns the model already knew").toEqual([0, 1, 2]);
@@ -255,6 +259,21 @@ describeEmbeddedPostgres("a finished turn whose save never reached the store", (
     await refused();
   }, 500_000);
 
+  // A large server has many conversations whose last turn is in no save and on no disk of it. They are asked about first when they are newer.
+  boxIt("is found behind more than a thousand newer ones that nobody can store", async () => {
+    await task();
+    await lostSave(await t.otherServer({ sameDisk: true }));
+    await t.db.execute(sql`with others as (insert into heartbeat_runs (company_id, agent_id, status, runtime_mode, driver_kind, native_issue_id, native_session_id, finished_at)
+        select ${t.companyId}::uuid, ${t.agentId}::uuid, 'succeeded', 'native', 'pi_rpc', ${t.issueId}::uuid, gen_random_uuid(), now() + n * interval '1 millisecond' from generate_series(1, 1100) n returning id)
+      insert into agent_task_sessions (company_id, agent_id, adapter_type, task_key, last_run_id) select ${t.companyId}::uuid, ${t.agentId}::uuid, 'paperclip_runner', 'other-' || id, id from others`);
+    const rows = async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status).sort();
+    await looks();
+    await expect.poll(rows, { timeout: 120_000 }).toEqual(["current", "superseded", "upload_failed"]);
+    expect(uploads, "uploads").toHaveLength(1);
+    await t.db.execute(sql`delete from agent_task_sessions where agent_id = ${t.agentId}::uuid and task_key like 'other-%'`);
+    await t.db.execute(sql`delete from heartbeat_runs where agent_id = ${t.agentId}::uuid and native_session_id is not null and not exists (select 1 from native_run_finalizations f where f.run_id = heartbeat_runs.id)`);
+  }, 500_000);
+
   // The upload is written down only once the copy is packed and encrypted. Nothing in the database names a turn whose server fell before that.
   boxIt("is stored from the private copy when its server fell before the upload was written down", async () => {
     await task();
@@ -262,6 +281,8 @@ describeEmbeddedPostgres("a finished turn whose save never reached the store", (
     await lostSave(other);
     await t.db.delete(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, t.issueId), eq(nativeHarnessBackups.status, "pending")));
     rmSync(join(t.controller, leftOver()[0]!, "manifest.json"));
+    // Nor does it matter how long ago that was.
+    await t.db.update(agentTaskSessions).set({ updatedAt: new Date(Date.now() - 60 * 24 * 60 * 60_000) }).where(eq(agentTaskSessions.agentId, t.agentId));
     await looks();
     await expect.poll(saves, { timeout: 90_000 }).toEqual(["1 superseded", "2 current"]);
     await expect.poll(() => leftOver(), { timeout: 10_000 }).toEqual([]);

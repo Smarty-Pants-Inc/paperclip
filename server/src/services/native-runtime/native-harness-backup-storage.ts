@@ -56,7 +56,8 @@ type OfflineOwner = { kind: "offline_migration"; companyId: string; issueId: str
 /** Fork: the record of a turn that broke off (broken-off-turn.fork.ts). It is never the copy a conversation goes on from. */
 export type BrokenOffTurnOwner = { kind: "broken_off_turn"; companyId: string; issueId: string; runId: string; whose: Record<string, unknown> };
 /** Fork: a finished turn that is in no save, stored from a server's disk (finished-turn-save.fork.ts). The row of the upload names its server. */
-export type FinishedTurnOwner = { kind: "finished_turn"; companyId: string; issueId: string; runId: string; scopeDigest: string; uploader: string };
+export type FinishedTurnOwner = { kind: "finished_turn"; companyId: string; issueId: string; runId: string; scopeDigest: string; uploader: string;
+  /** Written in the same transaction that puts the save in front. */ published: (tx: Db) => Promise<void> };
 type InactiveSource = { root: string; manifestSha256: string; scopeDigest: string;
   normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
 const scope = (binding: Pick<Binding, "companyId" | "scopeDigest">) => and(
@@ -340,6 +341,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
         .where(and(scope(ref), eq(nativeHarnessBackups.status, "current")));
       await tx.update(nativeHarnessBackups).set({ status: "current", updatedAt: new Date(), ...(storeCheck ? { reference: { ...ref, storeCheck } } : {}) })
         .where(and(eq(nativeHarnessBackups.id, ref.id), eq(nativeHarnessBackups.status, "pending")));
+      if ("kind" in input.owner && input.owner.kind === "finished_turn") await input.owner.published(tx as unknown as Db);
       if ("kind" in input.owner && input.owner.kind === "settled_native_harness_backup") {
         await logActivity(tx as unknown as Db, { companyId: input.owner.companyId, actorType: "system", actorId: "native-harness-preservation",
           action: "native_harness_backup_preserved", entityType: "heartbeat_run", entityId: input.owner.runId,

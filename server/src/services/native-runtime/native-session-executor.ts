@@ -560,7 +560,7 @@ import {
   type NativeRunSpanScope,
   type NativeRunTrace,
 } from "./native-run-trace.js";
-import { createNativeHarnessBackupStamp, readNativeHarnessBackupStamp, verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
+import { createNativeHarnessBackupStamp, type NativeHarnessBackupStamp, readNativeHarnessBackupStamp, verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
@@ -9275,30 +9275,21 @@ export async function finishedTurnCopy(input: { db: Db; execution: NativeExecuti
   return { root: target, manifest };
 }
 
-/**
- * Fork: the stored copy takes the place of this server's own last one, and the sandbox of its turn gets its stamp, as after an ordinary save. Called
- * while nobody can start the task. The one before is only set aside, under a name that the expiration removes as well.
- */
-export async function placeFinishedTurn(tx: Db, input: { execution: NativeExecutionInput; runId: string; root: string; manifest: NativeHarnessBackupManifest }): Promise<void> {
-  const { execution, runId, root, manifest } = input, { companyId } = execution.binding;
-  const backups = harnessBackupRoot(scopedRunnerdStateRoot(execution)), current = resolve(backups, "current");
-  if (root !== current) {
-    const before = resolve(backups, `.expired-${randomUUID()}`), replaced = existsSync(current);
-    if (replaced) renameSync(current, before);
-    try { renameSync(root, current); }
-    catch (error) { if (replaced) renameSync(before, current); throw error; }
-    if (replaced) void removeNativeHarnessBackup(before).catch(error => { logger.warn({ ...boundedErrorFields(error), runId }, "could not remove the copy before a finished turn's"); });
-  }
+/** Fork: the sandbox of a finished turn gets the stamp of its save, as after an ordinary save. Written with the save itself: without it, a start that
+ * has lost that sandbox may not open what the store has. */
+export async function stampFinishedTurn(tx: Db, input: { execution: NativeExecutionInput; runId: string; root: string; manifest: NativeHarnessBackupManifest }): Promise<void> {
+  const { execution, runId, root, manifest } = input, { companyId } = execution.binding, scope = nativeSessionScopeDigest(execution);
   const box = { companyId, providerLeaseId: manifest.sourceProviderLeaseId };
-  const stamp = createNativeHarnessBackupStamp({ manifestPath: resolve(current, "manifest.json"), sessionScopeId: nativeSessionScopeKey(execution),
-    authorizedProviderLeaseId: manifest.sourceProviderLeaseId, normalizedSessionId: manifest.normalizedSessionId,
-    runnerInstanceId: manifest.runnerInstanceId, completedAt: manifest.completedAt });
+  const stamp: NativeHarnessBackupStamp = { schema: "paperclip.native-harness-backup-stamp.v2", normalizedSessionId: manifest.normalizedSessionId,
+    runnerInstanceId: manifest.runnerInstanceId, sessionScopeSha256: scope, sourceProviderLeaseId: manifest.sourceProviderLeaseId,
+    authorizedProviderLeaseId: manifest.sourceProviderLeaseId, manifestSha256: nativeHarnessBackupManifestSha256(await readFile(resolve(root, "manifest.json"))),
+    completedAt: manifest.completedAt };
   const stamps = { nativeHarnessBackup: stamp, ...await homeLeftOutMark(tx, box, manifest) };
   const before = sql`${environmentLeases.metadata}->'nativeHarnessBackup'`;
   await writeEnvironmentCleanup(tx, write => write.update(environmentLeases).set({ updatedAt: new Date(),
     metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(stamps)}::jsonb` })
     .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId), eq(environmentLeases.providerLeaseId, manifest.sourceProviderLeaseId),
-      or(sql`${before} is null`, sql`${before}->>'sessionScopeSha256' = ${stamp.sessionScopeSha256} and (${before}->>'completedAt')::timestamptz < ${stamp.completedAt}::timestamptz`))),
+      or(sql`${before} is null`, sql`${before}->>'sessionScopeSha256' = ${scope} and (${before}->>'completedAt')::timestamptz < ${stamp.completedAt}::timestamptz`))),
   { companyId, runId });
   await homeSavedWhole(tx, box, manifest);
 }
