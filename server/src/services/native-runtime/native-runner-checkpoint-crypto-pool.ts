@@ -26,6 +26,8 @@ export interface CheckpointDecryptPartInput {
 
 export interface CheckpointDecryptPartsRequest {
   readonly key: Uint8Array;
+  /** Fork: keys that only open what they encrypted before a key change. */
+  readonly readOnlyKeys?: readonly Uint8Array[];
   readonly binding: CheckpointCryptoBinding;
   readonly parts: readonly CheckpointDecryptPartInput[];
   readonly maxOutputLength: number;
@@ -55,6 +57,7 @@ type Job =
   | {
       kind: "decrypt";
       key: Uint8Array;
+      readOnlyKeys?: readonly Uint8Array[];
       binding: CheckpointCryptoBinding;
       parts: readonly CheckpointDecryptPartInput[];
       maxOutputLength: number;
@@ -109,6 +112,8 @@ function checkpointCryptoWorker(require: NodeJS.Require): void {
 
   const run = (job: Job): unknown => {
     const key = bytes(job.key);
+    const keys = [key, ...(job.kind === "decrypt" ? job.readOnlyKeys ?? [] : []).map(bytes)];
+    const keyId = (value: Buffer) => crypto.createHash("sha256").update(value).digest("hex").slice(0, 12);
     try {
       if (job.kind === "decrypt") {
         const results: Array<[string, string]> = new Array(job.parts.length);
@@ -130,18 +135,30 @@ function checkpointCryptoWorker(require: NodeJS.Require): void {
             });
           }
 
-          let raw: Buffer;
-          try {
-            const iv = Buffer.from(material.iv, "base64");
-            const tag = Buffer.from(material.tag, "base64");
-            const ciphertext = Buffer.from(material.ciphertext, "base64");
-            const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-            decipher.setAuthTag(tag);
-            const decrypted = decipher.update(ciphertext);
-            const final = decipher.final();
-            raw = final.length === 0 ? decrypted : Buffer.concat([decrypted, final]);
-          } catch (err) {
-            const keyFingerprint = crypto.createHash("sha256").update(key).digest("hex").slice(0, 12);
+          // The same choice as decryptWithKeys in local-encrypted-provider.ts.
+          const candidates = typeof material.keyId === "string" ? keys.filter(value => keyId(value) === material.keyId) : keys;
+          if (!candidates.length) {
+            throw new WorkerTaggedError({ kind: "provider_unavailable",
+              message: `Secret decryption failed. This value was encrypted with the secrets master key ${String(material.keyId)}, which this server does not have. `
+                + "Add that key to PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY." });
+          }
+          const iv = Buffer.from(material.iv, "base64");
+          const tag = Buffer.from(material.tag, "base64");
+          const ciphertext = Buffer.from(material.ciphertext, "base64");
+          let raw: Buffer | undefined;
+          let err: unknown;
+          for (const candidate of candidates) {
+            try {
+              const decipher = crypto.createDecipheriv("aes-256-gcm", candidate, iv);
+              decipher.setAuthTag(tag);
+              const decrypted = decipher.update(ciphertext);
+              const final = decipher.final();
+              raw = final.length === 0 ? decrypted : Buffer.concat([decrypted, final]);
+              break;
+            } catch (failure) { err ??= failure; }
+          }
+          if (!raw) {
+            const keyFingerprint = keyId(candidates[0]!);
             throw new WorkerTaggedError({
               kind: "provider_unavailable",
               message:
@@ -206,6 +223,7 @@ function checkpointCryptoWorker(require: NodeJS.Require): void {
           part: item.part,
           material: {
             scheme: "local_encrypted_v1",
+            keyId: keyId(key),
             iv: iv.toString("base64"),
             tag: tag.toString("base64"),
             ciphertext: ciphertext.toString("base64"),
@@ -214,7 +232,7 @@ function checkpointCryptoWorker(require: NodeJS.Require): void {
       }
       return rows;
     } finally {
-      key.fill(0);
+      for (const value of keys) value.fill(0);
     }
   };
 
@@ -257,7 +275,7 @@ const running = new Map<Worker, Pending>();
 let nextId = 0;
 
 function eraseKey(job: Job) {
-  if (job.key.byteLength > 0) job.key.fill(0);
+  for (const key of [job.key, ...(job.kind === "decrypt" ? job.readOnlyKeys ?? [] : [])]) if (key.byteLength > 0) key.fill(0);
 }
 
 function reconstructError(error: WorkerError): Error {
@@ -338,7 +356,7 @@ function dispatch() {
     try {
       worker.postMessage(
         { id: pending.id, job: pending.job } satisfies WorkerRequest,
-        [pending.job.key.buffer as ArrayBuffer],
+        [pending.job.key, ...(pending.job.kind === "decrypt" ? pending.job.readOnlyKeys ?? [] : [])].map(key => key.buffer as ArrayBuffer),
       );
     } catch (error) {
       eraseKey(pending.job);
@@ -370,6 +388,7 @@ export function decryptCheckpointPartsOffThread(
   return submit({
     kind: "decrypt",
     key: exact(request.key),
+    readOnlyKeys: (request.readOnlyKeys ?? []).map(exact),
     binding: request.binding,
     parts: request.parts,
     maxOutputLength: request.maxOutputLength,

@@ -10,7 +10,7 @@ import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { HELD_OUTPUT_KEY, SOURCE_DIGEST_KEY, withoutHeldOutput } from "../../redaction.js";
 import { createHmac } from "node:crypto";
-import { deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
+import { deriveLocalEncryptedInstanceSecretsForReading } from "../../secrets/local-encrypted-provider.js";
 import { logger } from "../../middleware/logger.js";
 import type { StoredSecretVersionMaterial } from "../../secrets/types.js";
 import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
@@ -226,7 +226,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   /** The held output restored from the run's last stored event, once, before this port redacts its first event. */
   #heldRestore: Promise<void> | null = null;
   #heldRestored = false;
-  #digestKey: string | undefined;
+  #digestKeys: string[] | undefined;
   /** Per source instance, the last source event stored before this port: a re-delivered one keeps its stored row. */
   readonly #restoredThrough = new Map<string, number>();
   #redactedDeltaBytes = 0;
@@ -636,7 +636,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         const storedReplay = originalSha === nativeSha256(stored.event);
         if (!storedReplay && stored.digest === null) {
           // `event` is the delivery masked on its own (above): the store compares it with the row.
-        } else if (!storedReplay && (stored.event.sourceSeq !== event.sourceSeq || stored.digest !== sourceDigest)) {
+        } else if (!storedReplay && (stored.event.sourceSeq !== event.sourceSeq || !this.#sourceDigests(originalSha).includes(stored.digest!))) {
           throw new Error("native_event_source_payload_conflict");
         } else {
           event = stored.event;
@@ -1080,12 +1080,17 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
 
   /** A keyed hash of an event as the runner sent it (the instance's secret key), or null when no key can be read. */
   #sourceDigest(originalSha: string): string | null {
+    return this.#sourceDigests(originalSha)[0] ?? null;
+  }
+
+  /** Fork: the first is stored. An event stored before a change of the master key is recognised by one of the others. */
+  #sourceDigests(originalSha: string): string[] {
     try {
-      this.#digestKey ??= deriveLocalEncryptedInstanceSecret("native-source-digest");
+      this.#digestKeys ??= deriveLocalEncryptedInstanceSecretsForReading("native-source-digest");
     } catch {
-      return null;
+      return [];
     }
-    return createHmac("sha256", this.#digestKey).update(originalSha).digest("hex");
+    return this.#digestKeys.map(key => createHmac("sha256", key).update(originalSha).digest("hex"));
   }
 
   async replayEvents(input: ReplayControlPlaneEventsInput) {

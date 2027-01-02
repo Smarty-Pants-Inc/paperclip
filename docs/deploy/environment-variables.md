@@ -413,6 +413,7 @@ a refusal should leave the current deployment serving.
 |----------|---------|-------------|
 | `PAPERCLIP_SECRETS_MASTER_KEY` | (from file) | 32-byte encryption key (base64/hex/raw) |
 | `PAPERCLIP_SECRETS_MASTER_KEY_FILE` | `~/.paperclip/.../secrets/master.key` | Path to key file |
+| `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY` | (none) | Earlier or coming keys that only decrypt, once the master key is changed (see [Secrets](/deploy/secrets)) |
 | `PAPERCLIP_SECRETS_STRICT_MODE` | `false` | Require secret refs for sensitive env vars |
 
 ## Agent Runtime (Injected into agent processes)
