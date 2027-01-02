@@ -295,7 +295,7 @@ const preDispatchSourceStatement = preparedStatement((db: Db) =>
     .prepare("native_predispatch_source_issue"),
 );
 
-function mayHaveFailedBeforeDispatch(run: Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "errorCode" | "resultJson">) {
+export function mayHaveFailedBeforeDispatch(run: Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "errorCode" | "resultJson">) {
   const recovery = parseObject(run.resultJson?.executionRecovery);
   return recovery.providerWorkStarted !== true && (recovery.providerWorkStarted === false ||
     hasNativePreDispatchFailureRecord(run.resultJson) ||
