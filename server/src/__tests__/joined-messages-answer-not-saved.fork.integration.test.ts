@@ -695,6 +695,44 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     }, 60_000);
   }
 
+  for (const shape of ["both opened it", "one joined it"] as const) {
+    it(`the answer's first request was refused, and the turn ends before the next try (${shape}): the answer takes them along`, async () => {
+      const turn = await oneTurn(shape), { agentId, runId } = turn, card = await turn.ask(runId, question);
+      const startsOnDemand = (wakeOnDemand: boolean) => db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+      await startsOnDemand(false);
+      await turn.close(card, "respond", runId);
+      expect(await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `question-response:${card.id}`))).toEqual([{ status: "skipped" }]);
+      await startsOnDemand(true);
+      await turn.end(runId);
+      expect(await turn.holds(runId), "the question goes on holding both").toEqual(["beans", "peas"]);
+      await delivers().deliver(card.id);
+      await turn.pass();
+      expect(await turn.rest()).toEqual(["mint", "roses", "<answered> with beans"]);
+    }, 60_000);
+
+    it(`the answer couldn't be delivered, and then the turn ends (${shape}): they come back at their place, also what the question was about`, async () => {
+      const turn = await oneTurn(shape), { companyId, issueId, runId } = turn, card = await turn.ask(runId, question);
+      await issueThreadInteractionService(other).answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id, north, { userId: "person" });
+      const delivery = delivers(async () => { throw new Error("no wake"); });
+      await expect.poll(async () => (await delivery.deliver(card.id))?.status, { timeout: 10_000 }).toBe("failed");
+      await turn.end(runId);
+      expect(await turn.rest()).toEqual(before);
+    }, 60_000);
+
+    it(`he answers a question about the last that joined, while the turn works (${shape}): all the others come right behind the answer`, async () => {
+      const turn = await oneTurn(shape), { runId, names } = turn, acks = ((await turn.result()).queuedSteeringAcknowledgements ?? {}) as Record<string, { queueId: string }>;
+      await db.delete(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.seq, 11))); // PEAS' entry, written again with GARLIC's.
+      await turn.joins(runId, { ...Object.fromEntries(Object.entries(acks).map(([id, ack]) => [names.get(id)!, ack.queueId])), garlic: await turn.say("garlic", 50, "cancelled") });
+      const card = await turn.ask(runId, question);
+      await db.update(issueThreadInteractions).set({ sourceCommentId: names.get("garlic")! }).where(eq(issueThreadInteractions.id, card.id));
+      await turn.close(card, "respond", runId);
+      await turn.end(runId);
+      const turns = await turn.rest();
+      expect(turns[turns.indexOf("<answered>") + 1]).toBe("beans+peas");
+      expect(turns.filter(one => one !== "<answered>" && one !== "beans+peas")).toEqual(["mint", "roses"]);
+    }, 60_000);
+  }
+
   for (const when of ["before the turn's end", "after it", "while the card still held them"]) it(`two opened the turn, and its reply answers only a third that joined, saved ${when}: both come back`, async () => {
     const turn = await oneTurn(), { companyId, runId } = turn, held = when.startsWith("while");
     await turn.joins(runId, { garlic: await turn.say("garlic", 50, "cancelled") });
