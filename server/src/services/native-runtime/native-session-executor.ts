@@ -165,6 +165,7 @@ import { awaitAcceptanceLeftOpen, provesNotTaken } from "../open-steering-accept
 import { asAgentCall, errorForLog, takenOverRunAttached } from "../takeover-preparation.fork.js";
 import {
   coldAdmissionTimeoutMs,
+  isResumeProbeCommand,
   nativeRunAttachReservedBytes,
   releasedResumeAdmissionTimeoutMs,
   savedProviderIsStopped,
@@ -5254,6 +5255,12 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   return backupLifecycle === "absent" ? "indeterminate" : backupLifecycle;
 }
 
+/** Fork: the proofs for a Runner that ended while it was idle are made for Pi in a Boat sandbox. */
+function isPiOnBoat(target: AdapterExecutionTarget | null | undefined, execution: { provider: { kind: string } }):
+  target is Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }> {
+  return target?.kind === "remote" && target.transport === "sandbox" && target.providerKey === "boat" && execution.provider.kind === "pi_rpc";
+}
+
 /** True when the journal's last turn.start (any status) completed and nothing after it asked the Runner to close: no
  * runner.drain, runner.suspend or runner.shutdown, in any state. The Runner may still have suspended itself on its
  * own idle timer, so this alone never opens the gate: the box must also read `ready` (boxRunnerReadsReady). */
@@ -5293,7 +5300,7 @@ async function boxRunnerReadsReady(target: Extract<AdapterExecutionTarget, { kin
  * (resumed_not_suspended).
  * Only a command-reached sandbox Runner (runner, no plugin task) has a custody copy. Never throws: false keeps the gate. */
 async function custodyCopyOverOwedClose(root: string, identity: RunnerdDurableIdentity,
-  target: AdapterExecutionTarget, portableSourceTaskId: string | undefined,
+  target: AdapterExecutionTarget, portableSourceTaskId: string | undefined, piOnBoat: boolean,
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>): Promise<boolean> {
   if (portableSourceTaskId || target.kind !== "remote" || target.transport !== "sandbox" || !target.runner || target.runnerTask
     || target.sandboxLeaseAcquisition?.outcome !== "resumed" || runnerdAuthorityLifecycle(root, identity) !== "absent") return false;
@@ -5303,7 +5310,10 @@ async function custodyCopyOverOwedClose(root: string, identity: RunnerdDurableId
       NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
     // One parsed object: the helper returns that same object unless it stripped exactly the owed close.
     owed = withoutOwedRunnerClose(control) !== control;
-    if (!owed && !runnerNeverClosedAfterLastTurn(control)) return false;
+    // Fork: a server that takes a Pi turn over asks the Runner a question by a runner.drain: that one asks for no close.
+    const asked = piOnBoat && Array.isArray(control.commands)
+      ? { ...control, commands: control.commands.filter(command => !isResumeProbeCommand(record(command))) } : control;
+    if (!owed && !runnerNeverClosedAfterLastTurn(asked)) return false;
   } catch {
     return false;
   }
@@ -16996,6 +17006,15 @@ async function executePaperclipNativeSessionAttempt(
     try { await detachReleasedWarmNativeSession(restartedOwner); }
     finally { forgetWarmNativeSession(restartedOwnerScope, restartedOwner); }
   }
+  // Fork: a Runner that this server took over from another one is no child process here. Its end shows only in a look into the
+  // sandbox, which cannot be had while the sandbox restarts, so the next message can be faster than the transport. Look once now,
+  // and briefly: a start that dies while it waits leaves its message unanswered. Without proof, go on as if nobody had looked.
+  const idleOwner = warmNativeSessions.get(restartedOwnerScope);
+  if (canRecoverWarmOwner && input.useRunnerd && isPiOnBoat(restartedTarget, input.execution)
+    && restartedTarget.sandboxLeaseAcquisition?.outcome === "resumed" && input.execution.session.lifecyclePolicy.mode === "warm"
+    && idleOwner && idleOwner.runId !== input.execution.binding.runId) {
+    await nativeSessionDiagnostics(idleOwner.session)?.lookForTakenOverRunner();
+  }
   // A sandbox stopped outside this server keeps its allocation (and, for a while, its processes), but
   // the idle owner's transport lost its Runner and closed itself: the close it queued reached no
   // Runner, and the durable journal still owes it. The cached session no longer speaks for the Runner.
@@ -17352,7 +17371,7 @@ async function executePaperclipNativeSessionAttempt(
     if (durableIdentityMatchesSession(identity, input.execution) && identity.runId !== input.execution.binding.runId &&
         !resumedOtherSandbox &&
         (await runnerdAuthorityLifecycleWithVerifiedBackup({ db: input.db, root, identity, execution: input.execution, allowVerifiedBackup: true }) !== "suspended"
-          || await custodyCopyOverOwedClose(root, identity, taskTarget, portableSource?.taskId, input.onLog))) {
+          || await custodyCopyOverOwedClose(root, identity, taskTarget, portableSource?.taskId, isPiOnBoat(taskTarget, input.execution), input.onLog))) {
       remoteWarmRecovery = await inspectRemoteWarmSessionRecovery({
         db: input.db, execution: input.execution, target: input.runnerExecutionTarget, identity,
         portableSourceTaskId: portableSource?.taskId,
@@ -24711,6 +24730,9 @@ function remoteRunnerRecoveryTarget(target: AdapterExecutionTarget | null | unde
   };
 }
 
+/** Fork: how long the next message's start waits to hear whether a Runner that was taken over has ended. */
+const TAKEN_OVER_RUNNER_LOOK_MS = 2_000;
+
 /** Verify remote ownership before exposing the transport's authenticated adoption path. */
 export async function verifyRemoteRunnerReattachment(input: {
   claim: Pick<Extract<
@@ -24849,6 +24871,16 @@ export async function verifyRemoteRunnerReattachment(input: {
     ...processIdentity,
     processGroupId: null,
     isAlive: async () => (await check()).alive,
+    /** Fork: true only when this check proves that very process gone: it is not running, or its number belongs to a later
+     * start. Any other answer, or none in time, proves nothing and is false. The limit is on the wait itself: a command's own
+     * limit does not end the call to the provider when its reply is lost. */
+    provenEnded: () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<boolean>(resolve => { timer = setTimeout(resolve, TAKEN_OVER_RUNNER_LOOK_MS, false); });
+      const look = check(undefined, Date.now() + TAKEN_OVER_RUNNER_LOOK_MS).then(({ alive }) => !alive,
+        (error: unknown) => readRemoteRunnerRecoveryError(error)?.reason === "process_generation_changed");
+      return Promise.race([look, late]).finally(() => clearTimeout(timer));
+    },
     signal: async (signal: NodeJS.Signals) => (await check(signal)).alive,
   };
 }
@@ -30152,8 +30184,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // and both the Runner and provider journals are idle and settled at the acknowledged cut under the claimed identity,
   // which the private copy below also keeps before anything touches the box. Anything else keeps today's failure.
   let checkedIdleRunner: CheckedIdleRunner | undefined;
-  const bootProofEligible = remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat"
-    && input.execution.provider.kind === "pi_rpc";
+  const bootProofEligible = isPiOnBoat(remoteTarget, input.execution);
   const exitedIdleWarmPredecessorApplies = (
     error: unknown,
     recovery: NonNullable<typeof input.remoteWarmRecovery>,
@@ -30348,6 +30379,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const diagnosticOwner = { companyId: input.execution.binding.companyId,
     runId: input.execution.binding.runId, sessionScope: nativeSessionScopeKey(input.execution) };
   const diagnostics = NativeSessionDiagnostics.logging(diagnosticOwner, nativeSessionKey(input.execution));
+  if (adoptedProcess && "provenEnded" in adoptedProcess) diagnostics.runnerTakenOver(adoptedProcess.provenEnded);
   const diagnosticLease = diagnostics.activate(diagnosticOwner, input.onLog);
   input.onDiagnosticLease?.(diagnosticLease);
   // Artifact and provider-pack setup above needs only the original configured

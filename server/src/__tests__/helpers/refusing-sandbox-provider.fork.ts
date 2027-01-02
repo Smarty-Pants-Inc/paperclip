@@ -158,6 +158,11 @@ const say = frame => {
     return;
   }
   if (limited && frame.params?.item?.type === "agentMessage") frame.params.item.phase = "final_answer";
+  // Pi answers in words and never calls the finish tool.
+  if (existsSync(shared + "/words-only")) {
+    if (frame.method === "item/tool/call") return void child.stdin.write(JSON.stringify({ id: frame.id, result: { success: true, contentItems: [] } }) + "\\n");
+    if (frame.params?.item?.type === "agentMessage") frame.params.item.phase = "final_answer";
+  }
   if (limited && frame.method === "turn/completed") limited = false;
   if (frame.method === "item/tool/call") {
     frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
@@ -365,12 +370,15 @@ function killAll(pid: number, named?: string) {
   }
 }
 
-/** The Runners alive on the network of this box, as the host knows them. */
+/** The Runners alive on the network of this box, as the host knows them. A program that a Runner starts carries the Runner's
+ * command line for a moment, so a Runner's own child is none. */
 function runnersOf(pid: number): number[] {
+  const parent = (id: number) => { try { return Number(/PPid:\s*(\d+)/.exec(readFileSync(`/proc/${id}/status`, "utf8"))![1]); } catch { return 0; } };
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
-  return !own || own === network(process.pid) ? [] : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
+  const found = !own || own === network(process.pid) ? [] : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
     && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).map(Number);
+  return found.filter(id => !found.includes(parent(id)));
 }
 
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | number | "gone", cutOff: () => boolean, bootsAnew: () => boolean, ownProcesses = false, ownServices = false) {
@@ -818,13 +826,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const endServer = await crossProcessServer(db, temporary.connectionString, heartbeat);
 
   const others: ChildProcess[] = [];
-  /** Another server on the same database, storage and provider: a process of its own, with its own disk. `sameDisk`: with this one's, as after a restart. */
-  async function otherServer(options: { sharesWork?: boolean | "later"; sameDisk?: boolean } = {}) {
+  /** Another server on the same database, storage and provider: a process of its own, with its own disk. `sameDisk`: with this one's, as after a restart.
+   * `sameHome`: only the home with the agents' files is this one's; what it knows of its Runners is its own. */
+  async function otherServer(options: { sharesWork?: boolean | "later"; sameDisk?: boolean; sameHome?: boolean } = {}) {
     const own = join(root, `server${others.length}`);
     await mkdir(join(own, "home"), { recursive: true });
     const child = fork(join(import.meta.dirname, "../fixtures/server-process.fork.ts"), { stdio: ["ignore", "inherit", "inherit", "ipc"],
       serialization: "advanced", execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
-      env: { ...process.env, ...(options.sameDisk ? {} : { PAPERCLIP_HOME: join(own, "home"), PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller") }),
+      env: { ...process.env, ...(options.sameDisk || options.sameHome ? {} : { PAPERCLIP_HOME: join(own, "home") }), ...(options.sameDisk ? {} : { PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller") }),
         NODE_EXTRA_CA_CERTS: join(root, "c"),
         ...(options.sharesWork ? { SERVER_PROCESS_SHARES_WORK: String(options.sharesWork) } : {}), SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
     others.push(child);
@@ -908,6 +917,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     workOn: (other: string) => { task = other; },
     /** The next turn runs into the tool-call limit. */
     limitNextTurn: () => writeFile(join(shared, "limit-next-turn"), ""),
+    /** Turns end with the model's words, without the finish tool. */
+    wordsOnly: () => writeFile(join(shared, "words-only"), ""),
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     /** From now on each turn writes a line into the task's folder. */
     worksInFolder: () => writeFile(join(shared, "works"), ""),

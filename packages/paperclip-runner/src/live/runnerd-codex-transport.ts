@@ -806,6 +806,13 @@ export function controllerAcceptedTurnStartId(commands: readonly unknown[], opti
   return bound(providerTurnId) ? providerTurnId : null;
 }
 
+const RESUME_PROBE_COMMAND_PREFIX = "command_resume_probe_";
+/** Fork: the runner.drain that a server sends as a question when it reopens the authority of a turn (see recoveryProbeCommandId).
+ * The Runner only answers it. It asks for no close. */
+export function isResumeProbeCommand(command: { type?: unknown; commandId?: unknown }): boolean {
+  return command.type === "runner.drain" && String(command.commandId).startsWith(RESUME_PROBE_COMMAND_PREFIX);
+}
+
 function recoveredRunAttachment(state: {
   commands: readonly {
     commandId: string;
@@ -9038,7 +9045,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#authorityRunId() !== desiredIdentity.runId));
     const recoveryProbeCommandId =
       warmRecovery === null && exactAuthority && runAttachment === null
-        ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
+        ? `${RESUME_PROBE_COMMAND_PREFIX}${randomUUID().replaceAll("-", "")}`
         : null;
     if (recoveryProbeCommandId !== null) {
       this.#openingCommandId = recoveryProbeCommandId;
