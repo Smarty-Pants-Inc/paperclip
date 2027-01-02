@@ -488,7 +488,7 @@ interface PluginToolExecuteRequest {
   /** Parameters matching the tool's declared JSON Schema. */
   parameters?: unknown;
   /** Agent run context. projectId may be omitted or null when the run has no project. */
-  runContext: Omit<ToolRunContext, "projectId"> & { projectId?: string | null };
+  runContext: Omit<ToolRunContext, "projectId" | "connection" | "chat"> & { projectId?: string | null };
 }
 
 export function pluginWebhookJsonbValue<T>(value: T): T {
@@ -1115,7 +1115,14 @@ export function pluginRoutes(
     }
     // A run can have no project. Plugins then get an empty projectId, the same
     // value the tool gateway sends, so both paths give plugins one contract.
-    const runContext: ToolRunContext = { ...requestedRunContext, projectId: requestedProjectId ?? "" };
+    // Only these four fields come from the caller: the host alone sets the rest
+    // of a run context, such as `chat`.
+    const runContext: ToolRunContext = {
+      agentId: requestedRunContext.agentId,
+      runId: requestedRunContext.runId,
+      companyId: requestedRunContext.companyId,
+      projectId: requestedProjectId ?? "",
+    };
 
     assertCompanyAccess(req, runContext.companyId);
     const scopeError = await validateToolRunContextScope(runContext);

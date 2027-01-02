@@ -2758,6 +2758,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         runId: runCtx.runId ?? randomUUID(),
         companyId: runCtx.companyId ?? "company-test",
         projectId: runCtx.projectId ?? "project-test",
+        ...(runCtx.chat ? { chat: runCtx.chat } : {}),
       };
       return await handler(params, ctxToPass) as T;
     },
@@ -2775,6 +2776,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         runId: runCtx.runId ?? randomUUID(),
         companyId: runCtx.companyId ?? "company-test",
         projectId: runCtx.projectId ?? "project-test",
+        ...(runCtx.chat ? { chat: runCtx.chat } : {}),
         connection: {
           id: connection.id ?? "connection-test",
           appSlug,
