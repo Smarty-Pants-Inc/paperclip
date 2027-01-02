@@ -20,6 +20,7 @@ const pull = z.object({ state: z.enum(["open", "closed"]), merged: z.boolean(),
 const part = z.intersection(commit, z.object({ parents: z.array(z.unknown()) }));
 const comparison = z.object({ status: z.enum(["ahead", "identical", "behind", "diverged"]) });
 export class UnavailableVersion extends Error {}
+class UnlistedBuild extends Error {}
 export class RetryVersion extends Error {
   constructor(readonly after?: number) { super(); }
 }
@@ -29,8 +30,9 @@ type Get = (path: string) => Promise<unknown>;
 // an interrupted request, denial or malformed page isn't a negative answer.
 // The booking also carries its answers between servers and releases.
 type Cache = {
+  builds: Map<string, Promise<boolean>>;
   compares: Map<string, Promise<boolean>>;
-  histories: Map<string, Promise<{ ids: Set<string>; last: boolean }>>;
+  histories: Map<string, Promise<{ ids: Map<string, string>; last: boolean }>>;
   commits: Map<string, Promise<Commit>>;
   pulls: Map<string, Promise<z.infer<typeof pull>>>;
   parts: Map<string, Promise<Commit[]>>;
@@ -52,9 +54,10 @@ export async function checkVersions(db: Db, watch: Watch, fleet: Fleet, previous
   login: string, get: Get): Promise<VersionState & { open?: boolean }> {
   let cache = caches.get(db);
   if (!cache) caches.set(db, cache = {
-    compares: new Map(), histories: new Map(), commits: new Map(), pulls: new Map(), parts: new Map(),
+    builds: new Map(), compares: new Map(), histories: new Map(), commits: new Map(), pulls: new Map(), parts: new Map(),
   });
-  const state: VersionState = previous?.login === login ? { ...previous, contains: { ...previous.contains } }
+  const state: VersionState = previous?.login === login
+    ? { ...previous, contains: { ...previous.contains }, ...(previous.twins ? { twins: { ...previous.twins } } : {}) }
     : { login, contains: {} };
   const builds = fleet.builds.filter(build => state.contains![build] === undefined);
   if (!builds.length && previous?.login === login) return state;
@@ -95,7 +98,17 @@ export async function checkVersions(db: Db, watch: Watch, fleet: Fleet, previous
     });
   };
 
+  // A build can have commits that GitHub never gets. That says nothing about
+  // the change, and nothing about the next build: leave it unanswered.
+  const listed = (build: string) => remember(cache.builds, login + build, 512, () => readCommit(build).then(() => true, error => {
+    if (error instanceof UnavailableVersion) return false;
+    throw error;
+  }));
   for (const build of builds) {
+    if (await cache.builds.get(login + build) === false) {
+      if (watch.sha) await readCommit(watch.sha);
+      continue;
+    }
     const ancestor = (id: string) => remember(cache.compares, login + id + build, 32_768, async () => {
       const path = `compare/${id}...${build}?per_page=1&page=2`;
       try {
@@ -106,34 +119,46 @@ export async function checkVersions(db: Db, watch: Watch, fleet: Fleet, previous
         // before treating that as a negative comparison.
         if (!(error instanceof UnavailableVersion)) throw error;
         await readCommit(id);
-        await readCommit(build);
+        if (!await listed(build)) throw new UnlistedBuild();
         return false;
       }
     });
     // Page lazily: a booking that found its title on page one shouldn't
     // wait for page thirty. Keep completed pages across a timeout.
-    const equivalent = async (change: Commit) => {
+    const twin = async (change: Commit) => {
       for (let page = 1; page <= 30; page++) {
         const { ids, last } = await remember(cache.histories, login + build + ":" + page, 1920, async () => {
           const rows = z.array(commit).parse(await get(`commits?sha=${build}&per_page=100&page=${page}`));
           if (!rows.length && page === 1) throw new UnavailableVersion();
-          return { ids: new Set(rows.map(row => row.identity)), last: rows.length < 100 };
+          return { ids: new Map(rows.map(row => [row.identity, row.sha.slice(0, 7)])), last: rows.length < 100 };
         });
-        if (ids.has(change.identity)) return true;
+        const found = ids.get(change.identity);
+        if (found) return found;
         if (last) break;
       }
-      return false;
+      return null;
     };
-    if (watch.sha) {
-      state.contains![build] = await ancestor(watch.sha) || await equivalent(await readCommit(watch.sha));
-    } else if (info?.merged && info.merge_commit_sha && await ancestor(info.merge_commit_sha)) {
-      state.contains![build] = true;
-    } else {
-      let all = true;
-      for (const change of await changes()) {
-        if (!await ancestor(change.sha) && !await equivalent(change)) { all = false; break; }
+    // A reworked commit often keeps its time and title. Remember that this was
+    // the match, so that the wake can say so.
+    const equivalent = async (change: Commit) => {
+      const found = await twin(change);
+      if (found) (state.twins ??= {})[build] ??= found;
+      return found !== null;
+    };
+    try {
+      if (watch.sha) {
+        state.contains![build] = await ancestor(watch.sha) || await equivalent(await readCommit(watch.sha));
+      } else if (info?.merged && info.merge_commit_sha && await ancestor(info.merge_commit_sha)) {
+        state.contains![build] = true;
+      } else {
+        let all = true;
+        for (const change of await changes()) {
+          if (!await ancestor(change.sha) && !await equivalent(change)) { all = false; break; }
+        }
+        state.contains![build] = all;
       }
-      state.contains![build] = all;
+    } catch (error) {
+      if (!(error instanceof UnlistedBuild)) throw error;
     }
   }
   return info && !info.merged ? { ...state, open: true } : state;

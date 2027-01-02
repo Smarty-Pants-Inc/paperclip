@@ -237,6 +237,10 @@ async function pollVersions(db: Db, now: Date, signal: AbortSignal) {
       const versions = state.versions!;
       const names = (issue.executionPolicy?.monitor as { wakeWhen: string[] }).wakeWhen;
       const all = watches(issue, names, state.booking).filter(w => w.watch.hours !== undefined);
+      // What couldn't be read with the last servers is asked again with these.
+      if (versions.fleet !== fleet.key) for (const known of Object.values(versions.names)) {
+        if (known.retryAt === dormant) delete known.retryAt;
+      }
       const waits = all.filter(w => (versions.names[w.watch.name]?.retryAt ?? 0) <= time);
       for (const w of waits) w.version = { fleet, previous: versions.names[w.watch.name], initial: false };
       versions.fleet = fleet.key;

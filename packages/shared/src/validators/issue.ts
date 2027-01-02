@@ -591,8 +591,9 @@ export const issueExecutionMonitorStateSchema = z.object({
     versions: z.object({
       fleet: z.string(), at: z.number().nullable(), claim: z.string().optional(),
       names: z.record(z.string(), z.object({
-        since: z.number().optional(), retryAt: z.number().optional(), login: z.string().optional(),
-        contains: z.record(z.string(), z.boolean()).optional(),
+        since: z.number().optional(), unknownSince: z.number().optional(), retryAt: z.number().optional(),
+        login: z.string().optional(), contains: z.record(z.string(), z.boolean()).optional(),
+        twins: z.record(z.string(), z.string()).optional(),
       })),
     }).optional(),
     deferredSince: z.record(z.string(), z.number()).optional(),

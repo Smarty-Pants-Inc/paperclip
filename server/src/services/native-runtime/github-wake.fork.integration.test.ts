@@ -186,7 +186,7 @@ describe("GitHub events on native one-shot monitors", () => {
       const announce = (commit: string) => client.execute(sql`select pg_advisory_lock_shared(k, v) from
         (values ${sql.join(commit.match(/.{8}/g)!.map((word, i) => sql`(${0x52554e30 + i}::int, ${parseInt(word, 16) | 0}::int)`), sql`, `)}) pieces(k,v)`);
       if (version) await announce(version);
-      return { announce, stop: () => client.execute(sql`update controller_instances set stopped_at = now() where boot_id = ${boot}`),
+      return { announce, silence: () => client.execute(sql`select pg_advisory_unlock_all()`), stop: () => client.execute(sql`update controller_instances set stopped_at = now() where boot_id = ${boot}`),
         die: () => client.$client.end({ timeout: 0 }) };
     }
 
@@ -345,6 +345,10 @@ describe("GitHub events on native one-shot monitors", () => {
       const wire = paths.length;
       const errors: unknown[] = [];
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => errors.push(err) });
+      // Only the server that leads the timers looks.
+      const { registerRunStartHandover } = await import("../run-start-handover.js");
+      registerRunStartHandover({ subscribe: () => () => {},
+        readReadiness: () => ({ self: { bootId: randomUUID(), epoch: 1 }, peers: [] }) } as never);
       try {
         await registerGitHubWatches(db, coordinator, () => true, new AbortController().signal).ready;
         expect(coordinator.nextWakeAt()).toBeNull();
@@ -360,7 +364,7 @@ describe("GitHub events on native one-shot monitors", () => {
         expect(errors).toEqual([]);
         expect(paths.length).toBe(wire);
         console.info("Version monitors: 200 timers", { booking, newBuild: wire, compare, history, login: calls - loginCalls, idle: total?.n });
-      } finally { await coordinator.stop(); }
+      } finally { registerRunStartHandover(null); await coordinator.stop(); }
     }, 90_000);
 
     it("keeps the date if another boot appears during the booking answer", async () => {
@@ -439,6 +443,61 @@ describe("GitHub events on native one-shot monitors", () => {
       vi.stubEnv("PAPERCLIP_BUILD_COMMIT", "0".repeat(40));
       expect(JSON.stringify(await w.book([wait]))).toMatch(/only the date/i);
       expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
+    });
+
+    it("keeps the hours while a listener reconnects, but not once a boot has had no version for ten minutes", async () => {
+      await server(current, now - 5 * 24 * 60 * minute);
+      const blinking = await server(current, now - 5 * 24 * 60 * minute);
+      const jobs = [await waiter(), await waiter()];
+      for (const w of jobs) { await w.book([wait + "+121h"]); await w.release(); }
+      await blinking.silence(); await tick(10);
+      await blinking.announce(current); await tick(11);
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, jobs[1]!.issueId));
+      await tick(61);
+      expect(event(await jobs[0]!.read())).toContain("is running on all 2 servers");
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, jobs[1]!.issueId));
+      await blinking.silence(); await tick(62); await tick(72);
+      await blinking.announce(current); await tick(74); await tick(76);
+      expect(event(await jobs[1]!.read())).toBeUndefined();
+    });
+
+    it("waits on past a version that GitHub doesn't have, booked before it or under it", async () => {
+      const local = "0".repeat(40);
+      const first = await server(old);
+      const before = await waiter(), under = await waiter();
+      await before.book([wait]); await before.release();
+      const closed = await server(local); await first.stop(); await tick(2);
+      expect(event(await before.read())).toBeUndefined();
+      expect(JSON.stringify(await under.book([wait]))).toContain("GitHub doesn't have the version that runs now (0000000) in paperclip");
+      await under.release();
+      const asked = paths.length;
+      await tick(14); await tick(30);
+      expect(paths.length).toBe(asked);
+      await server(later); await closed.stop(); await tick(32);
+      for (const w of [before, under]) expect(event(await w.read())).toContain("is running on all 1 server");
+    });
+
+    it("looks a build with commits of its own up by the one below them, and says when only time and title match", async () => {
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
+      vi.stubEnv("PAPERCLIP_BUILD_COMMIT", "0".repeat(40));
+      vi.stubEnv("PAPERCLIP_BUILD_BASE_COMMIT", current);
+      const w = await waiter();
+      const twin = JSON.stringify(await w.book([wait]));
+      expect(twin).toContain("(version ccccccc). There it is ddddddd, found by its author time and title");
+      vi.stubEnv("PAPERCLIP_BUILD_BASE_COMMIT", later);
+      const same = JSON.stringify(await w.book([wait]));
+      expect(same).toContain("(version ddddddd)");
+      expect(same).not.toContain("There it is");
+    });
+
+    it("sees a boot that appears within one transaction", async () => {
+      const { readFleet } = await import("../running-versions.fork.js");
+      await server(current);
+      await db.transaction(async tx => {
+        expect((await readFleet(tx)).builds).toEqual([current]);
+        await server(old);
+        expect((await readFleet(tx)).builds.sort()).toEqual([old, current]);
+      });
     });
 
     it("keeps a paused, held, closed or handed-over timer out of a rollout", async () => {

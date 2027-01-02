@@ -5,7 +5,7 @@ import {
   controllerInstanceLeaseDbWithoutStatementTimeout, controllerInstances, parseDirectDatabaseEndpoints,
   setDatabaseConnectionFence, type Db,
 } from "@paperclipai/db";
-import { readBuildCommit } from "../build-commit.js";
+import { readRepositoryBuildCommit } from "../build-commit.js";
 import { publishDatabaseWorkHint } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
 import {
@@ -149,7 +149,7 @@ export function installControllerConnectionFence(connectionStrings: readonly (st
   }
   setDatabaseConnectionFence({
     bootId: currentControllerBootId(),
-    buildCommit: readBuildCommit(),
+    buildCommit: readRepositoryBuildCommit(),
     directEndpoints: parseDirectDatabaseEndpoints(process.env.PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS),
     onRefused: (error) => {
       if ((error as { code?: unknown } | null)?.code !== DATABASE_CONNECTION_FENCED) {

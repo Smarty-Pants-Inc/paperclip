@@ -540,6 +540,7 @@ COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /
 COPY --link --chown=${USER_UID}:${USER_GID} --from=production-app-verify /out/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
 
 ARG PAPERCLIP_BUILD_COMMIT=""
+ARG PAPERCLIP_BUILD_BASE_COMMIT=""
 ARG PAPERCLIP_BUILD_VERSION=""
 # Fork: the membership read cache (upstream #24869) is cleared only by writes in its own
 # process, so a revocation made by another process could keep working for its TTL. Every
@@ -553,6 +554,7 @@ ENV NODE_ENV=production \
   PAPERCLIP_INSTANCE_ID=default \
   PAPERCLIP_BUILD_VERSION=${PAPERCLIP_BUILD_VERSION} \
   PAPERCLIP_BUILD_COMMIT=${PAPERCLIP_BUILD_COMMIT} \
+  PAPERCLIP_BUILD_BASE_COMMIT=${PAPERCLIP_BUILD_BASE_COMMIT} \
   USER_UID=${USER_UID} \
   USER_GID=${USER_GID} \
   PAPERCLIP_CONFIG=/paperclip/instances/default/config.json \

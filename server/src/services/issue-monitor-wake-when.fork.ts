@@ -17,7 +17,7 @@ export function parseWakeWhen(name: string) {
   const watch = parseGitHubWatch(name);
   if (watch?.hours !== undefined) return { kind: "version" as const, name };
   if (watch) return { kind: watch.number ? "pull" as const : "check" as const, name };
-  throw unprocessable("Expected a task number, repository#number repository@<40-hex commit>:check name or running:<pull or full commit>[+1h..+168h] in wakeWhen.");
+  throw unprocessable("Expected a task number, repository#number, repository@<40-hex commit>:check name or running:<pull or full commit>[+1h..+168h] in wakeWhen.");
 }
 
 function pullOffer(notes: string) {
