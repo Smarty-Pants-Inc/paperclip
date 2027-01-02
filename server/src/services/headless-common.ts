@@ -40,8 +40,10 @@ import { issueKvLabelFilterCondition } from "./issue-visibility.js";
 import {
   authorizationService,
   issueReadSqlCondition,
+  ownerPrimaryAccess,
   type AuthorizationActor,
 } from "./authorization.js";
+import { ownerRuleCoversTask } from "./responsibility-privacy.js";
 import {
   appendBoardEvent,
   appendBoardEvents,
@@ -854,6 +856,28 @@ export async function assertIssueChannelScopeAccess(
   return { channel: null, channelPath: null };
 }
 
+/**
+ * Fork: the channel check for reading one task, after the task's own read check. An owner's primary agent reads every
+ * task but another person's link thread, as the lists do (`beyondOwnerRule` in authorization.ts), also in a private channel
+ * it is no member of. That channel stays unnamed. A write still needs the channel, and the caller's scopes always count.
+ */
+export async function assertIssueChannelReadAccess(
+  dbOrTx: DbOrTx,
+  authActor: AuthorizationActor,
+  issue: { companyId: string; channelId: string | null; originKind: string | null },
+  actor: HeadlessActorContext,
+): Promise<{ channelReadable: boolean }> {
+  if (issue.channelId && ownerRuleCoversTask(issue) && await ownerPrimaryAccess(dbOrTx, authActor, issue.companyId)) {
+    const [channel] = await dbOrTx.select().from(channels)
+      .where(and(eq(channels.id, issue.channelId), eq(channels.companyId, issue.companyId))).limit(1);
+    if (!channel) return { channelReadable: false };
+    enforceHeadlessScopes(actor, { channelPath: channel.path });
+    return { channelReadable: await canAccessChannel(dbOrTx, channel, actor) };
+  }
+  await assertIssueChannelScopeAccess(dbOrTx, issue, actor);
+  return { channelReadable: true };
+}
+
 export function buildSqlIssueLabelFilterCondition(expr: LabelFilterExpr): SQL<boolean> {
   return issueKvLabelFilterCondition(expr);
 }
@@ -1031,6 +1055,7 @@ const issueCommentTargetSelection = {
   status: issues.status,
   scope: issues.scope,
   conversationAgentId: issues.conversationAgentId,
+  originKind: issues.originKind,
   kvLabels: issues.kvLabels,
 };
 

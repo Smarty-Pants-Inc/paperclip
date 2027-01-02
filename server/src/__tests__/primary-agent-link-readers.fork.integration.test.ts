@@ -8,8 +8,8 @@ import { and, eq, sql, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentApiKeys,
-  activityLog, agentRuntimeState, agents, agentTaskSessions, assets, authUsers, boardApiKeys, companies, companyLogos, companyMemberships, heartbeatRuns,
-  instanceUserRoles, issueComments, issues, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, primaryAgentLinks, principalPermissionGrants, projects, userCompanyPreferences,
+  activityLog, agentRuntimeState, agents, agentTaskSessions, assets, authUsers, boardApiKeys, channels, companies, companyLogos, companyMemberships, heartbeatRuns,
+  instanceUserRoles, issueComments, issueRelations, issues, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, primaryAgentLinks, principalPermissionGrants, projects, userCompanyPreferences,
   connectionGrants, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
@@ -150,6 +150,46 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
       const answer = await call(ben, path);
       expect.soft({ path, refused: [403, 404].includes(answer.status), thread: holds(answer.text) }).toEqual({ path, refused: true, thread: false });
     }
+  }, 60_000);
+
+  it("the owner's agent opens every task of a private channel that its lists show, and the link thread, others and writes stay out", async () => {
+    const { db } = server, { companyId } = w, channelId = randomUUID(), path = `quiet-${randomUUID().slice(0, 8)}`;
+    await db.insert(channels).values({ id: channelId, companyId, path, visibility: "private", createdByUserId: w.ada });
+    const open = { channelId, visibility: "open", privacyRootIssueId: null, assigneeAgentId: null } as const;
+    const title = `Lanternfish ${randomUUID()}`, blockerTitle = `Saltmarsh ${randomUUID()}`, threadTitle = `Reedwhistle ${randomUUID()}`;
+    const id = await task({ title, ...open }), blocker = await task({ title: blockerTitle, ...open });
+    const hidden = await task({ title: threadTitle, channelId, originKind: "primary_agent_link", originId: randomUUID() });
+    await db.insert(issueRelations).values([blocker, hidden].map((issueId) => ({ companyId, issueId, relatedIssueId: id, type: "blocks" as const })));
+    const workerRun = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: workerRun, companyId, agentId: w.worker, status: "running", responsibleUserId: w.olu, invocationSource: "assignment" });
+    const olus = asAgent(w.olusAgent, w.olusRun, w.olu), ada = await signedIn(w.ada);
+    const reads = [`/api/issues/${id}`, `/api/issues/${id}?view=thread`, `/api/issues/${id}/dependencies`];
+
+    const list = await call(olus, `/api/companies/${companyId}/issues?limit=200`);
+    expect.soft({ status: list.status, there: list.text.includes(title), channel: list.text.includes(path) }).toEqual({ status: 200, there: true, channel: false });
+    for (const way of reads) {
+      const answer = await call(olus, way);
+      expect.soft({ way, status: answer.status, task: answer.text.includes(id), channel: answer.text.includes(path), thread: answer.text.includes(threadTitle) })
+        .toEqual({ way, status: 200, task: true, channel: false, thread: false });
+    }
+    expect.soft((await call(olus, reads[1]!)).json.issue).toMatchObject({ id, title, channelId, channel: null });
+    expect.soft((await call(olus, reads[2]!)).json.blockedBy).toEqual([expect.objectContaining({ id: blocker, title: blockerTitle })]);
+    // A member of the channel reads its name, too.
+    expect.soft((await call(ada, `/api/issues/${id}?view=thread`)).json.issue).toMatchObject({ id, channel: path });
+
+    // Not for a link thread, not for anybody else outside the channel, not past the caller's own scopes, and not to write.
+    for (const [who, reader, ways] of [
+      ["the owner's agent, a link thread", olus, [`/api/issues/${hidden}`, `/api/issues/${hidden}?view=thread`, `/api/issues/${hidden}/dependencies`]],
+      ["another agent of the owner", asAgent(w.worker, workerRun, w.olu), reads],
+      ["the owner", await signedIn(w.olu), reads], ["a member", await signedIn(w.ben), reads],
+    ] as const) for (const way of ways) {
+      const answer = await call(reader, way);
+      expect.soft({ who, way, status: answer.status, title: [title, threadTitle].some((words) => answer.text.includes(words)) }).toEqual({ who, way, status: 404, title: false });
+    }
+    const scoped = { ...olus, "x-paperclip-actor-scopes": JSON.stringify({ channels: ["elsewhere"] }) };
+    for (const way of reads) expect.soft({ way, status: (await call(scoped, way)).status }).toEqual({ way, status: 403 });
+    expect.soft((await call(olus, `/api/issues/${id}/comments`, { body: "Hello" })).status).toBe(404);
+    expect.soft((await call(olus, `/api/issues/${id}/dependencies`, { remove: [blocker] })).status).toBe(404);
   }, 60_000);
 
   it("a person's page lists the link thread to that person only, signed in", async () => {
