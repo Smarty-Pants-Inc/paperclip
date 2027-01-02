@@ -306,7 +306,11 @@ async function readLosslessJson(
   let size = 0;
   try {
     while (true) {
-      const chunk = await reader.read();
+      // A rejected read means the response never finished. Do not classify
+      // that as a malformed document or retain the provider's exception.
+      const chunk = await reader.read().catch(() => {
+        throw new GitHubWebhookRecoveryError("github_webhook_recovery_transport");
+      });
       if (chunk.done) break;
       size += chunk.value.byteLength;
       if (size > maxBytes) invalidResponse();
@@ -324,8 +328,9 @@ async function readLosslessJson(
         return value;
       },
     );
-  } catch {
+  } catch (error) {
     await reader.cancel().catch(() => undefined);
+    if (error instanceof GitHubWebhookRecoveryError) throw error;
     return invalidResponse();
   } finally {
     signal.removeEventListener("abort", abort);

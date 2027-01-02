@@ -4,6 +4,7 @@ import { generateKeyPairSync, randomInt, randomUUID } from "node:crypto";
 import { agents, chatActions, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatSdkState } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { chatChannelService } from "../../services/chat-channels.js";
+import { chatCredentialMutationLease } from "../../services/chat-credential-mutation-lease.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { createChatSdkRuntime } from "../../services/chat-sdk-runtime.js";
 import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
@@ -55,7 +56,8 @@ describeEmbeddedPostgres("chat channels: github webhook recovery from a list of 
     const current = { ...comment };
     const details = new Map([[deliveryId, original]]);
     let page: Record<string, unknown>[] = [original];
-    let failure: number | undefined, tokenFailure: number | undefined;
+    let failure: number | "interrupted" | "malformed" | undefined;
+    let tokenFailure: number | undefined;
     const requests: string[] = [], posts: string[] = [];
     const github: typeof fetch = async (input, init) => {
       const { origin, pathname } = new URL(input instanceof Request ? input.url : input);
@@ -77,6 +79,13 @@ describeEmbeddedPostgres("chat channels: github webhook recovery from a list of 
       if (pathname.startsWith("/users/")) return json(bot);
       if (pathname.endsWith("/reactions")) return init?.method === "POST" ? json({ id: 1, user: bot, content: "eyes" }, 201) : json([]);
       if (pathname === `/repos/${repository.full_name}/${issue ? "issues" : "pulls"}/comments/9191`) {
+        if (failure === "malformed") return new Response("{");
+        if (failure === "interrupted") {
+          return new Response(new ReadableStream({
+            start(controller) { controller.enqueue(new TextEncoder().encode("{")); },
+            pull(controller) { controller.error(new Error("connection closed")); },
+          }));
+        }
         return failure ? new Response(null, { status: failure }) : json(current);
       }
       if (pathname === "/app/hook/config") return json({ url, content_type: "json", insecure_ssl: "0" });
@@ -122,16 +131,33 @@ describeEmbeddedPostgres("chat channels: github webhook recovery from a list of 
       setDeliveries(rows: Record<string, unknown>[]) { page = rows; },
       setDetail(row: typeof original) { details.set(row.id, row); },
       setCanonicalComment(fields: Partial<typeof comment>) { Object.assign(current, fields); },
-      failCommentRead(status?: number) { failure = status; },
+      failCommentRead(status?: typeof failure) { failure = status; },
       failTokenRead(status?: number) { tokenFailure = status; },
       ingress: (id: string = guid) => db.select().from(chatActions).where(and(
         eq(chatActions.endpointId, endpoint.id), eq(chatActions.providerActionId, `github_webhook_ingress:${id}`),
       )).then(rows => rows[0]),
-      async processMessages() {
+      async processMessages(orphanAttempt?: number) {
         for (const row of await stored()) {
-          await db.update(chatDeliveries).set({ nextAttemptAt: new Date(0) }).where(eq(chatDeliveries.id, row.id));
+          if (row.state !== "received" && row.state !== "retry") continue;
+          if (orphanAttempt !== undefined && row.attempts >= orphanAttempt) continue;
+          await db.update(chatDeliveries).set({ nextAttemptAt: new Date(0) })
+            .where(and(eq(chatDeliveries.id, row.id), eq(chatDeliveries.state, row.state), eq(chatDeliveries.attempts, row.attempts)));
           await service.processPendingDeliveries(1, row.id);
         }
+        // A scheduled drain may own the lease. The ingress receipt alone
+        // proves neither the comment nor the corresponding heartbeat wake.
+        await vi.waitFor(async () => {
+          const rows = await stored();
+          if (orphanAttempt !== undefined) {
+            expect(rows).toMatchObject([{ attempts: orphanAttempt, state: orphanAttempt <= 12 ? "retry" : "filtered" }]);
+            return;
+          }
+          const messages = rows.filter(row => row.eventKind !== "message_updated");
+          expect(messages).toMatchObject([{ state: "processed" }]);
+          const wakes = await db.select({ status: chatActions.status, deliveryId: chatActions.deliveryId })
+            .from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.kind, "inbound_wakeup")));
+          expect(wakes).toEqual([{ status: "processed", deliveryId: messages[0]!.id }]);
+        }, { timeout: 20_000 });
         await heartbeat.drainActiveRunExecutions();
         return (await h.readIssueCommentsByCompanyId(companyId)).map(row => row.body);
       },
@@ -281,8 +307,7 @@ describeEmbeddedPostgres("chat channels: github webhook recovery from a list of 
     },
   );
 
-  it.each(["expired", "pending", "later"])("wakes once with an edit notice when the edit delivery is %s", async order => {
-    const flow = await commentFlow(120);
+  async function prepareEdit(flow: Context, order: "expired" | "pending" | "later") {
     const { payload, send, stored, setCanonicalComment, processMessages } = flow;
     const edit = { body: flow.body.split(" ")[0] + " replacement", updated_at: at(90, "Z") };
     const signedEdit = async () => {
@@ -298,16 +323,27 @@ describeEmbeddedPostgres("chat channels: github webhook recovery from a list of 
       await signedEdit();
       // Advance the persisted deadlines, not the attempt count. No original exists yet.
       const attempts = order === "expired" ? 13 : 1;
-      for (let i = 0; i < attempts; i++) expect(await processMessages()).toEqual([]);
+      for (let i = 1; i <= attempts; i++) expect(await processMessages(i)).toEqual([]);
       expect(await stored()).toMatchObject([{
         eventKind: "message_updated", state: order === "expired" ? "filtered" : "retry",
       }]);
     }
+    return signedEdit;
+  }
+
+  it.each(["expired", "pending", "later"] as const)("wakes once with an edit notice when the edit delivery is %s", async order => {
+    const flow = await commentFlow(120);
+    const { stored, processMessages } = flow;
+    const signedEdit = await prepareEdit(flow, order);
     await flow.arrivesTwice();
     await vi.waitFor(async () => expect(await flow.ingress()).toMatchObject({ status: "processed" }));
     await processMessages();
     if (order === "later") await signedEdit();
     const comments = await processMessages();
+    await vi.waitFor(async () => {
+      const updates = (await stored()).filter(row => row.eventKind === "message_updated");
+      expect(updates).toMatchObject([{ state: order === "expired" ? "filtered" : "processed" }]);
+    }, { timeout: 20_000 });
     expect(comments.filter(text => text.includes("edited on GitHub"))).toHaveLength(1);
     expect(comments.join("\n")).not.toContain(flow.body);
     expect(await h.readHeartbeatRunsByCompanyId(flow.companyId)).toHaveLength(1);
@@ -331,24 +367,67 @@ describeEmbeddedPostgres("chat channels: github webhook recovery from a list of 
     expect(await flow.stored()).toEqual([]);
   });
 
-  it("retries a failed comment read from the durable inbox without using the old body", async () => {
-    const flow = await commentFlow(30);
-    flow.failCommentRead(503);
+  // Let the real worker claim the same inbox row again; advance only its due time.
+  async function retryIngress(flow: Context, attempts: number) {
+    const action = (await flow.ingress())!;
+    expect(action.result).toMatchObject({ attempts, retryable: true, retryAt: expect.any(String) });
+    await db.update(chatActions).set({ result: { ...action.result, retryAt: new Date(0).toISOString() } })
+      .where(eq(chatActions.id, action.id));
+    await flow.service.processPendingGitHubWebhookIngress(1, action.id);
+  }
+
+  it.each(["another 503", "interrupted body", "busy preflight", "interrupted automatic callback"])(
+    "preserves a late creation through four failed reads and then %s", async ending => {
+      const edited = ending === "busy preflight" || ending === "interrupted body";
+      const flow = await commentFlow(edited ? 120 : 30);
+      if (edited) await prepareEdit(flow, "expired");
+      if (ending === "interrupted automatic callback") {
+        expect(await flow.check()).toMatchObject({ requested: 1 });
+        expect(flow.posts).toEqual(flow.asked);
+      }
+      const messages = async () => (await flow.stored()).filter(row => row.eventKind !== "message_updated");
+      flow.failCommentRead(503);
+      await flow.arrivesTwice();
+      await vi.waitFor(async () => expect(await flow.ingress()).toMatchObject({
+        status: "failed", result: { retryable: true },
+      }));
+      for (let i = 1; i < 4; i++) await retryIngress(flow, i);
+      expect(await messages()).toEqual([]);
+
+      if (ending === "busy preflight") {
+        // Hold the actual credential lease through replay. GitHub has recovered,
+        // but this first attempt to admit the comment returns 503.
+        flow.failCommentRead();
+        const [endpoint] = await h.readChatEndpointsById(flow.endpoint.id);
+        await chatCredentialMutationLease(db)(endpoint!, async () => retryIngress(flow, 4));
+        expect((await flow.ingress())?.result?.httpStatus).toBe(503);
+      } else {
+        if (ending.startsWith("interrupted")) flow.failCommentRead("interrupted");
+        await retryIngress(flow, 4);
+      }
+      expect(await messages()).toEqual([]);
+      const fifth = (await flow.ingress())!;
+      expect(fifth.result).toMatchObject({ attempts: 5, retryable: true, retryAt: expect.any(String) });
+      expect(fifth.payload.body).toBeTypeOf("string");
+      flow.failCommentRead();
+      await retryIngress(flow, 5);
+      expect(await flow.ingress()).toMatchObject({ status: "processed", result: { attempts: 6 }, payload: { redacted: true } });
+      const comments = await flow.processMessages();
+      expect(comments).toEqual([edited ? expect.stringContaining("edited on GitHub") : flow.body]);
+      expect(await h.readHeartbeatRunsByCompanyId(flow.companyId)).toHaveLength(1);
+    },
+  );
+
+  it("does not give a complete but malformed body unlimited transport retries", async () => {
+    const flow = await commentFlow();
+    flow.failCommentRead("malformed");
     await flow.arrivesTwice();
-    await vi.waitFor(async () => expect(await flow.ingress()).toMatchObject({
-      status: "failed", result: { retryable: true },
-    }));
-    // Stay down through the normal five-attempt limit. Only advance the clock.
-    for (let attempts = 1; attempts <= 5; attempts++) {
-      expect(await flow.stored()).toEqual([]);
-      const action = (await flow.ingress())!;
-      expect(action.result).toMatchObject({ attempts, retryable: true, retryAt: expect.any(String) });
-      if (attempts === 5) flow.failCommentRead();
-      await db.update(chatActions).set({ result: { ...action.result, retryAt: new Date(0).toISOString() } })
-        .where(eq(chatActions.id, action.id));
-      await flow.service.processPendingGitHubWebhookIngress(1, action.id);
-    }
-    expect(await flow.processMessages()).toEqual([flow.body]);
+    await vi.waitFor(async () => expect(await flow.ingress()).toMatchObject({ status: "failed" }));
+    for (let i = 1; i < 5; i++) await retryIngress(flow, i);
+    expect(await flow.ingress()).toMatchObject({
+      status: "failed", result: { attempts: 5, retryable: false }, payload: { redacted: true },
+    });
+    expect(await flow.stored()).toEqual([]);
   });
 
   it("does not look up an on-time comment", async () => {

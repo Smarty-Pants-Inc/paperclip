@@ -614,8 +614,8 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
             // from an older processing claim from matching a fresh claim
             // after re-arm (an attempts=1 ABA).
             result: sql`jsonb_build_object(
-              'attempts',
-              coalesce((${chatActions.result}->>'attempts')::int, 0)
+              'attempts', coalesce((${chatActions.result}->>'attempts')::int, 0),
+              'lookupRetries', coalesce((${chatActions.result}->>'lookupRetries')::int, 0)
             )`,
             status: "received",
             updatedAt: new Date(),
@@ -671,6 +671,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
     actionId: string,
     input: {
       attempts: number;
+      lookupRetries: number;
       payload: GitHubWebhookIngressPayload;
       response?: Response;
       error?: unknown;
@@ -686,7 +687,10 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
     const retryLookup = failure && (failure.code === "github_webhook_recovery_transport" ||
       failure.statusCode === 408 || failure.statusCode === 429 || (failure.statusCode ?? 0) >= 500 ||
       failure.retryAfterMs !== null);
-    const terminalFailure = input.attempts >= 5 && !retryLookup;
+    // attempts also fences late settlements. Never reset it or derive the
+    // remaining replay budget from it alone: a failed read didn't replay.
+    const lookupRetries = input.lookupRetries + (retryLookup ? 1 : 0);
+    const terminalFailure = !retryLookup && input.attempts - lookupRetries >= 5;
     const cancelled = Boolean(input.cancelledCode);
     const processed = Boolean(input.response?.ok);
     const terminal =
@@ -706,6 +710,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
             : input.payload,
           result: {
             attempts: input.attempts,
+            ...(lookupRetries ? { lookupRetries } : {}),
             ...(input.cancelledCode ? { code: input.cancelledCode } : {}),
             ...(input.response
               ? { httpStatus: input.response.status }
@@ -769,26 +774,22 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
         ? candidate.result.attempts
         : 0) + 1;
     const previousAttempts = attempts - 1;
-    const claimGuard =
-      candidate.status === "processing"
-        ? and(
-            eq(chatActions.status, "processing"),
-            lte(chatActions.updatedAt, staleBefore),
-            sql`coalesce((${chatActions.result}->>'attempts')::int, 0) = ${previousAttempts}`,
-          )
-        : candidate.status === "failed"
-          ? and(
-              eq(chatActions.status, "failed"),
-              sql`coalesce((${chatActions.result}->>'attempts')::int, 0) = ${previousAttempts}`,
-            )
-          : eq(chatActions.status, "received");
+    const lookupRetries = typeof candidate.result?.lookupRetries === "number"
+      ? candidate.result.lookupRetries
+      : 0;
+    const claim = { attempts, lookupRetries };
+    const claimGuard = and(
+      eq(chatActions.status, candidate.status),
+      candidate.status === "processing" ? lte(chatActions.updatedAt, staleBefore) : undefined,
+      sql`coalesce((${chatActions.result}->>'attempts')::int, 0) = ${previousAttempts}`,
+    );
     const [claimed] = await db.transaction(async (tx) => {
       await notifyChatActionWork(tx, "github_webhook_ingress");
       return tx
         .update(chatActions)
         .set({
           status: "processing",
-          result: { attempts },
+          result: claim,
           updatedAt: now,
         })
         .where(
@@ -850,7 +851,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
         payload.credentialFingerprint
     ) {
       await settleGitHubWebhookIngress(action.id, {
-        attempts,
+        ...claim,
         payload,
         cancelledCode: "github_webhook_ingress_runtime_superseded",
       });
@@ -896,7 +897,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           replayBody = late.notice(record.endpoint.botUsername);
         } else if (state !== "current") {
           await settleGitHubWebhookIngress(action.id, {
-            attempts,
+            ...claim,
             payload,
             cancelledCode: "github_webhook_recovery_source_changed",
           });
@@ -938,7 +939,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
       );
       if (replayContext.superseded) {
         await settleGitHubWebhookIngress(action.id, {
-          attempts,
+          ...claim,
           payload,
           cancelledCode: "github_webhook_ingress_runtime_superseded",
         });
@@ -954,7 +955,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
             payload.credentialFingerprint
         ) {
           await settleGitHubWebhookIngress(action.id, {
-            attempts,
+            ...claim,
             payload,
             cancelledCode: "github_webhook_ingress_runtime_superseded",
           });
@@ -962,7 +963,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
         }
       }
       await settleGitHubWebhookIngress(action.id, {
-        attempts,
+        ...claim,
         payload,
         response,
       });
@@ -971,7 +972,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
         : response;
     } catch (error) {
       await settleGitHubWebhookIngress(action.id, {
-        attempts,
+        ...claim,
         payload,
         error,
       });
