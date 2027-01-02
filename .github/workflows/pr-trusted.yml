@@ -146,6 +146,9 @@ jobs:
           else
             echo 'CI_NODE_TEST=--test' >> "$GITHUB_ENV"
           fi
+          if [[ "$GITHUB_BASE_REF" == master ]]; then
+            echo 'POLICY_NODE_TEST=scripts/ci/ci-count.mjs' >> "$GITHUB_ENV"
+          fi
 
       # Only trusted environments write lock content: the lockfile refresh
       # workflow, and Dependabot when the lockfile bytes come from a verified
@@ -260,15 +263,15 @@ jobs:
 
       - name: Test e2e shard partition
         if: ${{ !cancelled() && steps.policy_setup.outcome == 'success' }}
-        run: node "$CI_NODE_TEST" ./scripts/__tests__/e2e-shard.test.mjs
+        run: node "${POLICY_NODE_TEST:-$CI_NODE_TEST}" ./scripts/__tests__/e2e-shard.test.mjs
 
       - name: Test browser shards on the fork
         if: ${{ !cancelled() && steps.policy_setup.outcome == 'success' }}
-        run: node "$CI_NODE_TEST" ./scripts/ci/browser-shards.fork.integration.test.mjs
+        run: node "${POLICY_NODE_TEST:-$CI_NODE_TEST}" ./scripts/ci/browser-shards.fork.integration.test.mjs
 
       - name: Test release verify workflow wiring
         if: ${{ !cancelled() && steps.policy_setup.outcome == 'success' }}
-        run: node "$CI_NODE_TEST" ./scripts/__tests__/release-verify-workflow.test.mjs ./scripts/__tests__/eval-schedule-monitor.test.mjs ./scripts/__tests__/prepare-runner-release-image.test.mjs ./scripts/cloud-source-verification.test.mjs ./scripts/standard-image-contract.test.mjs ./scripts/reuse-canary-image.test.mjs
+        run: node "${POLICY_NODE_TEST:-$CI_NODE_TEST}" ./scripts/__tests__/release-verify-workflow.test.mjs ./scripts/__tests__/eval-schedule-monitor.test.mjs ./scripts/__tests__/prepare-runner-release-image.test.mjs ./scripts/cloud-source-verification.test.mjs ./scripts/standard-image-contract.test.mjs ./scripts/reuse-canary-image.test.mjs
 
       - name: Test standalone package build concurrency
         if: ${{ !cancelled() && steps.policy_setup.outcome == 'success' }}
@@ -665,6 +668,7 @@ jobs:
         uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2
         with:
           version: v5.5.1
+          cache-binary: false
 
       - name: Verify Compose signing secret forwarding
         run: node scripts/ci-profile/node-test.mjs scripts/docker-compose-secrets.test.mjs
