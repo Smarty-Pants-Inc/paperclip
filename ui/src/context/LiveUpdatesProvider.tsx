@@ -2875,14 +2875,20 @@ function invalidateActivityQueries(
         // Continuous replies update run receipts without ending the run.
         // Hidden tabs have no foreground poll to hand the live answer over.
         if (action === "issue.comment_added" && actorType === "agent") {
-          // A full history request can share an older GET. An active recent window with data
-          // restarts on invalidation and uses a fresh GET; only its first or inactive read can join.
+          // Full history can share the older GET even when the query restarts.
           const cache = queryClient.getQueryCache();
           const [full] = cache.findAll({ queryKey: queryKeys.issues.runs(ref), exact: true });
           const [recent] = cache.findAll({ queryKey: recentIssueRunWindowQueryKey(ref), exact: true });
           if (full) readAgainAfterInFlightRead(queryClient, full);
-          if (recent && (recent.state.data === undefined || !recent.isActive())) {
-            readAgainAfterInFlightRead(queryClient, recent);
+          // The page can close before the batch flushes. If the original read lands,
+          // it clears the stale mark, so restore it even for a window now off screen.
+          // An active refresh cancels that promise and starts a fresh GET instead.
+          if (recent?.state.fetchStatus === "fetching") {
+            void recent.promise?.then(() => {
+              if (cache.get(recent.queryHash) !== recent) return;
+              if (recent.isActive()) void queryClient.invalidateQueries({ queryKey: recent.queryKey, exact: true });
+              else recent.invalidate();
+            }, () => { /* A cancelled or failed read did not install stale data. */ });
           }
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
         }
