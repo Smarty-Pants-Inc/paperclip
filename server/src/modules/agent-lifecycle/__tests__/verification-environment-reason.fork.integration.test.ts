@@ -89,6 +89,8 @@ describe.skipIf(!support.supported)("verification keeps why its test environment
       expect(row.lifecycleError).toContain(sentence);
       expect(row.lifecycleError).toContain("Paperclip will retry automatically.");
     }
+    // Observe Retry's committed change before another verification can write a fresh failure.
+    await f.work.stop();
     await createAgentLifecycle(db).retry(f.agentId);
     const retried = await f.current();
     expect(retried.lifecycleError).toBeNull();
