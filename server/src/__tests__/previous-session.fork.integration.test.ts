@@ -116,6 +116,9 @@ function prompt(input) {
 async function turn(input) {
   const raw = JSON.stringify(input), offered = tools.includes('read_previous_session');
   record({ kind: 'input', threadId, text: prompt(input), raw, offered });
+  // The server can also bring the earlier conversation as a file, and names its path.
+  const copy = /The earlier conversation in (\\S+[.]jsonl)/.exec(raw);
+  if (copy) record({ kind: 'file', path: copy[1], text: existsSync(copy[1]) ? readFileSync(copy[1], 'utf8') : '' });
   said('user', raw);
   const replies = [], card = left('raises');
   // A resumed turn can carry the task's earlier comments too, so the newest instruction comes first.
@@ -264,7 +267,7 @@ function value(result: unknown): Record<string, unknown> {
   return (result ?? {}) as Record<string, unknown>;
 }
 
-type ProviderRecord = { run: string | null; kind: string; method?: string; threadId?: string; offered?: boolean; text?: string; raw?: string; restored?: string;
+type ProviderRecord = { run: string | null; kind: string; path?: string; method?: string; threadId?: string; offered?: boolean; text?: string; raw?: string; restored?: string;
   pid?: number; runner?: number; tools?: string[]; callId?: string; args?: unknown; result?: unknown; first?: string; second?: string };
 
 async function freePort() {
@@ -502,7 +505,7 @@ describe("previous session on a fresh native turn", () => {
     const own = (await seen()).filter(record => record.run === id);
     const kind = (name: string) => own.filter(record => record.kind === name);
     return { opens: kind("open"), inputs: kind("input"), requests: kind("request"), finishes: kind("finish"), unexpected: kind("unexpected"),
-      processes: kind("process"), steers: kind("steer"), raised: kind("raised").map(record => record.result), markers: kind("markers")[0], lost: kind("lost")[0]?.first, reads: kind("read").map(record => ({ callId: record.callId, args: record.args, result: value(record.result) })) };
+      files: kind("file"), processes: kind("process"), steers: kind("steer"), raised: kind("raised").map(record => record.result), markers: kind("markers")[0], lost: kind("lost")[0]?.first, reads: kind("read").map(record => ({ callId: record.callId, args: record.args, result: value(record.result) })) };
   };
 
   /** The provider waits where this gate is, until the case opens it or the provider dies. */
@@ -632,10 +635,10 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(input.includes(sentence), sentence).toBe(true);
   }
   /** What a run gets of a conversation that it may not see: one sentence. Its first input has no run ID, session ID or start time of the
-   * earlier runs, and none of the text that only the earlier conversation holds. There is no reader, no offer and no audit row. The
-   * task's own messages and summary stay. */
+   * earlier runs, and none of the text that only the earlier conversation holds. There is no file of it, no reader, no offer and no audit
+   * row. The task's own messages and summary stay. */
   async function verifyRefused(c: Company, next: Run, earlier: Run[]) {
-    const { inputs, opens } = await records(next.id);
+    const { inputs, opens, files } = await records(next.id);
     expect(inputs).toHaveLength(1);
     expect(opens.map(open => open.method)).toEqual(["thread/start"]);
     const input = inputs[0]!.raw!, found: string[] = [];
@@ -647,11 +650,11 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       // The task's own summary dates its last run.
       if (input.replaceAll(" at " + finished, "").includes(finished)) found.push("finished");
     }
-    const observed = { found, reader: opens[0]!.tools!.includes(tool), instruction: input.includes(tool), offer: !!next.runnerProfileJson?.previousSessionRead,
+    const observed = { found, file: files.length, reader: opens[0]!.tools!.includes(tool), instruction: input.includes(tool), offer: !!next.runnerProfileJson?.previousSessionRead,
       explained: /Previous runs:|different person|does not have access|there is no|cannot be opened|Why this conversation is new/.test(input.slice(0, input.indexOf("native-session-handoff.v1"))),
       sentence: input.split(refusal).length - 1, audits: (await c.audits(next.id)).length };
     console.info("may not see it", { earlier: earlier.map(run => run.id), next: next.id, ...observed });
-    expect(observed).toEqual({ found: [], reader: false, instruction: false, offer: false, explained: false, sentence: 1, audits: 0 });
+    expect(observed).toEqual({ found: [], file: 0, reader: false, instruction: false, offer: false, explained: false, sentence: 1, audits: 0 });
   }
   const histories = ["normal", "unread"] as const;
   type History = typeof histories[number];
@@ -2232,5 +2235,8 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     console.info("control", { first: first.id, next: next.id, opens: after.opens.length, reader: after.opens[0]?.offered,
       results: after.reads.map(item => item.result.code ?? item.result.nextOffset), audits: (await c.audits(next.id)).length });
     await verifyPages(c, first.id, next.id);
+    // Whoever may read it gets it as a file, too. The path stays in the conversation, so it names no earlier run.
+    const { first: marker } = (await records(first.id)).markers!;
+    expect(after.files.map(file => [file.path!.split("/").at(-1), file.text!.includes(marker!)])).toEqual([[`${next.id}.jsonl`, true]]);
   }, CASE_MS);
 });

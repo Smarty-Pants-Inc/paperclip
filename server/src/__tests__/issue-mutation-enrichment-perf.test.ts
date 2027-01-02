@@ -350,9 +350,11 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       )
       .orderBy(desc(activityLog.createdAt))
       .limit(1);
-    expect(commentActivity?.details).toMatchObject({
-      currentReferencedIssues: [expect.objectContaining({ id: targetId, identifier: "REF-1" })],
-    });
+    // Fork: the entry names only what it added or removed, not every task ever named on this one (server/src/routes/issues.ts).
+    expect(commentActivity?.details).toMatchObject({ identifier: "REF-2", bodySnippet: "Plain progress update without tokens" });
+    for (const list of ["currentReferencedIssues", "addedReferencedIssues", "removedReferencedIssues"]) {
+      expect(commentActivity?.details).not.toHaveProperty(list);
+    }
   });
 
   it("loads externalConversationState before steering on POST comments and skips goal steering on active external conversations", async () => {

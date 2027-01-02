@@ -50,8 +50,14 @@ This includes earlier turns without a native session.
 If a check fails, the handoff says only that no previous session is available
 to this run, and it offers no reader. The reason for a new conversation is
 given only when the agent may be told of the earlier session. The handoff names
-no run in any case. Access is checked again on every read, before and after the
-text is put together. No argument selects a run, agent, company or task.
+no earlier run in any case. Access is checked again on every read, before and
+after the text is put together. No argument selects a run, agent, company or
+task.
+
+A new Pi conversation in a sandbox can also get the earlier one as a file. It
+follows the same checks: whoever may not read the session gets no file. They are
+made when the conversation opens, and again when the file's text is there. The
+path has the ID of the run that opens, and of no other.
 
 If the task's history cannot be read when a conversation opens, the server tries
 again for about five seconds. Then the start goes on without the history and

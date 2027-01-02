@@ -331,6 +331,17 @@ describe("environmentRunOrchestrator — realizeForRun", () => {
     } finally { prepare.mockRestore(); }
   });
 
+  it("starts in a sandbox that needs ten seconds for its first command after it woke up", async () => {
+    const environment = makeEnvironment("sandbox");
+    const lease = makeLease({ provider: "daytona", providerLeaseId: "sandbox-allocation", metadata: { sandboxProviderPlugin: true, remoteCwd: "/sandbox" } });
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue({ kind: "remote", transport: "sandbox", remoteCwd: "/sandbox", runner: { execute: vi.fn() } });
+    const runtime = makeMockRuntime({ execute: vi.fn(async ({ timeoutMs }: { timeoutMs?: number }) => (timeoutMs ?? 0) < 10_000
+      ? { exitCode: null, signal: null, timedOut: true, stdout: "", stderr: "" }
+      : { exitCode: 0, signal: null, timedOut: false, stdout: "stage-of-this-turn", stderr: "" }) as never });
+    const result = await environmentRunOrchestrator(mockDb, { environmentRuntime: runtime }).realizeForRun(makeRealizeInput({ environment, lease }));
+    expect(result.executionTarget).toMatchObject({ conversationStage: "stage-of-this-turn" });
+  });
+
   it("happy path: returns lease, executionTarget, and remoteExecution on successful realization", async () => {
     const executionTarget = { kind: "local", environmentId: "env-1", leaseId: "lease-1" };
     const remoteExecution = { kind: "local", environmentId: "env-1", leaseId: "lease-1" };

@@ -2,6 +2,7 @@
 // short fault costs neither the start nor the history. When it keeps failing, the start goes on, and the agent reads for itself.
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
+import { noEarlierConversation, type ConversationRecipient } from "./earlier-conversation.fork.js";
 import { createNativeSessionHandoffLoader, type NativeSessionHandoffLoader } from "./native-session-handoff.js";
 
 /** The pauses between the tries, in ms. A read can take long to fail: no try begins later than LAST_TRY after the first one. */
@@ -32,17 +33,20 @@ export function historyForNewConversation(input: Parameters<typeof createNativeS
     const first = performance.now();
     for (let tries = 0; ; tries++) {
       const loader = createNativeSessionHandoffLoader(input);
-      try { return { text: await loader(), hasPreviousSession: await loader.hasPreviousSession?.() ?? false }; } catch (err) {
+      try { return { hasPreviousSession: await loader.hasPreviousSession?.() ?? false, text: loader }; } catch (err) {
         const pause = PAUSES[tries] ?? Infinity, again = performance.now() - first + pause <= LAST_TRY;
         logger.warn({ ...boundedErrorFields(err), runId }, again ? "The task's history could not be read for a new conversation. It is read again"
           : "The task's history was left out of a new conversation. The agent is told to read it for itself");
         // The tool is offered, because the words name it. That there is something to read is not said.
-        if (!again) return { text: unreadHistory(boundaryId), hasPreviousSession: true };
+        if (!again) return { hasPreviousSession: true, text: async (recipient?: ConversationRecipient) => {
+          noEarlierConversation(recipient, "unreadable");
+          return unreadHistory(boundaryId);
+        } };
         await new Promise(resolve => setTimeout(resolve, pause));
       }
     }
   };
   let answer: ReturnType<typeof load> | undefined;
   const history = () => answer ??= load();
-  return Object.assign(async () => (await history()).text, { hasPreviousSession: async () => (await history()).hasPreviousSession });
+  return Object.assign(async (recipient?: ConversationRecipient) => (await history()).text(recipient), { hasPreviousSession: async () => (await history()).hasPreviousSession });
 }

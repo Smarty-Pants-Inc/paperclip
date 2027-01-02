@@ -12,6 +12,7 @@ import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, read
 import { historyForNewConversation } from "../native-runtime/unread-task-history.fork.js"; // Fork
 import { historyExclusions } from "../native-runtime/crash-start-waiting.fork.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { continuationOriginCommentIds } from "../execution-continuation.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
   describeSessionResetReason, shouldResetTaskSessionForWake, isCanonicalSessionIdForAdapter,
@@ -680,7 +681,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = settingsLines;
   }
   const getFreshSessionHandoff = issueRef ? historyForNewConversation({ // Fork: a read that fails is tried again
-    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
+    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt, responsibleUserId: run.responsibleUserId,
     runId: agent.adapterType === "paperclip_runner" ? run.id : undefined,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
@@ -690,6 +691,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
     notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
+    openingRun: { id: run.id, takenIn: () => continuationOriginCommentIds(context) },
   }, issueContext?.conversationBoundaryCommentId) : undefined; // Fork: the start goes on also without the history
   const previousSessionParams =
     explicitResumeSessionParams ??

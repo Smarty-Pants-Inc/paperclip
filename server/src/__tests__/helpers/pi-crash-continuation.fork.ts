@@ -49,7 +49,7 @@ export function piConversationFixture(externalRunner?: ExternalRunner, beforeFir
 const { spawn } = require('node:child_process');
 const { appendFileSync, existsSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
-const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
+const fault = readFileSync(${JSON.stringify(mode)}, 'utf8'), policy = fault === 'policy';
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
   ...(policy || readFileSync(${JSON.stringify(mode)}, 'utf8') === 'accepted-then-failed' ? ['--fail-turn-immediately']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'hold' ? ['--hold-turn', '--held-final-message']
@@ -64,6 +64,18 @@ createInterface({input:child.stdout}).on('line', line => {
       process.stdout.write(JSON.stringify({ method: frame.method, params: { ...frame.params, ...report } })+'\\n');
     }
     return;
+  }
+  if (frame.method === 'item/tool/call' && frame.params.tool === 'paperclip_finish' &&
+      (fault === 'environment blocker' || fault === 'agent blocker')) {
+    const result = frame.params.arguments;
+    frame.params.tool = 'paperclip_block';
+    result.reportedWorkDisposition = 'blocked';
+    result.summary = 'March still needs checking.';
+    result.completionClaim.objectiveSatisfied = false;
+    for (const criterion of result.completionClaim.criteria) criterion.status = 'not_satisfied';
+    result.completionClaim.remainingWork = [{ description: 'Check March', blocksCompletion: true }];
+    result.blocker = { scope: 'task_wide', owner: { kind: 'agent', name: ${JSON.stringify(agentId)} },
+      reasonCode: fault === 'environment blocker' ? 'tool_unavailable' : 'work_incomplete', unblockAction: 'Check the ledger again.' };
   }
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {

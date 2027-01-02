@@ -979,10 +979,9 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
   };
   const settle = async (t: Seeded) => { await t.heartbeat.resumeQueuedRuns(); await t.heartbeat.drainActiveRunExecutions(); };
   /** The newest run of the task, and what its program got. */
-  const latest = async (t: Seeded): Promise<Ran> => {
-    const row = (await t.runs()).filter(run => run.issueId === t.issueId).at(-1)!;
-    return { row, session: (row.resultJson?.configFreshness as { session?: Ran["session"] } | undefined)?.session, turn: t.turns.find(turn => turn.runId === row.id) ?? null };
-  };
+  const latest = async (t: Seeded): Promise<Ran> => ranAs(t, (await t.runs()).filter(run => run.issueId === t.issueId).at(-1)!);
+  const ranAs = (t: Seeded, row: Ran["row"]): Ran => ({ row, session: (row.resultJson?.configFreshness as { session?: Ran["session"] } | undefined)?.session,
+    turn: t.turns.find(turn => turn.runId === row.id) ?? null });
   const giveBack = async (t: Seeded, person: string, text: string | null) => {
     await (await handBack(t, person, text))();
     await settle(t);
@@ -1101,7 +1100,8 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expectNewConversation(first, second, t.first);
   }, 120_000);
 
-  // The product gives both messages to one run, which acts for the person who gave the task back. That run has a conversation of its own.
+  // The run that acts for the person who gave the task back has a conversation of its own. A message that waited before the task changed hands isn't in it:
+  // its writer is heard after that, once, in a run of their own (hand-over.fork.ts). One written after the hand-over goes into that run.
   it.each(accounts.flatMap(([name, shared]) => ["behind the live turn", "as the agent's next run"].map(where => [name, where, shared] as const)))(
     "another person gives the task back while a message of the first one still waits: the first one's conversation stays closed to them (%s, %s)", async (_name, where, shared) => {
       const t = await seedAccount(shared);
@@ -1143,20 +1143,22 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       }
       await settle(t);
       await settle(t);
-      const second = await latest(t);
-      expect((await t.runs()).filter(run => run.issueId === t.issueId && run.status !== "cancelled")).toHaveLength(2);
+      const ownRun = where === "behind the live turn";
+      const runs = (await t.runs()).filter(run => run.issueId === t.issueId && run.status !== "cancelled");
+      expect(runs).toHaveLength(ownRun ? 3 : 2);
+      const second = ranAs(t, runs[1]!);
       expect(second.row).toMatchObject({ responsibleUserId: other, contextSnapshot: { wakeReason: "issue_assigned" } });
       expectNewConversation(first, second, value);
-      expect(second.turn!.message).toContain("And add the May figures.");
       expect(second.turn!.message).toContain("What did the report say?");
-      // The waiting message was answered there, once: no other run comes for it, and the first one's next message does not bring it again.
+      if (ownRun) expect(runs[2]).toMatchObject({ status: "succeeded", responsibleUserId: t.owner });
+      // The waiting message was answered once: no other run comes for it, and the first one's next message does not bring it again.
       await settle(t);
-      expect(t.turns.filter(turn => turn.message.includes("And add the May figures.")).map(turn => turn.runId)).toEqual([second.row.id]);
+      expect(t.turns.filter(turn => turn.message.includes("And add the May figures.")).map(turn => turn.runId)).toEqual([runs.at(-1)!.id]);
       const later = (await t.message("One more thing for me.", t.owner))!;
       expect(later.row).toMatchObject({ status: "succeeded", responsibleUserId: t.owner });
       expect(later.turn!.message).toContain("One more thing for me.");
       expect(later.turn!.message).not.toContain("And add the May figures.");
-      expect((await t.runs()).filter(run => run.issueId === t.issueId && run.status !== "cancelled")).toHaveLength(3);
+      expect((await t.runs()).filter(run => run.issueId === t.issueId && run.status !== "cancelled")).toHaveLength(runs.length + 1);
     }, 180_000);
 
   it.each<[string, (t: Seeded) => Promise<string | null>]>([

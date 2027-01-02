@@ -58,6 +58,36 @@ describeEmbeddedPostgres("chat channels: github webhook recovery from a list of 
     }
   });
 
+  // The list gives the time as `.123456789`. The delivery read alone may give the same time with other places.
+  it.each([
+    ["the same places", ".123456789Z", 1],
+    ["fewer places", ".123Z", 1],
+    ["no places", "Z", 1],
+    ["another time", ".124Z", 0],
+  ])("reads a list with nanoseconds, two entries in one millisecond, and a single delivery with %s", async (_form, places, requested) => {
+    const context = await githubPreIngressRecoveryFixture();
+    try {
+      const at = (secondsAgo: number, rest: string) => new Date(Date.now() - secondsAgo * 1000).toISOString().replace(/\.\d{3}Z$/, rest);
+      const missedAt = at(30, "");
+      const other = (id: number, delivered_at: string) => ({
+        ...context.original, id, guid: randomUUID(), event: "check_run", action: "completed", delivered_at,
+      });
+      const newer = at(20, "");
+      answerWith(context, [
+        other(91003, `${newer}.456900001Z`),
+        other(91002, `${newer}.45610001Z`),
+        { ...context.original, delivered_at: `${missedAt}.123456789Z` },
+      ]);
+      // What GitHub answers for the delivery alone.
+      Object.assign(context.original, { delivered_at: `${missedAt}${places}` });
+
+      expect(await scan(context)).toMatchObject({ outcome: "scanned", requested });
+      expect(context.posts).toEqual(requested ? [`/app/hook/deliveries/${context.deliveryId}/attempts`] : []);
+    } finally {
+      await context.service.shutdown();
+    }
+  });
+
   it.each([0, "private-value"])("still refuses a list whose comment has the installation id %j, and says where, not what", async (installationId) => {
     const context = await githubPreIngressRecoveryFixture();
     const warn = vi.spyOn(logger, "warn");

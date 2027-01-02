@@ -31,7 +31,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { AgentStatusBadge } from "./StatusBadge";
-import { agentDisplayStatus } from "@/lib/agent-status-presentation";
+import { agentDisplayStatus, companyPauseControl } from "@/lib/agent-status-presentation";
 import { agentsApi } from "../api/agents";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
@@ -261,7 +261,11 @@ export function AgentActionButtons({
 
   const resolvedCompanyId = companyId ?? agent.companyId;
   const canonicalAgentRef = agentRouteRef(agent);
-  const isPaused = agent.lifecycleState ? agent.lifecycleState === "paused" : agent.status === "paused";
+  const companyPause = companyPauseControl(agent);
+  const showResume = companyPause ? companyPause.action === "resume" : (agent.lifecycleState ?? agent.status) === "paused";
+  const pauseNote = companyPause && (
+    <span role="status" className="w-0 basis-full text-right text-xs text-muted-foreground">{companyPause.note}</span>
+  );
   const isAgentError = agent.status === "error";
   const needsSetup = agent.pauseReason === "setup" && agent.status !== "terminated"
     && !["terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState ?? "");
@@ -374,8 +378,9 @@ export function AgentActionButtons({
   const isPendingApproval = agent.status === "pending_approval";
   const disabled = actionsDisabled || agentAction.isPending;
   const assignAndRunDisabled = disabled || isPendingApproval || workActionsDisabled || agent.status === "terminated";
-  const pauseResumeDisabled = disabled || isPendingApproval || (isPaused && workActionsDisabled)
-    || Boolean(agent.lifecycleState && ["pausing", "terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState));
+  const pauseResumeDisabled = disabled || isPendingApproval || (showResume && workActionsDisabled)
+    || (agent.lifecycleState === "pausing" && !companyPause)
+    || Boolean(agent.lifecycleState && ["terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState));
   const clearErrorDisabled = disabled;
   const runtimeConfig = agent.runtimeConfig as Record<string, unknown> | null;
   const runtimeDebug =
@@ -450,7 +455,7 @@ export function AgentActionButtons({
       action();
     };
     return (
-      <div className={className ?? "flex shrink-0 items-center gap-2"}>
+      <div className={cn(className ?? "flex shrink-0 items-center gap-2", companyPause && "flex-wrap justify-end")}>
         {persistentProviderTrace ? (
           <span
             className="hidden items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-primary lg:inline-flex"
@@ -505,7 +510,7 @@ export function AgentActionButtons({
                 <CheckCircle2 className={cn(icon, "text-destructive")} />
                 Clear error
               </button>
-            ) : isPaused ? (
+            ) : showResume ? (
               <button type="button" className={item} disabled={pauseResumeDisabled} onClick={select(() => agentAction.mutate("resume"))}>
                 <Play className={icon} />
                 Resume
@@ -584,6 +589,7 @@ export function AgentActionButtons({
             {assignLabel}
           </Button>
         )}
+        {pauseNote}
         {pauseDialog}
         {terminateDialog}
       </div>
@@ -591,7 +597,7 @@ export function AgentActionButtons({
   }
 
   return (
-    <div className={className ?? "flex items-center gap-1 sm:gap-2 shrink-0"}>
+    <div className={cn(className ?? "flex items-center gap-1 sm:gap-2 shrink-0", companyPause && "flex-wrap justify-end")}>
       {persistentProviderTrace ? (
         <span
           className="hidden items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-primary lg:inline-flex"
@@ -630,7 +636,7 @@ export function AgentActionButtons({
         />
       ) : (
         <PauseResumeButton
-          isPaused={isPaused}
+          isPaused={showResume}
           onPause={() => (pauseConfirm ? setPauseConfirmOpen(true) : agentAction.mutate("pause"))}
           onResume={() => agentAction.mutate("resume")}
           disabled={pauseResumeDisabled}
@@ -717,6 +723,7 @@ export function AgentActionButtons({
           )}
         </PopoverContent>
       </Popover>
+      {pauseNote}
     </div>
   );
 }

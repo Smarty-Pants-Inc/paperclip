@@ -2,11 +2,12 @@
 // the conversation, or in the turn. The wake that the end of the last awaited task sends was thrown away, while the server still
 // saved the files and after it had closed the failure's records as "blocked", so the task stood still for good. That end is new
 // work: it starts one run. Now the server keeps such a record open while the task waits; those that it closed before are still
-// there. Real queue, worker, PostgreSQL, executor and Runner; the sandbox provider and the model are stand-ins.
+// there. Pi's crash in the opening of a start that only answers a comment is marked as such, and that answer doesn't wait for the
+// other tasks: it goes on by itself, once. A record without the mark, from a server before this one, waits. Real queue, worker, PostgreSQL, executor and Runner; the sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -45,8 +46,8 @@ describeEmbeddedPostgres("a crash on a task that waits for other tasks", () => {
   const say = (change: Record<string, unknown>) => issueService(t.db).update(t.issueId, { ...change, actorUserId: t.owner } as never);
 
   /** The task waits for these tasks, and a person's message starts a run. Pi crashes once while it opens the conversation, or in
-   * the turn after it changed a file. */
-  async function crash(where: "opening" | "turn", awaited = 1) {
+   * the turn after it changed a file. The record is the one that a server before this one kept, unless it's asked for with its mark. */
+  async function crash(where: "opening" | "turn", awaited = 1, marked = false) {
     await t.say("Check March.");
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
@@ -77,6 +78,12 @@ describeEmbeddedPostgres("a crash on a task that waits for other tasks", () => {
     if (where === "opening") {
       expect((await t.runs())[1]).toMatchObject({ status: "failed", errorCode: CRASHED });
       expect(await t.heard(WORDS), "no turn began").toBe(0);
+      expect((await open()).map(hold => hold.evidence.crashTaskStatus)).toEqual(["blocked"]);
+      if (!marked) {
+        const runId = (await t.runs())[1]!.id;
+        await t.db.update(issueRecoveryActions).set({ cause: "native_continuation_requires_reconciliation", nextAction: "The run stopped before it finished.",
+          evidence: { runId, originalFailureCode: CRASHED } }).where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId), eq(issueRecoveryActions.cause, CRASHED)));
+      }
     } else await pass();
     return { first: first!, failed: (await t.runs())[1]!, others };
   }
@@ -163,6 +170,25 @@ describeEmbeddedPostgres("a crash on a task that waits for other tasks", () => {
     await wake(others);
     await oneRun();
     expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
+
+  boxIt("the message is answered at once after a crash in the opening, and one more run starts when the awaited tasks are done", async () => {
+    const { others } = await crash("opening", 2, true);
+    await expect.poll(async () => (await pass(1))[2]?.status, { timeout: 60_000 }).toBe("succeeded");
+    expect(await t.heard(WORDS), "answered while the awaited tasks are open").toBe(1);
+    expect(await task(), "and the task still waits").toMatchObject({ status: "blocked", checkoutRunId: null });
+    await done(others[0]!);
+    for (const minutes of [0, 1, 65]) {
+      await t.heartbeat.reconcileResolvedDependencyWakes({ companyId: t.companyId });
+      await pass(minutes);
+    }
+    expect(await t.runs(), "the answer comes once").toHaveLength(3);
+    await done(others[1]!);
+    await wake(others);
+    await expect.poll(async () => (await pass(1))[3]?.status, { timeout: 60_000 }).toBe("succeeded");
+    expect((await task()).status).not.toBe("blocked");
+    await pass(65);
+    expect(await t.runs(), "one run for the awaited tasks").toHaveLength(4);
   }, 300_000);
 
   boxIt("a person is asked when one of the awaited tasks is cancelled", async () => {

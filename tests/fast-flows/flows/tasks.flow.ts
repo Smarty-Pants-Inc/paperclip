@@ -6,7 +6,8 @@ const NAME = {
   newTask: 'New Task', create: /^Create task$/i, send: 'Send', message: 'editable markdown', search: /Search tasks/,
   status: /^Change status/, done: /Done$/, cancelled: /Cancelled$/, board: 'Board view', column: 'In Review', list: 'List view', nothingOfMine: 'Inbox zero.', noMatch: 'No tasks match this view',
   view: /^Change view/, filter: 'Filter', archive: 'Archive', assignee: 'Select assignee', nobody: 'No assignee', add: 'Add to composer', plan: /^Plan mode/,
-  more: 'More task actions', pause: 'Pause work', paused: 'Task is paused.', resume: 'Resume task', resumeWork: 'Resume work', edit: 'Edit task brief', subject: 'Edit subject', body: /^(Edit|Add) body$/, subtask: 'Add subtask', createSubtask: 'Create sub-task',
+  textPage: 'Task title and text', title: 'Task title', text: 'Task text', back: 'Back to task',
+  more: 'More task actions', pause: 'Pause work', paused: 'Task is paused.', resume: 'Resume task', resumeWork: 'Resume work', subtask: 'Add subtask', createSubtask: 'Create sub-task',
 };
 const COVERS = { list: ['pages/Issues.tsx', 'pages/CoordinatorTasks.tsx', 'components/TaskList.tsx', 'components/TaskListToolbar.tsx'], one: ['pages/IssueDetail.tsx', 'components/TaskChatThread.tsx'] };
 const field = (x: X) => x.screen.getByRole('textbox', { name: NAME.message, ...visible }).last();
@@ -149,11 +150,31 @@ const agentRefused: Steps = async (x) => {
 };
 const NEW_NAME = 'Review the letter to new members', NEW_TEXT = 'Two pages, friendly, with the opening hours.';
 const rename: Steps = async (x) => {
-  const editor = (group: string) => x.main.getByRole('group', { name: group }).getByRole('textbox', visible).first();
+  const page = x.screen.getByRole('dialog', { name: NAME.textPage });
+  const title = page.getByRole('textbox', { name: NAME.title, exact: true });
+  const text = page.getByRole('textbox', { name: NAME.text, exact: true });
   await open(x);
-  await x.step('a new name', async () => { await button(x.main, NAME.edit).click(); await x.screen.getByRole('menuitem', { name: NAME.subject }).click(); await editor('Task subject').fill(NEW_NAME); await editor('Task subject').press('Enter'); await expect.poll(async () => (await one(x)).title).toBe(NEW_NAME); await x.see(NEW_NAME); });
-  await x.step('a text', async () => { await button(x.main, NAME.body).first().click(); await x.main.getByRole('textbox', { name: 'Task body' }).fill(NEW_TEXT); await expect.poll(async () => (await one(x)).description).toBe(NEW_TEXT); });
-  await x.step('both after a reload', async () => { await x.browser.reload(); await x.see(NEW_NAME); await x.see(NEW_TEXT); });
+  await x.step('open title and text', async () => {
+    await button(x.main, x.task.title).click();
+    await expect(title).toHaveValue(x.task.title);
+  });
+  await x.step('change both', async () => {
+    await title.fill(NEW_NAME);
+    await text.fill(NEW_TEXT);
+    await expect(text).toHaveText(NEW_TEXT);
+  });
+  await x.step('back to the task saves both', async () => {
+    await button(page, NAME.back).click();
+    await expect(page).toHaveCount(0);
+    await expect(button(x.main, NEW_NAME)).toBeVisible();
+    await expect.poll(async () => { const t = await one(x); return [t.title, t.description]; }).toEqual([NEW_NAME, NEW_TEXT]);
+  });
+  await x.step('both after a reload', async () => {
+    await x.browser.reload();
+    await button(x.main, NEW_NAME).click();
+    await expect(title).toHaveValue(NEW_NAME);
+    await expect(text).toHaveText(NEW_TEXT);
+  });
 };
 const rest = (x: X) => x.stored(`/api/issues/${x.task.id}/tree-control/state`);
 const pauseAndGoOn: Steps = async (x) => {
@@ -248,7 +269,7 @@ export default [
   // on a phone one swipes, and this browser sends no real touches
   { name: 'task list: archive one of mine', covers: ['pages/Issues.tsx', 'pages/Inbox.tsx'], sizes: ['computer'], roles: { owner: archive } },
   { name: 'task: hand it to the agent', covers: [...COVERS.one, 'components/task-chat/TaskChatComposer.tsx'], roles: { owner: agentDoes, operator: agentRefused, viewer: agentRefused }, prepare: withPlan },
-  { name: 'task: a new name and text', covers: COVERS.one, roles: { owner: rename, operator: rename } },
+  { name: 'task: a new name and text', covers: [...COVERS.one, 'components/task-detail/TaskTitleCard.tsx', 'components/task-detail/TaskTextPage.tsx'], roles: { owner: rename, operator: rename } },
   { name: 'task: pause and go on', covers: [...COVERS.one, 'components/task-chat/TaskChatPausedTakeover.tsx'], roles: { owner: pauseAndGoOn, operator: pauseAndGoOn, viewer: pauseRefused } },
   { name: 'task: cancel', covers: [...COVERS.one, 'components/StatusIcon.tsx', 'hooks/useTaskCancellation.ts'], roles: { owner: cancel, operator: cancel, viewer: cancelRefused } },
   { name: 'task: add a subtask', covers: [...COVERS.one, 'components/NewIssueDialog.tsx'], roles: { owner: subtask, operator: subtask, viewer: subtaskRefused } },

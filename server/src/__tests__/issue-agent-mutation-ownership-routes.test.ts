@@ -1482,7 +1482,7 @@ describe("agent issue mutation checkout ownership", () => {
         request(app).delete(`/api/issues/${issueId}/approvals/88888888-8888-4888-8888-888888888888`),
       "Status-only recovery runs cannot create or modify approvals",
     ],
-  ])("blocks status-only recovery runs from %s", async (_name, sendRequest, expectedError) => {
+  ])("blocks status-only recovery runs from %s", async (name, sendRequest, expectedError) => {
     const app = await createApp(
       ownerActor(),
       createRunContextDb({
@@ -1497,7 +1497,9 @@ describe("agent issue mutation checkout ownership", () => {
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
     expect(res.body.error).toContain(expectedError);
-    expect(mockIssueService.assertCheckoutOwner).toHaveBeenCalledWith(issueId, ownerAgentId, ownerRunId);
+    // Fork: a file is added without taking a free task.
+    expect(mockIssueService.assertCheckoutOwner).toHaveBeenCalledWith(issueId, ownerAgentId, ownerRunId,
+      ...(name === "attachment upload" ? [{ leaveFree: true }] : []));
     expect(mockWorkProductService.createForIssue).not.toHaveBeenCalled();
     expect(mockWorkProductService.update).not.toHaveBeenCalled();
     expect(mockWorkProductService.remove).not.toHaveBeenCalled();
