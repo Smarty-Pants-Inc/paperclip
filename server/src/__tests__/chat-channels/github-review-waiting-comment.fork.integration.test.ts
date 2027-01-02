@@ -27,7 +27,7 @@ describeEmbeddedPostgres("a comment on the task of a review that still waits in 
   const reviews = createGitHubReviewHarness(h, github);
 
   type Author = "owner" | "member" | "other member" | "agent";
-  type Turn = { comments: string[]; review: string; closed?: number };
+  type Turn = { comments: string[]; by: string; review: string; closed?: number };
 
   async function line() {
     const db = h.db;
@@ -52,7 +52,8 @@ describeEmbeddedPostgres("a comment on the task of a review that still waits in 
     const [ownRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: colleague!.id, status: "running", startedAt: new Date(),
       issueId: ownTask!.id, responsibleUserId: "second-user", contextSnapshot: { issueId: ownTask!.id } }).returning();
     // The reviewer is busy, so what comes now waits in the line.
-    const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
+    const occupy = () => db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
+    let [busy] = await occupy();
 
     let head = "e".repeat(40);
     const pull = () => ({ number: 418, title: "Review", body: "", state: "open", draft: false, base: { sha: "a".repeat(40), ref: "master" },
@@ -69,13 +70,16 @@ describeEmbeddedPostgres("a comment on the task of a review that still waits in 
 
     const names = new Map<string, string>();
     const turns: Turn[] = [];
+    const meanwhile: Array<() => Promise<void>> = [];
     const review = githubChatReviewService(db, f.providerFetch);
     registerServerAdapter({ type: "waiting_reviewer", supportsLocalAgentJwt: false, execute: async ({ runId, context }) => {
       const heard = (context.paperclipWake as { comments?: Array<{ id: string }> } | undefined)?.comments ?? [];
-      const turn: Turn = { comments: heard.flatMap(({ id }) => names.get(id) ?? []), review: "" };
+      const [run] = await db.select({ by: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const turn: Turn = { comments: heard.flatMap(({ id }) => names.get(id) ?? []), by: String(run?.by), review: "" };
       turns.push(turn);
       turn.review = await review.execute({ companyId, agentId, issueId: String(context.issueId), runId }, "begin_review", { reviewedCommit: head })
         .then(() => `reviews ${head[0]}`, (error: Error) => error.message);
+      await meanwhile.shift()?.();
       // Like our reviewer, it closes the task at the end of its turn.
       const closed = await tasks({ type: "agent", agentId, companyId, runId, source: "agent_jwt" })
         .patch(`/api/issues/${String(context.issueId)}`).send({ status: "done" });
@@ -121,8 +125,8 @@ describeEmbeddedPostgres("a comment on the task of a review that still waits in 
       names.set(posted.body.id, name);
       await expect.poll(async () => JSON.stringify(await wakes()).includes(posted.body.id), { timeout: 10_000 }).toBe(true);
     };
-    /** The reviewer is free again: everything that waits gets its turn. */
-    const play = async () => {
+    /** The reviewer is free again: what waits gets its turn, as long as nothing else takes the reviewer. */
+    const free = async () => {
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
       for (let quiet = 0; quiet < 3;) {
         const before = turns.length;
@@ -131,11 +135,18 @@ describeEmbeddedPostgres("a comment on the task of a review that still waits in 
         await heartbeat.drainActiveRunExecutions();
         quiet = turns.length === before ? quiet + 1 : 0;
       }
+    };
+    /** The reviewer is free again: everything that waits gets its turn. */
+    const play = async () => {
+      await free();
       const left = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")));
       expect(left).toEqual([]);
       return turns;
     };
-    return { push, comment, play, wakes };
+    /** What happens while the reviewer's next turns run, one entry for each turn. */
+    const during = (...steps: Array<() => Promise<void>>) => { meanwhile.push(...steps); };
+    const set = async (status: "paused" | "idle") => { await db.update(agents).set({ status }).where(eq(agents.id, agentId)); };
+    return { push, comment, free, play, wakes, during, set, busyAgain: async () => { [busy] = await occupy(); } };
   }
 
   const show = (turns: Turn[]) => turns.map(turn => [...turn.comments, turn.review.includes("no active GitHub bot capability") ? "may not review" : turn.review].join(" + "));
@@ -167,5 +178,68 @@ describeEmbeddedPostgres("a comment on the task of a review that still waits in 
     const turns = await play();
     expect(turns.flatMap(turn => turn.comments)).toEqual(["Q"]);
     expect(show(turns)).toContain("reviews c");
+  }, 90_000);
+
+  const users = { owner: "owner-user", member: "second-user", "other member": "third-user" };
+  type Person = keyof typeof users;
+  /** Each turn: what it was given, and in whose name it ran. The review was asked for in the owner's name. */
+  const inWhoseName = (turns: Turn[]) => turns.map(turn => [turn.comments.join(" + ") || "review", turn.by]);
+
+  it.each<[Person[], Person[]]>([
+    [["member"], ["other member"]],
+    [["member"], ["owner"]],
+    [[], ["member", "other member"]],
+    [[], ["member", "owner"]],
+    [[], ["owner", "member"]],
+  ])("before the review starts %j, while it runs %j: each comment runs in its author's name", async (before, running) => {
+    const { push, comment, play, during } = await line();
+    await push("opened", "b");
+    for (const author of before) await comment(author, author);
+    during(async () => { for (const author of running) await comment(author, author); });
+    const turns = await play();
+    expect(inWhoseName(turns)).toEqual([["review", users.owner], ...[...before, ...running].map(author => [author, users[author]])]);
+    expect(turns[0]!.review).toBe("reviews b");
+  }, 90_000);
+
+  it("a comment that still waits after the review keeps its author too", async () => {
+    const { push, comment, play, during } = await line();
+    await push("opened", "b");
+    await comment("member", "Q");
+    // R waits behind the review. The owner writes when Q already has its turn.
+    during(() => comment("other member", "R"), () => comment("owner", "P"));
+    expect(inWhoseName(await play())).toEqual([["review", users.owner], ["Q", users.member], ["R", users["other member"]], ["P", users.owner]]);
+  }, 90_000);
+
+  it("a push and a member's comment while the review runs: the next review keeps its rights", async () => {
+    const { push, comment, play, during } = await line();
+    await push("opened", "b");
+    during(async () => { await push("synchronize", "c"); await comment("member", "Q"); });
+    const turns = await play();
+    expect(inWhoseName(turns)).toEqual([["review", users.owner], ["review", users.owner], ["Q", users.member]]);
+    expect(turns[1]!.review).toBe("reviews c");
+  }, 90_000);
+
+  it.each<[Person, Person]>([["member", "owner"], ["owner", "member"]])(
+    "the reviewer is paused while the comment of the %s waits, and the %s writes after that: each keeps its author", async (first, second) => {
+      const { push, comment, play, free, during, set } = await line();
+      await push("opened", "b");
+      during(async () => { await comment(first, "Q"); await set("paused"); });
+      await free();
+      await set("idle");
+      await comment(second, "P");
+      const [review, ...rest] = inWhoseName(await play());
+      expect(review).toEqual(["review", users.owner]);
+      expect(rest.sort()).toEqual([["P", users[second]], ["Q", users[first]]]);
+    }, 90_000);
+
+  it("a comment whose own turn waits in the line keeps its author too", async () => {
+    const { push, comment, play, during, busyAgain, free } = await line();
+    await push("opened", "b");
+    await comment("member", "Q");
+    // The reviewer is taken by other work when the review ends, so Q's turn waits. Then the owner writes.
+    during(busyAgain);
+    await free();
+    await comment("owner", "P");
+    expect(inWhoseName(await play())).toEqual([["review", users.owner], ["Q", users.member], ["P", users.owner]]);
   }, 90_000);
 });

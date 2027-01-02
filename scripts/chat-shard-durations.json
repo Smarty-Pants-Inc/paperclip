@@ -36,7 +36,7 @@
     "server/src/__tests__/chat-channels/github-review-response-maintenance.integration.test.ts": 34444,
     "server/src/__tests__/chat-channels/github-review-summary-fallback.integration.test.ts": 9672,
     "server/src/__tests__/chat-channels/github-review-sweep.fork.integration.test.ts": 38105,
-    "server/src/__tests__/chat-channels/github-review-waiting-comment.fork.integration.test.ts": 44880,
+    "server/src/__tests__/chat-channels/github-review-waiting-comment.fork.integration.test.ts": 88000,
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-review-writer-registration.integration.test.ts": 29000,
     "server/src/__tests__/chat-channels/github-settled-request-revisit.fork.integration.test.ts": 8000,

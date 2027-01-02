@@ -972,7 +972,7 @@ export type AdmitWakeBehindIssueExecutionInput = {
   wakeCommentId: string | null;
   /** The agent keeps each turn's input to one person: a deferred comment joins only this person's own saved wake. */
   onePersonAuthorId?: string | null;
-  /** The active run still waits to answer another person's message from an outside chat: this wake must not join it. */
+  /** The task answers an outside chat and its active run still waits for another person: this wake must not join it. */
   answersAnotherPerson?: boolean;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;

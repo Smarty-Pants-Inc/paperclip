@@ -125,8 +125,10 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
       expect(boardId).toBeTruthy();
       await expect.poll(async () => (await pending()).flatMap(w => queuedCommentIdsFromWakePayload(w.payload)),
         { timeout: 10_000 }).toContain(boardId);
-      expect((await wakes()).find(w => w.payload?.coalescedIntoWakeupRequestId === older.id && w.payload?.commentId === boardId))
-        .toMatchObject({ status: "coalesced", requestedByActorId: boardAuthor, runId: null });
+      // The review's own person joins the waiting review. Anybody else's comment waits as its own request.
+      const joined = boardAuthor === "owner-user";
+      expect((await wakes()).find(w => w.payload?.commentId === boardId && (!joined || w.payload?.coalescedIntoWakeupRequestId === older.id)))
+        .toMatchObject({ status: joined ? "coalesced" : "deferred_issue_execution", requestedByActorId: boardAuthor, runId: null });
     }
     if (scenario === "unacknowledged steering") {
       await expect.poll(async () => (await pending())[0]?.payload?.githubSteering, { timeout: 10_000 }).toBeTruthy();

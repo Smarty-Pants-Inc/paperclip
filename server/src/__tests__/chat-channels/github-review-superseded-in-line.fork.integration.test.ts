@@ -39,7 +39,8 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
   type Form = "the hold stays active" | "the hold is closed at once";
 
   async function supersededInLine(options: { form: Form; pushes: number; files: boolean; comment?: boolean; people?: number;
-    closed?: "done" | "cancelled"; separationFails?: number }) {
+    /** The review's own person writes twice, so both comments join the waiting review. */
+    ownTwice?: boolean; closed?: "done" | "cancelled"; separationFails?: number }) {
     const db = h.db;
     resetBacklogContinuationPacingForTests(db);
     const f = await reviews.reviewBotFixture();
@@ -115,7 +116,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     if (options.people) await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "second-user", status: "active", membershipRole: "operator" });
     const retry = (idempotencyKey: string = randomUUID()) =>
       request(board).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey, observedRunId: runId });
-    for (const app of [board, boardOf("second-user")].slice(0, options.people ?? (options.comment ? 1 : 0))) {
+    for (const app of options.ownTwice ? [board, board] : [board, boardOf("second-user")].slice(0, options.people ?? (options.comment ? 1 : 0))) {
       const posted = await request(app).post(`/api/issues/${issueId}/comments`).send({ body: "Please also check the migration." });
       expect(posted.status).toBe(201);
       const commentId = posted.body.id as string;
@@ -599,7 +600,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
   it.each(FORMS)("closes a review's request only when its comments are separated, and tries a failed separation again (%s)", async form => {
     const warn = vi.spyOn(logger, "warn");
     onTestFinished(() => warn.mockRestore());
-    const f = await supersededInLine({ form, pushes: 1, files: false, people: 2, closed: "cancelled", separationFails: 2 });
+    const f = await supersededInLine({ form, pushes: 1, files: false, ownTwice: true, closed: "cancelled", separationFails: 2 });
     const review = async () => (await f.wakes()).find(wake => wake.id === f.newestId)!;
     // The request stays, with both comments, and says when it is tried again.
     const waits = async (attempts: number) => {
@@ -646,7 +647,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
 
   // Longer than the attempts that a request has for starting. The wait for the comments is no failed start.
   it.each([7, 8, 9, 10])("still starts the newest review, once, after the separation of its comments failed %i times", async separationFails => {
-    const f = await supersededInLine({ form: FORMS[1], pushes: 1, files: false, people: 2, separationFails });
+    const f = await supersededInLine({ form: FORMS[1], pushes: 1, files: false, ownTwice: true, separationFails });
     await f.environmentStops();
     const review = async () => (await f.wakes()).find(wake => wake.id === f.newestId)!;
     const tries = async () => Number((await f.db.execute<{ last_value: string }>(sql`select last_value from separation_tries`))[0]!.last_value);
