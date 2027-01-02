@@ -102,7 +102,7 @@ import {
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { holdFallenAnswers, returnFallenAnswers } from "../../../services/fallen-card-answer.fork.js";
-import { heardBlockedQuestion, scopeWaitingAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
+import { heardBlockedQuestion, scopeWaitingAnswer, tellAnswerStartedNothing, yesGoesOnWhileBlocked } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -1058,7 +1058,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       }
       // in_progress is refused while blockers are unresolved, and reopening would throw inside this drain.
       const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
-      return readiness.unresolvedBlockerIssueIds.length > 0 ? "blocked" : "deliver";
+      if (readiness.unresolvedBlockerIssueIds.length === 0) return "deliver";
+      return typeof payload.interactionId === "string" && await yesGoesOnWhileBlocked(tx, { companyId, issueId, interactionId: payload.interactionId })
+        ? "while_blocked" : "blocked";
+    },
+
+    async tellAnswerStartedNothing(card) {
+      await tellAnswerStartedNothing(tx as unknown as Db, card);
     },
 
     async getCommentSelfAuthorship({ companyId, issueId, finishingRunId, commentIds, systemWakeId }) {

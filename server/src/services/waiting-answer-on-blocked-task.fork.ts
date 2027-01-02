@@ -1,11 +1,11 @@
 import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueRelations, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
 import { ANSWER_COMES_NEXT } from "./answers-not-brought.fork.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { projectHumanInteractionResponse } from "./execution-continuation.js";
-import { listIssueDependencyReadinessMap } from "./issues.js";
+import { issueService, listIssueDependencyReadinessMap } from "./issues.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isVerifiedDependencyInteractionResponse, queuedInteractionId } from "./queued-interaction-response.js";
 
@@ -150,4 +150,33 @@ export async function returnAnswerRefusedByBlock(tx: Db, run: typeof heartbeatRu
     inArray(agentWakeupRequests.status, ["queued", "claimed"]))).returning({ id: agentWakeupRequests.id });
   if (returned) await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: returned.id });
   return returned?.id ?? null;
+}
+
+type DecidedCard = { companyId: string; issueId: string; interactionId: string };
+const decidedCard = async (tx: Pick<Db, "select">, card: DecidedCard) => (await tx.select({ card: issueThreadInteractions, assigneeAgentId: issues.assigneeAgentId })
+  .from(issueThreadInteractions).innerJoin(issues, and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, issueThreadInteractions.companyId)))
+  .where(and(eq(issueThreadInteractions.id, card.interactionId), eq(issueThreadInteractions.companyId, card.companyId), eq(issueThreadInteractions.issueId, card.issueId))))[0];
+const isYes = (card: { status: string; kind: string }) => card.status === "accepted" && ["request_confirmation", "request_checkbox_confirmation"].includes(card.kind);
+
+/** A person's yes ordered work from the task's own agent, and waited behind a turn that then finished the task while another one blocks it. It opens
+ * the task and gets its turn there. Not for a reviewed tool call, which was carried out with the yes itself. */
+export async function yesGoesOnWhileBlocked(tx: Pick<Db, "select">, input: DecidedCard) {
+  const row = await decidedCard(tx, input);
+  if (!row || !isYes(row.card)) return false;
+  const { card, assigneeAgentId } = row;
+  return ["wake_assignee", "wake_assignee_on_accept"].includes(card.continuationPolicy) && card.resolvedByUserId !== null && card.resolvedByAgentId === null
+    && card.createdByAgentId !== null && card.createdByAgentId === assigneeAgentId && !parseObject(card.payload).toolAction;
+}
+
+/** A person's waiting decision was called off, because its finished task still waits for another one. The task says so once, or it vanishes without a word.
+ * Not for a question, whose answer has a delivery of its own, which can still bring it, nor for a reviewed tool call, which has been carried out. */
+export async function tellAnswerStartedNothing(tx: Db, input: DecidedCard) {
+  const { companyId, issueId } = input, row = await decidedCard(tx, input), clientRequestId = `confirmation-ended:${input.interactionId}`;
+  if (!row || row.card.kind === "ask_user_questions" || parseObject(row.card.payload).toolAction) return;
+  const [told] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+    eq(issueComments.authorType, "system"), eq(issueComments.clientRequestId, clientRequestId))).limit(1);
+  if (told) return;
+  const what = isYes(row.card) ? "Your yes wasn't carried out" : "No turn was started for your answer";
+  await issueService(tx).addComment(issueId, `${what}: the task was already Done, and it still waits for another task. Write here if something should still be done.`,
+    {}, { authorType: "system", clientRequestId }, tx);
 }

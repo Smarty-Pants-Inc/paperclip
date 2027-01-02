@@ -545,7 +545,7 @@ async function promoteDeferredWake(
   // unresolved blockers forbid in_progress, an answer continuation cannot run
   // (it requires in_progress), so the task stays done and the wake is
   // cancelled with that reason; it never fails or stalls this drain.
-  let reopenForAnswer = false;
+  let reopenForAnswer: "in_progress" | "blocked" | null = null;
   if (
     !shouldReopen &&
     currentIssue.status === "done" &&
@@ -554,14 +554,18 @@ async function promoteDeferredWake(
   ) {
     const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id,
       wakeId: workingCandidate.id, actorId: workingCandidate.requestedByActorId, payload: workingCandidate.payload });
+    // Fork: on a task that waits for another one, a person's yes is heard as well, and the task goes on waiting.
+    if (owed === "while_blocked") { shouldReopen = true; reopenForAnswer = "blocked"; }
     if (owed === "blocked") {
-      await ports.transaction.cancelDeferredWake({
+      const calledOff = await ports.transaction.cancelDeferredWake({
         companyId: run.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
         reason: "Queued answer cannot continue a task with unresolved blockers", now: input.now,
       });
+      if (calledOff && typeof workingCandidate.payload.interactionId === "string") await ports.transaction.tellAnswerStartedNothing?.({
+        companyId: run.companyId, issueId: currentIssue.id, interactionId: workingCandidate.payload.interactionId });
       return null;
     }
-    if (owed === "deliver") shouldReopen = reopenForAnswer = true;
+    if (owed === "deliver") { shouldReopen = true; reopenForAnswer = "in_progress"; }
     if (owed === "question") shouldReopen = true;
   }
 
@@ -603,7 +607,7 @@ async function promoteDeferredWake(
       companyId: run.companyId,
       issueId: currentIssue.id,
       runId: run.id,
-      ...(reopenForAnswer ? { status: "in_progress" as const } : {}),
+      ...(reopenForAnswer ? { status: reopenForAnswer } : {}),
     });
     if (reopened) {
       postCommitEffects.push({
@@ -627,6 +631,8 @@ async function promoteDeferredWake(
   delete promotedPayload["queuedCommentInterrupt"];
 
   const promotedContextSeed: Record<string, unknown> = { ...workingCandidate.deferredContextSeed };
+  // Fork: the saved wake of a yes says neither that other work blocks the task nor that it's an answer. Without both, a blocked task refuses its turn at the start.
+  if (reopenForAnswer === "blocked") Object.assign(promotedContextSeed, { dependencyBlockedInteraction: true, mutation: "interaction" });
   if (pauseHold.activePauseHold) {
     promotedContextSeed.treeHoldInteraction = true;
     promotedContextSeed.activeTreeHold = {
