@@ -157,6 +157,6 @@ describe("the New session line on a real server process", () => {
     expect(notices).toHaveLength(1);
     expect(notices[0]!.body).toContain("New session");
     const reasons = (notices[0]!.metadata?.sections ?? []).flatMap(section => section.rows).filter(row => row.type === "key_value").map(row => row.value);
-    expect(reasons).toEqual(["this run acts for a different person than the saved conversation"]);
+    expect(reasons).toEqual(["the saved conversation was for a different person"]);
   }, 300_000);
 });

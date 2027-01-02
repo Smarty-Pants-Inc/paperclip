@@ -305,12 +305,13 @@ export async function collectNestedRepositoryWorktrees(taskCwd: string): Promise
   return found;
 }
 
-export async function releaseNestedRepositoryWorktrees(worktrees: LinkedNestedCheckout[]): Promise<string[]> {
+export async function releaseNestedRepositoryWorktrees(worktrees: LinkedNestedCheckout[], assertHeld?: () => Promise<void>): Promise<string[]> {
   const warnings: string[] = [];
   for (const worktree of worktrees) {
     try {
       await withNestedRepositoryBaseLock(worktree.base, async () => {
         if (!await missing(worktree.checkout)) return;
+        await assertHeld?.();
         await removeStaleNestedRegistrations(worktree.base, worktree.checkout);
         const refs = (await git(worktree.base, ["for-each-ref", "--format=%(objectname) %(refname)", `refs/heads/${worktree.branchPrefix}`]))
           .split("\n").map(line => line.trim().split(" ")).filter(([sha, ref]) => /^[a-f0-9]{40}$/.test(sha ?? "") && ref);
@@ -319,6 +320,7 @@ export async function releaseNestedRepositoryWorktrees(worktrees: LinkedNestedCh
           if (held.has(ref!)) continue;
           const unpushed = (await git(worktree.base, ["rev-list", "--max-count=1", sha!, "--not", "--remotes=origin"])).trim();
           if (unpushed) continue;
+          await assertHeld?.();
           await git(worktree.base, ["update-ref", "-d", ref!, sha!]);
         }
       });

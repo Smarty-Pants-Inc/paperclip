@@ -139,8 +139,9 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     await t.release("steer");
     await expect.poll(waiting, { timeout: 15_000 }).toBe(0);
     expect(await steered()).toEqual([["Ben", "accepted"]]);
-    expect(await t.db.select({ actor: activityLog.actorId, details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, t.companyId),
-      eq(activityLog.entityId, t.issueId), eq(activityLog.action, "issue.queued_comment_steered")))).toMatchObject([{ actor: ben, details: { targetRunId: run.id, duplicate: false } }]);
+    // The task's history is written just after the message has left the queue.
+    await expect.poll(() => t.db.select({ actor: activityLog.actorId, details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, t.companyId),
+      eq(activityLog.entityId, t.issueId), eq(activityLog.action, "issue.queued_comment_steered"))), { timeout: 15_000 }).toMatchObject([{ actor: ben, details: { targetRunId: run.id, duplicate: false } }]);
     await heardOnce(run);
   }, 200_000);
 

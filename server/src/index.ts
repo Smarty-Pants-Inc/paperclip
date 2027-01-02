@@ -15,6 +15,8 @@ import { serverRunLimit } from "./services/heartbeat/run-slot-admission.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
 import { registerPersonCommentWaitWork } from "./services/native-runtime/native-provider-turn-wait.js";
+import { registerPersonMessageAlarmWork } from "./services/person-message-alarm.js";
+import { startForSavedAnswer } from "./routes/issues.js";
 import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
 import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.js";
@@ -84,6 +86,7 @@ import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
+import { registerGitHubWatches } from "./services/github-wake.fork.js";
 import {
   coordinationDeadlinesService,
   RoutineBatchRunFailedError,
@@ -110,7 +113,7 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
 import { controllerInstanceLeaseEnabled, installControllerConnectionFence, registerControllerInstanceDb,
   registerControllerInstanceLeaseWork, stopControllerInstanceLease } from "./services/controller-instance-lease.js";
-import { createInstanceScanLease, createRecoverableScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
+import { createInstanceScanLease, createRecoverableScanLease, observeInstanceScans, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
 import { registerPeerEndpoint, resolveControllerInternalUrl } from "./services/peer-ipc.js";
 import { registerPeerRunControlHandler } from "./services/heartbeat/run-control.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
@@ -177,6 +180,8 @@ import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
+import { startMallocTrim } from "./services/malloc-trim.fork.js";
+import { startPreparedStatementReport } from "./services/prepared-statement-report.fork.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
 import {
@@ -191,6 +196,11 @@ import {
 import { getOperatorSettingDefaults } from "./services/setting-defaults.js";
 import { setupEnvironmentCustomImageTerminalWebSocketServer } from "./realtime/environment-custom-image-terminal-ws.js";
 import { setupLiveEventsWebSocketServer } from "./realtime/live-events-ws.js";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { trustedWebSocketUpgradeOrigin } from "./middleware/board-mutation-guard.js";
+import { INSTANCE_SETTINGS_CHANGED_TOPIC, invalidateInstanceSettingsCache } from "./services/instance-settings-cache.js";
+import { setupSmartsPassthrough } from "./smarts/passthrough.js";
+import { createSmartsSupervisor, runsSmartsHere } from "./smarts/supervisor.js";
 import { registerCrossProcessLiveEvents } from "./realtime/cross-process-live-events.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "./middleware/auth.js";
@@ -1098,7 +1108,16 @@ async function startServerWithDatabaseTeardown(
   const budgetResumeDelivery: BudgetResumeDelivery = {};
   await installManagedSandboxFloor(db as any);
   await finishServerReplacements().catch((err) => { logger.warn({ err }, "could not complete the replacement of a Git repository"); });
+  const smarts = runsSmartsHere(config.deploymentMode) ? createSmartsSupervisor({
+    databaseUrl: activeDatabaseConnectionString,
+    listenUrl: process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString,
+    paperclipUrl: resolveLocalRuntimeApiUrl,
+    // Read anew: it is looked at when something has changed, and the settings kept in memory may be 2 seconds old.
+    isOn: async () => (await instanceSettingsService(db as any).getExperimentalReadOnly()).enableSmarts,
+    log: logger,
+  }) : undefined;
   const app = await createApp(db as any, {
+    smarts,
     idleDeadlineOwners,
     budgetResumeDelivery,
     prepareIdleDatabaseBackup: idleDatabaseBackupEnabled
@@ -1234,6 +1253,10 @@ async function startServerWithDatabaseTeardown(
 
   let startupListenerBound = false;
   try {
+  setupSmartsPassthrough(server, {
+    address: () => smarts?.address() ?? null,
+    isTrustedOrigin: (req) => trustedWebSocketUpgradeOrigin(req, { allowedHostnames: config.allowedHostnames }) !== null,
+  });
   setupEnvironmentCustomImageTerminalWebSocketServer(server, db as any, {
     pluginWorkerManager,
   });
@@ -1285,14 +1308,32 @@ async function startServerWithDatabaseTeardown(
     });
   }));
   startupListenerBound = true;
+  if (smarts) {
+    // Smarts never keep Paperclip from starting. Without this, a switch turned in another server is noticed when somebody opens one.
+    try {
+      subscribeDatabaseWork(db as any, INSTANCE_SETTINGS_CHANGED_TOPIC, () => {
+        invalidateInstanceSettingsCache();
+        void smarts.look();
+      });
+    } catch (err) {
+      logger.warn({ err }, "the switch for Smarts can't be listened for");
+    }
+    void smarts.look();
+  }
   startupTimeline.mark("listening");
   // A blocked event loop lapses every controller lease and freezes every
   // request, so record each long block with the deltas that name its class.
   const eventLoopStallMonitor = startEventLoopStallMonitor({
     log: (stall) => logger.warn({ eventLoopStall: stall }, `event loop blocked for ${stall.stallMs} ms (likely ${stall.likelyCause})`),
   });
+  const stopMallocTrim = startMallocTrim(server);
+  const stopProcessMonitors = () => {
+    stopMallocTrim();
+    eventLoopStallMonitor.stop();
+  };
   // A failed startup closes the listener without the ordered shutdown path.
-  server.once("close", () => eventLoopStallMonitor.stop());
+  server.once("close", stopProcessMonitors);
+  server.once("close", startPreparedStatementReport(db, pluginMigrationDb));
   // The factory publishes the verified numeric endpoint on listening. Native
   // recovery must never fall back to a configured/public URL if it is absent.
   resolveLocalRuntimeApiUrl();
@@ -1498,6 +1539,7 @@ async function startServerWithDatabaseTeardown(
   }>) | null = null;
   let closeIdleWarmSessionsForShutdown: ((abort?: AbortSignal) => Promise<unknown>) | null = null;
   let heartbeatSchedulerStopped = false;
+  const githubMonitorShutdown = new AbortController();
   const heartbeatSchedulerInFlight = new Set<Promise<void>>();
   const trackHeartbeatSchedulerWork = (work: Promise<unknown>) => {
     const finishIdleWork = beginIdleTrackedWork();
@@ -1520,6 +1562,7 @@ async function startServerWithDatabaseTeardown(
       db: db as any,
       coordinator: deliveryWork,
       crossProcessWork: crossProcessRunStarts,
+      onScanOwners: owners => observeInstanceScans(db, owners),
       canDispatch: () => !heartbeatSchedulerStopped && !isProcessRunAdmissionClosed() && !isWarmStandby()
         && readTaskDrain(new Date()) === null,
       onResume: () => {
@@ -2110,6 +2153,11 @@ async function startServerWithDatabaseTeardown(
         try { return await work(); }
         catch (err) { logger.error({ err, startupRecoveryPass: name }, "startup recovery pass failed; its queue retries on its own schedule"); }
       };
+      // Fork: before the passes below, which can take minutes: a person's message from just before the restart counts its minute on.
+      void registerPersonMessageAlarmWork(db as any, deliveryWork, { wakeup: heartbeat.wakeup,
+        endFormerStart: runId => heartbeat.cancelRun(runId, "The task has another agent now", { errorCode: "issue_reassigned", suppressImmediateRecovery: true }),
+        startForAnswer: (answer, tx, wakeup) => startForSavedAnswer(tx, { wakeup }, answer) }, () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready
+        .catch(err => logger.warn({ err }, "the first look for people's waiting messages failed; its queue tries again"));
       const queuedRunPass = pass("RunDispatch", async () => {
         try {
           const work = heartbeat.registerQueuedRunDispatchWork(deliveryWork,
@@ -2321,6 +2369,9 @@ async function startServerWithDatabaseTeardown(
           }
         },
       });
+      trackHeartbeatSchedulerWork(registerGitHubWatches(db, deliveryWork,
+        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped && readTaskDrain(new Date()) === null,
+        githubMonitorShutdown.signal).ready);
       const scheduled = registerScheduledWork(deliveryWork, {
         retryMs: config.heartbeatSchedulerIntervalMs,
         tickAgentTimers: async (signal, canContinue) => {
@@ -2518,8 +2569,10 @@ async function startServerWithDatabaseTeardown(
     exitProcess: boolean,
   ) => {
     const shutdownStartedAt = Date.now();
+    // Stop new and in-flight GitHub reads before draining HTTP or releasing the dispatch lease.
+    githubMonitorShutdown.abort();
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
-    eventLoopStallMonitor.stop();
+    stopProcessMonitors();
     const nativeHandOffStartedAt = Date.now();
     const nativeHandOff = volumeFreeRunHandover && runStartHandover && handOffNativeRunsForShutdown
       ? handOffNativeRunsForShutdown(signal).then(runIds => {
@@ -2528,6 +2581,8 @@ async function startServerWithDatabaseTeardown(
       }, err => { logger.warn({ err, signal }, "early native run hand-off failed; the graceful drain hands them off"); })
       : null;
     setStartupRecoveryPhase("draining");
+    // First of all: its last saves still ask this server about the person, so it has to be listening.
+    if (smarts) await runBoundedShutdownStep({ step: "smarts_stop", signal, timeoutMs: 8_000, run: () => smarts.stop(), log: logger });
     for (const client of liveEventsWebSocketServer.clients) client.close(1012, "Server restarting");
     liveEventsWebSocketServer.close();
     // Finish admitted HTTP requests while their services, workers and database

@@ -44,6 +44,7 @@ import {
 import { Link, useSearchParams } from "react-router-dom";
 import type {
   Agent,
+  AgentSecretSortChoice,
   CompanySecret,
   CompanySecretUsageBinding,
   CompanySecretProviderConfig,
@@ -111,6 +112,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useOwnKeysFirst } from "@/float/settings-rows";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -165,6 +167,10 @@ import {
 import type { MyUserSecretEntry } from "../api/secrets";
 import { describeError } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { useShortMenus } from "@/hooks/useShortMenus";
+import { isFloat } from "@/float/float";
+import { FloatKeyLine } from "@/float/settings-keys";
+import { keyWords, KeyWords, todaysWords, useKeyWords } from "@/float/key-words";
 
 type CreateMode = "managed" | "external";
 // "value" writes a new secret value (for external references: through to the
@@ -779,16 +785,21 @@ export function Secrets() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
-  const [activeTab, setActiveTab] = useState<SecretsTab>("secrets");
+  const [localTab, setLocalTab] = useState<SecretsTab>("secrets");
   // Operator-hidden sub-tabs (UI-only; the secrets APIs stay live for agents).
   const { hidden: hiddenSettings } = useHiddenSettings();
   const hideVaultsTab = hidesCompanySection(hiddenSettings, "company.secrets.vaults");
   const hideProposalsTab = hidesCompanySection(hiddenSettings, "company.secrets.proposals");
   useEffect(() => {
-    if ((activeTab === "vaults" && hideVaultsTab) || (activeTab === "proposals" && hideProposalsTab)) {
-      setActiveTab("secrets");
+    if ((localTab === "vaults" && hideVaultsTab) || (localTab === "proposals" && hideProposalsTab)) {
+      setLocalTab("secrets");
     }
-  }, [activeTab, hideVaultsTab, hideProposalsTab]);
+  }, [localTab, hideVaultsTab, hideProposalsTab]);
+  // In the short Settings this page is "Keys". Outside vaults are behind the "Server" door,
+  // which opens this page with `?tab=vaults`.
+  const { short } = useShortMenus();
+  const floatKeys = isFloat() && short;
+  const say = floatKeys ? keyWords : todaysWords;
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<SecretStatusFilter>("current");
   const [managedOpen, setManagedOpen] = useState(false);
@@ -796,6 +807,32 @@ export function Secrets() {
   const [providerFilter, setProviderFilter] = useState<SecretProvider | "all">("all");
   const [providedByFilter, setProvidedByFilter] = useState<ProvidedByFilter>("all");
   const [searchParams, setSearchParams] = useSearchParams();
+  // The vaults address and the Keys row use the same mounted page. Don't copy
+  // that address into tab state: Back, reload and the sidebar must agree.
+  const outsideVaults = short && searchParams.get("tab") === "vaults";
+  const activeTab = outsideVaults && !hideVaultsTab ? "vaults" : localTab;
+  // Back can return here from My secrets or Proposals. A later click on the
+  // Keys row must open Secrets, not the tab from that previous visit.
+  useEffect(() => {
+    if (outsideVaults) setLocalTab("secrets");
+  }, [outsideVaults]);
+
+  function setActiveTab(tab: SecretsTab) {
+    const openVaults = short && tab === "vaults";
+    setLocalTab(openVaults ? "secrets" : tab);
+    if (!openVaults && !outsideVaults) return;
+    const next = new URLSearchParams(searchParams);
+    if (openVaults) {
+      next.set("tab", "vaults");
+      // Manage vaults can also be opened from the secret detail sheet.
+      next.delete("secret");
+      next.delete("definition");
+    } else {
+      next.delete("tab");
+    }
+    setSearchParams(next);
+  }
+
   // The detail sheet is deep-linkable: `?secret=<id>` /
   // `?definition=<id>` are the source of truth for the current selection, so
   // every open secret has a shareable URL and Back closes the sheet.
@@ -826,6 +863,17 @@ export function Secrets() {
   const [createValueVisible, setCreateValueVisible] = useState(false);
   const [createMoreOpen, setCreateMoreOpen] = useState(false);
   const [createAttempted, setCreateAttempted] = useState(false);
+  // How a company admin sorts the new secret for agents; "" leaves it unsorted.
+  const [createAgentSort, setCreateAgentSort] = useState<AgentSecretSortChoice | "">("");
+  // The agent secret binding policy answers only company admins, so an admin
+  // can sort a new secret for agents as it is made; anyone else sees no choice.
+  const agentBindingPolicyQuery = useQuery({
+    queryKey: queryKeys.secrets.agentBindingPolicy(selectedCompanyId ?? ""),
+    queryFn: () => secretsApi.getAgentSecretBindingPolicy(selectedCompanyId!),
+    enabled: Boolean(selectedCompanyId) && createOpen,
+    retry: (count, error) => !(error instanceof ApiError && (error.status === 401 || error.status === 403)) && count < 2,
+  });
+  const canSortForAgents = agentBindingPolicyQuery.isSuccess;
   // Whether the person chose the vault themselves. The form's fallback never replaces that choice, even when the vault
   // cannot be used: the form keeps it, says why and blocks submit until another vault is chosen.
   const [createVaultChosen, setCreateVaultChosen] = useState(false);
@@ -864,12 +912,13 @@ export function Secrets() {
   const [newFolderError, setNewFolderError] = useState<string | null>(null);
 
   useEffect(() => {
-    setBreadcrumbs([{ label: "Secrets" }]);
+    setBreadcrumbs([{ label: say("Secrets") }]);
   }, [setBreadcrumbs]);
 
   const secretsQuery = useQuery(companySecretsQueryOptions(selectedCompanyId));
 
   const userDefinitionsQuery = useQuery(userSecretDefinitionsWithCoverageQueryOptions(selectedCompanyId));
+  useOwnKeysFirst(userDefinitionsQuery.error, searchParams.toString() !== "", () => setActiveTab("my-secrets"));
 
   const myUserSecretsQuery = useQuery({
     queryKey: selectedCompanyId
@@ -1046,7 +1095,7 @@ export function Secrets() {
   // the company secret's name as an environment variable.
   const createEnvKey =
     secretValueProvider === "user" ? createForm.key.trim() : envKeyFromSecretName(secretLeafName(createSecretName));
-  const createNameError = !createIdentityFromIds && !createLeafName.trim() ? "Give the secret a name." : null;
+  const createNameError = !createIdentityFromIds && !createLeafName.trim() ? say("Give the secret a name.") : null;
   const createValueError =
     secretValueProvider !== "company"
       ? null
@@ -1058,7 +1107,7 @@ export function Secrets() {
           ? null
           : createForm.provider === "onepassword"
             ? "Paste the field's ids: op://<vaultId>/<itemId>/<fieldId>."
-            : "Paste the secret's ARN or path.";
+            : say("Paste the secret's ARN or path.");
   const createKeyError =
     secretValueProvider === "user" && !editingDefinition && !createForm.key.trim()
       ? "Add the environment variable name agents will read."
@@ -1066,8 +1115,8 @@ export function Secrets() {
   const createAccessError =
     createAgentIds.size > 0 && !ENV_KEY_PATTERN.test(createEnvKey)
       ? createIdentityFromIds
-        ? "Agents can only read names made of letters, digits and underscores that don't start with a digit. Remove the agents, and give access from the secret once it is linked, under a name you choose."
-        : "Agents can only read names made of letters, digits and underscores that don't start with a digit. Rename the secret, or remove the agents and give access later."
+        ? say("Agents can only read names made of letters, digits and underscores that don't start with a digit. Remove the agents, and give access from the secret once it is linked, under a name you choose.")
+        : say("Agents can only read names made of letters, digits and underscores that don't start with a digit. Rename the secret, or remove the agents and give access later.")
       : null;
   const createBlocked = Boolean(
     createNameError ||
@@ -1275,6 +1324,8 @@ export function Secrets() {
   function invalidateAll(extraIds: string[] = []) {
     if (!selectedCompanyId) return;
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(selectedCompanyId) });
+    // A new company secret joins the list an admin sorts for agents.
+    queryClient.invalidateQueries({ queryKey: queryKeys.secrets.agentBindingPolicy(selectedCompanyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.userDefinitions(selectedCompanyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.myUserSecrets(selectedCompanyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.providerConfigs(selectedCompanyId) });
@@ -1287,6 +1338,7 @@ export function Secrets() {
 
   function resetCreateExtras() {
     setCreateAgentIds(new Set());
+    setCreateAgentSort("");
     setCreateValueVisible(false);
     setCreateMoreOpen(false);
     setCreateAttempted(false);
@@ -1382,6 +1434,7 @@ export function Secrets() {
         description: createForm.description.trim() || null,
       };
       if (createForm.key.trim() && !createIdentityFromIds) input.key = createForm.key.trim();
+      if (canSortForAgents && createAgentSort) input.agentSort = createAgentSort;
       if (createMode === "managed") {
         input.value = createForm.value;
       } else {
@@ -1398,12 +1451,12 @@ export function Secrets() {
     onSuccess: (result) => {
       // A new secret opens in its details panel, which is the confirmation.
       if (result.action === "updated") {
-        pushToast({ title: "Secret updated", body: result.item.name, tone: "success" });
+        pushToast({ title: say("Secret updated"), body: result.item.name, tone: "success" });
       }
       if (result.accessFailures.length > 0) {
         pushToast({
           title: "Some agents were not given access",
-          body: `${result.accessFailures.join(" ")} Add them from the secret's details.`,
+          body: `${result.accessFailures.join(" ")} ${say("Add them from the secret's details.")}`,
           tone: "error",
         });
       }
@@ -1442,7 +1495,7 @@ export function Secrets() {
 
   const rotateMutation = useMutation({
     mutationFn: () => {
-      if (!selectedSecret) throw new Error("Select a secret first");
+      if (!selectedSecret) throw new Error(say("Select a secret first"));
       if (selectedSecret.managedMode === "external_reference" && rotateMode === "reference") {
         return secretsApi.rotate(selectedSecret.id, {
           externalRef: rotateExternalRef.trim() || selectedSecret.externalRef || undefined,
@@ -1482,7 +1535,7 @@ export function Secrets() {
       }
     },
     onSuccess: (updated) => {
-      pushToast({ title: `Secret ${updated.status}`, body: updated.name, tone: "info" });
+      pushToast({ title: `${say("Secret")} ${updated.status}`, body: updated.name, tone: "info" });
       invalidateAll([updated.id]);
     },
     onError: (error) => {
@@ -1498,7 +1551,7 @@ export function Secrets() {
     mutationFn: ({ definition, status }: { definition: UserSecretDefinition; status: SecretStatus }) =>
       secretsApi.updateUserSecretDefinition(selectedCompanyId!, definition.id, { status }),
     onSuccess: (updated) => {
-      pushToast({ title: `Secret ${updated.status}`, body: updated.name, tone: "info" });
+      pushToast({ title: `${say("Secret")} ${updated.status}`, body: updated.name, tone: "info" });
       invalidateAll([updated.id]);
     },
     onError: (error) => {
@@ -1513,7 +1566,7 @@ export function Secrets() {
   const deleteMutation = useMutation({
     mutationFn: (id: string) => secretsApi.remove(id),
     onSuccess: (_response, id) => {
-      pushToast({ title: "Secret deleted", tone: "info" });
+      pushToast({ title: say("Secret deleted"), tone: "info" });
       setDeleteConfirm(null);
       if (selectedSecretId === id) setDetailSelection(null);
       invalidateAll([id]);
@@ -1542,7 +1595,7 @@ export function Secrets() {
     mutationFn: (definition: UserSecretDefinition) =>
       secretsApi.removeUserSecretDefinition(selectedCompanyId!, definition.id),
     onSuccess: (_response, definition) => {
-      pushToast({ title: "Secret deleted", body: definition.name, tone: "info" });
+      pushToast({ title: say("Secret deleted"), body: definition.name, tone: "info" });
       setDefinitionDeleteConfirm(null);
       if (selectedDefinitionId === definition.id) setDetailSelection(null);
       invalidateAll([definition.id]);
@@ -1841,7 +1894,7 @@ export function Secrets() {
 
   function copyDetailLink() {
     void copyTextToClipboard(window.location.href)
-      .then(() => pushToast({ title: "Link copied", body: "Deep link to this secret", tone: "success" }))
+      .then(() => pushToast({ title: "Link copied", body: say("Deep link to this secret"), tone: "success" }))
       .catch((error) =>
         pushToast({
           title: "Copy failed",
@@ -1853,7 +1906,7 @@ export function Secrets() {
 
   function copySecretKey(key: string) {
     void copyTextToClipboard(key)
-      .then(() => pushToast({ title: "Secret key copied", body: key, tone: "success" }))
+      .then(() => pushToast({ title: say("Secret key copied"), body: key, tone: "success" }))
       .catch((error) =>
         pushToast({
           title: "Copy failed",
@@ -1925,7 +1978,7 @@ export function Secrets() {
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem variant="destructive" onSelect={() => setDeleteConfirm(row.secret)}>
-                <Trash2 className="h-4 w-4" /> Delete secret
+                <Trash2 className="h-4 w-4" /> {say("Delete secret")}
               </DropdownMenuItem>
             </>
           ) : (
@@ -1984,7 +2037,7 @@ export function Secrets() {
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem variant="destructive" onSelect={() => setDefinitionDeleteConfirm(row.definition)}>
-                <Trash2 className="h-4 w-4" /> Delete secret
+                <Trash2 className="h-4 w-4" /> {say("Delete secret")}
               </DropdownMenuItem>
             </>
           )}
@@ -2023,7 +2076,7 @@ export function Secrets() {
             <span className="truncate font-medium text-foreground">{folder.name}</span>
           </div>
           <div className="mt-0.5 pl-6 text-xs text-muted-foreground">
-            {formatSecretPathCounts(folder.secretCount, folder.folderCount)}
+            {say(formatSecretPathCounts(folder.secretCount, folder.folderCount))}
           </div>
         </div>
         <div role="cell" aria-hidden="true" />
@@ -2048,7 +2101,7 @@ export function Secrets() {
           <div className="min-w-0">
             <div className="truncate font-medium text-foreground">{folder.name}</div>
             <div className="text-xs text-muted-foreground">
-              {formatSecretPathCounts(folder.secretCount, folder.folderCount)}
+              {say(formatSecretPathCounts(folder.secretCount, folder.folderCount))}
             </div>
           </div>
         </div>
@@ -2058,7 +2111,7 @@ export function Secrets() {
   }
 
   function renderUpRow(variant: "table" | "card") {
-    const parentLabel = parentFolderPath ? parentFolderPath.split("/").pop()! : "All secrets";
+    const parentLabel = parentFolderPath ? parentFolderPath.split("/").pop()! : say("All secrets");
     return (
       <Link
         to={folderLinkTo(parentFolderPath)}
@@ -2077,10 +2130,10 @@ export function Secrets() {
   }
 
   function renderSecretsBreadcrumb() {
-    const currentName = breadcrumbs.length > 0 ? breadcrumbs[breadcrumbs.length - 1].name : "All secrets";
-    const parentLabel = parentFolderPath ? parentFolderPath.split("/").pop()! : "All secrets";
+    const currentName = breadcrumbs.length > 0 ? breadcrumbs[breadcrumbs.length - 1].name : say("All secrets");
+    const parentLabel = parentFolderPath ? parentFolderPath.split("/").pop()! : say("All secrets");
     const fullTrail: { name: string; path: string }[] = [
-      { name: "All secrets", path: "" },
+      { name: say("All secrets"), path: "" },
       ...breadcrumbs,
     ];
     // Middle-truncate deep paths: root · … · last two.
@@ -2128,7 +2181,7 @@ export function Secrets() {
               >
                 <ChevronLeft className="h-4 w-4" />
               </Link>
-              {parentLabel !== "All secrets" ? (
+              {parentLabel !== say("All secrets") ? (
                 <span className="shrink-0 text-muted-foreground">{parentLabel} /</span>
               ) : null}
               <span aria-current="page" className="truncate font-medium text-foreground">
@@ -2137,7 +2190,7 @@ export function Secrets() {
             </>
           ) : (
             <span aria-current="page" className="truncate font-medium text-foreground">
-              All secrets
+              {say("All secrets")}
             </span>
           )}
         </div>
@@ -2230,7 +2283,7 @@ export function Secrets() {
       />
     );
   }
-  function renderSecretTableRow(row: UnifiedSecretRow, label?: string) {
+  function renderRowUpdated(row: UnifiedSecretRow) {
     const updatedAt = row.kind === "company" ? row.secret.updatedAt : row.definition.updatedAt;
     const updatedTooltip =
       row.kind === "company"
@@ -2240,6 +2293,9 @@ export function Secrets() {
             `Last used: ${formatRelative(row.secret.lastResolvedAt)}`,
           ].join("\n")
         : `Updated: ${formatRelative(row.definition.updatedAt)}`;
+    return <UpdatedWithTooltip updatedAt={updatedAt} tooltip={updatedTooltip} />;
+  }
+  function renderSecretTableRow(row: UnifiedSecretRow, label?: string) {
     return (
       <div
         key={row.id}
@@ -2254,7 +2310,7 @@ export function Secrets() {
         <div role="cell" className="min-w-0">{renderRowProvidedBy(row)}</div>
         <div role="cell" className="min-w-0">{renderRowUsedBy(row)}</div>
         <div role="cell">
-          <UpdatedWithTooltip updatedAt={updatedAt} tooltip={updatedTooltip} />
+          {renderRowUpdated(row)}
         </div>
         <div role="cell" className="text-right" onClick={(event) => event.stopPropagation()}>
           {renderRowActions(row)}
@@ -2263,6 +2319,22 @@ export function Secrets() {
     );
   }
   function renderSecretCard(row: UnifiedSecretRow, label?: string) {
+    if (floatKeys) {
+      const agents = rowAgents(row);
+      return (
+        <FloatKeyLine
+          key={row.id}
+          title={renderRowTitle(row, label)}
+          usedBy={agents.map((agent) => agent.name)}
+          otherUses={row.kind === "company" ? Math.max(0, (row.secret.referenceCount ?? 0) - agents.length) : 0}
+          provided={renderRowProvidedBy(row)}
+          updated={renderRowUpdated(row)}
+          selected={isRowSelected(row)}
+          onOpen={() => openRow(row)}
+          actions={renderRowActions(row)}
+        />
+      );
+    }
     return (
       <div
         key={row.id}
@@ -2299,23 +2371,24 @@ export function Secrets() {
 
   if (!selectedCompanyId) {
     return (
-      <div className="p-6 text-sm text-muted-foreground">Select an organization to manage secrets.</div>
+      <div className="p-6 text-sm text-muted-foreground">{say("Select an organization to manage secrets.")}</div>
     );
   }
 
   return (
+    <KeyWords.Provider value={say}>
     <TooltipProvider>
-    <div className="empty-state-page flex max-w-6xl flex-col gap-4 has-[.empty-state]:max-w-none">
+    <div className="empty-state-page flex max-w-6xl flex-col gap-4 has-[.empty-state]:max-w-none" data-float-set={floatKeys ? "keys" : undefined}>
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <KeyRound className="h-5 w-5 text-muted-foreground" />
-            <h1 className="text-lg font-semibold">Secrets</h1>
+            {floatKeys ? null : <KeyRound className="h-5 w-5 text-muted-foreground" />}
+            <h1 className="text-lg font-semibold">{short ? "Keys" : say("Secrets")}</h1>
           </div>
           <div className="flex items-center gap-2">
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="icon-sm" aria-label="More secret actions">
+                <Button variant="ghost" size="icon-sm" aria-label={say("More secret actions")}>
                   <MoreHorizontal className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
@@ -2330,14 +2403,16 @@ export function Secrets() {
                 >
                   <FolderPlus className="h-4 w-4" /> New folder
                 </DropdownMenuItem>
+                {short && activeTab !== "vaults" ? null : (
                 <DropdownMenuItem onSelect={() => openImportFromVault()} data-testid="import-from-vault-button">
                   <Cloud className="h-4 w-4" /> Import from a vault
                 </DropdownMenuItem>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
-            <Button data-toolbar-primary onClick={openCreateSecret} size="sm">
-              <Plus className="mr-1 h-3.5 w-3.5" /> New secret
-            </Button>
+            {floatKeys ? null : <Button data-toolbar-primary onClick={openCreateSecret} size="sm">
+              <Plus className="mr-1 h-3.5 w-3.5" /> {say("New secret")}
+            </Button>}
           </div>
         </div>
         <p className="flex flex-wrap items-center gap-x-1.5 text-sm text-muted-foreground">
@@ -2353,9 +2428,9 @@ export function Secrets() {
       >
         <PageTabBar
           items={[
-            { value: "secrets", label: "Secrets" },
-            { value: "my-secrets", label: "My secrets" },
-            ...(hideVaultsTab ? [] : [{ value: "vaults", label: "Vaults" }]),
+            { value: "secrets", label: say("Secrets") },
+            { value: "my-secrets", label: say("My secrets") },
+            ...(hideVaultsTab || (short && activeTab !== "vaults") ? [] : [{ value: "vaults", label: "Vaults" }]),
             ...(hideProposalsTab
               ? []
               : [
@@ -2383,18 +2458,18 @@ export function Secrets() {
         />
 
         <TabsContent value="secrets" className="flex flex-col gap-3">
-          <div data-canonical-toolbar="secrets" role="toolbar" aria-label="Secrets controls" className="flex flex-wrap items-center gap-2">
+          <div data-canonical-toolbar="secrets" role="toolbar" aria-label={say("Secrets controls")} className="flex flex-wrap items-center gap-2">
             {uiRefresh ? (
-              <ToolbarSearch query={search} onQueryChange={setSearch} label="Search secrets" placeholder="Search all secrets" pageSearchTarget />
+              <ToolbarSearch query={search} onQueryChange={setSearch} label={say("Search secrets")} placeholder={say("Search all secrets")} pageSearchTarget />
             ) : (
               <div className="relative w-full sm:w-64 md:w-80">
                 <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Search all secrets"
+                  placeholder={say("Search all secrets")}
                   className="pl-7 text-xs sm:text-sm"
-                  aria-label="Search secrets"
+                  aria-label={say("Search secrets")}
                   data-page-search-target="true"
                 />
               </div>
@@ -2459,7 +2534,7 @@ export function Secrets() {
               <div className="py-4">
                 <QueryErrorState
                   error={secretsView.kind === "error" ? secretsQuery.error : userDefinitionsQuery.error}
-                  action="load secrets"
+                  action={say("load secrets")}
                   onRetry={() => {
                     secretsView.retry();
                     userDefinitionsView.retry();
@@ -2472,9 +2547,9 @@ export function Secrets() {
               !(showFolderView && folderPath) ? (
               <EmptyState placement="upper"
                 icon={KeyRound}
-                title="No secrets yet"
+                title={say("No secrets yet")}
                 message={"Add an API key or token once,\nthen choose which agents can use it."}
-                action="New secret"
+                action={say("New secret")}
                 onAction={openCreateSecret}
               />
             ) : (
@@ -2483,7 +2558,7 @@ export function Secrets() {
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
                     {renderSecretsBreadcrumb()}
                     <span className="shrink-0 text-xs text-muted-foreground">
-                      {formatSecretPathCounts(currentFolderSecretCount, folderListing.folders.length)}
+                      {say(formatSecretPathCounts(currentFolderSecretCount, folderListing.folders.length))}
                     </span>
                   </div>
                 ) : searching ? (
@@ -2501,27 +2576,27 @@ export function Secrets() {
                   ) : showFolderView && folderPath && activeSecretFilterCount === 0 ? (
                     <EmptyState placement="upper"
                       icon={FolderOpen}
-                      message="No secrets in this folder yet."
-                      action="New secret here"
+                      message={say("No secrets in this folder yet.")}
+                      action={say("New secret here")}
                       onAction={openCreateSecret}
                     />
                   ) : showManagedSection ? (
                     <p className="px-3 py-4 text-sm text-muted-foreground">
                       {searching || activeSecretFilterCount > 0
-                        ? "None of the secrets your team added match."
-                        : "Your team hasn't added a secret yet."}
+                        ? say("None of the secrets your team added match.")
+                        : say("Your team hasn't added a secret yet.")}
                     </p>
                   ) : (
                     <EmptyState placement="upper"
                       icon={Search}
-                      message={searching ? "No secrets match your search." : "No secrets match your filters."}
+                      message={searching ? say("No secrets match your search.") : say("No secrets match your filters.")}
                     />
                   )
                 ) : (
                   <>
                     <div
                       role="table"
-                      aria-label="Secrets"
+                      aria-label={say("Secrets")}
                       className="hidden min-w-0 @min-[40rem]:block"
                       data-testid="secrets-table-view"
                     >
@@ -2648,6 +2723,15 @@ export function Secrets() {
         )}
       </Tabs>
 
+      {floatKeys && !(activeTab === "secrets" && unifiedRows.length === 0) ? (
+        // The drawing puts it under the lines.
+        <div>
+          <Button data-toolbar-primary variant="secondary" size="sm" onClick={openCreateSecret}>
+            <Plus className="mr-1 h-3.5 w-3.5" /> {say("New secret")}
+          </Button>
+        </div>
+      ) : null}
+
       <Sheet
         open={Boolean(selectedSecret || selectedDefinition)}
         onOpenChange={(open) => {
@@ -2667,17 +2751,17 @@ export function Secrets() {
                   ) : null}
                 </SheetTitle>
                 <SheetDescription className="sr-only">
-                  {providerLabel(providers, selectedSecret.provider)} secret {selectedSecret.key}
+                  {providerLabel(providers, selectedSecret.provider)} {say("secret")} {selectedSecret.key}
                 </SheetDescription>
                 <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-                  <span className="shrink-0">Key</span>
+                  <span className="shrink-0">{say("Key")}</span>
                   <code className="min-w-0 truncate font-mono text-foreground">{selectedSecret.key}</code>
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon-xs"
                     className="shrink-0"
-                    aria-label="Copy key"
+                    aria-label={say("Copy key")}
                     onClick={() => copySecretKey(selectedSecret.key)}
                   >
                     <Copy />
@@ -2735,7 +2819,7 @@ export function Secrets() {
                       </DropdownMenuItem>
                       <DropdownMenuSeparator />
                       <DropdownMenuItem variant="destructive" onSelect={() => setDeleteConfirm(selectedSecret)}>
-                        <Trash2 className="h-4 w-4" /> Delete secret
+                        <Trash2 className="h-4 w-4" /> {say("Delete secret")}
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
@@ -2745,8 +2829,8 @@ export function Secrets() {
                 {selectedSecret.status !== "active" ? (
                   <p className="text-sm text-muted-foreground">
                     {selectedSecret.status === "disabled"
-                      ? "Disabled secrets are not given to agents. A run that needs it will say so."
-                      : "Archived secrets are not given to agents and stay out of the list."}
+                      ? say("Disabled secrets are not given to agents. A run that needs it will say so.")
+                      : say("Archived secrets are not given to agents and stay out of the list.")}
                   </p>
                 ) : null}
                 <AgentAccessSection
@@ -2767,7 +2851,7 @@ export function Secrets() {
                       hideVaultsTab
                         ? undefined
                         : () => {
-                            setDetailSelection(null);
+                            if (!short) setDetailSelection(null);
                             setActiveTab("vaults");
                           }
                     }
@@ -2795,17 +2879,17 @@ export function Secrets() {
                   ) : null}
                 </SheetTitle>
                 <SheetDescription className="sr-only">
-                  Secret each user provides, {selectedDefinition.key}
+                  {say("Secret each user provides,")} {selectedDefinition.key}
                 </SheetDescription>
                 <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-                  <span className="shrink-0">Key</span>
+                  <span className="shrink-0">{say("Key")}</span>
                   <code className="min-w-0 truncate font-mono text-foreground">{selectedDefinition.key}</code>
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon-xs"
                     className="shrink-0"
-                    aria-label="Copy key"
+                    aria-label={say("Copy key")}
                     onClick={() => copySecretKey(selectedDefinition.key)}
                   >
                     <Copy />
@@ -2873,7 +2957,7 @@ export function Secrets() {
                       </DropdownMenuItem>
                       <DropdownMenuSeparator />
                       <DropdownMenuItem variant="destructive" onSelect={() => setDefinitionDeleteConfirm(selectedDefinition)}>
-                        <Trash2 className="h-4 w-4" /> Delete secret
+                        <Trash2 className="h-4 w-4" /> {say("Delete secret")}
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
@@ -2883,8 +2967,8 @@ export function Secrets() {
                 {selectedDefinition.status !== "active" ? (
                   <p className="text-sm text-muted-foreground">
                     {selectedDefinition.status === "disabled"
-                      ? "Disabled secrets are not given to agents, and members are not asked for a value."
-                      : "Archived secrets are not given to agents and stay out of the list."}
+                      ? say("Disabled secrets are not given to agents, and members are not asked for a value.")
+                      : say("Archived secrets are not given to agents and stay out of the list.")}
                   </p>
                 ) : null}
                 <AgentAccessSection
@@ -2943,9 +3027,9 @@ export function Secrets() {
       >
         <DialogContent className="max-h-(--sz-calc-18) overflow-y-auto p-4 sm:max-w-lg sm:p-6">
           <DialogHeader>
-            <DialogTitle>{editingDefinition ? `Edit ${editingDefinition.name}` : "New secret"}</DialogTitle>
+            <DialogTitle>{editingDefinition ? `Edit ${editingDefinition.name}` : say("New secret")}</DialogTitle>
             <DialogDescription className="sr-only">
-              {editingDefinition ? "Change this secret's name, description and instructions." : "Add a secret your agents can use."}
+              {editingDefinition ? say("Change this secret's name, description and instructions.") : say("Add a secret your agents can use.")}
             </DialogDescription>
           </DialogHeader>
           <form
@@ -2960,7 +3044,7 @@ export function Secrets() {
             <div className="flex flex-col gap-1.5" data-testid="new-secret-name-from-ids">
               <span className="text-sm font-medium">Name</span>
               <p className="text-xs text-muted-foreground">
-                Paperclip names a 1Password secret from its vault, item and field ids, so it needs no name or folder here.
+                {say("Paperclip names a 1Password secret from its vault, item and field ids, so it needs no name or folder here.")}
                 {createAgentIds.size > 0 && createEnvKey ? (
                   <>
                     {" "}Agents read it as <code className="font-mono text-foreground">{createEnvKey}</code>.
@@ -3052,7 +3136,7 @@ export function Secrets() {
                     {
                       value: "user",
                       title: "Each user",
-                      description: "Every member adds their own under My secrets.",
+                      description: say("Every member adds their own under My secrets."),
                       icon: <Users className="h-4 w-4" />,
                     },
                   ]}
@@ -3114,7 +3198,7 @@ export function Secrets() {
                     className="self-start text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground"
                     onClick={() => setCreateMode("external")}
                   >
-                    Use a secret that already exists in {createVaultLabel} instead
+                    {say("Use a secret that already exists in")} {createVaultLabel} instead
                   </button>
                 ) : createLinkOnlyOption ? (
                   <button
@@ -3131,7 +3215,7 @@ export function Secrets() {
             {secretValueProvider === "company" && createMode === "external" ? (
               <div className="flex flex-col gap-1.5">
                 <label className="text-sm font-medium" htmlFor="new-secret-ref">
-                  Existing secret in {createVaultLabel}
+                  {say("Existing secret in")} {createVaultLabel}
                 </label>
                 <Input
                   id="new-secret-ref"
@@ -3156,7 +3240,7 @@ export function Secrets() {
                   {createAttempted && createValueError
                     ? createValueError
                     : createForm.provider === "onepassword"
-                      ? "Use ids only: op://<vaultId>/<itemId>/<fieldId>, or op://<vaultId>/<itemId>/<sectionId>/<fieldId> for a field in a section. Paperclip names the secret from these ids and reads the value from 1Password each time it is used."
+                      ? say("Use ids only: op://<vaultId>/<itemId>/<fieldId>, or op://<vaultId>/<itemId>/<sectionId>/<fieldId> for a field in a section. Paperclip names the secret from these ids and reads the value from 1Password each time it is used.")
                       : "Paperclip reads the value from your vault when a run starts. Change the value there."}
                 </p>
                 <button
@@ -3250,6 +3334,29 @@ export function Secrets() {
               </p>
             ) : null}
 
+            {!editingDefinition && secretValueProvider === "company" && canSortForAgents ? (
+              <div className="flex flex-col gap-1.5">
+                <label className="text-sm font-medium" htmlFor="new-secret-agent-sort">
+                  Sort for agents <span className="font-normal text-muted-foreground">(optional)</span>
+                </label>
+                <select
+                  id="new-secret-agent-sort"
+                  className={`h-9 w-full rounded-md border ${uiStyle("border-border bg-background px-2 text-sm outline-none", "field-outline bg-background px-2 text-sm")}`}
+                  value={createAgentSort}
+                  aria-describedby="new-secret-agent-sort-hint"
+                  onChange={(event) => setCreateAgentSort(event.target.value as AgentSecretSortChoice | "")}
+                >
+                  <option value="">Sort later</option>
+                  <option value="fine_for_agents">Fine for agents</option>
+                  <option value="client_data">Holds a client’s or another party’s data</option>
+                </select>
+                <p id="new-secret-agent-sort-hint" className="text-xs text-muted-foreground">
+                  Until a secret is sorted, every agent request to use it waits for a person. A secret that holds a
+                  client’s or another party’s data always asks a person first.
+                </p>
+              </div>
+            ) : null}
+
             {!editingDefinition ? (
               <div className="flex flex-col gap-1.5">
                 <p className="text-sm font-medium">
@@ -3297,7 +3404,7 @@ export function Secrets() {
                   <p className="text-xs text-destructive" role="alert">{createAccessError}</p>
                 ) : createAgentIds.size === 0 ? (
                   <p className="text-xs text-muted-foreground">
-                    You can also give access later from the secret or from an agent&apos;s settings.
+                    {say("You can also give access later from the secret or from an agent's settings.")}
                   </p>
                 ) : null}
               </div>
@@ -3332,15 +3439,15 @@ export function Secrets() {
                   </div>
                   {createIdentityFromIds ? (
                     <div className="flex flex-col gap-1.5" data-testid="new-secret-key-from-ids">
-                      <span className="text-sm font-medium">Key</span>
+                      <span className="text-sm font-medium">{say("Key")}</span>
                       <p className="text-xs text-muted-foreground">
-                        Paperclip builds a 1Password secret's key from its vault, item and field ids.
+                        {say("Paperclip builds a 1Password secret's key from its vault, item and field ids.")}
                       </p>
                     </div>
                   ) : (
                   <div className="flex flex-col gap-1.5">
                     <label className="text-sm font-medium" htmlFor="new-secret-key">
-                      {secretValueProvider === "user" ? "Environment variable" : "Key"}
+                      {secretValueProvider === "user" ? "Environment variable" : say("Key")}
                     </label>
                     <Input
                       id="new-secret-key"
@@ -3366,7 +3473,7 @@ export function Secrets() {
                         : editingDefinition
                           ? "The name agents read. It can't change after creation."
                           : secretValueProvider === "user"
-                            ? "The name agents read. It follows the secret's name unless you change it, and stays fixed after creation."
+                            ? say("The name agents read. It follows the secret's name unless you change it, and stays fixed after creation.")
                             : "A stable ID for the CLI and API. It follows the name unless you change it, and stays fixed after creation."}
                     </p>
                   </div>
@@ -3394,8 +3501,8 @@ export function Secrets() {
                   : editingDefinition
                     ? "Save changes"
                     : secretValueProvider === "company" && createMode === "external"
-                      ? "Link secret"
-                      : "Create secret"}
+                      ? say("Link secret")
+                      : say("Create secret")}
               </Button>
             </div>
           </form>
@@ -3579,8 +3686,8 @@ export function Secrets() {
               {selectedSecret?.managedMode !== "external_reference"
                 ? "Agents get the new value from their next run. The old one is kept as an earlier version."
                 : rotateMode === "reference"
-                  ? "Points Paperclip at a different secret in your vault. The value in the vault is not changed."
-                  : "Writes the new value to the secret in your vault. Everything that reads that secret gets it, inside and outside Paperclip."}
+                  ? say("Points Paperclip at a different secret in your vault. The value in the vault is not changed.")
+                  : say("Writes the new value to the secret in your vault. Everything that reads that secret gets it, inside and outside Paperclip.")}
             </DialogDescription>
           </DialogHeader>
           {selectedSecret && secretSupportsExternalValueWrite(selectedSecret) ? (
@@ -3615,7 +3722,7 @@ export function Secrets() {
               <ProviderVaultInlineWarning config={selectedRotateProviderConfig} />
             ) : (
               <p className="mt-1 text-(length:--text-micro) text-muted-foreground">
-                Keeps using the storage this secret already has.
+                {say("Keeps using the storage this secret already has.")}
               </p>
             )}
           </div>
@@ -3681,17 +3788,17 @@ export function Secrets() {
       <Dialog open={Boolean(deleteConfirm)} onOpenChange={(open) => !open && setDeleteConfirm(null)}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Delete secret</DialogTitle>
+            <DialogTitle>{say("Delete secret")}</DialogTitle>
             <DialogDescription>
               Permanently delete <strong>{deleteConfirm?.name}</strong>? New runs start without the deleted credential.
             </DialogDescription>
           </DialogHeader>
           {deleteUsageQuery.data && <SecretDeleteUsage bindings={deleteUsageQuery.data.bindings} />}
           {deleteUsageQuery.error ? (
-            <QueryErrorState error={deleteUsageQuery.error} action="check where this secret is used"
+            <QueryErrorState error={deleteUsageQuery.error} action={say("check where this secret is used")}
               onRetry={() => void deleteUsageQuery.refetch()} retrying={deleteUsageQuery.isFetching} />
           ) : deleteUsageQuery.isFetching || deleteUsageQuery.isPending ? (
-            <p role="status" className="text-sm text-muted-foreground">Checking where this secret is used…</p>
+            <p role="status" className="text-sm text-muted-foreground">{say("Checking where this secret is used…")}</p>
           ) : null}
           <DialogFooter>
             <Button variant="ghost" className="sm:mr-auto" onClick={() => setDeleteConfirm(null)}>Cancel</Button>
@@ -3701,7 +3808,7 @@ export function Secrets() {
               disabled={deleteMutation.isPending || deleteUsageQuery.fetchStatus !== "idle" || !deleteUsageQuery.isSuccess}
             >
               {deleteMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
-              Delete secret
+              {say("Delete secret")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -3713,10 +3820,9 @@ export function Secrets() {
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Delete secret</DialogTitle>
+            <DialogTitle>{say("Delete secret")}</DialogTitle>
             <DialogDescription>
-              Permanently removes <strong>{definitionDeleteConfirm?.name}</strong> for the whole organization.
-              Members' saved values stop being used, and agents that rely on it will fail until you give them another secret.
+              Permanently removes <strong>{definitionDeleteConfirm?.name}</strong> {say("for the whole organization. Members' saved values stop being used, and agents that rely on it will fail until you give them another secret.")}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -3729,7 +3835,7 @@ export function Secrets() {
               disabled={deleteDefinitionMutation.isPending}
             >
               {deleteDefinitionMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
-              Delete secret
+              {say("Delete secret")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -3772,6 +3878,7 @@ export function Secrets() {
       </Dialog>
     </div>
     </TooltipProvider>
+    </KeyWords.Provider>
   );
 }
 
@@ -4717,6 +4824,7 @@ function UserSecretCoverageTab({
   definitionId: string;
   coverage?: UserSecretCoverageSummary;
 }) {
+  const say = useKeyWords();
   const coverageQuery = useQuery({
     queryKey: queryKeys.secrets.userDefinitionCoverage(companyId, definitionId),
     queryFn: () => secretsApi.userSecretDefinitionCoverage(companyId, definitionId),
@@ -4743,8 +4851,7 @@ function UserSecretCoverageTab({
         </p>
       ) : null}
       <p className="text-xs text-muted-foreground">
-        Members without a value are asked for one when an agent working for them needs it. Each person adds theirs
-        under My secrets.
+        {say("Members without a value are asked for one when an agent working for them needs it. Each person adds theirs under My secrets.")}
       </p>
     </div>
   );
@@ -4757,6 +4864,7 @@ function AgentAccessSection({
   companyId: string;
   reference: AgentAccessReference;
 }) {
+  const say = useKeyWords();
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [addOpen, setAddOpen] = useState(false);
@@ -4940,7 +5048,7 @@ function AgentAccessSection({
           ))}
         </ul>
       ) : (
-        <p className="text-sm text-muted-foreground">No agent can use this secret yet.</p>
+        <p className="text-sm text-muted-foreground">{say("No agent can use this secret yet.")}</p>
       )}
       {accessError ? (
         <p className="text-xs text-destructive" role="alert">
@@ -4969,6 +5077,7 @@ function SecretDetailsTab({
   providerConfigs: CompanySecretProviderConfig[];
   onManageVaults?: () => void;
 }) {
+  const say = useKeyWords();
   const linked = secret.managedMode === "external_reference";
   const config = providerConfigs.find((candidate) => candidate.id === secret.providerConfigId) ?? null;
   const blockReason = getProviderConfigBlockReason(config);
@@ -4995,7 +5104,7 @@ function SecretDetailsTab({
         {blockReason ? (
           <span className="mt-1 flex items-start gap-1.5 text-xs text-destructive">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
-            {blockReason} Agents can&apos;t read this secret until the vault is fixed.
+            {blockReason} {say("Agents can't read this secret until the vault is fixed.")}
           </span>
         ) : null}
       </DetailRow>
@@ -5032,7 +5141,8 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
 }
 
 function SecretDeleteUsage({ bindings }: { bindings: CompanySecretUsageBinding[] }) {
-  if (bindings.length === 0) return <p className="text-sm text-muted-foreground">This secret is not used by any settings.</p>;
+  const say = useKeyWords();
+  if (bindings.length === 0) return <p className="text-sm text-muted-foreground">{say("This secret is not used by any settings.")}</p>;
   const runtimeBindings = bindings.filter(({ target, configPath }) =>
     secretRuntimeBindingPath(target.type, configPath));
   const runtimeBindingIds = new Set(runtimeBindings.map((binding) => binding.id));
@@ -5051,7 +5161,7 @@ function SecretDeleteUsage({ bindings }: { bindings: CompanySecretUsageBinding[]
       )}
       {otherBindings.length > 0 && (
         <section>
-          <h3 className="text-sm font-medium">Other uses of this secret</h3>
+          <h3 className="text-sm font-medium">{say("Other uses of this secret")}</h3>
           <SecretUsageTab loading={false} bindings={otherBindings} />
         </section>
       )}

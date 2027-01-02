@@ -14,6 +14,7 @@ import { currentRestorePointSnapshot, RestorePointSkip, type RestorePointLimits 
 import { abandonGitRestorePoint, abandonGitRestorePointsByKey, activateGitRestorePoints, restorePointHistoryUnchanged, restorePointSnapshotMatches, storeGitRestorePoint } from "./git-restore-point-storage.js";
 import { withIsolatedRepositorySourceLock, verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
 import { retainCurrentWorkspaceSource } from "./workspace-source-lock.js";
+import { withWorkspaceLifecycleTransaction } from "./execution-workspace-lifecycle-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { nestedRepositoryBaseCandidates } from "./nested-repository-worktrees.js";
@@ -304,7 +305,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
       for (const cwd of localWorkspaceSourcePaths(snapshot)) await retainCurrentWorkspaceSource(cwd);
       const retainedSource = readGitCacheRestoration(snapshot)?.sourcePath;
       if (retainedSource) await retainCurrentWorkspaceSource(retainedSource);
-      return withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+      return withDedicatedDbConnection(db, connection => withWorkspaceLifecycleTransaction(connection, async (tx, assertHeld) => {
         const acquired = await tx.execute<{ locked: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${snapshot.id}`}, 0)) as locked`);
         if (!acquired[0]?.locked) throw new Error("lifecycle_busy");
         let workspace = (await db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, snapshot.id), eq(executionWorkspaces.companyId, snapshot.companyId))))[0];
@@ -395,6 +396,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
             cleanupEligibleAt: options.now, cleanupReason: GIT_CACHE_EXPIRATION_REASON, updatedAt: options.now,
             metadata: { ...workspace.metadata, lifecycleGeneration: generation, [GIT_CACHE_RESTORATION_KEY]: recipe, [EXPIRATION_KEY]: state },
           };
+          await assertHeld();
           [workspace] = await db.transaction(async (archiveTx) => {
             const rows = await archiveTx.update(executionWorkspaces).set(archive).where(eq(executionWorkspaces.id, workspace!.id)).returning();
             await activateGitRestorePoints(archiveTx, { ledgerIds: pendingRestorePoints, workspaceId: workspace!.id, at: options.now });
@@ -404,6 +406,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
         }
         if (!workspace) throw new Error("workspace_changed");
         const persist = async () => {
+          await assertHeld();
           [workspace] = await db.update(executionWorkspaces).set({ metadata: { ...workspace!.metadata, [EXPIRATION_KEY]: state }, updatedAt: new Date() })
             .where(eq(executionWorkspaces.id, snapshot.id)).returning();
         };
@@ -411,6 +414,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
           state.lockToken = randomBytes(32).toString("hex");
           await persist();
         }
+        await assertHeld();
         await recoverGitCacheExpirationLocks(workspace!);
         const lockLocations = await gitCacheExpirationLockLocations(workspace!);
         await options.beforeDelete?.(workspace!);
@@ -458,18 +462,20 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
                 [GIT_CACHE_RESTORATION_KEY]: { ...reproducible, ...(strippedContents ? { contents: strippedContents } : {}),
                   schema: "paperclip.git-cache-restoration.v1", restoredAt: new Date().toISOString() } };
               delete metadata[EXPIRATION_KEY];
+              await assertHeld();
               await db.update(executionWorkspaces).set({ status: "active", closedAt: null, cleanupEligibleAt: null,
                 cleanupReason: null, metadata, updatedAt: new Date() }).where(eq(executionWorkspaces.id, workspace.id));
               await abandonGitRestorePointsByKey(db, workspace.id, [recipe.restorePoint?.objectKey,
                 ...(recipe.contents?.checkouts ?? []).map(checkout => checkout.restorePoint?.objectKey)].filter((key): key is string => Boolean(key)));
               throw error;
             }
+            await assertHeld();
             await fs.rename(recipe.worktreePath, state.worktreeTrash);
-            await finishGitCacheTrash(workspace);
+            await finishGitCacheTrash(workspace, assertHeld);
             result.reclaimedBytes += result.candidateBytes;
           } finally { for (const lock of locks.reverse()) await lock.release(); }
         }
-        await finishGitCacheTrash(workspace);
+        await finishGitCacheTrash(workspace, assertHeld);
         state.workspaceRemoved = true;
         await persist();
         result.expired = true;
@@ -482,6 +488,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
               if (await exists(trash)) throw new Error("unknown_base_trash");
               state.baseTrash = trash;
               await persist();
+              await assertHeld();
               await fs.rename(recipe.sourcePath, trash);
               result.candidateBytes += bytes;
             }
@@ -489,6 +496,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
               const stat = await fs.lstat(state.baseTrash);
               if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("unsafe_base_trash");
               const bytes = await allocatedBytes(state.baseTrash, () => { options.signal?.throwIfAborted(); return true; });
+              await assertHeld();
               await fs.rm(state.baseTrash, { recursive: true, force: true });
               result.reclaimedBytes += bytes;
               result.baseExpired = true;

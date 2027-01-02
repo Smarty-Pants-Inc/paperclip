@@ -293,7 +293,10 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       const candidate = `${base}${issuePrefixSuffixForAttempt(suffix)}`;
       try {
         return await db.transaction(async tx => {
-          const [created] = await tx.insert(companies).values({ ...data, issuePrefix: candidate }).returning();
+          const [created] = await tx.insert(companies)
+            // A new company's agent secret binding policy is `automatic` (schema/companies.ts).
+            .values({ ...data, agentSecretBindingPolicy: data.agentSecretBindingPolicy ?? "automatic", issuePrefix: candidate })
+            .returning();
           await initializeCompanySkills(tx, created!.id);
           return created!;
         });

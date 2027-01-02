@@ -34,6 +34,20 @@
       "reason": "it came with the merge of the two fork lines and has not run in the native CI job yet"
     },
     {
+      "config": "playwright-short-menus.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
+      "config": "playwright-short-sidebar.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-agent-one-page.config.ts",
+      "mode": "report",
+      "reason": "new: this journey has not run in the native CI job yet"
+    },
+    {
       "config": "playwright-primary-agent-listing.config.ts",
       "mode": "strict"
     },
@@ -65,10 +79,25 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-float.config.ts",
+      "mode": "report",
+      "reason": "new: it passes in a local run, and has not run in the native CI job yet"
+    },
+    {
+      "config": "playwright-float-full-menus.config.ts",
+      "mode": "report",
+      "reason": "new: the full-menu Float guard journey has not run in native CI yet"
+    },
+    {
       "config": "playwright-steer-placement.config.ts",
       "mode": "strict",
       "native": true,
       "journeys": true, "seconds": 290
+    },
+    {
+      "config": "playwright-looked-something-up.config.ts",
+      "mode": "strict",
+      "native": true
     },
     {
       "config": "playwright-chat-messages-in-a-row.config.ts",
@@ -80,6 +109,12 @@
       "config": "playwright-reasoning-display.config.ts",
       "mode": "strict",
       "journeys": true, "seconds": 140
+    },
+    {
+      "config": "playwright-chat-report-takes-a-message.config.ts",
+      "mode": "report",
+      "native": true,
+      "reason": "new: it passes on its head and fails on its base in a local run, and has not run in the native CI job yet"
     },
     {
       "config": "playwright-composer-stop.config.ts",
@@ -106,6 +141,23 @@
       "server": "authenticated",
       "port": 3105,
       "reason": "needs an authenticated-mode server; start-e2e-server.ts only writes local_trusted"
+    },
+    {
+      "config": "playwright-agent-retry-switch.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-no-computer-wait.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-stop-then-send.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
+      "config": "playwright-primary-agent-link-settings.config.ts",
+      "mode": "strict"
     }
   ]
 }

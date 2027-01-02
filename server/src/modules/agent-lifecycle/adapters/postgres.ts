@@ -5,6 +5,7 @@ import type { AgentLifecycleOperation } from "@paperclipai/shared";
 import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatus, isLifecycleWorkPending, transition, type LifecycleCommand } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
 import type { LifecycleStore } from "../application/ports.js";
+import { lockAgentChange } from "../../../lib/agent-start-gate.js";
 
 export function assertRootDatabase(db: Db) {
   if ("nestedIndex" in db) throw new AgentLifecycleConflict("Lifecycle commands require the root database connection");
@@ -190,6 +191,11 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   if (next === agent.lifecycleState && !supersedesPause) {
     if (JSON.stringify(holds) !== JSON.stringify(agent.lifecycleHolds) || agent.pauseReason !== (holds[0] ?? null)) {
       const [updated] = await tx.update(agents).set({ lifecycleHolds: holds, pauseReason: holds[0] ?? null }).where(eq(agents.id, agent.id)).returning();
+      // Company holds can be projected after the company event. A manual pause
+      // keeps the same status, so there will be no status transition to publish.
+      if (agent.status === "paused" && agent.lifecycleHolds.includes("company_paused") !== holds.includes("company_paused")) {
+        effects.notifyPausedHoldsChanged(agent.companyId, agent.id);
+      }
       return updated;
     }
     return agent;
@@ -260,6 +266,8 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       const existing = await get(id);
       if (!existing) return null;
       return effects.transaction(db, existing.companyId, async tx => {
+        // Reconciliation skips busy agents; it must not line up ahead of starts.
+        if (command !== "reconcile") await lockAgentChange(tx, id);
         const [agent] = await tx.select().from(agents).where(eq(agents.id, id)).for("update", command === "reconcile" ? { skipLocked: true } : undefined);
         if (!agent) return null;
         return changeLockedAgent(tx, effects, agent, command, options);

@@ -22,11 +22,13 @@ export function createWakeRecoveryDeferral<Publication>(
   store: WakeRecoveryDeferralStore<Publication>,
 ) {
   return async function defer({
-    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, coalesce, publications, onReceiptSaved,
+    request, existingRequestId, commentId, personAct, contextSnapshot, condition, nextAction, coalesce, publications, onReceiptSaved,
   }: {
     request: ReceiptSeed;
     existingRequestId?: string;
     commentId?: string | null;
+    /** Fork: a person's act without a message or a card that is kept for after the hold (acts-during-save.fork.ts). */
+    personAct?: boolean;
     contextSnapshot: Record<string, unknown>;
     condition: DeferralCondition;
     nextAction: string;
@@ -40,7 +42,7 @@ export function createWakeRecoveryDeferral<Publication>(
       if (saved) onReceiptSaved?.();
       return saved ? { kind: "deferred", admitted: true } : { kind: "deferred" };
     }
-    if (durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
+    if (condition.reason === "steered_report_wait" || durableChat || commentId || personAct || hasInteractionContinuationWakeContext(contextSnapshot) ||
       readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId)) {
       const commentIds = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), ...(commentId ? [commentId] : [])])];
       await store.insertDeferred({
@@ -48,7 +50,7 @@ export function createWakeRecoveryDeferral<Publication>(
         payload: withQueuedCommentIdsInWakePayload({
           ...request.payload, issueId,
           [DEFERRED_WAKE_CONTEXT_KEY]: contextSnapshot,
-          executionWait: condition,
+          executionWait: personAct ? { ...condition, personAct: true } : condition,
         }, commentIds),
       });
       onReceiptSaved?.();

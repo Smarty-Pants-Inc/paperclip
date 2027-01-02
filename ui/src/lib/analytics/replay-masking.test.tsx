@@ -190,7 +190,7 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/coordinator/NeedsYouCardParts.tsx", content: "{receipt.reason}" },
   { file: "components/coordinator/CoordinatorDecisionReceipt.tsx", content: "Reason: {item.reason}" },
   { file: "components/coordinator/CoordinatorDecisionReceipt.tsx", content: "{decisionHistoryHeadline(item, userLabelMap)}" },
-  { file: "components/coordinator/CoordinatorNeedsYou.tsx", content: "<h2>{title}</h2>" },
+  { file: "components/coordinator/CoordinatorNeedsYou.tsx", content: "<h2 data-card-heading>{title}</h2>" },
   { file: "components/DecisionCard.tsx", content: "{option.description}" },
   { file: "components/DecisionCard.tsx", content: "{row.summary}" },
   { file: "components/DecisionResolver.tsx", content: "{decision.title}" },

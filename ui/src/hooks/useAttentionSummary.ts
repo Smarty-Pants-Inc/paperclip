@@ -6,6 +6,7 @@ import type {
   AttentionSummary,
 } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
+import { useAttentionDeadline } from "./useAttentionDeadline";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
 
@@ -200,6 +201,7 @@ export function useAttentionViewFeed(
       seedSummaryCacheFromFeed(queryClient, companyId, userId, query.data, view, query.dataUpdatedAt || Date.now());
     }
   }, [enabled, companyId, userId, view, query.data, query.isPlaceholderData, query.dataUpdatedAt, queryClient]);
+  useAttentionDeadline(companyId, userId, enabled && !query.isPlaceholderData ? query.data : undefined, query.dataUpdatedAt);
   return query;
 }
 

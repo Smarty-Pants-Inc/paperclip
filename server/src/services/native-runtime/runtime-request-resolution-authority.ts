@@ -106,6 +106,26 @@ function canonicalPendingRequest(input: {
   };
 }
 
+const runtimeRequestId = sql<string>`coalesce(
+  ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,request,requestId}',
+  ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,requestId}'
+)`;
+
+/** A turn may have several open requests, including permissions with no thread interaction.
+ * Read each one's latest event while the watchdog holds both row locks. */
+export async function turnHasPendingRuntimeRequest(
+  db: Pick<Db, "selectDistinctOn">, companyId: string, runId: string, turnId: string,
+): Promise<boolean> {
+  const latest = await db.selectDistinctOn([runtimeRequestId], {
+    requestId: runtimeRequestId, eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload,
+  }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+    inArray(heartbeatRunEvents.eventType, [...RUNTIME_REQUEST_EVENTS]),
+  )).orderBy(runtimeRequestId, desc(heartbeatRunEvents.seq));
+  return latest.some(({ eventType, requestId, payload }) => eventType === "runtime_request.created"
+    && canonicalPendingRequest({ companyId, runId, requestId, payload })?.turnId === turnId);
+}
+
 /**
  * Load the latest durable lifecycle event for one request. A request is
  * actionable only when that exact latest event is its canonical creation.
@@ -130,10 +150,7 @@ export async function readPendingNativeRuntimeRequest(
       eq(heartbeatRunEvents.companyId, input.companyId),
       eq(heartbeatRunEvents.runId, input.runId),
       inArray(heartbeatRunEvents.eventType, [...RUNTIME_REQUEST_EVENTS]),
-      sql`coalesce(
-        ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,request,requestId}',
-        ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,requestId}'
-      ) = ${input.requestId}`,
+      eq(runtimeRequestId, input.requestId),
     ))
     .orderBy(desc(heartbeatRunEvents.seq))
     .limit(1);

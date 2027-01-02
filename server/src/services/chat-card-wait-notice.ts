@@ -2,17 +2,10 @@ import { and, asc, eq, inArray, isNull, or } from "drizzle-orm";
 import { issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 
-/**
- * Ours: when a chat turn ends waiting on a card it made for the chat's owner (a question or a confirmation) and wrote no
- * reply after the person's message, the chat itself says nothing, and the person may not see the card. The product posts
- * one FIXED line, built here by code (never by a model and never from a card's text), naming only the kinds of card that
- * wait and linking the first of them in the chat. Once per run.
- *
- * The line is a system notice that is NOT one of the run's comments: it carries no created_by_run_id (run-comment
- * readers such as the run-completion and reply checks never see it); its run is kept in its client request key
- * (card-wait-notice:<runId>), which also makes it once per run. It is not conversation history either: a fresh
- * session's handoff leaves it out (native-session-handoff.ts, CHAT_CARD_WAIT_NOTICE_KEY_PREFIX).
- */
+// When a run parks on its own cards without replying, link the first in chat using only
+// the counts and kinds, never the card text. One notice per run, never an agent reply
+// (no created_by_run_id) or handoff input.
+// IssueDetail uses this key and the actionable-card rule below to hide the line after the last close.
 export const CHAT_CARD_WAIT_NOTICE_PREFIX = "Waiting for you:";
 export const CHAT_CARD_WAIT_NOTICE_KEY_PREFIX = "card-wait-notice:";
 const ACTIONABLE_KINDS = ["ask_user_questions", "request_confirmation"] as const;
@@ -22,7 +15,6 @@ function counted(count: number, one: string, many: string) {
   return count === 1 ? `a ${one}` : `${count} ${many}`;
 }
 
-/** The fixed line: how many questions and confirmations wait, and a link to the first of them in this chat. */
 export function chatCardWaitNoticeBody(counts: { questions: number; confirmations: number }, firstInteractionId: string) {
   const parts = [
     ...(counts.questions ? [counted(counts.questions, "question", "questions")] : []),
@@ -31,11 +23,8 @@ export function chatCardWaitNoticeBody(counts: { questions: number; confirmation
   return `${CHAT_CARD_WAIT_NOTICE_PREFIX} ${parts.join(" and ")} in this chat. [Answer here](#interaction-${encodeURIComponent(firstInteractionId)}).`;
 }
 
-/**
- * Post the line for this run's actionable cards for the chat's owner, unless the run already has one or wrote a reply.
- * Actionable: pending, not dismissed, addressed to no agent, and addressed to the owner or to no person (a native
- * confirmation names none; the chat's owner is the one who answers it).
- */
+// Only pending, undismissed questions or confirmations for this chat's owner (or unaddressed).
+// Never count cards addressed to an agent.
 export async function ensureChatCardWaitNotice(db: Db, input: {
   companyId: string; issueId: string; runId: string; agentId: string; ownerUserId: string | null;
 }) {

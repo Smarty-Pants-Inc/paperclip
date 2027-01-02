@@ -95,11 +95,23 @@ export function hasNativePreDispatchFailureRecord(resultJson: unknown): boolean 
  * a dropped connection (SQLSTATEs and postgres.js codes). Storage outages keep
  * their own wait lane (`storage_unavailable`).
  */
-const TRANSIENT_PRE_DISPATCH_FAILURE_CAUSES: ReadonlySet<string> = new Set([
+const TRANSIENT_DATABASE_CAUSES: ReadonlySet<string> = new Set([
   "40001", "40P01", "55P03", "57P01", "57P02", "57P03", "53300", "08000", "08001", "08003", "08006",
   "CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
-  REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE,
 ]);
+
+export function isTransientDatabaseCause(cause: string | null): boolean {
+  return cause !== null && TRANSIENT_DATABASE_CAUSES.has(cause);
+}
+
+/** A start that a passing database fault ended before the server chose its runtime. "legacy" is then only the
+ * column's default. No work began, so the server starts it again by itself, unless a person stopped it. */
+export function isDatabaseFailureBeforeRuntimeSelection(run: {
+  status: string; errorCode: string | null; runtimeMode: string | null; runtimeModeResolvedAt: Date | null; resultJson: unknown;
+}): boolean {
+  return run.status === "failed" && run.errorCode === "setup_failed" && run.runtimeMode === "legacy"
+    && run.runtimeModeResolvedAt === null && isTransientDatabaseCause(readRunFailureCause(run.resultJson));
+}
 
 /**
  * A failed native run that may re-queue itself without a person: it carries the
@@ -112,7 +124,7 @@ export function isNativePreDispatchTransientFailure(run: {
   if (run.runtimeMode !== "native" || run.status !== "failed" || !run.errorCode
     || !GENERIC_RUN_FAILURE_CODES.has(run.errorCode) || !hasNativePreDispatchFailureRecord(run.resultJson)) return false;
   const cause = normalizeRunFailureCause((run.resultJson as Record<string, unknown>).failureCause);
-  return cause !== null && TRANSIENT_PRE_DISPATCH_FAILURE_CAUSES.has(cause);
+  return isTransientDatabaseCause(cause) || cause === REPOSITORY_BUSY_CODE || cause === REPOSITORY_NOT_WRITABLE_CODE;
 }
 
 /**

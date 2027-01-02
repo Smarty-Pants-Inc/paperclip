@@ -3,7 +3,46 @@ import type { Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../../../lib/queued-comment-context.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "../../../services/chat-prose-beside-card.js";
+import { runOpenedWith, unansweredHandedInputs } from "../../../services/conversation-owed-input.js";
+import { steeredReplyCoversSql } from "../../../services/steered-reply-coverage.js";
 import type { DeferredWakeCandidate } from "../application/ports.js";
+
+/** The messages this chat turn gave back although it answered them: its answer was saved later. The run's note "given back" makes every general
+ * read count them as open, so this asks for the turn's own receipt or its answer that names them. An edit since then is new input. */
+async function answeredByTheirOwnTurn(tx: Db, companyId: string, issueId: string, runId: string, ids: string[]) {
+  const ack = sql`turn.result_json->'queuedSteeringAcknowledgements'->(person.id::text)`;
+  return tx.execute(sql`select person.id from issue_comments person
+    join heartbeat_runs turn on turn.id = ${runId}::uuid and turn.company_id = person.company_id and turn.status = 'succeeded'
+    join issues chat on chat.id = person.issue_id and chat.company_id = person.company_id and chat.conversation_agent_id = turn.agent_id
+    where person.company_id = ${companyId}::uuid and person.issue_id = ${issueId}::uuid
+      and person.id in (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)}) and ${ack}->>'status' = 'acknowledged'
+      and not exists (select 1 from activity_log edited where edited.company_id = person.company_id and edited.entity_type = 'issue'
+        and edited.entity_id = ${issueId}::text and edited.action = 'issue.queued_comment_edited'
+        and edited.details->>'commentId' = person.id::text and edited.created_at > (${ack}->>'acknowledgedAt')::timestamptz)
+      and (exists (select 1 from jsonb_each(case when jsonb_typeof(turn.result_json->'continuousReplies') = 'object'
+          then turn.result_json->'continuousReplies' else '{}'::jsonb end) receipt
+          join issue_comments reply on reply.id::text = receipt.value->>'commentId' and reply.deleted_at is null
+          where receipt.value->'questionCommentIds' ? person.id::text)
+        or ${steeredReplyCoversSql({ companyId: sql`turn.company_id`, issueId: sql`person.issue_id`, runId: sql`turn.id`, agentId: sql`turn.agent_id`,
+          commentId: sql`person.id::text`, ackAt: sql`(${ack}->>'acknowledgedAt')::timestamptz` })})`);
+}
+
+/** What opened that turn has no receipt of its own. The general read knows its answer: its own, or the joint one that a message which joined asked for.
+ * Only this turn's replies count, and an edit since the turn began is new input. */
+async function openingAnsweredByItsTurn(tx: Db, companyId: string, issueId: string, runId: string, ids: string[]) {
+  const opened = [...await tx.execute(sql`select person.id from issue_comments person
+    join heartbeat_runs turn on turn.id = ${runId}::uuid and turn.company_id = person.company_id and turn.status = 'succeeded' and turn.started_at is not null
+    join issues chat on chat.id = person.issue_id and chat.company_id = person.company_id and chat.conversation_agent_id = turn.agent_id
+      and chat.status not in ('done', 'cancelled') and turn.context_snapshot->>'conversationSessionGeneration' = chat.conversation_session_generation::text
+    where person.company_id = ${companyId}::uuid and person.issue_id = ${issueId}::uuid and person.deleted_at is null
+      and person.id in (${sql.join(ids.map(id => sql`${id}::uuid`), sql`, `)}) and ${runOpenedWith(sql`person.id::text`, sql`turn`)}
+      and not exists (select 1 from activity_log edited where edited.company_id = person.company_id and edited.entity_type = 'issue'
+        and edited.entity_id = ${issueId}::text and edited.action = 'issue.queued_comment_edited'
+        and edited.details->>'commentId' = person.id::text and edited.created_at > turn.started_at)`)];
+  if (!opened.length) return opened;
+  const owed = await unansweredHandedInputs(tx, companyId, issueId, opened.map(row => String(row.id)), runId);
+  return opened.filter(row => !owed.includes(String(row.id)));
+}
 
 /** Under the task lock, before promoting a chat turn's returned input. An answer can have been
  * published since the wake was saved. The general 'person requested after' fallback cannot prove
@@ -64,6 +103,7 @@ export async function remainingChatInput(tx: Db, issueId: string, wake: Deferred
         where q.company_id = chat.company_id and q.issue_id = chat.id and q.created_by_agent_id = chat.conversation_agent_id
           and q.id::text = answered.context_snapshot->>'interactionId' and q.kind = 'ask_user_questions' and q.status = 'answered'
           and q.source_run_id = origin.id and q.source_comment_id = person.id)`}`);
+  if (returned) paid.push(...await answeredByTheirOwnTurn(tx, companyId, issueId, origin, ids), ...await openingAnsweredByItsTurn(tx, companyId, issueId, origin, ids));
   if (!paid.length) return null;
   const covered = new Set(paid.map(row => row.id));
   const keep = (id: string) => !covered.has(id);

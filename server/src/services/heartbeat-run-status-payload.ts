@@ -1,5 +1,6 @@
 import type { heartbeatRuns } from "@paperclipai/db";
 import { buildHeartbeatRunIssueComment } from "./heartbeat-run-summary.js";
+import { stoppedFailedStart } from "./person-stop-result.js";
 
 export function buildHeartbeatRunStatusLiveEventPayload(
   run: Pick<
@@ -18,8 +19,9 @@ export function buildHeartbeatRunStatusLiveEventPayload(
     Partial<Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot" | "issueId" | "nativeIssueId" | "nativePhase">>,
   options?: { autoRetryScheduled?: boolean },
 ) {
+  // A page announces no failure for this field. Fork: also when a person's Stop ended the next try: the task waits for them.
   const autoRetryScheduled =
-    options?.autoRetryScheduled === true ||
+    options?.autoRetryScheduled === true || stoppedFailedStart(run) ||
     ((run.status === "failed" || run.status === "timed_out") &&
       (run.nativePhase === "retryable_failure" ||
         run.resultJson?.autoRetryScheduled === true ||

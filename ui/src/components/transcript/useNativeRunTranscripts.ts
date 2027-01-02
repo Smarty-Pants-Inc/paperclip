@@ -510,7 +510,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           return payload && typeof payload === "object" && !Array.isArray(payload)
             ? piStopReturnedCommentIds(event.eventType, payload as Record<string, unknown>) ?? [] : [];
         });
-        cached = { events, transcript: nativeRunEventsToTranscript(events), activityLabel: nativeRunActivityLabel(events),
+        // Fork: the compact read brings each turn's start for the status line (native-turn.fork.ts). As an entry it would pass for content.
+        cached = { events, transcript: nativeRunEventsToTranscript(run.conversationOnly ? events.filter(event => event.eventType !== "turn.started") : events), activityLabel: nativeRunActivityLabel(events),
           stopReturned: returned.length ? [...new Set(returned)] : undefined, environment: nativeEnvironmentStartup(events) };
         projectionCacheRef.current.set(run.id, cached);
       }
@@ -542,7 +543,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     (savedHistory.has(run.id) || (hydratedStatusByRun.get(run.id)?.full && hydratedStatusByRun.get(run.id)?.status === run.status)),
   ).map(run => run.id)), [nativeRuns, savedHistory, hydratedStatusByRun]);
   return {
-    terminalFullRunIds,
+    terminalFullRunIds, eventsByRun,
     transcriptByRun, activityLabelByRun, stopReturnedByRun, environmentStartupByRun, errorsByRun, catchingUpRunIds, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
     isInitialHydrating: nativeRuns.some((run) => !availableRunIds.has(run.id)),
   };

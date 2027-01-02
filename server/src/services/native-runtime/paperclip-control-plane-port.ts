@@ -71,6 +71,7 @@ import {
 import { nativeFreshSessionMarker } from "./continued-session.js";
 import { issueCommentMetadataSchema, type IssueCommentMetadata } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { stalledRunRefusesResult } from "../stalled-turn.fork.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;
@@ -668,6 +669,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     // new port restores exactly the state of the last stored event, a tool call or a status event included.
     if (!(event.eventType === "item.delta" || terminalItem || terminalTurn)) held = this.#encryptHeldOutput();
     event = redactRunnerApiEvent(event);
+    const logged = event;
     const observerKey = JSON.stringify([event.sourceInstanceId, event.sourceEventId]);
     const input: AppendHeartbeatRunEventInput = {
       companyId: this.#binding.companyId,
@@ -684,6 +686,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         sourceSeq: event.sourceSeq,
         protocolSchemaVersion: event.schemaVersion,
         canonicalPayload: event as unknown as Record<string, unknown>,
+        earlierPayload: () => redactRunnerApiEvent(logged, false) as unknown as Record<string, unknown>,
       },
       assertWritable: () => this.#assertActive(options),
       // Across processes a remote run's events commit only while its coordinator still names this owner.
@@ -700,7 +703,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     const pendingObservation = this.#deferredEventObservers.get(observerKey);
     const persisted = await appendHeartbeatRunEvent(this.#db, input)
       .catch((error: unknown) => { this.#noticeOwnerLost(error); throw error; });
-    if (event.eventType === "usage.reported" && event.sourceKind === "runner"
+    if (event.sourceKind === "runner"
+      && (event.eventType === "usage.reported" || (event.eventType === "item.completed" && event.payload.kind === "usage"))
       && event.payload.provider === "pi_rpc" && typeof event.payload.model === "string" && event.payload.model.trim()) {
       // Pi's upgraded proxy puts only message_end.responseModel in params.model.
       // Other providers can synthesize a usage model from launch config (Codex
@@ -1202,6 +1206,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       // Across processes another server can cancel the run while this owner is
       // suspended. Under the run lock, a cancelled run accepts no late result.
       if (crossProcessWorkEnabled() && run.status === "cancelled") throw new Error("native_result_run_cancelled");
+      // Fork: nor does a run that the watchdog stops as stalled, in any mode: its executor can still have a result under way.
+      const stalled = stalledRunRefusesResult(run);
+      if (stalled) throw new Error(`native_result_${stalled === "cancelled" ? "run_cancelled" : "stop_pending"}`);
       if (recovery && owner) {
         const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
         await validateNativeRunnerCheckpointOwner(tx, recovery.owner, { ...owner, now: clock.now }, false);

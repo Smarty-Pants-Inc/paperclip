@@ -59,6 +59,10 @@ import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskL
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { isFloat } from "@/float/float";
+import { Heading } from "@/float/parts";
+import { useGiveBack } from "@/float/give-back";
+import { InboxEmpty, InboxHead, InboxReceipts, InboxRow, TO_READ, WaitingLine, inboxGroups, inboxMenu, inboxNote, inboxPageClass, useOpenRow, type InboxShow } from "@/float/inbox";
 
 const inboxFolders: ReadonlyArray<{ value: "needs" | "waiting" | "history"; label: string; description?: string }> = [
   { value: "needs", label: "Needs attention" },
@@ -143,7 +147,10 @@ export function CoordinatorNeedsYou() {
   const deepLinkDecisionId = searchParams.get("decisionId");
   const toolbarKey = needsYouToolbarStorageKey(selectedCompanyId, userId);
   const [toolbarState, setToolbarState] = useState(() => ({ key: toolbarKey, toolbar: loadNeedsYouToolbar(toolbarKey) }));
-  const toolbar = toolbarState.key === toolbarKey ? toolbarState.toolbar : loadNeedsYouToolbar(toolbarKey);
+  const float = isFloat();
+  const [show, setShow] = useState<InboxShow>("all"); // Float: all, what needs an answer, or what is to read
+  // With Float on, grouping and the filters are out of the menus, so what was chosen there once is not applied either.
+  const toolbar = float ? loadNeedsYouToolbar(null) : toolbarState.key === toolbarKey ? toolbarState.toolbar : loadNeedsYouToolbar(toolbarKey);
   useEffect(() => {
     setToolbarState(current => current.key === toolbarKey ? current : { key: toolbarKey, toolbar: loadNeedsYouToolbar(toolbarKey) });
   }, [toolbarKey]);
@@ -462,6 +469,7 @@ export function CoordinatorNeedsYou() {
     return { ...splitStaleAttentionItems(filtered), snoozed: [] as AttentionItem[] };
   }, [archivedView, filtered]);
   const allGroups = useMemo(() => {
+    if (float) return inboxGroups(currentItems.slice(0, renderLimit), waitingOpen || archivedView ? "all" : show); // the switch stands only over the Inbox itself
     const result = new Map<string, AttentionItem[]>();
     for (const item of currentItems.slice(0, renderLimit)) {
       const label = groupBy === "type" ? needsYouSection(item) : groupBy === "task" ? item.relatedIssue?.identifier ?? item.relatedIssue?.title ?? "Other decisions"
@@ -470,7 +478,7 @@ export function CoordinatorNeedsYou() {
     }
     // By type, decisions come before problems (Paper "A · Compact cards").
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
-  }, [currentItems, groupBy, renderLimit]);
+  }, [currentItems, groupBy, renderLimit, float, show, waitingOpen, archivedView]);
   // 40 cards keep a phone busy for seconds, so the page draws the first ones and adds more as the person scrolls.
   // Going back draws as many of the first 40 as that visit had, so the page has its height when the reading position is restored.
   // Cards added with "Show more decisions" are not restored: renderLimit starts at 40 again.
@@ -547,7 +555,9 @@ export function CoordinatorNeedsYou() {
   // Cards whose artifact can open beside them: the + launcher lists these.
   const reviewable = useMemo(() => pendingItems.filter(item => !!needsYouArtifact(item)), [pendingItems]);
   const { openTab: openReviewTab, closeTab: closeReviewTab, selectTab: selectReviewTab, reorderTabs: reorderReviewTabs, resetTabs: resetReviewTabs } = reviewTabs;
+  const giveBack = useGiveBack(); // Float
   const showReview = useCallback((item: AttentionItem, artifact?: NeedsYouArtifact | null) => {
+    giveBack.keep();
     openReviewTab(needsYouReviewTab(item, artifact));
     setReviewPanelOpen(true);
     if (!isMobile) setPanelVisible(true);
@@ -663,6 +673,7 @@ export function CoordinatorNeedsYou() {
     closeReviewTab,
     navigate,
   });
+  const [openRow, setOpenRow] = useOpenRow(selectedCardId); // Float
   // Draw more before the next-card key reaches the last drawn card, so it does not have to wait for all of them.
   useEffect(() => {
     if (moreCards && selectedCardId && cardIds.indexOf(selectedCardId) >= cardLimit - 2) drawMoreCards();
@@ -679,6 +690,7 @@ export function CoordinatorNeedsYou() {
     // A saved decision link takes precedence over local toolbar filters and the
     // rendering window. Consume it only after its actual card has mounted.
     if (query || toolbar.agentId || projectFilter) { setQuery(""); clearToolbarFilters(); return; }
+    if (show !== "all") { setShow("all"); return; }
     if (forUserId) { setView("all"); return; }
     if (staleItems.some(item => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId)) setStaleOpen(true);
     const index = currentItems.findIndex(item => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId);
@@ -690,7 +702,7 @@ export function CoordinatorNeedsYou() {
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
     setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
-  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, cardLimit, reducedMotion, setSearchParams, setSelectedCardId]);
+  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, cardLimit, reducedMotion, setSearchParams, setSelectedCardId, show]);
   const duration = typeof document === "undefined" ? 0 : parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-base")) / 1_000;
   const cardMotionTravel = motionNumber("--decision-card-motion-travel");
   const cardMotionEnterScale = motionNumber("--decision-card-motion-enter-scale");
@@ -754,7 +766,7 @@ export function CoordinatorNeedsYou() {
     const detail = coordinatorCardDetail(item, attentionDetailLine(item));
     // The ask, with one plain line under it (UI1).
     // An ended card keeps the room of its old line, so that no card below it moves.
-    const heading = <div className={cn("space-y-1.5", ANALYTICS_MASK_CLASS)} style={ended ? SHOWN_WHEN_ENDED : undefined}><h2>{title}</h2>{ended
+    const heading = <div className={cn("space-y-1.5", ANALYTICS_MASK_CLASS)} style={ended ? SHOWN_WHEN_ENDED : undefined}><h2 data-card-heading>{title}</h2>{ended
       ? <div className="grid text-sm text-muted-foreground"><p role="status" className="col-start-1 row-start-1">No longer stuck. Nothing for you to do.</p>
         <p aria-hidden="true" className="invisible col-start-1 row-start-1">{detail}</p></div>
       : detail && !sameText(detail, title) ? <p className="text-sm text-muted-foreground">{detail}</p> : null}</div>;
@@ -815,10 +827,10 @@ export function CoordinatorNeedsYou() {
         onResolved(item, selectedCompanyId);
       }} />
         : decision ? <DecisionResolver companyId={selectedCompanyId!} decisionId={item.subject.id} originIssue={item.relatedIssue} agentMap={agentMap} leading={strictMaskTaskLink} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={() => onResolved(item, selectedCompanyId)} />
-        : stalledReview ? <><div className="space-y-1.5"><h2>Choose how this task continues</h2><p className="text-sm text-muted-foreground">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p></div><BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (finishOptimisticResolve(item, selectedCompanyId)) refetchAll(); }} /></>
+        : stalledReview ? <><div className="space-y-1.5"><h2 data-card-heading>Choose how this task continues</h2><p className="text-sm text-muted-foreground">This task is still in review with no active reviewer or continuation. Return it to work, request changes, or mark the task done.</p></div><BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (finishOptimisticResolve(item, selectedCompanyId)) refetchAll(); }} /></>
         : failedRun ? <>{heading}<FailedRunActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (finishOptimisticResolve(item, selectedCompanyId)) refetchAll(); }} /></>
         : budget ? <>{heading}<BudgetAlertActions item={item} companyId={selectedCompanyId!} leading={taskLink} footerContext={footerContext} presentation="card" onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={() => onResolveFailed(item, selectedCompanyId)} onResolved={() => { if (finishOptimisticResolve(item, selectedCompanyId)) refetchAll(); }} /></>
-        : approval ? <>{heading}<ApprovalResolver item={item} companyId={selectedCompanyId!} toggle={taskLink} footerContext={footerContext} presentation="card" onViewDetails={() => showReview(item)} shareDraft onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={() => onResolved(item, selectedCompanyId)} /></>
+        : approval ? <>{heading}<ApprovalResolver item={item} companyId={selectedCompanyId!} toggle={taskLink} footerContext={footerContext} presentation="card" onViewDetails={float && item.subject.metadata?.type !== "hire_agent" ? undefined : () => showReview(item)} shareDraft onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={() => onResolved(item, selectedCompanyId)} /></>
         : joinRequest ? <>{heading}<JoinRequestResolver item={item} companyId={selectedCompanyId!} toggle={taskLink} presentation="card" onResolving={(optimistic) => onResolving(item, selectedCompanyId, optimistic)} onResolveFailed={(err) => onResolveFailed(item, selectedCompanyId, err)} onResolved={() => onResolved(item, selectedCompanyId)} /></>
         : type === "review_task" ? <>{heading}<ReviewTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolved={refetchAll} /></>
         : type === "blocked_task" ? <>{heading}<BlockedTaskCardBody item={item} companyId={selectedCompanyId!} agentMap={agentMap} userLabelMap={userLabelMap} leading={taskLink} footerContext={footerContext} onResolved={refetchAll} /></>
@@ -828,6 +840,15 @@ export function CoordinatorNeedsYou() {
     </article>
     </CoordinatorTaskMotion>
     </motion.div>;
+  };
+  // Float: each card stands in a row of its own, which opens in place.
+  const inRow = !float ? renderCard : (item: AttentionItem) => {
+    const id = `${item.sourceKind}:${item.subject.id}`;
+    return <InboxRow key={item.id} item={item} open={openRow === item.id}
+      // The keys act on the row one has opened, never on another one that was picked before.
+      onOpenChange={(rowId, open) => { setOpenRow(rowId, open); setSelectedCardId(open && !endedProblems.has(id) ? rowId : null); }}
+      onEnter={(rowId) => { if (selectedCardId && selectedCardId !== rowId) setSelectedCardId(null); }} ended={endedProblems.get(id)?.moving === true}
+      forceOpen={settlingIds.has(id) || (attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId)}>{() => renderCard(item)}</InboxRow>;
   };
   if (!selectedCompanyId) return <p className="text-sm text-muted-foreground">Choose a company to see its decisions.</p>;
   // Decision history is a view of the main pane (PAP-770), not a side panel
@@ -849,14 +870,15 @@ export function CoordinatorNeedsYou() {
     {activeFolder?.description && <p className="text-sm text-muted-foreground">{activeFolder.description}</p>}
   </div>;
   const receipts = feed.data?.receipts ?? mine.data?.receipts ?? [];
-  if (historyOpen) return <section className="coordinator-needs-you w-full space-y-6" aria-label="Decision history" data-coordinator-decision-history>
-    <DecisionHistoryPanel companyId={selectedCompanyId} agents={agentQuery.data ?? []} userLabelMap={userLabelMap} onReadyChange={handleHistoryReadyChange} afterControls={<>
+  if (historyOpen) return <section className={`coordinator-needs-you w-full space-y-6${inboxPageClass()}`} aria-label="Decision history" data-coordinator-decision-history>
+    {float ? <InboxHead title="History" back={folderHref("needs")} onBack={resetFolderSearch} note="Past decisions, and what you decided." /> : null}
+    <DecisionHistoryPanel companyId={selectedCompanyId} agents={agentQuery.data ?? []} userLabelMap={userLabelMap} onReadyChange={handleHistoryReadyChange} afterControls={float ? null : <>
       {folders}
       {receipts.length > 0 && <section className="space-y-3"><h2>Updates</h2>{receipts.map(entry => <NeedsYouReceiptCard key={entry.id} receipt={entry} userLabelMap={userLabelMap}
           onDismiss={receiptActions.dismiss} dismissing={receiptActions.dismissingId === entry.id} />)}</section>}
       <h1 className="text-2xl font-medium">Decision history</h1>
     </>} />
-    <InboxRunHistory companyId={selectedCompanyId} userId={userId} />
+    {float ? null : <InboxRunHistory companyId={selectedCompanyId} userId={userId} />}
   </section>;
   const counts = { decisions: 0, problems: 0, updates: 0 };
   for (const item of currentItems) if (!endedProblems.has(`${item.sourceKind}:${item.subject.id}`)) counts[needsYouSection(item)]++;
@@ -877,10 +899,16 @@ export function CoordinatorNeedsYou() {
     ? needsYouTabArtifact(mobileActiveItem, mobileActiveTab.payload)
     : null;
 
-  return <LayoutGroup id="coordinator-decisions"><section ref={sectionRef} className="coordinator-needs-you w-full space-y-6" aria-label="Inbox"
+  const inFolder = waitingOpen || archivedView;
+  return <LayoutGroup id="coordinator-decisions"><section ref={sectionRef} className={`coordinator-needs-you w-full space-y-6${inboxPageClass()}`} aria-label="Inbox"
     data-shortcut-hints={cmdHeld ? "cmd" : undefined}
     data-shortcut-platform={isMac ? "mac" : "other"}>
-    {archivedView ? <div className="flex items-center gap-2"><Button asChild variant="ghost" size="icon-sm"><Link to={viewHref(null)} replace aria-label="Back to Needs You"><ArrowLeft className="size-4" /></Link></Button><h1 className="text-2xl font-medium">Archived</h1></div> : null}
+    {float ? <InboxHead title={waitingOpen ? "Waiting" : archivedView ? "Archived" : "Inbox"}
+      note={waitingOpen ? "Snoozed, or waiting for an automatic retry." : archivedView ? "What you archived or snoozed." : feed.data ? inboxNote(currentItems.filter(item => !endedProblems.has(`${item.sourceKind}:${item.subject.id}`))) : null}
+      back={inFolder ? folderHref("needs") : undefined} onBack={resetFolderSearch}
+      show={!inFolder && (currentItems.length > 0 || receipts.length > 0) ? show : undefined} onShow={setShow}
+      search={{ query, onChange: setQuery, label: "Search decisions" }}
+      menu={inFolder ? undefined : inboxMenu(viewCounts, viewHref, folderHref("history"))} /> : <>{archivedView ? <div className="flex items-center gap-2"><Button asChild variant="ghost" size="icon-sm"><Link to={viewHref(null)} replace aria-label="Back to Needs You"><ArrowLeft className="size-4" /></Link></Button><h1 className="text-2xl font-medium">Archived</h1></div> : null}
     <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
       <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
       <div className="design-toolbar-actions">
@@ -919,33 +947,42 @@ export function CoordinatorNeedsYou() {
         return <span key={section}>{index ? " · " : ""}{counts[section]} {counts[section] === 1 ? label.slice(0, -1) : label}</span>;
       })}
     </p> : null}
-    {keepsSummaryRoom ? <p className="text-sm" aria-hidden="true">{"\u00a0"}</p> : null}
+    {keepsSummaryRoom ? <p className="text-sm" aria-hidden="true">{"\u00a0"}</p> : null}</>}
     {feedWaiting ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Loading decisions…</p> : null}
     {feedView.kind === "error" ? <QueryErrorState error={feedView.error} onRetry={feedView.retry} /> : null}
-    {!feedWaiting && feedView.kind !== "error" && currentItems.length === 0 && (
-      staleItems.length || snoozedItems.length
+    {!feedWaiting && feedView.kind !== "error" && currentItems.length === 0 && (float && !pendingItems.length
+      // Updates to read stand below; then the page does not also say that there is nothing.
+      ? !inFolder && show !== "answer" && receipts.length ? null
+        : <InboxEmpty title={waitingOpen ? "Nothing is waiting" : archivedView ? "Nothing archived" : "You’re all caught up"}>{!inFolder && view === "mine" ? "New questions show up here." : null}</InboxEmpty>
+      : staleItems.length || snoozedItems.length
         ? <p className="py-8 text-center text-sm text-muted-foreground">{staleItems.length ? "No current cards. Stale cards are below." : "No archived cards. Snoozed cards are below."}</p>
         : <EmptyState placement="upper" message={pendingItems.length ? "No open decisions match these filters." : waitingOpen ? "Nothing is waiting." : view === "mine" && feed.data?.waitingCount ? `You’re caught up. ${feed.data.waitingCount} ${feed.data.waitingCount === 1 ? "item is" : "items are"} waiting.` : EMPTY_VIEW_TEXT[view]} />
     )}
-    {groups.map(([label, items], index) => <div key={label} className="space-y-3" role={groupBy === "type" ? "group" : undefined} aria-label={groupBy === "type" ? NEEDS_YOU_SECTIONS[label as NeedsYouSection].title : undefined}>
-      {groupBy === "type" ? index > 0 ? sectionHeading(label as NeedsYouSection) : null : label ? <h2 className="text-sm font-medium text-muted-foreground">{label}</h2> : null}
-      <InboxLimitCards items={items} renderCard={renderCard} />
+    {groups.map(([label, items], index) => <div key={label} className={float ? undefined : "space-y-3"} role={groupBy === "type" ? "group" : undefined} aria-label={float ? label : groupBy === "type" ? NEEDS_YOU_SECTIONS[label as NeedsYouSection].title : undefined}>
+      {float ? inFolder ? null : <Heading>{label}</Heading> : groupBy === "type" ? index > 0 ? sectionHeading(label as NeedsYouSection) : null : label ? <h2 className="text-sm font-medium text-muted-foreground">{label}</h2> : null}
+      {float ? <div className="fl-group"><InboxLimitCards items={items} renderCard={inRow} /></div> : <InboxLimitCards items={items} renderCard={renderCard} />}
     </div>)}
+    {float && !inFolder && currentItems.length > 0 && groups.length === 0 && (show === "answer" || (show === "read" && !receipts.length))
+      ? <InboxEmpty title={show === "read" ? "Nothing to read" : "Nothing needs an answer"} /> : null}
+    {float && !inFolder && show !== "answer" && !moreCards ? <InboxReceipts receipts={receipts} userLabelMap={userLabelMap} onDismiss={receiptActions.dismiss} dismissingId={receiptActions.dismissingId}
+      heading={!groups.some(([label]) => label === TO_READ)} /> : null}
     {moreCards ? <div ref={cardsEnd} aria-hidden /> : null}
     {!moreCards && currentItems.length > renderLimit ? <Button variant="outline" onClick={() => setRenderLimit((value) => value + 40)}>Show more decisions</Button> : null}
     {moreCards ? null : <><AttentionStaleGroup items={staleItems} open={staleOpen} onToggle={() => setStaleOpen(open => !open)} onWithdrawAll={closeActions.withdrawAll}
       busy={closeActions.bulkPending} currentUserId={userId} userLabelMap={userLabelMap} titleOf={coordinatorCardTitle}>
-      <InboxLimitCards items={staleItems} renderCard={renderCard} />
+      <InboxLimitCards items={staleItems} renderCard={inRow} />
     </AttentionStaleGroup>
     {/* Snoozed by you: each card says when it comes back (PAP-749 plan §3). */}
     <AttentionSnoozedGroup count={snoozedItems.length} open={snoozedOpen} onToggle={() => setSnoozedOpen(open => !open)}>
-      <InboxLimitCards items={snoozedItems} renderCard={renderCard} />
+      <InboxLimitCards items={snoozedItems} renderCard={inRow} />
     </AttentionSnoozedGroup></>}
+    {float && !inFolder ? <WaitingLine count={waitingCount} to={folderHref("waiting")} onPress={resetFolderSearch} /> : null}
     <Sheet open={isMobile && reviewPanelOpen} onOpenChange={(open) => { if (!open) setReviewPanelOpen(false); }}>
       <SheetContent
         side="bottom"
         className="max-h-(--sz-85dvh) gap-0 overflow-hidden p-0 pb-(--sz-safe-bottom)"
         data-testid="mobile-coordinator-review-sheet"
+        onCloseAutoFocus={giveBack.back}
       >
         <SheetHeader className="border-b border-border px-4 py-3 pr-10">
           <SheetTitle className="truncate text-sm">{mobileActiveTab?.label ?? "Review"}</SheetTitle>

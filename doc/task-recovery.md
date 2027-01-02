@@ -58,7 +58,24 @@ the run's own, no resume of it was refused and the task has no external chat.
 When the server's own second try, or an earlier Retry in that session, broke off
 too, it does so as long as one of the session's last two runs got something done:
 words, thinking or a tool call. After two runs that did nothing, after a refusal
-and after a request that the provider rejected, the Retry starts fresh.
+and after a request that the provider rejected, the Retry starts fresh, also when
+a run that did nothing came after the refusal or rejection.
+
+When a single task offers Retry, its interruption can include
+`retryConversation: { message }`. This read-only preview names a known reason
+or warns without guessing if the check is inconclusive. Without a message, the
+Retry goes on in the saved conversation. So the preview asks about the account,
+the people, the environment and the task's own settings what the start asks
+(`retry-settings.fork.ts`), and warns where a changed setting could end it.
+A warning never promises a reset: a late save can let the run resume. A new
+session gets a bounded handoff, not a full replay. Its notice and first turn use
+the reason found at launch. Lists fetch the task before acting. If it shows another
+attempt, none or a hold, they send the press without a warning: the server
+refuses it and says why. Run Retry first
+checks the exact-run gates with `POST /agents/:id/check-run-retry` (same input
+as a failed-run wakeup, plus `payload.issueId`). This starts nothing. A matching
+ordinary task offer uses the task endpoint with its own authorization. Other
+runs keep the exact-run endpoint after confirmation.
 
 Either choice consumes the generation's one alternative attempt. Preparing the
 same attempt again after a restart reuses the directory that attempt already

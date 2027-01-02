@@ -1,14 +1,24 @@
 import { agents, agentWakeupRequests, companies, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
+import { notifyWaitingSandboxStop } from "./run-dispatch-notifications.js";
 
-export type DeferredExecutionScope = { companyId: string; requestId?: string; immediate?: boolean };
+export type DeferredExecutionScope = { companyId: string; requestId?: string; steeredRunId?: string; immediate?: boolean };
 export type DeferredReceiptRecoveryOptions = {
   companyId?: string;
+  steeredRunId?: string;
   requestId?: string;
   onError?: (error: unknown) => void;
   onDeferredDeadline?: (at: number) => void;
 };
+
+// The ordinary issue drain also owns these two system receipts with no comment.
+export const systemWaitSql = sql`(${agentWakeupRequests.requestedByActorType} = 'system' and
+  ((${agentWakeupRequests.requestedByActorId} = 'chat_completion_delivery' and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'chat_task_completed')
+   or (${agentWakeupRequests.requestedByActorId} = 'heartbeat_scheduler' and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'issue_monitor_due'))
+  and exists (select 1 from issues c where c.company_id = ${agentWakeupRequests.companyId}
+    and c.conversation_agent_id = ${agentWakeupRequests.agentId} and c.id = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'issueId'`)}))`;
 
 const ASSIGNMENT_WAKE_REASON = "issue_assigned";
 
@@ -46,11 +56,16 @@ function hint(scope: DeferredExecutionScope) {
   return JSON.stringify({
     companyId: scope.companyId,
     requestId: scope.requestId,
+    steeredRunId: scope.steeredRunId,
     ...(scope.immediate ? { immediate: true } : {}),
   });
 }
 
-export async function notifyDeferredExecutionWork(tx: object, scope: DeferredExecutionScope) {
+export async function notifyDeferredExecutionWork(tx: object, scope: DeferredExecutionScope, userIssueId?: string | null) {
+  // New messages notify before insertion. Existing receipts can be checked by id; a gate release isn't a new waiter.
+  if (userIssueId || (scope.requestId && !scope.immediate)) {
+    await notifyWaitingSandboxStop(tx, { companyId: scope.companyId, issueId: userIssueId, requestId: scope.requestId });
+  }
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.deferredExecutionReceipts, hint(scope));
 }
 

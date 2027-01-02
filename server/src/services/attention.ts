@@ -5,7 +5,7 @@ import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, 
 import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { Param, SQL, StringChunk, and, asc, eq, inArray, isNotNull, isNull, min, ne, notInArray, or, sql } from "drizzle-orm";
 import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -88,6 +88,7 @@ import {
 import { issueStatusProjectionFields } from "./issue-display-status.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
+import { PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import {
   authorizationService,
   canActorReadApproval,
@@ -102,6 +103,7 @@ import {
   subscribeGlobalLiveEvents,
 } from "./live-events.js";
 import { humanCreatedIssueCondition } from "./issue-participation.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
 import { assertInteractionRoutingRecipientAllowed } from "./issue-thread-interactions.js";
@@ -1086,7 +1088,7 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
 }
 
 /** Whether `userId` is an active user member of the company. */
-function isActiveUserMember(companyId: string, userId: AnyPgColumn) {
+function isActiveUserMember(companyId: string, userId: AnyPgColumn | SQL) {
   return sql<boolean>`exists (
     select 1 from ${companyMemberships} cm
     where cm.company_id = ${companyId}
@@ -1591,6 +1593,91 @@ export async function resolveIssueAudienceContextMap(
   return result;
 }
 
+/** Address only the blocker created by a person's Stop. The task may have been
+ * blocked again since that run. Neither a timestamp nor a task-level join
+ * proves ownership: require the settled hold's own run and status receipt. */
+async function loadStopBlockAddressees(db: Db, companyId: string, roots: readonly BlockedAttentionIssue[]) {
+  const transitions = new Map(roots
+    .filter(issue => issue.blockedTransitionAt && (!issue.unblockDescriptor || issue.unblockDescriptor.owner === "board"))
+    .map(issue => [issue.id, issue.blockedTransitionAt!.getTime()]));
+  const addressees = new Map<string, string | null>();
+  const hold = issueRecoveryActions;
+  const result = heartbeatRuns.resultJson;
+  const requester = sql<string>`${result}->>'cancelledByUserId'`;
+  for (const ids of chunkValues([...transitions.keys()], ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
+    const rows = await db.select({ id: issues.id, at: issues.blockedTransitionAt, requester })
+      .from(issues)
+      .innerJoin(hold, and(eq(hold.companyId, companyId), eq(hold.sourceIssueId, issues.id)))
+      .innerJoin(heartbeatRuns, and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issues.id),
+        eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${hold.evidence}->>'runId'`)),
+      ))
+      .where(and(
+        eq(issues.companyId, companyId), inArray(issues.id, ids), eq(issues.status, "blocked"),
+        eq(hold.kind, "active_run_watchdog"), eq(hold.status, "resolved"), eq(hold.outcome, "blocked"),
+        eq(hold.ownerType, "board"), eq(heartbeatRuns.runtimeMode, "native"),
+        or(
+          and(eq(hold.cause, "native_continuation_requires_reconciliation"), eq(heartbeatRuns.status, "cancelled")),
+          and(eq(hold.cause, "execution_finalization_deadline_exceeded"), eq(heartbeatRuns.errorCode, hold.cause)),
+        ),
+        sql`${hold.evidence}->'nativeFailureBlock' @> jsonb_build_object(
+          'runId', ${heartbeatRuns.id}, 'statusVersion', ${issues.statusVersion})`,
+        sql`${hold.evidence}->'automaticRecovery' @> jsonb_build_object('runId', ${heartbeatRuns.id}, 'replay', 'blocked')`,
+        // Pause and comment interrupts also record an operator. At the deadline the
+        // interrupt marker may not have been written yet. Require the reason saved
+        // by Stop (direct, deferred board delivery, or a bound session). A routed
+        // Pause whose interrupt went unconfirmed shares the board Stop reason,
+        // but records its tree hold before requesting the interrupt.
+        sql`${result}->>'cancelledByActorType' = 'user'
+          and ${result}->'cancellation' @> jsonb_build_object('source', 'operator', 'expected', true,
+            'initiator', jsonb_build_object('type', 'user', 'id', ${requester}))
+          and ${result}#>>'{cancellation,reason}' in (
+            'Cancelled by a user', 'Cancelled by a board operator', 'Stopped from the bound Slack agent session')
+          and ${result}->'treeHoldTurnStop' is null
+          and ${result}->>'interruptionSource' is null
+          and ${result}->>'queuedCommentInterruptQueueId' is null
+          and ${result}->>'queuedCommentInterruptTarget' is null
+          and coalesce(${result}#>>'{personStop,userId}', ${requester}) = ${requester}`,
+        isActiveUserMember(companyId, requester), memberIssueReadSqlCondition(requester),
+      ));
+    for (const row of rows) {
+      if (row.at?.getTime() !== transitions.get(row.id)) continue;
+      // Conflicting receipts cannot safely choose a new audience.
+      addressees.set(row.id, addressees.has(row.id) ? null : row.requester);
+    }
+  }
+  return addressees;
+}
+
+/** Keep an agent-created refusal in Company for one hour. Match the
+ * current hold, but count from the first applied refusal, even on a retry. */
+async function refusalCardDeadlines(db: Db, companyId: string, roots: readonly BlockedAttentionIssue[], now: number) {
+  const deadlines = new Map<string, string>();
+  const enabled = process.env.PAPERCLIP_REFUSED_TASK_CARD_DELAY_COMPANY_IDS;
+  if (!enabled?.split(",").some(id => id.trim() === companyId)) return deadlines;
+
+  const held = roots.filter(issue => issue.unblockDescriptor?.owner === "board").map(issue => issue.id);
+  for (const ids of chunkValues(held, ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
+    const rows = await db.select({ id: issues.id, first: min(statusDecisions.appliedAt) })
+      .from(issues)
+      .innerJoin(statusDecisions, and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issues.id)))
+      .where(and(
+        eq(issues.companyId, companyId), inArray(issues.id, ids), eq(issues.status, "blocked"),
+        isNotNull(issues.createdByAgentId), isNull(issues.createdByUserId), ne(issues.originKind, "routine_execution"),
+        eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.reasonCode, PROVIDER_POLICY_REFUSAL),
+      ))
+      .groupBy(issues.id)
+      // Different turns can have different text. Don't filter out the first refusal.
+      .having(sql`bool_or(${statusDecisions.decisionJson}->'unblockDescriptor'->>'action' = ${issues.unblockDescriptor}->>'action')`);
+    for (const { id, first } of rows) {
+      if (!first) continue;
+      const due = first.getTime() + 60 * 60_000;
+      if (due > now) deadlines.set(id, new Date(due).toISOString());
+    }
+  }
+  return deadlines;
+}
+
 /** The task is locked first, as in resolution, before locking its interaction.
  * Read access and mutation authority are rechecked against that task snapshot. */
 async function lockAttentionRoutingSource(db: Db, companyId: string, sourceId: string, actor: AuthorizationActor) {
@@ -2056,6 +2143,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           });
         }
 
+        const stopAddressees = await loadStopBlockAddressees(readDb, companyId, blockedIssues);
         const terminalCandidates = new Map<string, {
           issue: BlockedAttentionIssue;
           issueSummary: IssueSummaryRow | IssueSubjectRow | null;
@@ -2107,8 +2195,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               },
             }), {
               issueId: issue.id,
-              // A named user owner receives the card; a "board" owner falls through
-              // to the issue chain (PAP-749 plan §1, "Other sources").
+              // Explicit owners stay explicit. Only a board block can have a Stop addressee.
+              addresseeUserId: stopAddressees.get(issue.id),
               ownerUserId: descriptor.owner && typeof descriptor.owner === "object" && "userId" in descriptor.owner
                 ? descriptor.owner.userId
                 : null,
@@ -2196,7 +2284,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               blockedTaskCount: 0,
               images: [],
             },
-          }), { issueId: terminalIssueId }, {
+          }), { issueId: terminalIssueId, addresseeUserId: stopAddressees.get(terminalIssueId) }, {
             content: { state: candidate.state },
             since: candidate.terminalSummary.updatedAt,
           }, { key: `blocked:${terminalIssueId}`, anchor: true });
@@ -2497,6 +2585,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         : Promise.resolve(dedupedItems);
       void summaryEnrichmentPromise.catch(() => undefined);
 
+      let nextSnoozeAt: string | null = null;
       const currentItems = await timing.time("audience", async () => {
         const audienceContextIssueIds = dedupedItems.flatMap((item) => {
           const input = audienceInputByDedupKey.get(item.dedupKey) ?? { issueId: null };
@@ -2517,9 +2606,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const earlyRetryChainsPromise = !hasProviderLimitDismissal && hasRetryChainItems
           ? attachProviderRetryChains(readDb, companyId, dedupedItems, EMPTY_DISMISSAL_MAP)
           : Promise.resolve(new Map<string, string>());
-        const [audienceContext, earlyLegacyLimitDismissals] = await Promise.all([
+        const [audienceContext, earlyLegacyLimitDismissals, deadlines] = await Promise.all([
           audienceContextPromise,
           earlyRetryChainsPromise,
+          options.userId && options.actor?.type !== "agent"
+            ? refusalCardDeadlines(readDb, companyId, blockedIssues, now)
+            : null,
         ]);
         const audienceConfig: AttentionAudienceCompanyConfig = {
           defaultDecisionOwnerUserId: companyConfig.defaultDecisionOwnerUserId,
@@ -2542,6 +2634,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             now,
           });
           if (!keepForViewer) continue;
+          // Both blocker cards name the held issue. Change only their placement,
+          // before grouping and personal dismissals, never an explicit recipient.
+          if (deadlines?.size && item.sourceKind === "blocker_attention" && !input.addresseeUserId && !input.ownerUserId) {
+            const until = deadlines.get(item.subject.id);
+            if (until) {
+              item.audience = { kind: "company", userId: null, reason: "none" };
+              if (!nextSnoozeAt || until < nextSnoozeAt) nextSnoozeAt = until;
+            }
+          }
           resolvedItems.push(item);
         }
         // Rule 11: one card for each obligation. Members share one placement, so
@@ -2579,7 +2680,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       const collectedItems = currentItems.sort(compareAttentionItems);
       let waitingCount = 0;
-      let nextSnoozeAt: string | null = null;
       const viewCounts: AttentionViewCounts = { mine: 0, unassigned: 0, company: 0, archived: 0, all: 0 };
       let eagerBlockedWorkCountsPromise: Promise<Map<string, number>> | null = null;
 

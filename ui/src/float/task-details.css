@@ -1,0 +1,90 @@
+/* The Details beside a task's conversation. They float at the right, and where the window has the width, the conversation
+   leaves room for them. A theme that makes this room itself says how much in --float-talk-room; the rest is added here. */
+@media (width >= 75rem) {
+  html[data-ui-float][data-float-beside="details"] [data-task-chat-shell] { padding-right: calc(264px - var(--float-talk-room, 0px)); }
+}
+/* Whom one talks to stands in the sidebar, and a task's name on its card: no path on top as well. */
+@media (width >= 48rem) {
+  html[data-ui-float][data-float-talk] [aria-label="breadcrumb"] { display: none; }
+}
+/* A long name stays on the field's one line. */
+html[data-ui-float][data-float-talk] .paperclip-task-chat-composer [class*="_placeholder_"] > p { overflow-x: clip; text-overflow: ellipsis; white-space: nowrap; }
+/* However long a name is, its turn's time follows it on the screen. */
+html[data-ui-float] [data-testid="task-chat-agent-identity"] { min-width: 0; overflow-wrap: anywhere; }
+html[data-ui-float] :is([data-testid="task-chat-human-identity"], [data-testid="task-chat-human-identity"] > *) { max-width: 100%; }
+/* A program that writes for somebody keeps its own name whole: where the row is too short, "via …" goes below it. */
+html[data-ui-float] [data-testid="task-chat-human-identity"] > [data-testid="comment-actor-profile"] { flex-wrap: wrap; row-gap: 0; }
+html[data-ui-float] [data-testid="task-chat-human-identity"] > [data-testid="comment-actor-profile"] > .truncate { max-width: 100%; }
+html[data-ui-float] [data-testid="task-chat-human-identity"] > [data-testid="comment-actor-profile"] > [data-slot="avatar"] + .truncate { max-width: calc(100% - 3rem); }
+/* The line in the field's place, why one can't write here, leaves the conversation its room: a long one scrolls in itself. */
+html[data-ui-float][data-float-talk] [data-task-chat-shell] p.py-3[role="status"] { max-height: 30dvh; margin-bottom: 12px; padding-bottom: 0; overflow-y: auto; overflow-wrap: anywhere; scrollbar-width: thin; }
+/* And its first words can be reached, also where a theme centers them. */
+html[data-ui-float][data-float-talk] [data-task-chat-shell] [data-testid="task-chat-thread"] > * > p.py-3[role="status"][class] { align-items: safe center; }
+.fl-details {
+  position: absolute;
+  z-index: 15;
+  top: 60px;
+  right: 12px;
+  box-sizing: border-box;
+  width: 252px;
+  max-height: calc(100% - 72px);
+  padding: 6px 6px 8px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border-radius: var(--float-r-island);
+  background: var(--float-card);
+  box-shadow: var(--float-edge), var(--float-shadow-2);
+  color: var(--card-foreground);
+  font: 400 var(--float-note) var(--float-font);
+  letter-spacing: normal;
+}
+.fl-details h3 { margin: 0; padding: 8px 10px 4px; color: var(--float-muted-fg); font: 600 var(--float-small) var(--float-font); letter-spacing: normal; }
+.fl-details dl { margin: 0; }
+.fl-details dl > div { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; column-gap: 12px; min-height: 28px; padding: 4px 10px; }
+.fl-details dt { flex: none; color: var(--float-muted-fg); }
+.fl-details dd { display: flex; min-width: 0; max-width: 100%; margin: 0 0 0 auto; }
+.fl-details dd a, .fl-details dd span { overflow: hidden; font: inherit; text-overflow: ellipsis; white-space: nowrap; }
+.fl-details dd a { color: var(--float-primary); text-decoration: none; }
+.fl-details dd a:hover { text-decoration: underline; }
+/* The state is pressed to change it: its word ends where the other values end. */
+.fl-details dd button { margin: 0; padding: 0; background: none; }
+.fl-details-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--float-r-field);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background var(--float-fast);
+}
+.fl-details-row:hover { background: color-mix(in oklab, currentColor 7%, transparent); }
+.fl-details-row > span:not([data-status-glyph-container]) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fl-details-row > svg { flex: none; }
+.fl-details-row > svg:last-child:not(:first-child) { color: var(--float-muted-fg); }
+.fl-details-more { margin-top: 6px; color: var(--float-muted-fg); }
+.fl-details a:focus-visible, .fl-details button:focus-visible { outline: 2px solid var(--float-ring); outline-offset: -2px; }
+@media (pointer: coarse) {
+  .fl-details-row, .fl-details dl > div { min-height: 44px; }
+  .fl-details dd a { min-width: 44px; line-height: 44px; text-align: right; }
+}
+/* On a phone, what one presses in a conversation is as large as a finger. Weak on purpose: a theme may place these its own way. */
+@media (width < 48rem) {
+  :where(html[data-ui-float][data-float-talk]) {
+    & :where([data-testid="issue-detail-header"]) .min-h-6 button, & :where([data-testid="task-chat-scroller"]) .min-h-6 [aria-label="Properties"] { min-width: 44px; min-height: 44px; }
+    /* On the pinned card they reach into the room beside them, so that the title keeps its width. */
+    & [data-testid="task-title-card"] :is([aria-label^="Change status"], [aria-label="Open title and text"]) { min-width: 44px; min-height: 44px; margin-inline: -10px; }
+    & [data-testid="task-chat-bubble-actions"] button, & .group\/message-toolbar button { min-width: 44px; }
+    & [data-testid="task-chat-resource-document-open"] { min-height: 44px; }
+    & a[data-testid="task-chat-agent-identity"] { min-height: 44px; margin-block: -8px; }
+  }
+}

@@ -11,6 +11,15 @@ import {
 import { canActorReadIssuePrivacy } from "../../authorization.js";
 import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
 
+/** Fork: who typed the stop, on a run's result and on a cancelled start's payload. A stop in a chat ends the messages of its own person only. */
+export const STOPPED_IN_CHAT_BY = "stoppedInChatByUserId";
+/** Fork: and when, by the database's clock, as messages have it. The server's own can be behind, and a Date is cut to the millisecond. */
+export const STOPPED_IN_CHAT_AT = "stoppedInChatAt";
+export async function stoppedInChat(db: DbOrTransaction, userId: string) {
+  const [row] = await db.execute<{ at: string }>(sql`select to_char(clock_timestamp() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at`);
+  return { [STOPPED_IN_CHAT_BY]: userId, [STOPPED_IN_CHAT_AT]: row!.at };
+}
+
 export type StopActiveConversationWorkHeartbeat = {
   cancelRun?: (
     runId: string,
@@ -206,6 +215,9 @@ export async function stopActiveConversationWork(
       )
       .map((row) => row.id);
 
+    const stoppedBy = await stoppedInChat(tx, authorization.userId);
+    // A turn is stopped for what was there when the /stop came in, not when it's carried out: what follows is a new message.
+    const stoppedRunBy = input.beforeTimestamp ? { ...stoppedBy, [STOPPED_IN_CHAT_AT]: input.beforeTimestamp.toISOString().replace("Z", "999Z") } : stoppedBy;
     const cancelledWakeups =
       wakeupIdsToCancel.length > 0
         ? await tx
@@ -213,6 +225,7 @@ export async function stopActiveConversationWork(
             .set({
               status: "cancelled",
               error: reason,
+              payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify(stoppedBy)}::jsonb`,
               finishedAt: new Date(),
               updatedAt: new Date(),
             })
@@ -250,6 +263,7 @@ export async function stopActiveConversationWork(
 
     return {
       authorized: true as const,
+      stoppedRunBy,
       activeRuns,
       cancelledWakeups: cancelledWakeups.length,
       cancelledInboundActions: cancelledInbound.length,
@@ -271,6 +285,7 @@ export async function stopActiveConversationWork(
       try {
         await input.heartbeat.cancelRun(run.id, reason, {
           errorCode: "cancelled",
+          resultJson: prepared.stoppedRunBy,
         });
         stoppedRuns += 1;
       } catch (error) {

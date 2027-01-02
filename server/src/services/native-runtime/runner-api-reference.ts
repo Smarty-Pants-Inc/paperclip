@@ -610,11 +610,11 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/companies/{}/routines": {
     "section": "Routines",
-    "description": "Create routine (`assigneeAgentId` + `projectId` required; agents: own only)"
+    "description": "Create routine (`assigneeAgentId` + `projectId` required; agents: own only. For another agent: create it with yourself as the agent, then hand it over with PATCH /api/routines/{id}; that is allowed when the person who directed your run may assign work)"
   },
   "PATCH /api/routines/{}": {
     "section": "Routines",
-    "description": "Update routine (agents: own only, cannot reassign)"
+    "description": "Update routine (agents: own, or those the person who directed their run is responsible for; handing one to another agent needs that person to be responsible for it and to have the right to assign work)"
   },
   "POST /api/routines/{}/triggers": {
     "section": "Routines",
@@ -888,7 +888,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/agents/me/secret-proposals": {
     "section": "Secrets",
-    "description": "Propose a secret or agent binding for approval"
+    "description": "Propose a secret, or bind an existing company secret to yourself or a report (no person needed under the company's automatic policy)"
   },
   "GET /api/agents/me/secret-proposals": {
     "section": "Secrets",

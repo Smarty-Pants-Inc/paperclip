@@ -1,5 +1,7 @@
 import { z } from "zod";
 import {
+  AGENT_SECRET_BINDING_POLICY_MODES,
+  AGENT_SECRET_SORT_CHOICES,
   SECRET_BINDING_TARGET_TYPES,
   SECRET_MANAGED_MODES,
   SECRET_PROJECTION_CLASSES,
@@ -101,6 +103,13 @@ export const createSecretSchema = z.object({
   externalRef: z.string().optional().nullable(),
   providerMetadata: z.record(z.string(), z.unknown()).optional().nullable(),
   providerVersionRef: z.string().optional().nullable(),
+  /**
+   * How the company admin who makes the secret sorts it for agents, in the same
+   * request: `fine_for_agents`, or `client_data`, which marks it. Without it the
+   * secret starts unsorted, and an agent's binding of it waits for a person
+   * until a company admin sorts it.
+   */
+  agentSort: z.enum(AGENT_SECRET_SORT_CHOICES).optional(),
 }).superRefine((value, ctx) => {
   if ((value.managedMode ?? "paperclip_managed") === "external_reference") {
     if (!value.externalRef?.trim()) {
@@ -173,6 +182,35 @@ export const updateSecretSchema = z.object({
 });
 
 export type UpdateSecret = z.infer<typeof updateSecretSchema>;
+
+/**
+ * A company admin's change to the agent secret binding policy. `mode` sets
+ * whether an agent's binding of an existing company secret applies at once;
+ * `personApprovalSecretIds`, when given, replaces the set of secrets marked as
+ * holding a client's or another party's data, whose bindings always wait for a
+ * person. `sort` sorts secrets not sorted yet, each once: `fine_for_agents`,
+ * or `client_data`, which marks it. `expectedRevision`
+ * is the `revision` of the policy the change was based on; every change needs
+ * it, so a stale view cannot undo another admin's change.
+ */
+export const updateAgentSecretBindingPolicySchema = z.object({
+  mode: z.enum(AGENT_SECRET_BINDING_POLICY_MODES).optional(),
+  personApprovalSecretIds: z.array(z.string().guid()).optional()
+    .transform((ids) => (ids === undefined ? undefined : [...new Set(ids.map((id) => id.toLowerCase()))])),
+  sort: z.array(z.object({
+    secretId: z.string().guid().transform((id) => id.toLowerCase()),
+    as: z.enum(AGENT_SECRET_SORT_CHOICES),
+  }).strict()).min(1).max(500).optional()
+    .refine((sort) => sort === undefined || new Set(sort.map((entry) => entry.secretId)).size === sort.length, {
+      message: "Sort each secret once per change",
+    }),
+  expectedRevision: z.string({ error: "Send expectedRevision, the revision of the policy you read" }).min(1).max(128),
+}).strict().refine(
+  (value) => value.mode !== undefined || value.personApprovalSecretIds !== undefined || value.sort !== undefined,
+  { message: "Provide mode, personApprovalSecretIds or sort" },
+);
+
+export type UpdateAgentSecretBindingPolicy = z.infer<typeof updateAgentSecretBindingPolicySchema>;
 
 export const secretBindingTargetSchema = z.object({
   targetType: z.enum(SECRET_BINDING_TARGET_TYPES),

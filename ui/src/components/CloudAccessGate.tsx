@@ -21,6 +21,8 @@ import { CloudSignIn } from "@/components/CloudSignIn";
 import { useSuppressConnectionBanner } from "@/components/ConnectionStatusBanner";
 import { useSignOut } from "@/hooks/useSignOut";
 import { clearCloudSignInAttempt } from "@/lib/cloud-sign-in";
+import { forgetSignOutPressed, wasSignOutPressed } from "@/lib/pressed-sign-out";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import {
   getAdoptedEarlyAgentChatBootstrap,
   type EarlyAgentChatBootstrapPayload,
@@ -205,6 +207,11 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
   useEffect(() => {
     if (sessionQuery.data) clearCloudSignInAttempt();
   }, [sessionQuery.data]);
+  const { short } = useShortMenus();
+  const signedInUserId = sessionQuery.data?.user?.id;
+  useEffect(() => {
+    if (signedInUserId) forgetSignOutPressed();
+  }, [signedInUserId]);
 
   const sessionBootstrap = sessionQuery.isSuccess ? sessionQuery.data?.boardBootstrap : undefined;
   const bootstrap = sessionBootstrap?.userId === sessionQuery.data?.user.id
@@ -382,7 +389,9 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
   }
 
   if (isAuthenticatedMode && !sessionQuery.data) {
-    const next = encodeURIComponent(`${location.pathname}${location.search}`);
+    // With the short menus, the sign-in after a pressed Sign out opens the person's home.
+    if (short && wasSignOutPressed()) return <Navigate to="/auth" replace />;
+    const next = encodeURIComponent(`${location.pathname}${location.search}${short ? location.hash : ""}`);
     return <Navigate to={`/auth?next=${next}`} replace />;
   }
 

@@ -18,7 +18,7 @@ test.setTimeout(300_000);
 const CLOSED = "This project is archived and private, so it takes no new tasks. Pick another project.";
 const PRIVATE_PROJECT = "My private tasks";
 
-async function ownServer() {
+async function ownServer({ float = false } = {}) {
   const socket = createServer().listen(0, "127.0.0.1");
   await once(socket, "listening");
   const address = socket.address();
@@ -44,14 +44,15 @@ async function ownServer() {
   return {
     origin,
     async start(hiddenSettings: string) {
-      const server = spawn(process.execPath, ["--import", path.resolve("cli/node_modules/tsx/dist/loader.mjs"), "server/src/index.ts"], {
+      const theme = float ? ["--import", path.resolve("tests/e2e/float-theme.preload.mjs")] : [];
+      const server = spawn(process.execPath, ["--import", path.resolve("cli/node_modules/tsx/dist/loader.mjs"), ...theme, "server/src/index.ts"], {
         stdio: "ignore",
         env: {
           ...process.env, NODE_ENV: "test", PORT: String(address.port), DATABASE_URL: database.connectionString,
           PAPERCLIP_HOME: home, PAPERCLIP_CONFIG: config, PAPERCLIP_API_URL: origin, PAPERCLIP_PUBLIC_URL: origin,
           PAPERCLIP_DEPLOYMENT_MODE: "local_trusted", PAPERCLIP_BIND: "loopback", PAPERCLIP_OPEN_ON_LISTEN: "false",
           PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_DB_BACKUP_ENABLED: "false",
-          PAPERCLIP_HIDDEN_SETTINGS: hiddenSettings,
+          PAPERCLIP_HIDDEN_SETTINGS: hiddenSettings, ...(float ? { PAPERCLIP_UI_FLOAT: "true" } : {}),
         },
       });
       const exited = once(server, "exit");
@@ -177,6 +178,64 @@ test("the new-task window names an archived private project, says why it takes n
     const subtask = page.getByRole("dialog", { name: "New sub-task", exact: true });
     await expect(subtask.getByRole("alert")).toHaveText("The parent task is in an archived private project, so it takes no new sub-tasks.");
     await expect(subtask.getByRole("button", { name: "Create sub-task", exact: true })).toBeDisabled();
+  } finally {
+    await context.close();
+    await server.end();
+  }
+});
+
+// The window in the Float look asks first only for what should get done. A closed project is chosen among the other
+// fields, so they are there without asking, and Start waits as the writing field's own send button does.
+test("in the Float look Start waits for a closed project, and the other fields are there to choose another", async ({ browser }, testInfo) => {
+  const server = await ownServer({ float: true });
+  const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    await server.start("");
+    const api = async (method: string, route: string, data?: object) => {
+      const response = await context.request.fetch(`${server.origin}/api/${route}`, { method, data });
+      expect(response.ok(), `${method} ${route}: ${response.status()} ${await response.text()}`).toBe(true);
+      return response.json();
+    };
+    const company = await api("POST", "companies", { name: "Archive" });
+    const books = await api("POST", `companies/${company.id}/projects`, { name: "Books", visibility: "private" });
+    const page = await context.newPage();
+    const dialog = page.getByRole("dialog", { name: "New task", exact: true });
+    const text = () => dialog.getByRole("textbox", { name: "editable markdown" });
+    const start = dialog.getByRole("button", { name: /^(Start|Create)$/ });
+    const openWindow = async (route: string) => {
+      await page.goto(`${server.origin}/${company.issuePrefix}/${route}`);
+      await expect(page.locator("html[data-ui-float]")).toHaveCount(1);
+      await page.getByRole("main").getByRole("button", { name: /^new task$/i }).first().click();
+      await expect(text()).toBeVisible();
+    };
+
+    await openWindow(`projects/${books.id}/issues`);
+    await expect(dialog.getByText(/In Books/)).toBeVisible();
+    await text().fill("Close the year");
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect.poll(() => page.evaluate(() => JSON.stringify(Object.entries(localStorage)))).toContain("Close the year");
+
+    await server.stop();
+    await server.start("tasks.privacy");
+    await api("PATCH", `projects/${books.id}`, { archivedAt: new Date().toISOString() });
+
+    await openWindow("issues");
+    await expect(text()).toHaveText("Close the year");
+    await expect(dialog.getByRole("alert").filter({ hasText: CLOSED })).toBeVisible();
+    await expect(start).toBeDisabled();
+    const project = dialog.locator('[data-slot="new-issue-compact-control"]').first();
+    await expect(project).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "More options" })).toHaveCount(0);
+    await page.screenshot({ path: testInfo.outputPath("float-closed.png") });
+    await project.click();
+    await page.getByRole("dialog", { name: "Select project", exact: true }).getByRole("button", { name: "No project", exact: true }).click();
+    await expect(dialog.getByText(CLOSED)).toHaveCount(0);
+    await expect(start).toBeEnabled();
+    await start.click();
+    await expect(dialog).toBeHidden({ timeout: 20_000 });
+    await expect.poll(async () => ((await api("GET", `companies/${company.id}/issues`)) as Array<{ title: string; description: string | null; projectId: string | null }>)
+      .filter((task) => task.description === "Close the year" || task.title === "Close the year").map((task) => task.projectId)).toEqual([null]);
   } finally {
     await context.close();
     await server.end();

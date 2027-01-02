@@ -243,6 +243,17 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
       expect.soft(last.text, "the words of the turn that failed").toContain(FAILS);
     }, 500_000);
 
+    // Until the next turn has a process of its own, its run names the one of the turn before, and that is gone. Two servers serve together in every upgrade.
+    boxIt("lets the other server start the next turn while this one clears the locks of lost runs", async () => {
+      await failedTurn(true, false, false);
+      let clearing = true;
+      const clears = (async () => { while (clearing) { await t.heartbeat.sweepStaleIssueLocks(); await new Promise(resolve => setTimeout(resolve, 50)); } })();
+      ends.push(async () => { clearing = false; await clears; });
+      void t.say(WORDS, {}, other.wakeup).catch(() => undefined);
+      await answered(60);
+      expect.soft((await t.runs()).map(run => run.status), await seen()).toEqual(["succeeded", "failed", "succeeded"]);
+    }, 500_000);
+
     // Written while the turn still ran, the message follows the failed run as its repeat. That one waited for the stop, for as long as it wasn't confirmed.
     boxIt.each([["behind a saved turn, on another server", true, false], ["behind a saved turn, on the same server", true, true], ["in the first turn", false, false]] as const)(
       "hears a message that came before the turn failed, when the stop is never confirmed: %s", async (_where, saved, same) => {

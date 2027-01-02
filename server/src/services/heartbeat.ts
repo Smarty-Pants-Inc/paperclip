@@ -23,7 +23,7 @@ import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHE
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
-import { agentBlockingQuestionState } from "./blocked-question-answer.js";
+import { agentBlockingQuestionState, endAnsweredCrashHandoff } from "./blocked-question-answer.js";
 import { startsLikeMessage } from "./person-answer-start.fork.js";
 import { savedDecision } from "./saved-receipt-authority.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
@@ -56,7 +56,8 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
-import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, retiredOpeningReset, savedConversationUntouched, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { keptOnceInAnotherFolder } from "./native-runtime/pre-turn-session.js";
 import { handBackEarlyFailedReattach } from "./heartbeat/reattach-hand-back.fork.js";
 import { settleAcceptanceLeftOpen } from "./open-steering-acceptance.fork.js";
 import { errorForLog, prepareTakenOverRun } from "./takeover-preparation.fork.js";
@@ -103,6 +104,7 @@ import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorks
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { giveBackClaimOfStoppedStart, nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
 import { withdrawnStartLetGo } from "./native-runtime/cap-start.fork.js";
+import { firstPreparedSandboxLease, preserveRemoteWorkspacePreparationFailure } from "./native-runtime/native-workspace-finalization-state.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime, resumeAuthorizationsFor, type ResumeAuthorizations } from "./heartbeat/runtime-selection.js";
@@ -121,6 +123,7 @@ import {
 import { canApplyTaskWorkspaceSelectionAtAdmission, taskWorkspaceRuntimeSelectionEnabled } from "./execution-workspace-policy.js";
 import { agentExecutionStopBlocker } from "./agent-execution-stop.js";
 import { withoutQueuedRunsKeptForCompanyPause } from "./pause-turn-before-cancel.js";
+import { createStalledTurnStop, logInterruptedStall, settleStalledHold, stallErrorName, tellOfStalledTurn } from "./stalled-turn.fork.js";
 import {
   cancelHeartbeatNativeRun,
   terminateHeartbeatRunProcess,
@@ -403,7 +406,7 @@ import {
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
-import { automaticCrashResume } from "./native-runtime/native-terminal-hold.js";
+import { answersBlockedTask, automaticCrashResume } from "./native-runtime/native-terminal-hold.js";
 import { handOffChangedCrashProvider } from "./native-interruption-continuation.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
@@ -675,7 +678,7 @@ import { effectiveProjectWorkspacePolicy, sourcelessProjectWorkspacePolicy } fro
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { recordPreparedPersonScopedContext } from "./managed-ai-session-personal-use.js";
 
-import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTaskDrain, subscribeTaskDrainChanges,
+import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTaskDrain, isControllerLeaseQuiesced, subscribeTaskDrainChanges,
   subscribeTaskDrainExpiry } from "./task-admission.js";
 
 const execFile = promisify(execFileCallback);
@@ -1260,6 +1263,8 @@ export function heartbeatService(
     settleLostRunProcess: scope => recoverActiveExecutions(scope),
     startSavedWorkRecovery: source => startOverdueWorkspaceRecovery(db, environmentRuntime, resumeRemoteStopComments, source),
     cancelStalledQueuedRun: createStalledQueuedRunCancel({ setRunStatusFromLive, setWakeupStatus, appendRunEvent, releaseIssueExecutionAndPromote }),
+    withdrawRun: (runId, expectedStatus) => cancelRunInternal(runId, "Cancelled because the task changed hands before this run started",
+      { expectedStatus, errorCode: "issue_reassigned", suppressImmediateRecovery: true }),
     settleExplicitContinuationRetry: releaseIssueExecutionAndPromote,
     scheduleRecoveryRetry: async (runId, outcome, workspaceWait, latestRunSeenId = runId) => {
       const [run] = await db
@@ -2574,7 +2579,8 @@ export function heartbeatService(
         if (preparationFailure && runOptions.nativeResumeClaim && !runOptions.nativeRestartRecovery
           && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
           const outcome = await handBackFailedResumeClaim(preparationFailure.error, runOptions.nativeResumeClaim);
-          if (outcome === "handed_back" || outcome === "not_owned") {
+          // Fork: a Stop ended the run meanwhile. Then there is nothing to hand back, and no other owner to leave it to.
+          if (outcome === "handed_back" || (outcome === "not_owned" && (await getRun(run.id))?.status !== "cancelled")) {
             nativeOwnershipHeld = true;
             return false;
           }
@@ -2966,9 +2972,11 @@ export function heartbeatService(
         !besideClosedTask &&
         issueId &&
         issueContext &&
-        (savedCheckout || removal || (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
+        // Fork: a resumed answer on a blocked task takes no checkout, as the start before it, also when the other task is done by now.
+        (savedCheckout || removal || (!dependencyResponse && (automaticCrash && !answersBlockedTask(context) || isResolvedInteractionContinuationWakeContext(context))))
       ) {
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
+        let answeredBlock = null as number | null; // Fork: the version of the block that a person's answer lifts
         try {
           // Claim the issue under the same active-status predicate used by the
           // queued-run staleness gate. This is the final atomic guard before
@@ -2977,8 +2985,11 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
-            if (saved && savedCheckout) return issuesSvc.checkout(issueId, agent.id, [saved.status], run.id,
-              { companyId: agent.companyId, continuationState: saved, savedRun: run });
+            if (saved && savedCheckout) {
+              if (saved.kind === "answer" && saved.status === "blocked") answeredBlock = saved.statusVersion;
+              return issuesSvc.checkout(issueId, agent.id, [saved.status], run.id,
+                { companyId: agent.companyId, continuationState: saved, savedRun: run });
+            }
             if (automaticCrash) {
               if (removal || typeof context.crashStatusVersion !== "number" ||
                   !(context.crashStatusDecisionId === null || typeof context.crashStatusDecisionId === "string"))
@@ -2995,6 +3006,7 @@ export function heartbeatService(
             const blockedState = issueStatus === "blocked"
               ? await agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
               : null;
+            answeredBlock = blockedState?.statusVersion ?? null;
             const start = () => issuesSvc.checkout(
               issueId,
               agent.id,
@@ -3015,6 +3027,7 @@ export function heartbeatService(
             return start();
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+          if (answeredBlock !== null) await endAnsweredCrashHandoff(db, { companyId: agent.companyId, issueId, statusVersion: answeredBlock });
         } catch (error) {
           if (!isCheckoutConflictError(error)) throw error;
           const staleness = await runDispatch.cancelStaleQueuedRun({
@@ -3537,14 +3550,26 @@ export function heartbeatService(
             agent.adapterType === "paperclip_runner" && pluginWorkerManager
               ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : undefined));
         if (retained.mode === "reuse_issue_workspace") {
-          // Fork: the same stopped-start limit governs an owner's reply or Retry.
-          if (retained.spentSignIn && !context.requireSameSession && !run.nativeSessionId) {
+          // Fork: the same stopped-start limit governs an owner's reply or Retry. Another person's message keeps the folder only.
+          if ((retained.spentSignIn || retained.anotherPerson) && !context.requireSameSession && !run.nativeSessionId) {
             delete context.preTurnRetrySession;
             context.forceFreshSession = true;
           }
           freshWorkspace = retained;
           if (verifyManagedWorkspace)
             retryWorkspaceCandidate = retained;
+        }
+      }
+      // The queue has carried the unanswered words forward. If the save still needs the old
+      // folder, start a new conversation here rather than demand its checkpoint in an empty one.
+      if (issueId && freshWorkspace?.mode === "fresh_isolated_workspace" && context.preTurnRetrySession &&
+          !context.requireSameSession && !run.nativeSessionId) {
+        const pin = parseObject(context.preTurnRetrySession);
+        const failedStart = pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId;
+        if (!pin.refused && pin.receivingRunId === run.id && failedStart === freshWorkspace.sourceRunId &&
+            await savedConversationUntouched(db, run.companyId, issueId, freshWorkspace.sourceRunId)) {
+          delete context.preTurnRetrySession;
+          context.forceFreshSession = true;
         }
       }
       run = {
@@ -4072,10 +4097,11 @@ export function heartbeatService(
       if (await leaveUnsavedConversation(db, run, context)) preparedSession = await prepareSession();
       else if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
         const pin = parseObject(context.preTurnRetrySession);
+        const folder = preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd ?? null : null;
         const reset = await replacedUnsavedWriter(db, acquired, agent.id, pin) ? "missing"
+          : await keptOnceInAnotherFolder(db, run.companyId, pin, folder) ? "folder"
           // The server's own next run names its failed start in retryOfRunId; its previousRunId can be an older run.
-          : await retiredOpeningReset(db, run, acquired, pin, pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId,
-            preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null);
+          : await retiredOpeningReset(db, run, acquired, pin, pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId, folder);
         if (reset) {
           delete context.preTurnRetrySession;
           Object.assign(context, freshAfterUnfinishedRun(context)); // Nobody asked for it: the turn is only not saved.
@@ -4095,7 +4121,7 @@ export function heartbeatService(
       // Fork: a new conversation was asked for only because the turn before never ended. When its sandbox is this one and started
       // again in the middle of it, the conversation goes on from its last saved turn. Every check of the session is made again.
       const cutSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
-      const lastSaved = acquired && !run.nativeSessionId && issueId && cutSessionId && selectedEnvironmentForConfig && !context.requireSameSession
+      const lastSaved = acquired && !run.nativeSessionId && issueId && cutSessionId && selectedEnvironmentForConfig
         ? await import("./native-runtime/last-saved-turn.fork.js") : null;
       if (lastSaved && acquired && issueId && cutSessionId && selectedEnvironmentForConfig && (context.forceFreshSession === true || context.previousRunId || run.retryOfRunId
           || await lastSaved.turnBeforeWantsALook(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, providerLeaseId: acquired.providerLeaseId }))) {
@@ -4108,7 +4134,11 @@ export function heartbeatService(
           logger.warn({ ...boundedErrorFields(err), runId: run.id }, "could not tell whether the last turn's sandbox stopped in the middle of it");
           return null;
         });
-        if (back) {
+        if (context.requireSameSession) {
+          // The server's own start after a crash keeps its exact session. When the start that fell had gone back, this one goes back to the same place.
+          if (back && typeof back !== "string" && preparedSession.taskResumeSessionId === cutSessionId && !context.preTurnRetrySession)
+            await goOnFromCrashedTurn(db, session, back);
+        } else if (back) {
           delete context.preTurnRetrySession;
           delete context.forceFreshSession;
           const { unsavedOwnerHandoffRunId } = context;
@@ -4913,6 +4943,7 @@ export function heartbeatService(
               configFreshness: configFreshnessResultMetadata,
               skillVersionsReplayed: preparedSession.skillVersionsReplayed,
               instructionsReplayed: preparedSession.instructionsReplayed,
+              antigravitySourceRunId: preparedSession.antigravitySourceRunId,
               settingsKept: preparedSession.settingsKept,
               settingsNotice: preparedSession.settingsNotice,
               connectionNoticeReplayed: preparedSession.connectionNoticeReplayed,
@@ -4928,6 +4959,7 @@ export function heartbeatService(
               isDotRun,
               projectRepositoryPaths,
               inspectLease: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime),
+              signal: executionControl.controller.signal,
               onCheckpoint: async (metrics) => {
                 await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
                   message: "workspace_checkpoint", payload: { phase: "workspace_checkpoint", ...metrics } });
@@ -5265,7 +5297,9 @@ export function heartbeatService(
           await cancelRunInternal(
             run.id,
             "Recovered durable native run cancellation",
-            { nativeStopRecovery: { exitedBeforeDispatch: askedForNoRunner || letGo || !nativeDispatchMayHaveStarted(), askedForNoRunner } },
+            // Fork: nor has a start that gave way to an answer from the alarm's task, also a resumed one; its executor has let go of the run.
+            { nativeStopRecovery: { exitedBeforeDispatch: askedForNoRunner || letGo || !nativeDispatchMayHaveStarted()
+              || await (await import("./native-runtime/alarm-answer.fork.js")).answeredStartLetGo(db, run.id), askedForNoRunner } },
           );
           // A waiter returns its own claim, not the previous turn's ownership of the save.
           if (err.claim && await giveBackClaimOfStoppedStart(db, run, err.claim) && !err.claim.waitedForSave) nativeOwnershipHeld = false;
@@ -5358,7 +5392,7 @@ export function heartbeatService(
               attempt: nativeRunFinalizations.attempt,
             })
             .from(nativeRunFinalizations)
-            .where(eq(nativeRunFinalizations.runId, run.id))
+            .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)))
             .limit(1)
             .then((rows) => rows[0] ?? null);
           await appendRunEvent(run, {
@@ -5794,7 +5828,9 @@ export function heartbeatService(
               parseObject(parseObject(latestRun.resultJson?.cancellation).initiator).type === "user");
           const interruptedPreparation = latestRun?.runtimeMode === "legacy" &&
             (latestRun.errorCode === "agent_paused" || latestRun.errorCode === "operator_interrupted" ||
-              (latestRun.errorCode === "cancelled" && isGovernancePauseStop(latestRun))) &&
+              // Fork: in an Emergency STOP the press, or another server that finds the agent paused, can close the run first, with its own reason.
+              (["cancelled", "company_emergency_stop", "agent_not_invokable"].includes(latestRun.errorCode ?? "")
+                && isGovernancePauseStop(latestRun))) &&
             readRunCancellation(latestRun.resultJson)?.expected === true;
           if (latestRun?.status === "cancelled" && (userStop || interruptedPreparation) &&
               !legacyAdapterEntered && !nativeDispatchStarted && !nativeOwnershipHeld) {
@@ -5926,6 +5962,17 @@ export function heartbeatService(
           await resumeAgentPauseTurnStops(db, { companyId: latestRun.companyId, agentId: latestRun.agentId, runId: latestRun.id },
             enqueueWakeup).catch(error => logger.warn({ err: error, runId: run.id }, "Could not resume work after an agent Resume"));
         }
+        // Fork: the run that this stalled turn owes was saved with the run's end. Start it now that the run is over; a
+        // server that starts later finds the same record (stalled-turn.fork.ts).
+        if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && latestRun.resultJson?.stallTurnStop) {
+          await settleStalledHold(db, { companyId: latestRun.companyId, runId: latestRun.id })
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not pin a stalled run's conversation"));
+          await tellOfStalledTurn(db, { companyId: latestRun.companyId, runId: latestRun.id });
+          await dispatchPendingNativeStatusWakeups({ companyId: latestRun.companyId })
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not start the run that a stalled turn owes"));
+          await logInterruptedStall(db, latestRun)
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not log how a stalled turn ended"));
+        }
         if (latestRun?.status === "cancelled" && !nativeDispatchStarted && !nativeOwnershipHeld &&
             (latestRun.runtimeMode === "native" ||
               parseObject(latestRun.resultJson?.startupCancellation).beforeNativeSelection === true)) {
@@ -6001,6 +6048,17 @@ export function heartbeatService(
         return;
       }
       if (latestRun) await reconcileMuseNativeTerminalRun(db, latestRun);
+      // A Stop before runtime selection leaves no native finalizer. Now that the preparation
+      // fence is down, settle its first remote folder even if the sandbox was already stopped.
+      if (latestRun?.status === "cancelled" && latestRun.runtimeMode === "legacy" && !latestRun.runtimeModeResolvedAt
+        && !legacyAdapterEntered && !nativeDispatchStarted) {
+        try {
+          const lease = await firstPreparedSandboxLease(db, latestRun);
+          if (lease) await preserveRemoteWorkspacePreparationFailure(db, lease);
+        } catch (error) {
+          logger.warn({ err: error, runId: run.id }, "Stopped preparation still holds its remote workspace");
+        }
+      }
       // Scratch preparation is optional. Its removal cannot be the only proof
       // that a local legacy adapter's closed-stdio descendants stopped.
       if (legacyCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyLocalAdapterEntered) {
@@ -6155,6 +6213,8 @@ export function heartbeatService(
     schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
   };
   const dispatchAllowed = (canRun: () => boolean) => () => canRun() && readTaskDrain(new Date()) === null;
+  // Fork: these passes go on while the server is drained, for its own turns only (nativeFinalizationLeftToOthers).
+  const finishesOwnTurns = (canRun: () => boolean) => () => canRun() && !isControllerLeaseQuiesced();
 
   // `stateOnly` reads a few small columns, for a caller that only checks whose run it is and its state.
   function getRunForCaller(runId: string, opts: { stateOnly: true }): ReturnType<typeof getRunCleanupState>;
@@ -6190,6 +6250,7 @@ export function heartbeatService(
     list: listRuns,
 
     getRun: getRunForCaller,
+    applyRunDispatchPostCommitEffects,
 
     decorateActiveRunStatus: decorateHeartbeatRunRuntimeStatus,
     recordRuntimeProgress: recordCurrentHeartbeatRunRuntimeProgress,
@@ -6308,7 +6369,7 @@ export function heartbeatService(
       await releaseIssueExecutionAndPromote(run)
         .catch(err => logger.warn({ err, runId: run.id }, "queued messages after a result commit deferred to the stranded sweep"));
     }).register(coordinator,
-      () => canRun() && readTaskDrain(new Date()) === null,
+      finishesOwnTurns(canRun),
       async () => {
         const state = await getSchedulingSuppression(true);
         return !state.suppressed || state.reason === "task_drain";
@@ -6324,7 +6385,7 @@ export function heartbeatService(
     registerNativeWorkspaceFinalizationWork: (
       coordinator: Parameters<typeof registerNativeWorkspaceFinalizationWork>[0], canRun: () => boolean,
     ) => registerNativeWorkspaceFinalizationWork(coordinator,
-      () => canRun() && readTaskDrain(new Date()) === null,
+      finishesOwnTurns(canRun),
       async () => {
         const state = await getSchedulingSuppression(true);
         return !state.suppressed || state.reason === "task_drain";
@@ -6423,7 +6484,10 @@ export function heartbeatService(
         async () => !(await getSchedulingSuppression(true)).suppressed),
     registerActiveRunSilenceWork: (coordinator: Parameters<typeof recovery.registerActiveRunSilenceWork>[0], canRun: () => boolean) =>
       recovery.registerActiveRunSilenceWork(coordinator, () => canRun() && readTaskDrain(new Date()) === null,
-        async scope => recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff() }),
+        // Fork: the watchdog also stops a turn that makes no progress.
+        async scope => recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff(),
+          // The switch is read for each stalled run, within its claim: it works without a restart.
+          stopStalledRun: createStalledTurnStop(db, cancelRunInternal, async tx => (await instanceSettings.getExperimentalReadOnly(tx)).enableStalledRunStop) }),
         async () => !(await getSchedulingSuppression(true)).suppressed),
     registerDeferredReceiptWork: (coordinator: Parameters<typeof registerDeferredReceiptWork>[1], canRun: () => boolean) =>
       registerDeferredReceiptWork(db, coordinator, {

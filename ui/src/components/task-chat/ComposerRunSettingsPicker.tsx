@@ -206,7 +206,9 @@ export function ComposerRunSettingsPicker({
     ? [...catalogIds, model]
     : catalogIds;
   const choices = composerEfforts(agent, model, knownEffortModels, piLevels);
-  const effort = selected.effort && choices.includes(selected.effort) ? selected.effort : null;
+  const [touchPreview, setTouchPreview] = useState<number | null>(null);
+  const shownEffort = touchPreview === null ? selected.effort : choices[touchPreview - 1];
+  const effort = shownEffort && choices.includes(shownEffort) ? shownEffort : null;
   const effortIndex = effort ? choices.indexOf(effort) + 1 : 0;
   const piLevel = agent?.adapterType === "pi_local" || provider === "pi_rpc";
   const defaultEffort = readComposerRunSettings({ adapterConfig: agent?.adapterConfig }, agent?.adapterType, agent?.adapterConfig, true).effort ?? (provider === "pi_rpc" ? "medium" : null);
@@ -216,9 +218,9 @@ export function ComposerRunSettingsPicker({
   const unsupportedEffort = provider === "pi_rpc" && choices.length && effectiveEffort && !choices.includes(effectiveEffort) ? effectiveEffort : null;
   const unsupportedLabel = unsupportedEffort ? `${levelName(unsupportedEffort)}, not offered` : null;
   const effectiveEffortLabel = unsupportedLabel ?? (effectiveEffort ? levelName(effectiveEffort) : "Default");
-  const effortLabel = unsupportedLabel ?? (effort ? levelName(effort) : piLevel ? `Default (${effectiveEffortLabel})` : "Default");
   const nextEffort = effort ?? defaultEffort;
   const nextEffortLabel = unsupportedLabel ?? (nextEffort ? levelName(nextEffort) : "Default");
+  const effortLabel = unsupportedLabel ?? (effort ? levelName(effort) : piLevel ? `Default (${nextEffortLabel})` : "Default");
   // Catalog labels are preferred. Until discovery returns, omit provider prefixes
   // without guessing a friendlier name for a custom model ID.
   // Fork: the closed composer has room for the answering model only.
@@ -304,6 +306,16 @@ export function ComposerRunSettingsPicker({
   const saveSelection = (next: ComposerRunSettings, effortModel: string, effortPreference = next.effort) => {
     if (preferenceScope) rememberTaskRunSettings(preferenceScope, next.model, effortPreference, effortModel);
     onSettingsChange(next);
+  };
+  // A range can fire input on touch-down, before the browser recognizes a vertical pan.
+  // Commit touch changes only on release; a scroll cancels the pointer instead.
+  const effortTouch = useRef<{ id: number; value?: number } | null>(null);
+  const chooseEffort = (index: number) => {
+    const nextEffort = index === 0 ? null : choices[index - 1]!;
+    // The Default position never silently drops a saved level the model does not offer; Reset does.
+    if (nextEffort === null && unsupportedEffort && selected.effort === unsupportedEffort) return;
+    rememberComposerEffort(companyId, nextEffort);
+    saveSelection({ ...selected, effort: nextEffort }, model);
   };
   const chooseModel = (value: string | null) => {
     const effortModel = value ?? configuredModel;
@@ -405,12 +417,27 @@ export function ComposerRunSettingsPicker({
             {[null, ...choices].map((choice, index) => <span key={choice ?? "default"} data-selected={index <= effortIndex} />)}
           </div>
           <input id="composer-run-effort" type="range" min={0} max={choices.length} step={1} value={effortIndex} aria-label={piLevel ? "Reasoning level" : "Effort"} aria-valuetext={effort ? EFFORT_LABELS[effort] ?? effort : unsupportedLabel ?? "Default"} aria-describedby="composer-run-effort-notes"
-            onChange={(event) => {
-              const nextEffort = Number(event.target.value) === 0 ? null : choices[Number(event.target.value) - 1]!;
-              // The Default position never silently drops a saved level the model does not offer; Reset does.
-              if (nextEffort === null && unsupportedEffort && selected.effort === unsupportedEffort) return;
-              rememberComposerEffort(companyId, nextEffort);
-              saveSelection({ ...selected, effort: nextEffort }, model);
+            onPointerDown={event => {
+              if (event.isPrimary && event.pointerType === "touch") effortTouch.current = { id: event.pointerId };
+            }}
+            onPointerCancel={event => {
+              if (effortTouch.current?.id !== event.pointerId) return;
+              effortTouch.current = null;
+              setTouchPreview(null);
+            }}
+            onPointerUp={event => {
+              const touch = effortTouch.current;
+              if (touch?.id !== event.pointerId) return;
+              effortTouch.current = null;
+              setTouchPreview(null);
+              if (touch.value !== undefined) chooseEffort(touch.value);
+            }}
+            onChange={event => {
+              const value = event.target.valueAsNumber;
+              if (effortTouch.current) {
+                effortTouch.current.value = value;
+                setTouchPreview(value);
+              } else chooseEffort(value);
             }}
             className="composer-run-effort-range" />
         </div>
@@ -454,7 +481,16 @@ export function ComposerRunSettingsPicker({
     <p className="px-2.5 pb-1 pt-2 text-xs text-muted-foreground">{provider === "openrouter" ? "Custom IDs: openrouter/provider/model. Provider access is checked when the run starts." : "Custom model IDs can be pasted here. Provider access is checked when the run starts."}</p>
   </div>;
 
-  const onOpenChange = (next: boolean) => { setOpen(next); if (!next) { setView("settings"); setModelSearch(""); setAssigneeSearch(""); } };
+  const onOpenChange = (next: boolean) => {
+    setOpen(next);
+    if (!next) {
+      effortTouch.current = null;
+      setTouchPreview(null);
+      setView("settings");
+      setModelSearch("");
+      setAssigneeSearch("");
+    }
+  };
   // A fixed agent without model settings has no selector in the phone row.
   if (stacked && !modelSupported && !allowAssigneeChange) return null;
   // The desktop portal needs its own scroll lock inside the new-task dialog.

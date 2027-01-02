@@ -89,6 +89,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: true,
   },
+  enableStalledRunStop: {
+    title: "Stop stalled runs",
+    description: "Stop an agent's turn that has made no progress for its time limit, and keep its conversation. A tool call without any reported output for that long (120 minutes by default) counts as stalled, even if the tool still works. When off, such a run is only reported, and a task that is already held stays held.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableIsolatedWorkspacesByDefault: {
     title: "Isolated Workspaces By Default",
     description:
@@ -311,6 +318,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableSmarts: {
+    title: "Smarts",
+    description:
+      "Living documents: people write in one document at the same time, beside the conversation or on the whole screen. Starts a second process beside this server, which may use up to 512 MB.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableExternalObjects: {
     title: "External Objects",
     description:
@@ -448,7 +463,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enablePrimaryAgentLinks: {
     title: "Primary agent links between companies",
     description:
-      "Let a signed-in person link their own primary agents in two companies on one server, automatically. Off by default. While off, no link can be made, and every existing link is paused in both directions. Only an instance admin changes it.",
+      "Let people link their own primary agents in two companies on the same server or on different servers. Off by default. When off, this server blocks new links and pauses existing links in both directions.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,

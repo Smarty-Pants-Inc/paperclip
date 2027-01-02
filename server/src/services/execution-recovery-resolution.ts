@@ -12,6 +12,8 @@ import { randomUUID } from "node:crypto";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
+import { STALL_HOLD_CAUSES } from "./native-runtime/kept-restart-source.fork.js";
+import { chainCountsAfter } from "./stalled-turn.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
@@ -20,7 +22,8 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
 import { logger } from "../middleware/logger.js";
-import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, getTableColumns, inArray, isNull, not, notInArray, or, sql } from "drizzle-orm";
+import { pinnedColumn } from "./prepared-pins.js";
 import {
   agentWakeupRequests,
   agents,
@@ -514,7 +517,7 @@ export async function deliverReconciledExecutions(
       .from(issueRecoveryActions)
       .leftJoin(sourceRun, and(
         eq(sourceRun.companyId, issueRecoveryActions.companyId),
-        sql`${sourceRun.id}::text = ${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}'`,
+        eq(sourceRun.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}'`)),
       ))
       .where(
         and(
@@ -694,7 +697,7 @@ export async function deliverReconciledExecutions(
           return Array.isArray(ids) ? ids : [];
         }));
         const returned = parseObject(result.personStop).returned;
-        const settled = new Set([...answered, ...(Array.isArray(returned) ? returned : [])]);
+        const settled = new Set([...answered, ...Object.keys(parseObject(result.fileReadNotices)), ...(Array.isArray(returned) ? returned : [])]);
         const wakeId = retried?.contextSnapshot?.wakeCommentId;
         const inherited = parseObject(result.continuedSessionInput);
         const inheritedIds = inherited.runId === retried?.id && inherited.sessionId === retried?.nativeSessionId && Array.isArray(inherited.commentIds)
@@ -854,6 +857,7 @@ export async function deliverReconciledExecutions(
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
               ? { freshContinuationIsolation: action.id } : {}),
+            ...(await chainCountsAfter(db, action.companyId, decision.runId)), // Fork: a chain with a stall in it ends without a person.
           }, inputIds),
         }).catch(async error => { await slot.release(); throw error; });
         seenAgents.add(action.returnOwnerAgentId);
@@ -936,8 +940,9 @@ function supersedingNativeWorkspaceHold(db: Db, input: {
 }
 
 export function unresolvedExecutionDispositions(db: Db, limit: number, now = new Date()) {
+  // Fork: the deadline probe and the batch share one long predicate. Keep its plan, not its answers.
   return db
-    .select({ action: issueRecoveryActions })
+    .select({ action: { ...getTableColumns(issueRecoveryActions), id: pinnedColumn("recovery.dispositions", issueRecoveryActions.id) } })
     .from(issueRecoveryActions)
     .innerJoin(
       heartbeatRuns,
@@ -979,6 +984,8 @@ export function unresolvedExecutionDispositions(db: Db, limit: number, now = new
                 and not ${laterTaskRunFollowsSql()}))))`,
         sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
+        // Fork: a stalled run's hold waits for a person. Settled here, it would leave a Blocked task that nothing explains or continues.
+        notInArray(issueRecoveryActions.cause, [...STALL_HOLD_CAUSES]),
         // A fresh continuation that backed off is checked again when due.
         freshContinuationCheckDue(now),
         or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), and(
@@ -1275,6 +1282,7 @@ export async function settleUnrecoverableExecutions(
           !action ||
           action.evidence.runId !== runId ||
           !["active", "escalated"].includes(action.status) ||
+          (STALL_HOLD_CAUSES as readonly string[]).includes(action.cause) ||
           (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id ||
           !["failed", "timed_out", "interrupted", "cancelled"].includes(
             run.status,

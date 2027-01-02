@@ -384,24 +384,25 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       expect.soft(turns.at(-1)!.before, "the turns it knows").toBe(same ? turns.length - 1 : 0);
     }), 480_000);
 
-  // The server's next try is that start once more: the same person's, in the same conversation. Whoever writes while it waits joins it, as
-  // any message joins a run at work.
+  // The server's next try is that start once more: the same person's, in the same conversation. Somebody else's message meanwhile doesn't
+  // join it, because the try works with the first person's access (waiting-try-person.fork.ts). It gets the turn after it.
   boxIt("leaves the server's next try, which waits already, to the person the start worked for when another person writes", () => onTask(false, async () => {
     const first = await firstTurn();
     const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
     await draining;
     await expect.poll(async () => (await t.runs()).at(-1)!, { timeout: 30_000 }).toMatchObject({ retryOfRunId: run.id, status: "scheduled_retry" });
-    const { comment } = await anotherPersonSays("Only June, please.");
+    const { comment, person } = await anotherPersonSays("Only June, please.");
     // The save is still refused, so the try can't have begun.
     const waits = (await t.runs()).at(-1)!;
     expect(waits).toMatchObject({ retryOfRunId: run.id, startedAt: null, responsibleUserId: t.owner });
-    expect(waits.contextSnapshot?.wakeCommentIds).toContain(comment);
+    expect(waits.contextSnapshot?.wakeCommentIds).not.toContain(comment);
     saved();
     await answered("Only June, please.", 180_000);
-    const seen = await report(), last = (await t.runs()).at(-1)!;
-    expect(last, seen).toMatchObject({ id: waits.id, status: "succeeded", responsibleUserId: t.owner, nativeSessionId: first.nativeSessionId });
+    const seen = await report(), [retry, last] = (await t.runs()).slice(-2);
+    expect(retry, seen).toMatchObject({ id: waits.id, status: "succeeded", responsibleUserId: t.owner, nativeSessionId: first.nativeSessionId });
+    expect(last, seen).toMatchObject({ status: "succeeded", responsibleUserId: person, nativeSessionId: first.nativeSessionId });
     expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(1);
-    expect.soft((await t.turns()).map(turn => turn.before), seen).toEqual([0, 1]);
+    expect.soft((await t.turns()).map(turn => turn.before), seen).toEqual([0, 1, 2]);
     for (const words of ["Check April too.", "Only June, please."]) expect.soft(await t.heard(words), words).toBe(1);
   }), 480_000);
 });

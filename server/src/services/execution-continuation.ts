@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { heldAndNotSettled } from "./question-response-delivery.js";
+import { answersOwedToOthers } from "./answers-not-brought.fork.js";
+import { answersStartingAfter } from "./fallen-card-answer.fork.js";
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -22,6 +24,7 @@ import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { messagesKeptForTheirOwnRun } from "./heartbeat/waiting-try-person.fork.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop } from "./run-cancellation.js";
@@ -29,10 +32,12 @@ import { runOfTaskSql } from "./recovery/task-runs.fork.js";
 import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { historyExclusions, type HistoryExclusions } from "./native-runtime/crash-start-waiting.fork.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { HANDED_ON_FOR, NOT_ON_THEIR_ACCESS } from "../lib/queued-comment-context.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.js";
 import { ANSWERING_RUNS_LOOKED_AT, answersByRun, isPersonMessage, readOpeningHistory } from "./native-runtime/opening-history-receipt.js";
+import { NO_REQUEST_LEFT, takenBackByStop } from "./person-stop-result.js";
 import { ownComputerPerson } from "../modules/external-agents/index.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
@@ -400,6 +405,20 @@ export async function buildExecutionContinuation(input: {
       asc(issueThreadInteractions.createdAt),
       asc(issueThreadInteractions.id),
     );
+  // Fork: what a person had said and what came along with the task has a turn of its own, on that person's access. Until then, and if that access
+  // didn't carry it, no other turn is given it: the latest message counts as a turn's order, and one in a retry's history counts as delivered.
+  const waiting = !rows.length && !interactions.length ? [] : await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, companyId),
+      or(eq(agentWakeupRequests.status, "deferred_issue_execution"), and(eq(agentWakeupRequests.status, "cancelled"), eq(agentWakeupRequests.error, NOT_ON_THEIR_ACCESS))),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is not null`));
+  const ownIds = new Set(continuationOriginCommentIds(input.context));
+  const handedOn = new Set(waiting.flatMap(({ payload }) => queuedCommentIdsFromWakePayload(payload)).filter(id => !ownIds.has(id)));
+  // Nor is another person's turn given an answer that starts once more by itself.
+  const startsAfter = input.runId && interactions.length ? await answersStartingAfter(db, { companyId, issueId, runId: input.runId }) : new Set<string>();
+  // Nor one whose start fell, also of a confirmed card, while it waits for the person who gave it.
+  if (input.runId) for (const id of await answersOwedToOthers(db as Db, { companyId, issueId, agentId: input.agentId, runId: input.runId },
+    interactions.flatMap(row => row.resolvedByUserId && row.id !== input.context.interactionId ? [row.resolvedByUserId] : []))) startsAfter.add(id);
+  const told = interactions.filter(row => !startsAfter.has(row.id) && !waiting.some(({ payload }) => payload?.interactionId === row.id));
   const computerOwnerId = await ownComputerPerson(db, companyId, input.agentId);
   const answeredByOther = (row: { resolvedByUserId: string | null }) => computerOwnerId !== null
     && row.resolvedByUserId !== null && row.resolvedByUserId !== computerOwnerId;
@@ -483,7 +502,16 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
-  const messages = rows.map((row) => {
+  // Fork: a retry opens without the messages that wait for a run of their own.
+  const keptForTheirOwnRun = input.runId
+    ? await messagesKeptForTheirOwnRun(db, { companyId, issueId, agentId: input.agentId, runId: input.runId }) : null;
+  const isKept = (id: string) => handedOn.has(id) || (keptForTheirOwnRun?.has(id) && !originCommentIds.includes(id));
+  // Fork: a message that a Stop gave back to its sender stays, with a note. The newest other one is the current request.
+  const takenBack = await takenBackByStop(db, input);
+  const requests = rows.filter((row) => (row.authorType ?? (row.authorUserId ? "user" : "")) === "user" && !row.createdByRunId && !row.deletedAt && row.body.trim() && !isKept(row.id));
+  const currentRequest = requests.findLast((row) => !takenBack.has(row.id)) ?? requests.at(-1);
+  const noRequestLeft = currentRequest && takenBack.has(currentRequest.id) ? currentRequest.id : null;
+  const messages = rows.filter(row => !isKept(row.id)).map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);
@@ -494,7 +522,7 @@ export async function buildExecutionContinuation(input: {
         (row.authorUserId ? "user" : row.authorAgentId ? "agent" : "system"),
       authorId: row.authorUserId ?? row.authorAgentId,
       createdByRunId: row.createdByRunId,
-      body: row.deletedAt ? "" : safe.body,
+      body: row.deletedAt ? "" : (takenBack.get(row.id) ?? "") + (row.id === noRequestLeft ? `[${NO_REQUEST_LEFT}] ` : "") + safe.body,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
       deleted: row.deletedAt !== null,
@@ -598,7 +626,8 @@ export async function buildExecutionContinuation(input: {
   // such receipt: its conversation gets the long form once more.
   const newestByPerson = new Map<string | null, string>();
   for (const message of messages) if (isPersonMessage(message) && !message.deleted) newestByPerson.set(message.authorId, message.id);
-  const newestOfAPerson = new Set(newestByPerson.values());
+  // One that its sender took back is told once its note was, also when its text was cut: nobody is to act on it.
+  const newestOfAPerson = new Set([...newestByPerson.values()].filter(id => !takenBack.has(id)));
   // Fork: a run that did not succeed and whose turn the provider never completed was cut in that turn. Nothing shows that
   // the conversation a later run resumes holds what the turn carried, so its opening proves nothing; what the run itself
   // counted as told before stays told. A failed turn's event is no proof: a lost Runner's turn gets one too.
@@ -631,7 +660,7 @@ export async function buildExecutionContinuation(input: {
       .map(form => ({ whole: form === "bootstrap" ? bootstrap : delivered, history: run.opening && !run.cut ? readOpeningHistory(run.profile, form) : null }));
     const told = (id: string, revision: string) => forms.every(({ whole, history }) => whole[id] === revision
       || (!!history && (history.of === "snapshot" || !!ownDelta?.has(id)) && history.owed[id] !== revision
-        && !(history.cut[id] === revision && newestOfAPerson.has(id))));
+        && !(history.cut[id] === revision && newestOfAPerson.has(id) && history.settled?.[id] !== revision)));
     for (const prior of Array.isArray(run.envelope.messages) ? run.envelope.messages.map(object) : []) {
       if (typeof prior.id !== "string" || typeof prior.updatedAt !== "string") continue;
       if ((ownDelta && !replacedThread && !ownDelta.has(prior.id)) || told(prior.id, prior.updatedAt)) proven.set(prior.id, prior.updatedAt);
@@ -782,13 +811,16 @@ export async function buildExecutionContinuation(input: {
     && !message.deleted && message.updatedAt === message.createdAt;
   const byOthers = (message: ExecutionContinuationEnvelope["messages"][number]) => message.authorType !== "system"
     && !(message.authorType === "agent" && message.authorId === input.agentId);
+  // Fork: a conversation that goes on may have such a message without its note. The message itself didn't change, so say it once.
+  const owesNote = (message: ExecutionContinuationEnvelope["messages"][number]) => takenBack.has(message.id)
+    && !(readMessages ?? deliveredMessages)?.some(prior => prior.id === message.id && sameStoredBody(readEnvelope ?? priorEnvelope, prior, message));
   const resumeDelta: ExecutionContinuationEnvelope["resumeDelta"] =
     deliveredMessages && input.previousContextRunId
       ? {
           baseRunId: input.previousContextRunId,
           messages: messages.filter(
             (message) =>
-              originCommentIds.includes(message.id) ||
+              originCommentIds.includes(message.id) || owesNote(message) ||
               // A saved snapshot without provider evidence is not authority
               // to hide a body from a selected native generation, either.
               !(omittedRevision(message) || legacyReadRevision(message) || ownComment(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
@@ -807,8 +839,10 @@ export async function buildExecutionContinuation(input: {
       : undefined;
   if (resumeDelta && readMessages) {
     // Fork: which of these the session was never told of, whatever an opening of this run does with them. After an older
-    // server's receipt the delta also holds old messages nothing proves: only those that came since then are owed.
-    const arrived = (message: ExecutionContinuationEnvelope["messages"][number]) => deliveredById.get(message.id)?.updatedAt !== message.updatedAt;
+    // server's receipt the delta also holds old messages nothing proves: only those that came since then are owed, and those
+    // a Stop took back: their note came later than their revision, and an older server's opening can have left them out.
+    const arrived = (message: ExecutionContinuationEnvelope["messages"][number]) =>
+      deliveredById.get(message.id)?.updatedAt !== message.updatedAt || takenBack.has(message.id);
     const accounted = (((receiptWitness && readEnvelope === priorEnvelope) || foundByReceipt) && historyAccounted)
       || resumeDelta.messages.every(message => arrived(message) || originCommentIds.includes(message.id));
     const earlierOwed = object(readEnvelope?.resumeDelta).owedMessageIds;
@@ -917,12 +951,11 @@ export async function buildExecutionContinuation(input: {
   };
   const answered = await lastAnswer();
   // Without an answer the field only tells another agent's messages from this agent's own.
-  const answeredBy = answered.lastAnswerId || messages.some(message => message.authorType === "agent" && message.authorId !== input.agentId)
-    ? { agentId: input.agentId, ...answered } : undefined;
-  const latestRequest = messages.findLast(
-    (row) =>
-      row.authorType === "user" && !row.createdByRunId && !row.deleted && row.body.trim().length > 0,
-  );
+  const keptOut = rows.flatMap((row, index) => !isKept(row.id) || (rows[index + 1] && isKept(rows[index + 1]!.id)) ? []
+    : [{ id: row.id, before: rows[index + 1]?.id ?? null }]);
+  const answeredBy = answered.lastAnswerId || keptOut.length || messages.some(message => message.authorType === "agent" && message.authorId !== input.agentId)
+    ? { agentId: input.agentId, ...answered, ...(keptOut.length ? { keptOut } : {}) } : undefined;
+  const latestRequest = messages.find((row) => row.id === currentRequest?.id);
   const hashObjectiveSource = (value: string) => createHash("sha256").update(value.trim()).digest("hex");
   const objectiveSource = latestRequest
     ? { kind: "comment" as const, id: latestRequest.id, revision: latestRequest.updatedAt }
@@ -958,6 +991,7 @@ export async function buildExecutionContinuation(input: {
         commentIds: unmarkedIds, currentRunId: input.runId, retainedGeneration: generation });
       for (const id of earlierReads) read.add(id);
     }
+    for (const message of messages) if (owesNote(message)) read.delete(message.id);
     const lastRun = priorRuns.findLast(run => run.id !== input.runId);
     input.onNativeReadState({ ...generation, lastRunAt: (lastRun?.startedAt ?? lastRun?.createdAt)?.toISOString() ?? null, readCommentIds: [...read] });
   }
@@ -1123,14 +1157,14 @@ export async function buildExecutionContinuation(input: {
   );
   // A card can be answered already but still have its own turn waiting behind this start. Leave it out
   // of both accounts of the history, not out of the checks on the trigger and its authority above.
-  let visibleInteractions = interactions;
+  let visibleInteractions = told;
   if (input.context.leavesWaitingMessages === true && interactions.length) {
     const waiting = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
       eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`));
     const waitingCards = new Set(waiting.map(wake => queuedInteractionId(wake.payload)));
-    visibleInteractions = interactions.filter(row => row === triggerInteraction || !waitingCards.has(row.id));
+    visibleInteractions = told.filter(row => row === triggerInteraction || !waitingCards.has(row.id));
   }
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),
@@ -1146,8 +1180,8 @@ export async function buildExecutionContinuation(input: {
       sourceRunId,
       ...(retriedReason ? { retriedReason } : {}),
     },
-    originCommentIds,
-    objective: latestRequest?.body ?? issue.description ?? issue.title,
+    originCommentIds: originCommentIds.filter(id => !handedOn.has(id)),
+    objective: noRequestLeft ? NO_REQUEST_LEFT : latestRequest?.body ?? issue.description ?? issue.title,
     objectiveSource,
     messages,
     // On a person's own computer only that person decides. Somebody else's answer, such as one from before the computer

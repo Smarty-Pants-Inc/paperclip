@@ -13,6 +13,7 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../heartbeat.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { aiConnectionService } from "../ai-connections.js";
+import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { requestTaskRetry } from "../task-retry.js";
 
 const SCHEMA_VERSION = 1;
@@ -340,6 +341,24 @@ child.on('exit', code => process.exit(code ?? 0));
       sessionId: first!.nativeSessionId, __paperclipConfigFingerprint: expect.any(String) }) });
   }, 120_000);
 
+  realProcessIt("after a first turn that used up its resumes the page warns that Retry may have to leave the task's folder, and the run's line says that it did", async () => {
+    const t = await firstRun("crash", "exit");
+    const [first] = await t.drain();
+    await exhaustResumes(t, first!.id);
+    await t.faults("ok", "ok");
+    const [task] = await t.db.select().from(issues).where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
+    const shown = await taskInterruptionPresentation(t.db, task!);
+    expect(shown, JSON.stringify(shown)).toMatchObject({ state: "failed", canRetry: true, retryConversation: {
+      message: "Retry may start a new conversation: the task may have to go on in another folder. Your messages stay here. In a new conversation the agent gets the first and latest messages again, but not everything it did before." } });
+    const receipt = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
+      actorSource: "local_implicit", observedRunId: first!.id, idempotencyKey: randomUUID() });
+    await t.heartbeat.resumeTaskRetry(t.companyId, receipt.requestId!);
+    const retried = (await t.drain()).at(-1)!;
+    expect(retried).toMatchObject({ status: "succeeded", contextSnapshot: { wakeReason: "task_retry" },
+      runnerProfileJson: { sessionContinuity: { reason: "the task now works in another folder", previousNativeSessionId: first!.nativeSessionId } } });
+    expect(retried.nativeSessionId).not.toBe(first!.nativeSessionId);
+  }, 120_000);
+
   realProcessIt("failure completion does not recreate a task session reset after the executor released the task", async () => {
     const t = await firstRun("crash", "exit");
     const [first] = await t.drain();
@@ -425,6 +444,9 @@ child.on('exit', code => process.exit(code ?? 0));
       // The task is handed to the other person, who presses Retry: the product's own request (POST /issues/:id/retry) and admission.
       await t.faults("ok", "ok");
       await t.db.update(issues).set({ responsibleUserId: t.nextPerson, status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+      const [task] = await t.db.select().from(issues).where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
+      const shown = await taskInterruptionPresentation(t.db, task!, t.nextPerson);
+      expect(shown?.retryConversation?.message).toMatch(/^Retry may start a new conversation/);
       const receipt = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.nextPerson,
         actorSource: "session", idempotencyKey: randomUUID(), observedRunId: first!.id });
       expect(receipt).toMatchObject({ accepted: true });

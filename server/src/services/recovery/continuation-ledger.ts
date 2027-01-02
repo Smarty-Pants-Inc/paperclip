@@ -129,16 +129,26 @@ export async function consecutiveFreshContinuationCount(
   for (const at of [succeededRun?.at, humanComment?.at, humanWake?.at]) reset(at);
   if (!left().length) return 0;
   // A person's Retry, and a run that went on for a person's message, say so only in the run's saved context, which can be megabytes.
-  // The small rows name them first: each such run has a request of a person or of a Retry, and an automatic repeat of one has its
+  // The small rows name them first: each such run has a request of that person, and an automatic repeat of one has its
   // receipt among the task's records. Only those contexts are opened ("case" keeps that order), and only of runs since the last reset.
-  const ofAPerson = (request: SQL) => sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId} and ${request}
-    and (${agentWakeupRequests.requestedByActorType} = 'user' or ${agentWakeupRequests.reason} = 'task_retry'))`;
+  // The mark "task_retry" doesn't prove a person: an agent or a plugin can send it, alone or into a waiting run that a person's older
+  // message started, and the queue copies it onto requests of its own. It counts only when the person's request is itself a Retry.
+  // The server saves its own Retry after a restart, and an agent's Retry under a person's grant, as that person's request.
+  // The server saves no run without a request. One that has none is older history: nothing says who asked, so its context still counts.
+  const askedByAPerson = (forA?: "task_retry") => {
+    const through = (request: SQL) => sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId} and ${request}
+      and ${agentWakeupRequests.requestedByActorType} = 'user' ${forA ? sql`and ${agentWakeupRequests.reason} = ${forA}` : sql``})`;
+    return sql`(${through(sql`${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId}`)} or ${through(sql`${agentWakeupRequests.runId} = ${heartbeatRuns.id}`)})`;
+  };
+  const withoutRequest = sql`(${heartbeatRuns.wakeupRequestId} is null and not exists (select 1 from ${agentWakeupRequests}
+    where ${agentWakeupRequests.companyId} = ${companyId} and ${agentWakeupRequests.runId} = ${heartbeatRuns.id}))`;
   const [humanRetryRun] = await db.select({ at: sql<Date | string | null>`max(${heartbeatRuns.createdAt})` }).from(heartbeatRuns).where(and(
     runOfTaskSql(companyId, issueId, new Date(Math.max(since.getTime(), lastResetMs))),
-    sql`case when ${ofAPerson(sql`${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId}`)} or ${ofAPerson(sql`${agentWakeupRequests.runId} = ${heartbeatRuns.id}`)}
+    sql`case when ${askedByAPerson()} or ${withoutRequest}
         or ${heartbeatRuns.id}::text = any(array(select ${issueRecoveryActions.evidence}#>>'{explicitUserContinuation,runId}' from ${issueRecoveryActions}
           where ${issueRecoveryActions.companyId} = ${companyId} and ${issueRecoveryActions.sourceIssueId} = ${issueId}))
-      then ${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'task_retry' or coalesce(${heartbeatRuns.contextSnapshot} ? 'explicitUserContinuation', false)
+      then coalesce(${heartbeatRuns.contextSnapshot} ? 'explicitUserContinuation', false)
+        or (${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'task_retry' and (${withoutRequest} or ${askedByAPerson("task_retry")}))
       else false end`,
   ));
   reset(humanRetryRun?.at);

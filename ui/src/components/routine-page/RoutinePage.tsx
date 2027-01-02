@@ -36,6 +36,7 @@ import {
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { deriveInitials } from "@/components/Identity";
+import { isFloat } from "@/float/float";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -143,7 +144,7 @@ function localTimezone(): string {
 const rowButtonClass =
   "group -mx-2 flex min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
-function ScheduleRow({
+export function ScheduleRow({
   trigger,
   routineActive,
   onSave,
@@ -164,6 +165,7 @@ function ScheduleRow({
 
   return (
     <Popover
+      modal={isFloat()}
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
@@ -180,7 +182,7 @@ function ScheduleRow({
         </button>
       </PopoverTrigger>
       {/* Wider when Pause/Resume joins Remove and Save, so the footer stays on one row. */}
-      <PopoverContent align="start" className={cn("flex max-w-(--sz-calc-4) flex-col gap-4", onSetPaused ? "w-96" : "w-80")}>
+      <PopoverContent data-routine-window align="start" className={cn("flex max-w-(--sz-calc-4) flex-col gap-4", onSetPaused ? "w-96" : "w-80")}>
         <ScheduleEditor timeZone={timezone} value={cron} onChange={setCron} onValidityChange={setValid} />
         <p className="text-xs text-muted-foreground">Times are in {timezone}.</p>
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -226,7 +228,7 @@ function ScheduleRow({
   );
 }
 
-function WebhookRow({
+export function WebhookRow({
   trigger,
   routineActive,
   onOpen,
@@ -252,7 +254,7 @@ function WebhookRow({
 }
 
 /** A standing check or API trigger: nothing to configure, but it can be paused or removed. */
-function StaticTriggerRow({
+export function StaticTriggerRow({
   icon: Icon,
   title,
   detail,
@@ -284,13 +286,13 @@ function StaticTriggerRow({
     return <div className="flex min-w-0 items-center gap-2 py-1.5 text-sm">{content}</div>;
   }
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover modal={isFloat()} open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button type="button" className={rowButtonClass} aria-label={`Change ${title}`}>
           {content}
         </button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="flex w-80 flex-col gap-4">
+      <PopoverContent data-routine-window align="start" className="flex w-80 flex-col gap-4">
         <p className="text-sm text-muted-foreground">{description}</p>
         <div className="flex items-center justify-between gap-2">
           {onRemove ? (
@@ -332,7 +334,7 @@ export function triggerTitle(trigger: RoutineTrigger): string {
   return "API trigger";
 }
 
-function Instructions({
+export function Instructions({
   markdown,
   commentCount = 0,
   onOpenComments,
@@ -757,7 +759,7 @@ export function RoutinePageActions({
   onRestore,
 }: RoutinePageActionsProps) {
   return (
-    <div className="flex items-center gap-1">
+    <div data-routine-actions className="flex items-center gap-1">
       {archived ? null : (
         <Button variant="ghost" size="icon-sm" aria-label="Edit routine" onClick={onEdit}>
           <Pencil />
@@ -769,7 +771,7 @@ export function RoutinePageActions({
             <MoreHorizontal />
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
+        <DropdownMenuContent data-routine-window align="end">
           <DropdownMenuItem onSelect={onOpenVersionHistory}>
             <History />
             Version history

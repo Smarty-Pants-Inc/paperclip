@@ -5,6 +5,7 @@ import type {
   RecordDecisionInput,
   RunProcessCleanupOutcome,
   RunProcessMetadata,
+  RunProgressSnapshot,
   RunSnapshot,
   SourceIssueSnapshot,
   TerminalEvidence,
@@ -67,6 +68,8 @@ export interface WatchdogRunReader {
   findSourceIssue(companyId: string, issueId: string): Promise<SourceIssueSnapshot | null>;
   findRunningAgent(companyId: string, agentId: string): Promise<RunningAgentSnapshot | null>;
   findEvaluationIssueById(companyId: string, issueId: string): Promise<EvaluationIssueSnapshot | null>;
+  /** Fork: the open turn's latest provider progress, or null when the stop never applies to it. A reader without it stops nothing. */
+  findRunProgress?(companyId: string, runId: string): Promise<RunProgressSnapshot | null>;
 }
 
 /**

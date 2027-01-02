@@ -5,7 +5,7 @@ import { notifyNativeRecoveryNotices } from "./native-recovery-notice-notificati
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { and, desc, eq, inArray, isNull, isNotNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, isNotNull, not, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companyMemberships, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -19,6 +19,7 @@ import type {
 
 import { isNativeWorkspaceFinalizationOperationActive } from "./workspace-operations.js";
 import { exhaustedSystemRecoveryAction, readSystemRecovery } from "./system-recovery-state.js";
+import { SUPERSEDED_BY_NEW_FAILURE_NOTE } from "./native-runtime/saved-work-under-way.fork.js";
 
 const ACTIVE_RECOVERY_ACTION_STATUSES = ["active", "escalated"] as const satisfies readonly IssueRecoveryActionStatus[];
 const MAX_UPSERT_RETRIES = 3;
@@ -88,9 +89,26 @@ export type ResolveIssueRecoveryActionInput = {
   outcome: IssueRecoveryActionOutcome;
   resolutionNote?: string | null;
   sourceTerminal?: boolean;
+  /** Fork: a hold that the rescue of the task's files has taken over, or is still going to, stays the rescue's (`heldByFileRescue`), whatever
+   * the caller read or decided before. Nobody else would save the files or confirm the computer's stop. */
+  unlessRescued?: boolean;
 };
 
 export const SOURCE_TERMINAL_RESOLUTION = "source_terminal";
+
+/** Fork: a rescue is at work on this hold, or none has taken it up yet and the run's files were never saved. The second half has the terms under
+ * which the task's next start waits (unreconciledNativeExportPredicate) and the rescue adopts a hold (awaitingWorkspaceAdoption). */
+function heldByFileRescue() {
+  return sql`(coalesce(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}', '') in ('scheduled', 'running', 'awaiting_evidence')
+    or (not (${issueRecoveryActions.evidence} ? 'systemRecovery')
+      and ${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted')
+      and ${issueRecoveryActions.evidence}->'executionReconciliation'->'workspaceReconstruction' is null
+      and exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${issueRecoveryActions.companyId}
+        and ${heartbeatRuns.nativeIssueId} = ${issueRecoveryActions.sourceIssueId} and ${heartbeatRuns.id}::text = ${issueRecoveryActions.evidence}->>'runId'
+        and ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
+        and (${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'
+          or ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'))))`;
+}
 
 /** A spent saved-work recovery is described from its current state. Text saved
  * by an older release could ask a person to inspect the run's environment. */
@@ -388,7 +406,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
           .set({
             status: "cancelled",
             outcome: "cancelled",
-            resolutionNote: "A new failure with a different identity superseded this recovery action.",
+            resolutionNote: SUPERSEDED_BY_NEW_FAILURE_NOTE,
             resolvedAt: now,
             updatedAt: now,
           })
@@ -671,11 +689,23 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
-        const rows = await tx
-          .insert(issueRecoveryActions)
-          .values(buildInsertValues(input, ownerType, ownerUserId, now))
-          .returning();
-        if (rows[0]) await logRecoveryAssignment(tx, rows[0]);
+        const values = buildInsertValues(input, ownerType, ownerUserId, now);
+        // Match the continuation's lock order (task before action). A writer that
+        // saw no active watchdog may have been waiting for its twin to settle.
+        const runId = values.evidence.runId;
+        const [issue] = ownerType === "system" && input.kind === "active_run_watchdog"
+          && input.cause === "native_continuation_requires_reconciliation" && typeof runId === "string"
+          && isUuidLike(runId) && input.fingerprint === `native-continuation:${runId}`
+          ? await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
+            eq(issues.id, input.sourceIssueId))).for("update") : [];
+        const rows = await tx.insert(issueRecoveryActions).values(values).returning();
+        const [row] = rows;
+        if (issue && row) {
+          const { settleLateWatchdogTwin } = await import("./fresh-continuation-fallback.js");
+          const settled = await settleLateWatchdogTwin(tx, issue, row);
+          if (settled) return [settled];
+        }
+        if (row) await logRecoveryAssignment(tx, row);
         return rows;
       }, { companyId: input.companyId, issueId: input.sourceIssueId });
       return toReadModel(created!);
@@ -713,6 +743,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     if (input.fingerprint) {
       predicates.push(eq(issueRecoveryActions.fingerprint, input.fingerprint));
     }
+    if (input.unlessRescued) predicates.push(not(heldByFileRescue()));
 
     const [candidate] = await dbOrTx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
       .where(and(...predicates)).limit(1);

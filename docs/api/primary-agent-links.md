@@ -30,8 +30,14 @@ set, and are never written onto a link:
 - the server's kill switch, `primaryAgentLinksStopped` in `PATCH /api/instance/settings/general`;
 - the instance guard, `enablePrimaryAgentLinks` in `PATCH /api/instance/settings/experimental`.
 
-The guard is off by default, also after an upgrade: an instance admin turns it on
-for the server with `enablePrimaryAgentLinks: true`. While it is off, no link can
+In **Instance settings → Experimental → Primary agent links between companies**,
+an instance admin can turn links on or off for this server. Turning them off asks
+for confirmation. **Pause all links** sets the emergency stop without changing
+the switch. **Lift emergency stop** clears only that stop. Links still need the
+server switch and both companies' permission.
+
+The guard is off by default, also after an upgrade. The API equivalent of turning
+it on is `enablePrimaryAgentLinks: true`. While it is off, no link can
 be made or remade, every half is paused, the exchange refuses every call, and the
 link key sets are not served.
 Both are kept apart from the other settings, so neither a damaged setting nor an

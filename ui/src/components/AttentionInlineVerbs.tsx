@@ -10,6 +10,8 @@ import { useOptionalToastActions } from "../context/ToastContext";
 import { invalidateAttentionRecordViews } from "../lib/attention-record-views";
 import { taskRetryNotStartedReason } from "../hooks/useTaskRetry";
 import { queryKeys } from "../lib/queryKeys";
+import { createUuid } from "../lib/uuid";
+import { retryConversationWarning } from "../lib/retry-conversation.fork";
 import { cn, formatCents } from "../lib/utils";
 import { DecisionCardFooter } from "./DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
@@ -80,16 +82,26 @@ export function FailedRunActions({
   // One idempotency key per card, so a double click or a lost response asks once.
   const idempotencyKey = useRef<string | null>(null);
   const [retryNotice, setRetryNotice] = useState<string | null>(null);
+  const warned = useRef<string | null>(null);
   const retry = useMutation({
-    mutationFn: () => {
-      idempotencyKey.current ??= crypto.randomUUID();
+    mutationFn: async () => {
+      // Fork: the first press only says that Retry begins a new conversation. The next one does it.
+      const warning = await retryConversationWarning(issueId!, item.subject.id);
+      if (warning && warned.current !== warning) {
+        warned.current = warning;
+        return { warning };
+      }
+      warned.current = null;
+      onResolving?.({ label: "Retry requested", outcome: "retried" });
+      idempotencyKey.current ??= createUuid();
       return issuesApi.retryTask(issueId!, { idempotencyKey: idempotencyKey.current, observedRunId: item.subject.id });
     },
-    onMutate: () => {
-      setRetryNotice(null);
-      onResolving?.({ label: "Retry requested", outcome: "retried" });
-    },
+    onMutate: () => setRetryNotice(null),
     onSuccess: (result) => {
+      if ("warning" in result) {
+        setRetryNotice(`${result.warning} Press Retry again to go on.`);
+        return;
+      }
       const notStarted = taskRetryNotStartedReason(result);
       setRetryNotice(notStarted);
       toasts?.pushToast({

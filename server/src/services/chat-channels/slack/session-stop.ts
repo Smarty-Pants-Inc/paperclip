@@ -45,6 +45,7 @@ import {
 } from "../../activity-log.js";
 
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
+import { stoppedInChat } from "../inbound/stop.js";
 
 import {
   parseSlackSessionStop, type SlackSessionStop,
@@ -747,6 +748,7 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
           resultJson: {
             cancelledByActorType: "user",
             cancelledByUserId: claim.userId,
+            ...await stoppedInChat(db, claim.userId),
           },
           eventPayload: {
             endpointId: action.endpointId,

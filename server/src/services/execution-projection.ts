@@ -1,4 +1,4 @@
-import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, sql, getTableColumns } from "drizzle-orm";
 import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import {
   agents,
@@ -23,10 +23,15 @@ import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../sta
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
+import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-recovery-wait-codes.js";
+import { SAME_RUN_RESUME_DISPOSITION } from "./native-runtime/same-run-resume-disposition.js";
+import { workspaceSaveProgressSql, workspaceSaveRuns, type WorkspaceSaveProgress } from "./native-runtime/workspace-save-progress.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
-import { readRunIdsPassingServerLimit, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
+import { modelLimitsSql, type ModelMaker } from "./heartbeat/run-slot-settings.js";
+import { readModelWaits, readRunIdsPassingServerLimit, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
+import { runSlotsByPriority } from "./heartbeat/run-slot-priority.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import {
@@ -58,7 +63,17 @@ type Coordinator = Pick<
   | "failureDetail"
   | "controlDeadlineAt"
   | "nextAttemptAt"
->;
+> & Pick<ExecutionProjection, "turnStart" | "attemptStart"> & { workspaceSave?: WorkspaceSaveProgress };
+// A run that is taken up again with a new Runner keeps its receipts, but its earlier turn is over. Each such claim records the run's
+// position in its log; one made by a server before this version names only its time. A server that reattaches to a living Runner keeps
+// the turn, unless that Runner was already told to stop.
+const attemptStartSql = sql<ExecutionProjection["attemptStart"]>`(select nullif(jsonb_strip_nulls(jsonb_build_object(
+    'seq', coalesce(entry->'eventSeq', entry->'progressWatermarkSeq'), 'at', entry->'at')), '{}'::jsonb)
+  from jsonb_array_elements(case when jsonb_typeof(native_run_finalizations.recovery_history) = 'array'
+    then native_run_finalizations.recovery_history else '[]'::jsonb end) with ordinality as claims(entry, place)
+  where entry->>'disposition' in (${SAME_RUN_RESUME_DISPOSITION}, 'resume_dead_runner', 'bootstrap_incomplete')
+    or (entry->>'disposition' = 'reattach_remote_runner' and entry ? 'retiredRunnerCommandId')
+  order by place desc limit 1)`;
 const coordinatorColumns = {
   runId: nativeRunFinalizations.runId,
   issueId: nativeRunFinalizations.issueId,
@@ -71,6 +86,17 @@ const coordinatorColumns = {
   failureDetail: nativeRunFinalizations.failureDetail,
   controlDeadlineAt: nativeRunFinalizations.controlDeadlineAt,
   nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+  // Re-checks change the lease, not the wait. Carry the latest receipt on the same read, even on another server.
+  turnStart: sql<ExecutionProjection["turnStart"]>`case when phase = 'observed' or failure_code = ${NATIVE_RETAINED_OWNER_WAIT} then
+    (select case when e.event_type = 'turn.started' or (e.event_type = 'native.runner_connection'
+        and e.payload->>'state' in ('saving_last_turn', 'restored', 'save_not_finished'))
+      then json_build_object('seq', e.seq, 'saving', e.event_type = 'native.runner_connection' and e.payload->>'state' = 'saving_last_turn',
+          'began', e.event_type = 'turn.started') end
+      from heartbeat_run_events e where e.run_id = native_run_finalizations.run_id and e.company_id = native_run_finalizations.company_id
+        and (e.event_type = 'native.runner_connection' or e.payload ? 'prpEvent')
+      order by e.seq desc limit 1) end`,
+  attemptStart: attemptStartSql,
+  workspaceSave: workspaceSaveProgressSql,
 };
 
 const executionProjectionRunsStatement = preparedStatement((db: Db) =>
@@ -345,7 +371,7 @@ export async function executionProjectionsForRuns(
       : Promise.resolve([]),
     unstartedAgentIds.length
       ? read(async () => db
-        .select()
+        .select({ ...getTableColumns(agents), ...(runSlotsByPriority() === null ? {} : { modelLimits: modelLimitsSql() }) })
         .from(agents)
         .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, unstartedAgentIds))))
       : Promise.resolve([]),
@@ -557,6 +583,9 @@ export async function executionProjectionsForRuns(
     }
   }
 
+  const models = !serverAtCapacity && unstartedAgentRows[0]?.modelLimits
+    ? await read(() => readModelWaits(db, unstartedQueuedRuns.map(run => run.id))) : null;
+
   const settlingPredecessorKeys = new Set<string>();
   const cleanupRequiredKeys = new Set<string>();
   for (const [runId, candidates] of candidatesByRun) {
@@ -606,6 +635,7 @@ export async function executionProjectionsForRuns(
         cleanupRequiredKeys.has(run.id),
         revisionWaitSuccessorByRun.get(run.id) ?? null,
         serverAtCapacity && !reservedRunIds?.has(run.id),
+        models?.waiting.get(run.id),
       ),
     );
   }
@@ -639,6 +669,7 @@ export function projectExecution(
   predecessorCleanupRequired = false,
   retrySuccessorRunId: string | null = null,
   serverAtCapacity = false,
+  waitingForModel?: ModelMaker,
 ): SetupExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId) ?? retrySuccessorRunId ?? null;
@@ -748,6 +779,10 @@ export function projectExecution(
         : recoveryAction.evidence.freshContinuationSettlement ? "Continuing automatically" : "Continuation queued",
     );
   }
+  // Fork: the turn is over and its files are being saved. The failure a second try follows is no longer the run's state.
+  if (run.status === "running" && workspaceSaveRuns(coordinator?.workspaceSave)) {
+    return Object.assign(set("finishing", "Saving…"), { cause: null, saving: true });
+  }
   if (
     (run.status === "running" &&
       (run.executionControlDeadlineAt || coordinator?.controlDeadlineAt)) ||
@@ -779,6 +814,13 @@ export function projectExecution(
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === "workspace_busy") {
     projection.nextAction = "Waiting for the live workspace holder to finish; the scheduled check will revalidate ownership.";
     return set("retry_scheduled", "Waiting for workspace");
+  }
+  if (run.status === "running" && run.runtimeMode === "native" && coordinator) {
+    const ownerWait = coordinator.phase === "retryable_failure" && coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT;
+    if (coordinator.turnStart && (ownerWait || coordinator.phase === "observed")) projection.turnStart = coordinator.turnStart;
+    if (coordinator.attemptStart && (ownerWait || coordinator.phase === "observed")) projection.attemptStart = coordinator.attemptStart;
+    if (ownerWait) return Object.assign(set("working",
+      coordinator.turnStart?.saving ? "Waiting until your last turn is saved…" : "Starting"), { cause: null });
   }
   // Cleanup can fail before a finalization coordinator exists. The missing
   // row must not turn a quarantined native session into an ordinary Retry.
@@ -925,6 +967,12 @@ export function projectExecution(
   }
   if (run.status === "queued" && !run.startedAt && agentQueue) {
     projection.cause = "agent_at_capacity";
+    // A place that frees may go to another agent's task, so the agent's own line tells no true number. Only the setting
+    // counts here: the limits of places are often set on the servers that start runs alone, not on the one with the page.
+    if (runSlotsByPriority() !== null) {
+      projection.nextAction = `${agentQueue.agentName} is running ${agentQueue.runningCount} of ${agentQueue.maxConcurrentRuns} tasks at once. This task waits for its turn.`;
+      return set("queued", `Waiting for ${agentQueue.agentName}`);
+    }
     projection.agentQueue = agentQueue;
     projection.nextAction = `${agentQueue.agentName} is running ${agentQueue.runningCount} of ${agentQueue.maxConcurrentRuns} tasks at once. This task is ${agentQueue.position} of ${agentQueue.queuedCount} in line and starts automatically when a slot frees.`;
     return set("queued", `Waiting for ${agentQueue.agentName}`);
@@ -932,6 +980,12 @@ export function projectExecution(
   if (serverAtCapacity && run.status === "queued" && !run.startedAt && !projection.cause && !projection.nextAction) {
     projection.cause = "server_at_capacity";
     return set("queued", "Waiting for server capacity");
+  }
+  if (waitingForModel && run.status === "queued" && !run.startedAt && !projection.cause && !projection.nextAction) {
+    const name = waitingForModel === "claude" ? "Claude" : "GPT";
+    projection.cause = "model_at_capacity";
+    projection.nextAction = `This task waits for a free place on ${name}.`;
+    return set("queued", `Waiting for ${name}`);
   }
   return projection;
 }

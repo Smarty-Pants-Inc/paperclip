@@ -18,6 +18,7 @@ import { INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-s
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { withHumanDirectedWork } from "./human-directed-work.js";
 import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -67,6 +68,7 @@ import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
   isIssueWithinLowTrustBoundary,
   isProjectWithinLowTrustBoundary,
+  agentPermissionsAreLowTrust,
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "./trust-preset-resolver.js";
@@ -171,6 +173,10 @@ export type AuthorizationResource =
       status?: string | null;
     };
 
+/** Only task creation and reassignment supply this, never a caller's permission scope. */
+export type TaskHandoff = "new" | Pick<typeof issues.$inferSelect,
+  "companyId" | "responsibleUserId" | "originKind" | "conversationAgentId">;
+
 export type AuthorizationDecision = {
   allowed: boolean;
   action: AuthorizationAction;
@@ -240,6 +246,7 @@ function plainAuthorizationActionPhrase(action: AuthorizationAction): string {
     case "issue:mutate": return "change this task";
     case "issue:comment": return "comment on this task";
     case "issue:read": return "view this task";
+    case "agent:wake": return "wake this agent";
     case "agent_config:read": return "view this agent's settings";
     case "agent_config:update": return "change this agent's settings";
     case "agent_instructions:update": return "change this agent's instructions";
@@ -272,7 +279,7 @@ const PLAIN_DELEGATED_USER_DENIALS: Record<AuthorizationDenialReason, (subject: 
   deny_issue_private: (subject) => `${subject} cannot see this private task.`,
   deny_dashboard_conversation_private: (subject) => `${subject} cannot see this personal dashboard conversation.`,
   deny_project_private: (subject) => `${subject} cannot see this private project.`,
-  deny_primary_agent_owner: (subject, action) => `${subject} cannot ${action}: only its owner or an instance admin can change, wake or assign work to another person's primary agent.`,
+  deny_primary_agent_owner: (subject, action) => `${subject} cannot ${action}: the target is another person's main agent.`,
   deny_primary_agent_choice: (subject) => `${subject} cannot choose this primary agent: a person picks only an agent they created, and only while they have none; after that only an instance admin sets one.`,
   deny_primary_agent_assignment: (subject) => `${subject} cannot set another person's primary agent: only an instance admin can.`,
   inbox_target_user_unresolved: () => "Paperclip could not tell whose inbox this is.",
@@ -1287,6 +1294,10 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
     ).then((rows) => rows.length > 0));
 }
 
+const activePreferenceHolder = and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+  eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
+  eq(companyMemberships.status, "active"));
+
 /**
  * Whether this actor may use a primary agent link half as its sender: an agent on a live run in the half's
  * company, with a standard credential, not narrowed to anyone but the link's person, that is now the current
@@ -1317,6 +1328,16 @@ export async function agentPeerAccess(db: Db | DbTransaction, actor: Authorizati
   const [row] = await db.select({ ownerPrimary }).from(agents)
     .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)));
   return row?.ownerPrimary === true;
+}
+
+/** Whether an agent's request that assigns this agent is a handover: it is the main agent of someone other
+ * than the person the actor acts for. An agent that takes work itself hands nothing over. */
+export async function isMainAgentHandover(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string, agentId: string) {
+  if (actor.type !== "agent" || actor.agentId === agentId) return false;
+  const owners = await db.select({ userId: userCompanyPreferences.userId }).from(userCompanyPreferences)
+    .innerJoin(companyMemberships, preferenceHolder(PROTECTING_OWNER_STATUSES))
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
+  return owners.length > 0 && !owners.some((owner) => owner.userId === actor.onBehalfOfUserId?.trim());
 }
 
 const readActorKey = (agentId: string) => `read-actor:${agentId}`;
@@ -1523,6 +1544,12 @@ export function boardIssueReadConditionForShape(
   return sql<boolean>`(${personal} and ${issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userIdPlaceholder })})`;
 }
 
+const PROTECTING_OWNER_STATUSES = ["active", "suspended", "pending"];
+
+const preferenceHolder = (statuses: string[]) => and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+  eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
+  inArray(companyMemberships.status, statuses));
+
 async function primaryAgentOwnersWithStatuses(db: Db | DbTransaction, companyId: string, agentId: string, statuses: string[]) {
   const rows = await db.select({
     userId: userCompanyPreferences.userId,
@@ -1530,9 +1557,7 @@ async function primaryAgentOwnersWithStatuses(db: Db | DbTransaction, companyId:
     status: companyMemberships.status,
   })
     .from(userCompanyPreferences)
-    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
-      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
-      inArray(companyMemberships.status, statuses)))
+    .innerJoin(companyMemberships, preferenceHolder(statuses))
     .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
   // Only an active member's name may appear in a refusal; inactive owners keep their id for protection.
@@ -1546,7 +1571,7 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
 
 /** The members whose membership is active, suspended or pending and whose primary agent this is. A suspended or pending owner still owns their main agent for protection; an archived owner does not. */
 export async function primaryAgentProtectionOwners(db: Db | DbTransaction, companyId: string, agentId: string) {
-  return primaryAgentOwnersWithStatuses(db, companyId, agentId, ["active", "suspended", "pending"]);
+  return primaryAgentOwnersWithStatuses(db, companyId, agentId, PROTECTING_OWNER_STATUSES);
 }
 
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
@@ -1559,6 +1584,20 @@ export function memberIssueReadSqlCondition(userId: SQL): SQL<boolean> {
   const personal = dashboardConversationCondition({ type: "board", userId });
   if (issuePrivacyMode() !== "enforce") return personal;
   return sql<boolean>`(${personal} and ${issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userId })})`;
+}
+
+/** Recheck the booking principals against the closing issue, including grants
+ * revoked since the booking. The outer query binds both issues and agents. */
+export function monitorRecipientCanRead(userIds: SQL): SQL<boolean> {
+  const own = issuePrivacyPrincipalConditionForPrincipal({ type: "agent", id: sql`agents.id` });
+  const person = issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: sql`reader.id` });
+  return sql<boolean>`( (${ownerPrimary} and ${ownerRuleCoversTaskCondition}) or (
+    ${dashboardConversationCondition({ type: "agent", agentId: sql`agents.id` })} and ${own}
+    and not exists (select 1 from jsonb_array_elements_text(${userIds}) reader(id)
+      where not (${person} and ${dashboardConversationCondition({ type: "board", userId: sql`reader.id` })}
+        and exists (select 1 from company_memberships m where m.company_id = issues.company_id
+          and m.principal_type = 'user' and m.principal_id = reader.id and m.status = 'active')))
+  ))`;
 }
 
 /** The predicate and the key used to share its results must come from the same read. */
@@ -2167,8 +2206,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   /**
-   * Primary agents may communicate and assign work to peers. Changing a primary agent needs
-   * an owner's primary agent. Ordinary permissions and interaction policy still apply.
+   * Only an explicit handover lets a worker assign one-time work to another person's main agent.
+   * Ordinary permissions and interaction policy still apply.
    */
   async function decidePrimaryAgentControl(input: {
     actor: AuthorizationActor;
@@ -2176,25 +2215,38 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     companyId: string;
     agentId: string;
     recurringAssignment?: true;
+    taskHandoff?: TaskHandoff;
   }): Promise<AuthorizationDecision | null> {
     if (input.actor.type === "none") return null;
     if (input.actor.type === "agent" && input.actor.agentId === input.agentId) return null;
+    const task = input.actor.type === "agent" && input.action === "tasks:assign" && !input.recurringAssignment
+      ? input.taskHandoff : undefined;
     const person = primaryAgentRulePerson(input.actor);
-    if (input.actor.type === "agent" && !person) return null;
+    if (!task && input.actor.type === "agent" && !person) return null;
     if (await exemptFromPrimaryAgentRule(input.actor)) return null;
     const owners = await primaryAgentProtectionOwners(db, input.companyId, input.agentId);
     // Keep the existing right to direct one's own primary agent, including through a worker.
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
-    // Managing a peer agent never grants edits to a person's conversation with it.
-    if (input.actor.type === "agent" && input.action !== "issue:mutate") {
+    // A main agent may contact its peers. A task handover needs a person.
+    if (input.actor.type === "agent" && input.action !== "issue:mutate" && (!task || person)) {
       const contact = input.action === "agent:wake" || input.action === "issue:comment"
         || (input.action === "tasks:assign" && !input.recurringAssignment);
       if (await agentPeerAccess(db, input.actor, input.companyId, contact ? "contact" : "manage")) return null;
     }
+    if (task && person && input.actor.companyId === input.companyId) {
+      const eligible = task === "new" || (
+        task.companyId === input.companyId && task.responsibleUserId === person
+        && !task.conversationAgentId && task.originKind !== "routine_execution"
+      );
+      // The protection also covers an owner who is suspended or pending. Work is handed over only to an active one.
+      if (eligible && (await primaryAgentOwners(db, input.companyId, input.agentId)).length > 0
+        && await getActiveMembership(input.companyId, "user", person)) return null;
+    }
     return deny({
       action: input.action,
       reason: "deny_primary_agent_owner",
-      explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can change, pause, wake or assign work to it.`,
+      explanation: `This is ${primaryAgentOwnerPossessive(owners)} main agent. You cannot ${plainAuthorizationActionPhrase(input.action)}.`
+        + (task ? " A worker may hand over a new one-time task or a task belonging to the active member it acts for." : ""),
     });
   }
 
@@ -2353,6 +2405,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalId: string,
     permissionKey: PermissionKey,
   ) {
+    // Instance-wide writes hold the live grant through commit, so revocation and a concurrent change serialize.
+    if (permissionKey === "run_slots:manage") {
+      const g = principalPermissionGrants;
+      const [grant] = await db.select().from(g).where(and(eq(g.companyId, companyId), eq(g.principalType, principalType),
+        eq(g.principalId, principalId), eq(g.permissionKey, permissionKey))).for("share");
+      return grant ?? null;
+    }
     const retained = readSnapshot?.boardPermission;
     if (retained?.permissionKey === permissionKey && retained.membership.companyId === companyId &&
         retained.membership.principalType === principalType && retained.membership.principalId === principalId) {
@@ -2417,11 +2476,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
-    if (
-      !(await scopeAllows(db, input.companyId, grant.scope, input.scope, {
+    // Generic grant metadata is advisory. This permission instead requires explicit, exact consent to
+    // affecting every company. An unscoped grant or an unknown scope must never give that authority.
+    const covered = input.permissionKey === "run_slots:manage"
+      ? input.principalType === "agent" && grant.scope?.instanceWide === true && Object.keys(grant.scope).length === 1
+      : await scopeAllows(db, input.companyId, grant.scope, input.scope, {
         requireStructuredScope: input.permissionKey === "tasks:assign_scope",
-      }))
-    ) {
+      });
+    if (!covered) {
       return deny({
         action: input.action,
         reason: "deny_scope",
@@ -2575,6 +2637,18 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }));
   }
 
+  /**
+   * The task a run is bound to, its native binding first: a request for a secret is checked by the trust of that task.
+   * Every other check keeps `loadRunIssueId`, which answers as the task list's filter does. Read again each time.
+   */
+  async function loadBoundRunIssueId(runId: string | null | undefined, companyId: string, agentId: string) {
+    if (!runId) return null;
+    const [run] = await db.select({ issueId: boundRunIssueIdSql() }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+    ));
+    return run?.issueId ?? null;
+  }
+
   async function isDirectParentReportTarget(input: {
     actor: AuthorizationActor;
     actorAgentId: string;
@@ -2621,21 +2695,28 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     actor: AuthorizationActor;
     companyId: string;
     resource: AuthorizationResource;
+    action: AuthorizationAction;
   }): Promise<TrustPresetResolution> {
-    const runIssueId = input.resource.type === "connection_management"
-      ? await loadRunIssueId(input.actor.runId, input.companyId, input.actorAgent.id)
-      : null;
-    const { issue, project } = await loadResourceContext(runIssueId
-      ? { type: "issue", companyId: input.companyId, issueId: runIssueId }
-      : input.resource);
+    const runIssueId = input.action === "secrets:propose"
+      ? await loadBoundRunIssueId(input.actor.runId, input.companyId, input.actorAgent.id)
+      : input.resource.type === "connection_management" || input.action === "run_slots:manage"
+        ? await loadRunIssueId(input.actor.runId, input.companyId, input.actorAgent.id)
+        : null;
     const run = await loadRunPolicy(input.actor.runId, input.companyId, input.actorAgent.id, input.actor);
-    const resolution = resolveCoreTrustPreset({
+    const resolveOn = async (resource: AuthorizationResource) => resolveCoreTrustPreset({
       companyId: input.companyId,
       agent: input.actorAgent,
-      project,
-      issue,
+      ...await loadResourceContext(resource),
       run,
     });
+    let resolution = await resolveOn(runIssueId
+      ? { type: "issue", companyId: input.companyId, issueId: runIssueId }
+      : input.resource);
+    // A run that switched tasks asks for a secret on another task than its own: both have to be standard.
+    if (input.action === "secrets:propose" && resolution.kind === "standard" && runIssueId
+      && input.resource.type === "issue" && input.resource.issueId !== runIssueId) {
+      resolution = await resolveOn(input.resource);
+    }
     if (!input.actor.runId || resolution.kind !== "low_trust_review") return resolution;
     return withHumanDirectedWork(db, resolution, {
       companyId: input.companyId, agentId: input.actorAgent.id, runId: input.actor.runId,
@@ -2775,6 +2856,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       input.action === "skill_config:update" ||
       input.action === "inbox:manage" ||
       input.action === "inbox:read" ||
+      input.action === "run_slots:manage" ||
       input.action === "runtime:manage" ||
       input.action === "secrets:read" ||
       input.action === "secrets:propose"
@@ -3220,6 +3302,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
     primaryPeerIntent?: "resume";
+    taskHandoff?: TaskHandoff;
   }, primaryRuleActor = input.actor, readActor?: AgentAuthorizationRow | null): Promise<AuthorizationDecision> {
     const permissionKey = permissionForAction(input.action);
     const companyId = companyIdForResource(input.resource);
@@ -3484,7 +3567,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         const actor = input.action === "agent_config:update" || input.action === "agent_instructions:update"
           || (primaryRuleActor.type === "agent" && primaryRuleActor.agentId === primaryAgentId && input.action !== "agent:wake")
           ? input.actor : primaryRuleActor;
-        const denial = await decidePrimaryAgentControl({ actor, action: input.action, companyId, agentId: primaryAgentId });
+        const denial = await decidePrimaryAgentControl({ actor, action: input.action, companyId, agentId: primaryAgentId, taskHandoff: input.taskHandoff });
         if (denial) return denial;
       }
       if (input.action === "attention:route") {
@@ -3689,6 +3772,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             input.action === "agent:wake" ||
             input.action === "runtime:manage" ||
             input.action === "secrets:read" ||
+            input.action === "secrets:propose" ||
             input.action === "decision_queue:manage" ||
             input.action === "decision_triage:manage";
           if (membership && (!requiresNonViewer || membership.membershipRole !== "viewer")) {
@@ -3757,6 +3841,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         reason: "deny_company_boundary",
         explanation: "Actor agent was not found in the target company.",
       });
+    }
+
+    if (input.action === "secrets:propose" && !isAgentStatusInvokable(actorAgent.status)) {
+      return deny({ action: input.action, reason: "deny_missing_membership", explanation: "The proposing agent is not active." });
     }
 
     // Waking a different agent used to be self-only, including for unattended workers.
@@ -3839,7 +3927,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       if (taskBridgeDecision) return taskBridgeDecision;
     }
 
+    if (input.action === "run_slots:manage" && (agentPermissionsAreLowTrust(companyId, actorAgent.permissions)
+        || (input.actor.keyScope && input.actor.keyScope.kind !== "standard")
+        || ["pending_approval", "terminated", "paused"].includes(actorAgent.status))) {
+      return deny({ action: input.action, reason: "deny_policy_restricted", explanation: "Run slots require an active standard-trust agent." });
+    }
     const trustResolution = await resolveActorTrust({
+      action: input.action,
       actorAgent,
       actor: input.actor,
       companyId,
@@ -4338,6 +4432,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
   async function applyResponsibleUserIntersection(
     input: {
+      taskHandoff?: TaskHandoff;
       actor: AuthorizationActor;
       action: AuthorizationAction;
       resource: AuthorizationResource;
@@ -4346,6 +4441,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     agentDecision: AuthorizationDecision,
   ): Promise<AuthorizationDecision> {
     const responsibleUserId = input.actor.onBehalfOfUserId?.trim();
+    const handoffTarget = input.taskHandoff && input.action === "tasks:assign" && input.resource.type === "issue"
+      ? input.resource.assigneeAgentId : null;
+    // Runs without a person use the agent's grants, subject to the main-agent handover rule.
+    if (handoffTarget && input.actor.type === "agent" && !responsibleUserId && agentDecision.allowed) {
+      return await decidePrimaryAgentControl({ actor: input.actor, action: input.action, companyId: input.resource.companyId,
+        agentId: handoffTarget, taskHandoff: input.taskHandoff }) ?? agentDecision;
+    }
     if (input.actor.type === "agent" && isConnectionManagementAction(input.action) && !responsibleUserId) {
       return deny({ action: input.action, reason: "deny_missing_membership", code: "RESPONSIBLE_USER_UNAVAILABLE",
         explanation: "Connection management requires an authenticated responsible user." });
@@ -4361,7 +4463,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }
 
     const companyId = companyIdForResource(input.resource);
-    const snapshot = isConnectionManagementAction(input.action)
+    const snapshot = isConnectionManagementAction(input.action) || input.action === "secrets:propose"
       ? await loadResponsibleUserSnapshot(companyId, responsibleUserId)
       : await getResponsibleUserSnapshot({ actor: input.actor, companyId, userId: responsibleUserId });
     const denyCode: AuthorizationDecision["code"] =
@@ -4375,6 +4477,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         && snapshot.userExists && snapshot.activeMembership && snapshot.activeMembership.membershipRole !== "viewer") {
       return agentDecision;
     }
+
+    // The instance admin delegated to this agent, not to the people whose tasks it runs. As for an agent's
+    // direct skill grant, a responsible user must still be active and not a viewer.
+    if (input.action === "run_slots:manage" && agentDecision.reason === "allow_explicit_grant" &&
+        snapshot.activeMembership && snapshot.activeMembership.membershipRole !== "viewer") return agentDecision;
 
     if (
       activeResponsibleUserCanAuthorizeAgentGrantedSkillChange(
@@ -4443,8 +4550,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }, "responsible-user authorization intersection denied");
 
     // Shadow mode only logs a denial, but never for another person's primary agent: that rule always holds.
-    const alwaysEnforced = input.action === "agent_instructions:update" || isConnectionManagementAction(input.action)
-      || userDecision.reason === "deny_primary_agent_owner";
+    const alwaysEnforced = input.action === "agent_instructions:update" || input.action === "secrets:propose" || input.action === "run_slots:manage" || isConnectionManagementAction(input.action)
+      || userDecision.reason === "deny_primary_agent_owner"
+      || (handoffTarget && responsibleUserAuthzShadowMode() && await decidePrimaryAgentControl({ actor: input.actor,
+        action: input.action, companyId, agentId: handoffTarget, taskHandoff: input.taskHandoff }) !== null);
     return !alwaysEnforced && responsibleUserAuthzShadowMode() ? agentDecision : denied;
   }
 
@@ -4493,6 +4602,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     scope?: Record<string, unknown> | null;
     /** Internal to the resume handler. Never part of the caller's permission scope. */
     primaryPeerIntent?: "resume";
+    taskHandoff?: TaskHandoff;
   }, options?: { interactionPolicy: "defer_to_mutation" }): Promise<AuthorizationDecision> {
     if (!readSnapshot) {
       const ephemeralSnapshot: ReadAuthorizationSnapshot = {

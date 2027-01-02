@@ -96,6 +96,8 @@ export interface PersistedNativeSession {
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
   awaitingProviderTurn?: boolean;
+  /** Fork: the conversation was opened and has had no turn. The write that reserves its first turn takes this out of the saved checkpoint. */
+  awaitingFirstTurn?: true;
 }
 
 export interface NativeSessionRecoveryResult {
@@ -272,6 +274,8 @@ export class NativeSessionCleanupQuarantinedError extends Error {
 }
 
 export interface NativeSession {
+  /** Consult the current controller before projecting a content-free command output notice into the run log. */
+  setCommandOutputPolicy?(record: (turnId: string) => Promise<boolean>): void;
   identity(): NativeRunIdentity;
   capabilities(): Promise<NativeSessionCapabilities>;
   downloadAttachment?: DownloadRunnerAttachment;

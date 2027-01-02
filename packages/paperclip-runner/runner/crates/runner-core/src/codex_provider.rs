@@ -1872,6 +1872,13 @@ impl CodexProvider {
     pub(crate) fn drain_completed_turn_tail_for_warm_attachment(
         &mut self,
     ) -> (Vec<(String, Value)>, Result<(), LocalRunnerError>) {
+        self.drain_completed_turn_tail(true)
+    }
+
+    pub(crate) fn drain_completed_turn_tail(
+        &mut self,
+        attaching: bool,
+    ) -> (Vec<(String, Value)>, Result<(), LocalRunnerError>) {
         let mut accounting = Vec::new();
         self.completed_tail_not_quiet = false; // Fork: set where the read ends only because reports kept coming.
         let result = (|| {
@@ -1894,27 +1901,42 @@ impl CodexProvider {
             // notifications for the already-settled turn may be discarded: a new
             // turn, provider request, process exit, or mismatched turn remains a
             // fail-closed attachment error.
-            let deadline = std::time::Instant::now() + WARM_ATTACHMENT_DRAIN_DEADLINE;
+            // A prompt reply can race the last burst of history. Give the two
+            // attachment checks more room, not the ordinary end-of-turn drain.
+            let multiplier = if attaching { 10 } else { 1 };
+            let deadline = std::time::Instant::now() + WARM_ATTACHMENT_DRAIN_DEADLINE * multiplier;
+            let limit = WARM_ATTACHMENT_TAIL_DRAIN_LIMIT * multiplier as usize;
             let mut quiet_since: Option<std::time::Instant> = None;
             let mut drained = 0usize;
             loop {
-                if std::time::Instant::now() >= deadline {
+                // A stalled Runner isn't evidence of provider activity. If the last
+                // poll was empty, poll once more before deciding: an empty poll
+                // must still cover the quiet window, a frame resets it below.
+                let check_silence = attaching && (drained == 0 || quiet_since.is_some());
+                if !check_silence && std::time::Instant::now() >= deadline {
                     self.completed_tail_not_quiet = true; // Fork: every frame read so far was history.
                     return Err(LocalRunnerError::invalid(
                         "Codex warm run attachment tail did not become quiescent",
                     ));
                 }
                 // Fork: checked before the next read, not after it: the caller may go on, so no frame may be read and dropped.
-                if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
+                if drained > limit {
                     self.completed_tail_not_quiet = true;
                     return Err(LocalRunnerError::invalid(
                         "Codex warm run attachment tail exceeded its bounded frame limit",
                     ));
                 }
-                match self.poll()? {
+                let mut consumed = false;
+                match self.poll_with_control(true, &mut consumed)? {
+                    // After the diagnostic cap, messages naming the settled
+                    // turn intentionally produce no event. They are not silence.
+                    None if consumed => {
+                        quiet_since = None;
+                        drained += 1;
+                    }
                     Some(CodexProviderEvent::Notification { method, params }) => {
                         quiet_since = None;
-                        drained = drained.saturating_add(1);
+                        drained += 1;
                         // Fork: usage of an older turn this Runner has settled itself is history too: it can still be on its
                         // way when the next turn ends.
                         let names_other_turn =
@@ -3201,13 +3223,13 @@ impl CodexProvider {
     }
 
     pub fn poll(&mut self) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
-        self.poll_with_control(true)
+        self.poll_with_control(true, &mut false)
     }
 
     pub(crate) fn poll_disconnected(
         &mut self,
     ) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
-        self.poll_with_control(false)
+        self.poll_with_control(false, &mut false)
     }
 
     fn disconnected_message_is_passive(&self, message: &Value) -> bool {
@@ -3249,6 +3271,7 @@ impl CodexProvider {
     fn poll_with_control(
         &mut self,
         allow_control: bool,
+        consumed: &mut bool,
     ) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
         if !allow_control
             && (self.quarantined
@@ -3370,6 +3393,7 @@ impl CodexProvider {
                 })?;
             (message, trace_frame_id)
         };
+        *consumed = true;
         if !allow_control && !self.disconnected_message_is_passive(&message) {
             let bytes = json_size(&message, "buffered Codex provider message")?;
             self.pending_message_bytes =

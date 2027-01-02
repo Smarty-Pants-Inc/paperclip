@@ -129,7 +129,7 @@ describe("TaskChatThread answer footer", () => {
     ["failed", "Run failed"],
     ["interrupted", "Run interrupted"],
     ["timed_out", "Run timed out"],
-  ] as const)("keeps a native %s run's visible final response and explains when it ended", (status, label) => {
+  ] as const)("does not claim a native %s run returned no answer when its final response is visible", (status, label) => {
     const id = `native-${status}`;
     const text = `Final response before ${status}.`;
     transcripts.set(id, [{ kind: "assistant", ts: "2026-08-25T18:00:01.000Z", text, channel: "final" }]);
@@ -144,7 +144,7 @@ describe("TaskChatThread answer footer", () => {
     expect(container.textContent).not.toContain("The runner returned no user-facing response.");
   });
 
-  it("does not treat a progress comment as a final response", () => {
+  it("does not treat a progress comment as the final response of a failed native run", () => {
     const id = "native-progress-failed";
     const createdAt = new Date("2026-08-25T18:00:01.500Z");
     transcripts.set(id, [{
@@ -173,7 +173,7 @@ describe("TaskChatThread answer footer", () => {
     expect(details).not.toContain("sandbox_disk_full");
   });
 
-  it("explains a provider usage limit and retries that run from the footer", async () => {
+  it("explains a native provider usage limit without exposing its error code", async () => {
     const onRetryFailedRun = vi.fn();
     renderThread([nativeRun("native-usage-limit", "native_provider_usage_limit")], { issueStatus: "blocked", onRetryFailedRun });
     const footer = answerFooter("Usage limit reached");
@@ -185,7 +185,7 @@ describe("TaskChatThread answer footer", () => {
     expect(onRetryFailedRun).toHaveBeenCalledExactlyOnceWith("native-usage-limit");
   });
 
-  it("names the rejected model carried by the task interruption", () => {
+  it("names the rejected model id that the task interruption carries", () => {
     const id = "model-missing";
     renderThread([nativeRun(id, "native_provider_model_rejected", {
       error: "The selected model is not available through the current AI connection. Choose a supported model or a compatible AI connection.",
@@ -196,7 +196,7 @@ describe("TaskChatThread answer footer", () => {
     expect(details).toContain("Choose a supported model");
   });
 
-  it("offers Try again for a model-unavailable run and retries that run", async () => {
+  it("offers Try again on a model-unavailable failure and retries that run", async () => {
     const id = "model-rejected";
     const onRetryFailedRun = vi.fn();
     renderThread([nativeRun(id, "native_provider_model_rejected", { error: "The selected model is not available." })], {
@@ -209,7 +209,7 @@ describe("TaskChatThread answer footer", () => {
   it.each([
     "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.",
     "The selected model is not supported by the current ChatGPT connection. Choose a supported model or a compatible AI connection.",
-  ])("promotes the model rejection above the generated failure response: %s", (error) => {
+  ])("promotes a rejected model above the runner's generated failure response: %s", (error) => {
     const id = "model-rejected";
     transcripts.set(id, [{
       kind: "run_result", ts: "2026-08-25T18:00:01.000Z", summary: "The Codex run failed before it completed.",
@@ -223,7 +223,7 @@ describe("TaskChatThread answer footer", () => {
     expect(container.textContent).not.toContain("after returning a final response");
   });
 
-  it("explains what to do when the provider requires approval", () => {
+  it("shows an actionable approval-required reason for a stopped native run", () => {
     renderThread([nativeRun("approval-required", "native_provider_approval_required")]);
     expect(revealDetails(answerFooter("Approval required"))).toContain(
       "Review the operation and update the agent's permission setting before retrying",
@@ -234,7 +234,7 @@ describe("TaskChatThread answer footer", () => {
 
 // 7e5e3dcb89c2: Stopped is for a person's Stop, not a reconciliation hold.
 describe("TaskChatThread legacy pre-start holds", () => {
-  it("groups repeated holds without hiding the run that started or calling it Stopped", () => {
+  it("groups repeated legacy pre-start holds without hiding executed work", () => {
     const heldRun = (runId: string, recoveryActionId: string, startedAt: string | null = null): LinkedRun => ({
       runId, runtimeMode: "legacy", status: "cancelled", errorCode: "execution_reconciliation_required",
       agentId: "agent-1", adapterType: "claude_local", createdAt: "2026-09-10T18:00:00.000Z",
@@ -251,5 +251,31 @@ describe("TaskChatThread legacy pre-start holds", () => {
     expect(container.textContent).not.toContain("Couldn't start");
     expect(container.textContent).toContain("Couldn't finish");
     expect(container.textContent).not.toContain("Stopped");
+  });
+});
+
+// Fork: a Stop gives a person's message back to their input box. Where no box took it, it still stands in the thread.
+describe("TaskChatThread message that no input box took back", () => {
+  const line = "Not read before you stopped. Send it again if you still want it.";
+  const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+  const message = (id: string, second: number) => ({ id, companyId: "company", issueId: "issue", authorType: "user", authorUserId: "her", authorAgentId: null,
+    body: `Check ${id}.`, createdAt: at(second), updatedAt: at(second) }) as unknown as ChatProps["comments"][number];
+  const run = (runId: string, second: number, more: object = {}) => nativeRun(runId, "cancelled", { status: "cancelled", createdAt: at(second), startedAt: at(second), finishedAt: at(second + 1), ...more });
+  const stopped = run("stopped", 1, { wakeCommentIds: ["April"], resultJson: { personStop: { requestedAt: at(2), userId: "her", returned: ["April"] } } });
+  const page = (runs: LinkedRun[], props: Partial<ChatProps> = {}) => {
+    renderThread(runs, { issueId: "issue", companyId: "company", currentUserId: "her", comments: [message("April", 0), message("May", 4)], ...props });
+    return container.textContent!;
+  };
+
+  it("says that it wasn't read, on that message only and to its author only", () => {
+    expect(page([stopped]).split(line)).toHaveLength(2);
+    expect(container.querySelector('[data-testid="task-chat-not-read"]')!.closest("[data-conversation-message]")!.textContent).toContain("Check April.");
+    expect(page([stopped, run("repeat", 3, { retryOfRunId: "stopped", wakeCommentIds: ["April"] })])).toContain(line);
+    expect(page([stopped], { currentUserId: "colleague" })).not.toContain(line);
+  });
+
+  it.each([["the box took it", [], { onRestoreStoppedMessages: async () => true }], ["a later start carries it", [run("next", 5, { wakeCommentIds: ["April"] })], {}],
+    ["she pressed Retry", [run("next", 5, { retriedBy: { kind: "person" } })], {}]] as const)("says nothing when %s", (_name, later, props) => {
+    expect(page([stopped, ...later], props)).not.toContain(line);
   });
 });

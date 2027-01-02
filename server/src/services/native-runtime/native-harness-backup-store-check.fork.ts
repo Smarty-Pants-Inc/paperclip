@@ -66,7 +66,7 @@ export async function storeCheckOf(storage: StorageService, ref: NativeHarnessOb
     fail("store_check_mismatch");
   }
   saves.settled++;
-  return { versionId: stored.versionId, sha256: stored.sha256, byteSize: ref.byteSize, at: new Date().toISOString() };
+  return { storeCheck: { versionId: stored.versionId, sha256: stored.sha256, byteSize: ref.byteSize, at: new Date().toISOString() }, etag: head.etag };
 }
 
 /** A save on the store's word alone is opened by then (saved-conversation-reading.fork.ts). */

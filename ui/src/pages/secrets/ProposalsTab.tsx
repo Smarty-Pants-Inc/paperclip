@@ -18,13 +18,14 @@ import { queryKeys } from "../../lib/queryKeys";
 import { deliveryModeForConfigPath } from "../../lib/secret-delivery";
 import { cn, relativeTime } from "../../lib/utils";
 import { EmptyState } from "../../components/EmptyState";
+import { AgentAccessPolicy } from "./AgentAccessPolicy";
 import {
-  FingerprintChip,
   ProposalJustification,
   bindingEnvKey,
   bindingSecretLabel,
   useProposalDecision,
 } from "./proposal-review";
+import { useKeyWords } from "@/float/key-words";
 
 const DECIDED_STATUSES = ["approved", "rejected", "expired"] as const satisfies readonly SecretProposalStatus[];
 const DECIDED_LIMIT = 10;
@@ -47,11 +48,12 @@ function normalizeSecretName(value: string): string {
 
 /** "<Agent> wants to save a new secret, <Name>" and its access equivalents. */
 function RequestSentence({ proposal }: { proposal: SecretProposalView }) {
+  const say = useKeyWords();
   const proposer = <span className="font-medium">{proposal.proposedBy.name}</span>;
   if (proposal.kind === "secret") {
     return (
       <>
-        {proposer} wants to save a new secret,{" "}
+        {proposer} {say("wants to save a new secret,")}{" "}
         <span className="break-all font-medium">{proposal.proposedName ?? "unnamed"}</span>
       </>
     );
@@ -104,9 +106,14 @@ function PendingProposal({
   /** Environment variable names that pending access requests would expose this new secret as. */
   readAs: string[];
 }) {
+  const say = useKeyWords();
   const fieldId = useId();
   const isSecret = proposal.kind === "secret";
   const canDecide = proposal.viewerCanApprove;
+  // The policy applies a waiting binding by itself; it can be rejected, not approved early.
+  const waitsForTarget = proposal.waitsFor === "target_conversations";
+  // A card that waited for its target keeps that hold: approving it succeeds once the target is free.
+  const approvalWaitsForTarget = proposal.approvalWaitsFor === "target_conversations";
   const defaultVaultId = vaults.find((vault) => vault.isDefault)?.id ?? "";
 
   const [name, setName] = useState(proposal.proposedName ?? "");
@@ -255,30 +262,34 @@ function PendingProposal({
                 .{" "}
               </>
             ) : null}
-            The value stays hidden and is saved exactly as the agent recorded it. Its fingerprint
-            lets you confirm it with the agent:{" "}
-            <FingerprintChip
-              fingerprint={proposal.valueFingerprintSha256}
-              length={proposal.valueLength}
-              className="align-middle text-foreground"
-            />
+            The value stays hidden and is saved exactly as the agent recorded it.
           </p>
         </div>
       ) : (
         <div className="flex flex-col gap-2">
           <DeliveryLine proposal={proposal} />
+          {waitsForTarget ? (
+            <p className="text-xs text-muted-foreground">
+              Applies by itself when {proposal.target?.name ?? "this agent"}’s open conversations and unfinished
+              runs end, so none of them starts over. Until then it cannot be approved; you can still reject it.
+            </p>
+          ) : null}
+          {approvalWaitsForTarget ? (
+            <p className="text-xs text-muted-foreground">
+              It can be approved once {proposal.target?.name ?? "this agent"}’s open conversations and unfinished
+              runs have ended, so none of them starts over. Approving before then is refused.
+            </p>
+          ) : null}
           {needsSecret ? (
             <label className="flex items-start gap-2 text-xs text-muted-foreground">
               <Checkbox
                 checked={alsoSaveSecret}
                 onCheckedChange={(checked) => setAlsoSaveSecret(checked === true)}
                 disabled={!canDecide || decision.isBusy}
-                aria-label="Also save the new secret"
+                aria-label={say("Also save the new secret")}
               />
               <span>
-                <span className="font-medium text-foreground">{secretLabel}</span> is a new secret
-                that hasn’t been saved yet. Save it as part of this approval. Access can’t be
-                approved without it.
+                <span className="font-medium text-foreground">{secretLabel}</span> {say("is a new secret that hasn’t been saved yet. Save it as part of this approval. Access can’t be approved without it.")}
               </span>
             </label>
           ) : null}
@@ -342,7 +353,7 @@ function PendingProposal({
           </div>
           <p className="text-xs text-muted-foreground">
             A reason is required. It is sent to {proposal.proposedBy.name}.
-            {isSecret ? " Requests to use this secret are rejected too." : null}
+            {isSecret ? say(" Requests to use this secret are rejected too.") : null}
           </p>
         </form>
       ) : (
@@ -358,13 +369,13 @@ function PendingProposal({
           >
             Reject
           </Button>
-          <Button size="sm" disabled={decision.isBusy || (isSecret && !secretName)} onClick={approve}>
+          <Button size="sm" disabled={decision.isBusy || waitsForTarget || (isSecret && !secretName)} onClick={approve}>
             {decision.approving
               ? "Approving…"
               : isSecret
-                ? "Approve and save secret"
+                ? say("Approve and save secret")
                 : alsoSaveSecret
-                  ? "Approve access and save secret"
+                  ? say("Approve access and save secret")
                   : "Approve access"}
           </Button>
         </div>
@@ -375,7 +386,13 @@ function PendingProposal({
 
 function decidedLabel(proposal: SecretProposalView): string {
   const outcome =
-    proposal.status === "approved" ? "Approved" : proposal.status === "rejected" ? "Rejected" : "Expired";
+    proposal.status === "approved"
+      ? proposal.resolvedByPolicy
+        ? "Applied automatically"
+        : "Approved"
+      : proposal.status === "rejected"
+        ? "Rejected"
+        : "Expired";
   const at = proposal.resolvedAt ?? proposal.createdAt;
   return `${outcome} · ${relativeTime(at)}`;
 }
@@ -387,6 +404,7 @@ export function ProposalsTab({
   companyId: string;
   providerConfigs: CompanySecretProviderConfig[];
 }) {
+  const say = useKeyWords();
   const proposalsQuery = useQuery({
     queryKey: queryKeys.secrets.proposals(companyId, "pending"),
     queryFn: () => secretsApi.listProposals(companyId, "pending"),
@@ -463,11 +481,14 @@ export function ProposalsTab({
 
   if (pending.length === 0 && decided.length === 0 && !decidedFailed) {
     return (
-      <EmptyState placement="upper"
-        icon={Inbox}
-        title="Nothing to review"
-        message="When an agent asks to save a secret or to use one, the request appears here."
-      />
+      <div className="flex flex-col gap-6">
+        <EmptyState placement="upper"
+          icon={Inbox}
+          title="Nothing to review"
+          message={say("When an agent asks to save a new secret, or to use one that needs a person, the request appears here.")}
+        />
+        <AgentAccessPolicy companyId={companyId} />
+      </div>
     );
   }
 
@@ -475,8 +496,7 @@ export function ProposalsTab({
     <div className="flex flex-col gap-6">
       <section aria-label="Waiting for a decision" className="flex flex-col gap-2">
         <p className="max-w-xl text-sm text-muted-foreground">
-          Agents ask here before they save a secret or use one they don’t have. Nothing changes
-          until you approve.
+          {say("Agents ask here before they save a new secret, and before they use one that needs a person. Nothing in a request changes until you approve it.")}
         </p>
         {pending.length > 0 ? (
           <ul className="divide-y divide-border border-y border-border">
@@ -539,6 +559,8 @@ export function ProposalsTab({
           ) : null}
         </section>
       ) : null}
+
+      <AgentAccessPolicy companyId={companyId} />
     </div>
   );
 }

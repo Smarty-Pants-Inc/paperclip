@@ -1,8 +1,7 @@
-import type { Agent } from "@paperclipai/shared";
 import { PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { agentUrl } from "@/lib/utils";
-import { agentDisplayStatus } from "@/lib/agent-status-presentation";
+import { agentDisplayStatus, companyPauseControl, type AgentWithHolds } from "@/lib/agent-status-presentation";
 import { InlineBanner } from "./InlineBanner";
 import { Button } from "@/components/ui/button";
 
@@ -10,18 +9,49 @@ function isTerminalIssueDisposition(issueStatus: string | undefined): boolean {
   return issueStatus === "done" || issueStatus === "cancelled";
 }
 
+function isCompanyHold(reason: string | null) {
+  return reason === "company_paused" || reason === "emergency_stop";
+}
+
 export function IssueAssigneePausedNotice({
   agent,
+  companyState,
   issueStatus,
   onResume,
   resuming,
+  paused,
 }: {
-  agent: Agent | null;
+  agent: AgentWithHolds | null;
+  companyState?: "stopped" | "active";
   issueStatus: string | undefined;
   onResume?: () => Promise<void> | void;
   resuming?: boolean;
+  /** Fork: who paused the agent and since when. */
+  paused?: string | null;
 }) {
-  if (!agent || agent.status !== "paused" || isTerminalIssueDisposition(issueStatus)) return null;
+  if (!agent || isTerminalIssueDisposition(issueStatus)) return null;
+  if (agent.status !== "paused" && companyState !== "stopped") return null;
+
+  // Company and roster reads can arrive in either order. Fall back to the roster without a company read.
+  const inherited = isCompanyHold(agent.pauseReason) || Boolean(companyPauseControl(agent));
+  if (companyState === "stopped" || (!companyState && inherited)) {
+    return (
+      <div data-testid="issue-assignee-paused-notice" className="mb-3">
+        <InlineBanner tone="warning" icon={PauseCircle} compact>
+          The company is stopped. Messages will wait until it resumes.
+        </InlineBanner>
+      </div>
+    );
+  }
+
+  // Releasing the last hold during pausing leaves the agent paused until cleanup finishes.
+  // A separate hold, including a manual one, still owns its usual action.
+  const reason = companyState === "active" && (isCompanyHold(agent.pauseReason) || !agent.pauseReason)
+    ? agent.lifecycleHolds?.find(hold => !isCompanyHold(hold)) ?? null
+    : agent.pauseReason;
+  if (companyState === "active" && !reason && (inherited || agent.lifecycleState === "pausing")) {
+    return <InlineBanner tone="info" compact>The company has resumed. This agent is still finishing up.</InlineBanner>;
+  }
 
   if (agentDisplayStatus(agent) === "verifying") {
     return <InlineBanner tone="info" compact title={<><Link className="underline" to={agentUrl(agent)}>{agent.name}</Link> is verifying.</>}>
@@ -30,12 +60,12 @@ export function IssueAssigneePausedNotice({
   }
 
   // The queued turn and its inline connection card show other lifecycle steps.
-  if (!agent.pauseReason && ["preparing", "resuming"].includes(agent.lifecycleState ?? "")) return null;
+  if (!reason && ["preparing", "resuming"].includes(agent.lifecycleState ?? "")) return null;
 
   // A freshly created agent is stored as paused with pauseReason "setup" until
   // its setup finishes. That is not an operator pause, so say what is actually
   // happening and point at the real recovery path instead of "Resume agent".
-  if (agent.pauseReason === "setup") {
+  if (reason === "setup") {
     // Only computer preparation advances on its own (matches NewAgentSetup).
     // A "verifying" or parked draft waits for the user to finish the wizard.
     const stillPreparing = ["preparing", "pausing"].includes(agent.lifecycleState ?? "");
@@ -67,8 +97,8 @@ export function IssueAssigneePausedNotice({
     );
   }
 
-  const isBudgetPause = agent.pauseReason === "budget";
-  const canResume = Boolean(onResume) && !isBudgetPause && agent.pauseReason !== "company_archived";
+  const isBudgetPause = reason === "budget";
+  const canResume = Boolean(onResume) && !isBudgetPause && reason !== "company_archived";
 
   const title = isBudgetPause ? (
     <>
@@ -82,9 +112,9 @@ export function IssueAssigneePausedNotice({
 
   const body = isBudgetPause
     ? "Messages won’t get a reply until this is resolved."
-    : agent.pauseReason === "company_archived"
+    : reason === "company_archived"
       ? "Messages won’t get a reply while this company is archived."
-      : agent.pauseReason === "import"
+      : reason === "import"
         ? "Imported paused — resume to get replies."
         : "Messages won’t get a reply until resumed.";
 
@@ -115,7 +145,7 @@ export function IssueAssigneePausedNotice({
         title={title}
         actions={actions}
       >
-        {body}
+        {paused && !isBudgetPause ? `${paused} ${body}` : body}
       </InlineBanner>
     </div>
   );

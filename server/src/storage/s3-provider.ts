@@ -9,7 +9,7 @@ import {
   ListMultipartUploadsCommand,
   AbortMultipartUploadCommand,
 } from "@aws-sdk/client-s3";
-import { assertSourceFileSize, fileRangeMd5, putS3Multipart, putS3MultipartFile, sendFileRequestWithRetry,
+import { assertSourceFileSize, filePartBytes, fileRangeMd5, putS3Multipart, putS3MultipartFile, sendFileRequestWithRetry,
   sendThrottledRequestWithRetry, storedWithSum, withBufferedUploadBody } from "./s3-multipart.js";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
@@ -249,6 +249,8 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   if (!region) throw unprocessable("S3 storage region is required");
 
   const prefix = normalizePrefix(config.prefix);
+  // A wrong PAPERCLIP_STORAGE_S3_FILE_PART_MIB stops the server here, not a save.
+  filePartBytes();
   const client = new S3Client({
     region,
     endpoint: config.endpoint,
@@ -271,6 +273,14 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   });
   retryS3RequestTimeouts(fileClient);
   refreshS3CredentialsOnRejection(fileClient);
+
+  // Neither the SDK nor the two helpers above repeat a request of this client. It shares the first client's credentials,
+  // and so their refresh after a rotation. Each request gets a connection of its own: the store can give up an idle one
+  // just as the next request goes out on it, and nothing here would send that request again.
+  let singleAttemptClient: S3Client | undefined;
+  const singleAttempt = () => singleAttemptClient ??= new S3Client({ region, endpoint: config.endpoint,
+    forcePathStyle: Boolean(config.forcePathStyle), maxAttempts: 1, credentials: client.config.credentials,
+    requestHandler: { httpAgent: { keepAlive: false }, httpsAgent: { keepAlive: false } } });
 
   async function listExactVersions(key: string, signal?: AbortSignal) {
     const versions = new Set<string>(), cursors = new Set<string>();
@@ -459,7 +469,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     async headObject(input): Promise<HeadObjectResult> {
       const key = buildKey(prefix, input.objectKey);
       try {
-        const output = await sendThroughStorageOutage(() => withS3FailureDiagnostics("head_object", () => client.send(
+        const head = (from: S3Client) => withS3FailureDiagnostics("head_object", () => from.send(
           new HeadObjectCommand({
             Bucket: bucket,
             Key: key,
@@ -467,7 +477,8 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             ...(input.storeSum ? { ChecksumMode: "ENABLED" as const } : {}),
           }),
           { abortSignal: input.signal },
-        ), input.signal), input.signal);
+        ), input.signal);
+        const output = await (input.singleAttempt ? head(singleAttempt()) : sendThroughStorageOutage(() => head(client), input.signal));
 
         return {
           exists: true,
@@ -475,7 +486,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentLength: output.ContentLength,
           etag: output.ETag,
           lastModified: toDate(output.LastModified),
-          ...(input.storeSum && output.VersionId ? { versionId: output.VersionId } : {}),
+          ...(output.VersionId !== undefined ? { versionId: output.VersionId } : {}),
           ...(input.storeSum && output.ChecksumSHA256 ? { storeSha256: output.ChecksumSHA256 } : {}),
         };
       } catch (err) {

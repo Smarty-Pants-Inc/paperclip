@@ -1,6 +1,6 @@
 // test-budget:allow-standalone-db: fork-only caught RED for Retry advice and the recovery stop time in the execution blocker; the owning suite execution-blocker-read.test.ts is an upstream file that fork cases may not extend
 import { randomUUID } from "node:crypto";
-import { agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -24,7 +24,7 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
 
   // A task held by a recovery action. A running source run offers no Retry; a failed one does.
-  async function held(runStatus: "running" | "failed", nextAction: string, evidence: (runId: string) => Record<string, unknown> = () => ({}),
+  async function held(runStatus: "running" | "failed" | "cancelled", nextAction: string, evidence: (runId: string) => Record<string, unknown> = () => ({}),
     runPatch: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Advice fixture", issuePrefix: companyId.slice(0, 8) });
@@ -38,7 +38,7 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
     await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       cause: "legacy_execution_requires_reconciliation", fingerprint: run!.id, status: "active", nextAction,
       evidence: { runId: run!.id, ...evidence(run!.id) } });
-    return { companyId, issueId, runId: run!.id };
+    return { companyId, agentId, issueId, runId: run!.id };
   }
   const blockerOf = async (f: { companyId: string; issueId: string }) => (await getExecutionBlocker(db, f.companyId, f.issueId))!;
   const system = (runId: string, patch: Record<string, unknown>) => ({ schema: systemRecoverySchema.shape.schema.value, policyVersion: 1,
@@ -73,6 +73,43 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
     ["You can retry your request, or contact us. Inspect the source run.", "You can retry your request, or contact us. Inspect the source run."],
   ])("keeps facts about Retry that advise nothing: %s", async (stored, shown) => {
     expect((await blockerOf(await held("running", stored))).nextAction).toBe(shown);
+  });
+
+  const wait = "A message is waiting. The agent starts as soon as it can.";
+  const inspect = "Automatic recovery stopped. Inspect the run before sending a new message to request continuation.";
+  it.each([
+    ["queued", 0, wait], ["scheduled_retry", 0, wait], ["running", 0, "The agent is working on this task."],
+    ["queued wake", 0, wait], ["deferred", 1, wait], ["settling", 1, wait], ["automatic", 0, "The task continues as soon as it can."],
+    ["before Stop", 1, inspect], ["input only", 1, inspect], ["unverified", 1, inspect], ["none", 0, inspect],
+  ] as const)("after Stop, asks for a message only without a start: %s", async (plan, savedMessageCount, expected) => {
+    const stopped = new Date("2020-01-01T00:01:00Z");
+    const f = await held("cancelled", "Automatic recovery stopped.", undefined, {
+      createdAt: new Date(stopped.getTime() - 1000), startedAt: null, finishedAt: stopped, errorCode: "cancelled", resultJson: { cancellation: {
+        source: "operator", initiator: { type: "user" }, expected: true, reason: "Stopped by the user", recordedAt: stopped.toISOString(),
+      } },
+    });
+    const { companyId, agentId, issueId } = f;
+    if (plan === "automatic") {
+      await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue", status: "queued", contextSnapshot: { issueId } });
+    } else if (plan !== "none") {
+      const requestedAt = plan === "before Stop" ? new Date(stopped.getTime() - 1) : new Date();
+      const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "reader",
+        createdAt: requestedAt, body: "Only May, please." }).returning();
+      if (plan === "queued" || plan === "scheduled_retry" || plan === "running") {
+        // A queued run does not take the task's execution lock until it starts.
+        await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue", status: plan,
+          contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: message!.id },
+          scheduledRetryAt: plan === "scheduled_retry" ? new Date(Date.now() + 60_000) : null });
+      } else {
+        await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: "reader", status: plan === "queued wake" ? "queued" : "deferred_issue_execution",
+          requestedAt, payload: { issueId, commentId: message!.id, preDispatchInputOnly: plan === "input only",
+            executionWait: plan === "deferred" ? undefined : { reason: plan === "unverified" ? "previous_execution_unverified" : "execution_settling" } } });
+      }
+    }
+    const blocker = await blockerOf(f);
+    expect(blocker).toMatchObject({ runId: f.runId, runStatus: "cancelled", canContinue: false, canRetry: false, savedMessageCount });
+    expect(blocker.nextAction).toBe(expected);
   });
 
   it("keeps a Retry advice beside an offered Retry", async () => {

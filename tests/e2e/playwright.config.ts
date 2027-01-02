@@ -22,6 +22,8 @@ process.env.PAPERCLIP_CONFIG = PAPERCLIP_CONFIG;
 // Worker processes reload this config; retain the main process's server path
 // for specs that seed historical database state in the throwaway instance.
 process.env.PAPERCLIP_E2E_SERVER_CONFIG ??= PAPERCLIP_CONFIG;
+// The refusal flows need their company IDs before the server starts, one for each flow and width.
+process.env.PAPERCLIP_E2E_REFUSAL_COMPANIES ??= Array.from({ length: 34 }, () => crypto.randomUUID()).join(",");
 // Specs that mint agent JWTs in-process (via createLocalAgentJwt) must derive
 // the same per-instance signing key as the webServer, or verification fails
 // with a 401 instead of authenticating as the agent.
@@ -57,6 +59,7 @@ export const SERIAL_SPECS = [
   "agent-configuration.spec.ts",
   "ai-personal-connection-recovery.spec.ts",
   "classic-workspace.spec.ts",
+  "retry-new-conversation.fork.spec.ts",
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
   "decisions-tab-strip-overflow.fork.spec.ts",
@@ -132,7 +135,7 @@ export default defineConfig({
   testMatch: "**/*.spec.ts",
   // These suites target dedicated multi-user configurations/ports and are
   // intentionally not part of the default local_trusted e2e run.
-  testIgnore: ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "primary-agent-listing.fork.spec.ts", "sidebar-follows-mark.fork.spec.ts", "sidebar-chat-filter.fork.spec.ts", "chat-messages-in-a-row.fork.spec.ts", "invite-binds-primary.fork.spec.ts", "own-computer-rule-for-owners.fork.spec.ts", "own-computer-who-starts.fork.spec.ts"],
+  testIgnore: ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "primary-agent-listing.fork.spec.ts", "sidebar-follows-mark.fork.spec.ts", "sidebar-chat-filter.fork.spec.ts", "chat-messages-in-a-row.fork.spec.ts", "invite-binds-primary.fork.spec.ts", "agent-retry-switch.fork.spec.ts", "own-computer-rule-for-owners.fork.spec.ts", "own-computer-who-starts.fork.spec.ts"],
   timeout: 60_000,
   expect: { timeout: 10_000 },
   retries: 0,
@@ -184,6 +187,7 @@ export default defineConfig({
       ...process.env,
       NODE_ENV: "test",
       PAPERCLIP_E2E_BUILD_UI: SKIP_UI_BUILD ? "0" : "1",
+      PAPERCLIP_REFUSED_TASK_CARD_DELAY_COMPANY_IDS: process.env.PAPERCLIP_E2E_REFUSAL_COMPANIES,
       PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
       HEARTBEAT_SCHEDULER_INTERVAL_MS: process.env.HEARTBEAT_SCHEDULER_INTERVAL_MS ?? "10000",
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.resolve(import.meta.dirname, "fixtures/agent-chat-github.mjs")} --import=${path.resolve(import.meta.dirname, "fixtures/ai-connection-provider.mjs")}`,

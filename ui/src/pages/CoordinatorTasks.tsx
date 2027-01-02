@@ -10,7 +10,7 @@ import { ListChecks, SearchX } from "lucide-react";
 import { accessApi } from "@/api/access";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyLabelsQuery } from "@/lib/company-labels-query";
-import { attentionApi } from "@/api/attention";
+import { attentionTasksQuery } from "@/lib/attention-query";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { EmptyState } from "@/components/EmptyState";
@@ -32,14 +32,16 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSha
 import { collectLiveIssueIds } from "@/lib/liveIssueIds";
 import { formatUserLabel } from "@/lib/assignees";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
-import { coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
+import { useAttentionDeadline } from "@/hooks/useAttentionDeadline";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
 import { defaultIssueFilterState, issueUpdatedServerBefore, readIssueUpdatedParams, writeIssueUpdatedParams, type IssueFilterState } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { loadTaskListView, saveTaskListView, taskListViews, taskListViewStorageKey, type TaskListView } from "@/lib/task-list-views";
 import { normalizeTaskViewKey, ORGANIZATION_SCOPED_PARAMS, taskView } from "@/lib/task-views";
-import type { Issue } from "@paperclipai/shared";
+import { INBOX_MINE_ISSUE_STATUS_FILTER, type Issue } from "@paperclipai/shared";
+import { FloatTasks } from "@/float/tasks/FloatTasks";
+import { isFloat } from "@/float/float";
 
 const pageSize = 200;
 
@@ -130,6 +132,8 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const archivedView = urlView === "archived";
   const hideArchived = view === "inbox" || view === "unread";
   const inboxArchive = userId && !needsAttention ? (archivedView ? "archived" : "include") : undefined;
+  // Float shows Mine on this page too: the tasks the Inbox's Mine tab lists.
+  const floatMine = isFloat() && urlView === "mine" && !!userId;
   const getArchiveAction = useTaskArchiveAction(companyId, userId);
   const query = params.get("q") ?? "";
   const [searchDraft, setSearchDraft] = useOptimistic(query);
@@ -153,7 +157,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   useEffect(() => { setBreadcrumbs([{ label: "Tasks" }]); }, [setBreadcrumbs]);
 
   const tasks = useInfiniteQuery({
-    queryKey: [...queryKeys.issues.list(companyId!), "coordinator-table", "index", userId, deferredQuery, participantAgentId, workspaceIds, originKind, serverSortField, serverSortDir, includeBlockedBy, updatedBefore ?? "__any__", view === "unread", hideArchived, PERSONAL_ARCHIVE_QUERY_KEY, inboxArchive],
+    queryKey: [...queryKeys.issues.list(companyId!), "coordinator-table", "index", userId, deferredQuery, participantAgentId, workspaceIds, originKind, serverSortField, serverSortDir, includeBlockedBy, updatedBefore ?? "__any__", view === "unread", hideArchived, PERSONAL_ARCHIVE_QUERY_KEY, inboxArchive, ...(floatMine ? ["float-mine"] : [])],
     queryFn: async ({ pageParam, signal }) => {
       const pages = await Promise.all((workspaceIds.length ? workspaceIds : [undefined]).map(workspaceId => issuesApi.listCompact(companyId!, {
       projection: "index", limit: pageSize, offset: pageParam, includeAgentCreatedTasks: true, includeRoutineExecutions: true,
@@ -162,6 +166,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
       unreadForUserId: view === "unread" ? "me" : undefined,
       inboxArchivedByUserId: hideArchived && userId ? "me" : undefined,
       inboxArchive,
+      ...(floatMine ? { touchedByUserId: "me", inboxArchivedByUserId: "me", status: INBOX_MINE_ISSUE_STATUS_FILTER } : {}),
       }, { signal })));
       return { items: pages.flat(), hasNextPage: pages.some(page => page.length === pageSize) };
     },
@@ -169,8 +174,8 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     getNextPageParam: (last, _pages, offset) => last.hasNextPage ? offset + pageSize : undefined,
     enabled: !!companyId && !needsAttention && (!archivedView || !!userId),
   });
-  const attention = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
-    queryFn: () => attentionApi.taskIndex(companyId!), enabled: !!companyId && !!userId && needsAttention });
+  const attention = useQuery({ ...attentionTasksQuery(companyId!, userId), enabled: !!companyId && !!userId && needsAttention });
+  useAttentionDeadline(companyId, userId, needsAttention ? attention.data : undefined, attention.dataUpdatedAt);
   // Resolve every pending task in bounded index batches, including tasks outside
   // the first list page. Keep full task enrichment out of the collection read.
   const attentionScope = JSON.stringify([companyId, userId, needsAttention, deferredQuery, participantAgentId, workspaceIds, originKind, includeBlockedBy]);
@@ -348,6 +353,15 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
 
   if (!companyId) return <EmptyState icon={ListChecks} message="Select an organization to view tasks." />;
   if (archivedView && identitySettled && !userId) return <EmptyState icon={ListChecks} message="Sign in to view archived tasks." />;
+  // Float draws this page itself, from the same reads.
+  if (isFloat()) return <FloatTasks companyId={companyId} userId={userId} view={urlView} listRef={listRef} collection={collection}
+    query={searchDraft} onQueryChange={value => startTransition(() => { setSearchDraft(value); collection.setQuery(value); })}
+    filters={{ enableRoutineTasksFilter: true, state: collection.filters, onChange: updateFilters, activeFilterCount: collection.activeFilterCount,
+      agents: agents.data ?? [], projects: projects.data ?? [], labels: labels.data ?? [], currentUserId: userId, creators: collection.creators }}
+    sort={sort} pending={!!pending} error={error} onRetry={retry} rowDetailsError={rowDetailsError} onRetryRowDetails={() => void retryRowDetails()}
+    enrich={enrichIssueRow} agents={agents.data} onUpdateIssue={(id, data) => update.mutate({ id, data })}
+    pagination={{ hasMore: !!tasks.hasNextPage, isLoadingMore, error: loadMoreError, loadMore }}
+    issueLinkState={issueLinkState} getArchiveAction={getArchiveAction} />;
   return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><section ref={listRef} className="coordinator-task-list task-row-design-preview flex min-w-0 flex-col gap-8" aria-label="Tasks">
     <TaskListToolbar view={view} onViewChange={setView} viewControl={viewControl}
       query={searchDraft} onQueryChange={value => startTransition(() => {

@@ -61,6 +61,8 @@ import { useStagedIssueFiles } from "../hooks/useStagedIssueFiles";
 import { readStagedIssueFiles, writeStagedIssueFiles, type StagedIssueFile } from "../lib/staged-issue-files";
 import { isImageAttachment } from "./task-chat/task-chat-attachments";
 import { hasActiveCloudTrialAgents, requestCloudTrialConnectModal, type CloudTrialInferenceStatusCompat } from "@/lib/cloud-trial-gate";
+import { FloatNewTaskFoot, FloatNewTaskHead, useFloatNewTask } from "@/float/new-task/FloatNewTask";
+import { isFloat } from "@/float/float";
 
 const DRAFT_KEY = "paperclip:issue-draft";
 /** A create that is waiting to resend: its request body and idempotency key. */
@@ -468,6 +470,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const active = useRef(true);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   const unboundFormDraft = useRef<IssueDraft | null>(null);
+  const float = isFloat();
+  const floatStep = useFloatNewTask(newIssueOpen);
   const visualViewportLayout = useVisualViewportLayout(newIssueOpen);
   const dialogBodyRef = useRef<HTMLDivElement>(null);
   const tabPending = useRef(false);
@@ -1427,6 +1431,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const selectedReusableWorktree = selectableReusableWorkspaces.find((workspace) => workspace.id === selectedExecutionWorkspaceId);
   const worktreeSelectionIncomplete = canChooseWorktrees && executionWorkspaceMode === "reuse_existing"
     && (worktreesLoading || worktreesError || !selectedReusableWorktree);
+  // What holds Start back and is chosen among the other fields brings them into sight.
+  const floatAll = floatStep.all || Boolean(closedReason || sandboxSizeRefusal || (worktreeSelectionIncomplete && !worktreesLoading));
   const recentProjectIds = useMemo(() => getRecentProjectIds(), [newIssueOpen]);
   const assigneeOptions = useMemo<InlineEntityOption[]>(
     () => [
@@ -1580,8 +1586,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       <DialogContent
         showCloseButton={false}
         aria-describedby={undefined}
-        style={dialogViewportStyle}
-        className={`flex max-h-(--new-issue-dialog-height) flex-col gap-0 ${uiStyle("overflow-hidden rounded-(--radius-task-composer)", "")} border-0 bg-transparent p-0 shadow-none sm:max-w-2xl`}
+        style={float ? entityPickerViewportStyle : dialogViewportStyle}
+        className={`flex max-h-(--new-issue-dialog-height) flex-col gap-0 ${uiStyle("overflow-hidden rounded-(--radius-task-composer)", "")} border-0 bg-transparent p-0 shadow-none sm:max-w-2xl${float ? " fl-new-task" : ""}`}
+        data-step={float ? (floatAll ? "all" : "ask") : undefined}
         onKeyDown={handleKeyDown}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
@@ -1603,12 +1610,16 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
             event.preventDefault();
           }
         }}
+        {...(float ? floatStep.keyboard : undefined)}
       >
         <DialogTitle className="sr-only">{isSubIssueMode ? "New sub-task" : "New task"}</DialogTitle>
+        {float ? <FloatNewTaskHead title={isSubIssueMode ? "New sub-task" : "New task"} body={dialogBodyRef}
+          start={selectedAssigneeAgentId && status !== "backlog" ? "Start" : "Create"}
+          onCancel={closeNewIssue} cancelDisabled={submittingRecoveredCreate} /> : null}
         <div
           ref={dialogBodyRef}
           data-new-issue-body=""
-          className="min-h-0 overflow-y-auto overscroll-contain"
+          className={`min-h-0 overflow-y-auto overscroll-contain${float ? " fl-new-task-body" : ""}`}
           onKeyDownCapture={(event) => {
             tabPending.current = event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey;
           }}
@@ -1636,7 +1647,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
               workMode={workMode}
               onWorkModeChange={setWorkMode}
               disabled={Boolean(visiblePending) || !effectiveCompanyId}
-              placeholder="Describe a task…"
+              placeholder={float ? "What should get done?" : "Describe a task…"}
               mobile={isMobile}
               mentions={mentionOptions}
               companyId={effectiveCompanyId}
@@ -1983,6 +1994,13 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
             />
           </TaskChatPresentationProvider>
           </TaskMentionPickerContext.Provider>
+          {float ? <FloatNewTaskFoot onMore={floatAll ? undefined : floatStep.showAll} facts={floatAll ? [] : [
+            assigneeValue && `For ${selectedAssigneeUserId && selectedAssigneeUserId === currentUserId ? "you" : assigneeOptions.find((option) => option.id === assigneeValue)?.label ?? "…"}`,
+            currentProject && `In ${currentProject.name}`,
+            workMode !== "standard" && (workMode === "planning" ? "Plan mode" : "Ask mode"),
+            effectivePrivate && "Private",
+            sandboxSize && `${sandboxLabel(sandboxSize)} sandbox`,
+          ]} /> : null}
         </div>
       </DialogContent>
     </Dialog>

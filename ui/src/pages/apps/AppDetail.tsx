@@ -73,6 +73,7 @@ import { actionPermissionMutation } from "./app-detail/action-permissions";
 import { RailwayAccessPanel } from "./app-detail/RailwayAccessPanel";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
 import { AccessRetryBanner } from "./app-detail/AccessRetryBanner";
+import { AccessTakenAwayNote, appAccessRules } from "./app-detail/AccessTakenAwayNote.fork";
 import { CatalogErrorActions, FinishSetupCard } from "./app-detail/DraftAndErrorCards";
 import { StoredContentDeletionRow } from "./app-detail/StoredContentDeletion";
 import {
@@ -95,6 +96,7 @@ import {
 } from "./connection-owner";
 import { describeError, errorStatus } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { useShortMenus } from "@/hooks/useShortMenus";
 
 const APP_OAUTH_OUTCOME_CHANNEL = "paperclip.app-oauth-outcome";
 const OAUTH_POLL_TIMEOUT_MS = 5 * 60 * 1000;
@@ -340,6 +342,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   // A connection made from the catalog belongs to a plugin page; anything else goes back to the marketplace.
   const pluginHref = logoEntry ? appPluginHref(appGalleryPluginKey(appDefinitionSlug(logoEntry))) : null;
   const successNoticeShownFor = useRef<string | null>(null);
+  const { short } = useShortMenus();
 
   useEffect(() => {
     if (
@@ -389,8 +392,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     catalog,
     onError: error => pushToast({ title: "Couldn't save that", body: describeError(error).body, tone: "error" }),
   });
-  const profile = useMemo(
-    () => (profilesQuery.data?.profiles ?? []).find((p) => p.profileKey === `app:${connectionId}`),
+  const { inForce: profile, missing: missingAccessRules } = useMemo(
+    () => appAccessRules(profilesQuery.data?.profiles, connectionId),
     [profilesQuery.data, connectionId],
   );
   const savedEnabledIds = useMemo(() => enabledCatalogIds(profile), [profile]);
@@ -1021,7 +1024,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 pb-12">
       {workspaceGate.dialog}
       <div className="flex flex-col gap-4">
-      <ConnectionBackLink label={pluginHref ? baseAppName : "Plugins"} href={pluginHref ?? "/apps"} />
+      <ConnectionBackLink label={pluginHref ? baseAppName : short ? "Connections" : "Plugins"} href={pluginHref ?? "/apps"} />
       <AppDetailHeader
         appName={appName}
         connection={connection}
@@ -1118,6 +1121,9 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
         />
       )}
 
+      {!isSetupIncomplete && connection.connectionPurpose === "tool" && catalog.length > 0 && (
+        <AccessTakenAwayNote missing={missingAccessRules} canConfigure={grantsQuery.data?.capabilities.canConfigure === true} />
+      )}
       {activeTab === "review" && (
         isSetupIncomplete
           ? <section className="rounded-lg border border-border bg-muted/40 px-4 py-4 text-sm text-muted-foreground">

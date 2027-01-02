@@ -5,13 +5,14 @@ import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import { expect, onTestFinished } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
   issues, nativeRunFinalizations } from "@paperclipai/db";
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt as nativeTest,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { HANDED_ON_FOR, NOT_ON_THEIR_ACCESS, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -159,7 +160,7 @@ child.on('exit', code => process.exit(code ?? 0));
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     // A session's Runner state: a replaced session starts in a new directory and stays there.
     const stateDirectories = new Map<string, string>();
-    const gates: { beforeClaim?: (runId: string) => Promise<void> } = {};
+    const gates: { beforeSelection?: (runId: string) => Promise<void>; beforeClaim?: (runId: string) => Promise<void> } = {};
     async function driver(execution: NativeExecutionInput, replacement = false) {
       const { runId } = execution.binding, sessionId = execution.session.normalizedSessionId!;
       if (replacement) stateDirectories.set(sessionId, join(root, `replacement-${runId}`));
@@ -185,7 +186,13 @@ child.on('exit', code => process.exit(code ?? 0));
         return bundle.transport;
       } });
     }
-    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
+    // The run is claimed and has not chosen its runtime: a Stop here gives its messages back to their sender.
+    const beforeNativeRuntimeSelection = async (runId: string) => {
+      const gate = gates.beforeSelection;
+      delete gates.beforeSelection;
+      await gate?.(runId);
+    };
+    const heartbeat = heartbeatService(db, { beforeNativeRuntimeSelection, nativeSessionBackendFactory: execution => {
       // Called once the runtime chose the native path for the run (its receipt is saved), before its session opens.
       const gate = gates.beforeClaim;
       delete gates.beforeClaim;
@@ -286,6 +293,7 @@ child.on('exit', code => process.exit(code ?? 0));
     const ids = (turn: Turn) => turn.messages.map(message => message.id);
     /** The server that recorded this run's opening knew no more than what the opening carried whole. */
     const asOlderServer = (runId: string) => db.update(heartbeatRuns).set({
+      contextSnapshot: sql`${heartbeatRuns.contextSnapshot} #- '{executionContinuation,resumeDelta,owedMessageIds}' #- '{executionContinuation,resumeDelta,historyAccounted}'`,
       runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'nativeOpeningHistory'` }).where(eq(heartbeatRuns.id, runId));
     return { db, heartbeat, companyId, agentId, issueId, avery, blake, helper, old, gates, stop, runs, turns, drain, say, wake, send, ids, asOlderServer, readAsTold,
       refuseNextResume: () => writeFile(refuseResume, ""), crashNextResume: () => writeFile(crashOnResume, ""),
@@ -302,6 +310,8 @@ child.on('exit', code => process.exit(code ?? 0));
     const block = prompt.split("\n").find(line => line.startsWith('{"version":1,'));
     return json(JSON.parse(block!)).messages as Shown[];
   };
+  /** The turn says how many new messages wait for a later one. */
+  const waitingIn = (turn: Turn) => Number(/(\d+) more new messages? do(?:es)? not fit in this turn\./.exec(turn.text)?.[1] ?? 0);
   /** The messages of a turn that have a sentence beside them. */
   const notes = (messages: Shown[]) => messages.flatMap(({ id, note }) => note ? [[id, note]] : []);
 
@@ -596,8 +606,8 @@ child.on('exit', code => process.exit(code ?? 0));
       .toEqual([[], [[big[0]!.id, SHORTENED_BEFORE_LATER], [big[1]!.id, SHORTENED_BEFORE_LATER]], []]);
   }, 300_000);
 
-  // Not one of them fits whole beside the others' long cuts. Each turn still carries at least one whole, also when every
-  // wake brings a long message of its own.
+  // Not one of them fits whole beside the others' long cuts. The first turn shows them all. Each turn carries at least one
+  // whole, also when every wake brings a long message of its own.
   realProcessIt.each([[11, 100_000, 10], [3, 230_000, 10], [2, 239_000, 10], [3, 230_000, 18_000]] as const)(
     "sends each of %i messages of %i characters whole, as its turns say (wakes of %i)", async (count, size, wakeSize) => {
       const t = await task();
@@ -610,12 +620,14 @@ child.on('exit', code => process.exit(code ?? 0));
       while (waiting.size) {
         const { turn, comment } = await t.send(`Next: ${"w".repeat(wakeSize)}`);
         expect(turn.compact).toBe(true);
-        expect(t.ids(turn), "every one that waits, in the order of writing").toEqual([...big.filter(({ id }) => waiting.has(id)), comment].map(({ id }) => id));
+        const shown = new Set(t.ids(turn)), cut = turn.messages.filter(({ bodyTruncated }) => bodyTruncated).length;
+        expect(t.ids(turn), "in the order of writing").toEqual([...big.filter(({ id }) => waiting.has(id) && shown.has(id)), comment].map(({ id }) => id));
+        expect(cut, "the cuts stand in the first turn only").toBe(left.length ? 0 : waiting.size - turn.messages.length + 1 + cut);
         for (const message of turn.messages) if (!message.bodyTruncated) {
           expect(message.body).toBe([...big, comment].find(({ id }) => id === message.id)!.body);
           waiting.delete(message.id);
         }
-        expect(/(\d+) earlier messages? (?:is|are) shortened here/.exec(turn.text)?.[1] ?? "0", "what the turn says").toBe(String(waiting.size));
+        expect(Number(/(\d+) earlier messages? (?:is|are) shortened here/.exec(turn.text)?.[1] ?? 0) + waitingIn(turn), "what the turn says").toBe(waiting.size);
         expect(waiting.size, `whole in turn ${left.length + 1}`).toBeLessThan(left.at(-1) ?? count);
         left.push(waiting.size);
       }
@@ -633,7 +645,7 @@ child.on('exit', code => process.exit(code ?? 0));
     const sent: Sent[] = [];
     for (const body of ["And May.", "And June.", "And July.", "And August."]) sent.push(await t.send(body));
     const whole = sent.map(({ turn }) => turn.messages.filter(message => !message.bodyTruncated).map(({ id }) => id));
-    expect(whole).toEqual([[note.id], [big[1]!.id], [big[0]!.id], []].map((ids, index) => [...ids, sent[index]!.comment.id]));
+    expect(whole).toEqual([[note.id], [big[0]!.id], [big[1]!.id], []].map((ids, index) => [...ids, sent[index]!.comment.id]));
   }, 300_000);
 
   // The third message, which wakes the agent, corrects the second. The three are over the limit together.
@@ -660,7 +672,7 @@ child.on('exit', code => process.exit(code ?? 0));
     expect([second, third, fourth].map(({ turn }) => notes(turn.messages))).toEqual([[], [[total.id, SHORTENED_BEFORE_LATER]], []]);
   }, 300_000);
 
-  // The writer corrects it at once, and the turn after that has no room for it either: it stays owed until one carries it whole.
+  // The writer corrects it at once. Then a wake brings a message as long: the one that has waited comes whole, and the wake's own follows.
   realProcessIt.each(["a person's long message", "a helper's handoff"] as const)("keeps %s owed after a turn shortened it beside its correction, until it has gone out whole", async what => {
     const t = await task(), by = what === "a helper's handoff" ? t.helper : t.avery;
     await t.send("Please check April.");
@@ -671,13 +683,13 @@ child.on('exit', code => process.exit(code ?? 0));
     const shown = [second, third, fourth, fifth].map(({ turn }) => turn.messages.map(({ id, bodyTruncated }) => [id, bodyTruncated ? "shortened" : "whole"]));
     expect(shown).toEqual([
       [[long.id, "shortened"], [second.comment.id, "whole"]],
-      [[long.id, "shortened"], [third.comment.id, "whole"]],
-      [[long.id, "whole"], [fourth.comment.id, "whole"]],
+      [[long.id, "whole"], [third.comment.id, "shortened"]],
+      [[third.comment.id, "whole"], [fourth.comment.id, "whole"]],
       [[fifth.comment.id, "whole"]],
     ]);
     for (const { turn } of [second, third]) expect(turn.text).toContain("1 earlier message is shortened here; it follows whole.");
-    expect(fourth.turn.messages[0]!.body).toBe(long.body);
-    expect(notes(fourth.turn.messages)).toEqual([[long.id, SHORTENED_BEFORE_LATER]]);
+    expect(third.turn.messages[0]!.body).toBe(long.body);
+    expect([third, fourth].map(({ turn }) => notes(turn.messages))).toEqual([[[long.id, SHORTENED_BEFORE_LATER]], [[third.comment.id, SHORTENED]]]);
   }, 300_000);
 
   // Alone it fits in a short turn, but only just: not beside its correction. The largest one leaves room for a few words.
@@ -777,6 +789,231 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(delta.map(message => message.id)).toEqual([refused.id, next.comment.id]);
     const third = await t.send("And July.");
     expect(t.ids(third.turn)).toEqual([third.comment.id]);
+  }, 300_000);
+
+  /** These messages wake the agent, and their sender presses Stop before their run has a turn. Each gets a note from then on. */
+  async function takeBack(t: Awaited<ReturnType<typeof task>>, ids: string[]) {
+    const before = (await t.turns()).length;
+    t.gates.beforeSelection = async runId => { expect(await t.stop(runId)).toBe(200); };
+    await t.wake(ids.at(-1)!, t.avery, { wakeCommentIds: ids });
+    await t.drain();
+    const run = (await t.runs()).at(-1)!;
+    expect(json(json(run.resultJson).personStop).returned, "what the Stop gave back").toEqual(ids);
+    expect(await t.turns(), "no turn carried them").toHaveLength(before);
+  }
+  const TAKEN_BACK = "[Its sender stopped this ";
+
+  // The Stop changes what the server says of the message, not the message itself. The long opening has no room for it.
+  // Neither does an older server's receipt tell that an opening left it out.
+  realProcessIt.each(["under this server", "after the server was updated", "before the server was updated"] as const)("tells a conversation once that a message it knows was taken back, when long openings left that out (a Stop %s)", async when => {
+    const t = await task();
+    const may = await t.say("Check May.");
+    const first = await t.send("Please check April.");
+    expect(first.turn.text).toContain(may.body);
+    if (!when.startsWith("under")) await t.asOlderServer(first.run.id);
+    await takeBack(t, [may.id]);
+    for (let index = 0; index < 8; index += 1) await t.say(`Note ${index}: ${"n".repeat(15_500)}`, t.helper);
+    await t.db.update(issues).set({ description: "April to July." }).where(eq(issues.id, t.issueId));
+    const june = await t.send("Check June.");
+    expect(june.turn).toMatchObject({ compact: false, thread: first.turn.thread });
+    expect(june.turn.text, "the long opening left it out").not.toContain(may.id);
+    if (when.startsWith("before")) {
+      await t.asOlderServer(june.run.id);
+      const again = await t.send("And the rest of June.");
+      expect(again.turn).toMatchObject({ compact: false, thread: first.turn.thread });
+      expect(again.turn.text, "the next one too").not.toContain(may.id);
+    }
+    const july = await t.send("Check July.");
+    expect(july.turn).toMatchObject({ compact: true, thread: first.turn.thread });
+    expect(july.turn.messages.filter(({ id }) => id === may.id)).toEqual([expect.objectContaining({ body: expect.stringMatching(/^\[Its sender stopped this after .*\] Check May\.$/) })]);
+    const august = await t.send("Check August.");
+    expect(t.ids(august.turn)).toEqual([august.comment.id]);
+  }, 300_000);
+
+  // Taken back before the agent ever read them. The call that reads what was left out returns every message as it was
+  // written, without the note.
+  realProcessIt.each([[0], [3, 26]] as const)("names no call that reads a message which was taken back, and sends its note in the next turn (%i, %s)", async (...places) => {
+    const t = await task({ history: 6 });
+    const all: Array<typeof issueComments.$inferSelect> = [], back = new Set<string>();
+    for (let index = 0; index < 106; index += 1) {
+      all.push(await t.say(`Note ${index}: ${"n".repeat(6_000)} END OF NOTE ${index}.`));
+      if (places.some(place => place === index)) back.add(all[index]!.id);
+    }
+    await takeBack(t, [...back]);
+    const first = await t.send("Please check all the others.");
+    expect(inLongOpening(first.turn).filter(({ id }) => back.has(id)), "the first opening left them out").toEqual([]);
+    const told = await t.readAsTold(first.turn), count = Number(/(\d+) of the older messages omitted here/.exec(first.turn.text)?.[1]);
+    expect(told.length, "the calls reach behind them").toBeGreaterThan(places.at(-1)!);
+    expect(told.map(({ id }) => id), "each of the others, in order").toEqual(all.filter(({ id }) => !back.has(id)).slice(0, told.length).map(({ id }) => id));
+    // The last page can go on a little.
+    expect(told.length - count, "beyond the number in the note").toBeLessThan(20);
+    expect(count).toBeGreaterThan(0);
+    const second = await t.send("Anything missing?");
+    expect(second.turn).toMatchObject({ compact: true, thread: first.turn.thread });
+    expect(second.turn.messages.filter(({ id }) => back.has(id)).map(({ body }) => body.slice(0, TAKEN_BACK.length))).toEqual([...back].map(() => TAKEN_BACK));
+    process.stderr.write(`[taken back at ${places.join(", ")}] the calls read ${told.length}; the next turn: ${second.turn.messages.filter(message => !message.bodyTruncated).length} whole of ${second.turn.messages.length}\n`);
+    const waiting = new Set(second.turn.messages.filter(({ id, bodyTruncated }) => bodyTruncated && !back.has(id)).map(({ id }) => id));
+    const third = await t.send("And now?");
+    expect(t.ids(third.turn), "only what was shortened, and no note again").toEqual([...all.filter(({ id }) => waiting.has(id)), third.comment].map(({ id }) => id));
+  }, 300_000);
+
+  // Even cut they don't fit in one turn. A long opening has no room for them either, behind what was written since.
+  realProcessIt("tells a conversation of 111 messages that were taken back, a group at a time", async () => {
+    const t = await task(), back: string[] = [];
+    for (let index = 0; index < 110; index += 1) back.push((await t.say(`Note ${index}: ${"n".repeat(6_000)} END`)).id);
+    back.push((await t.say("Check May.")).id);
+    const first = await t.send("Please check April.");
+    expect(first.turn.text).toContain("Check May.");
+    await t.asOlderServer(first.run.id);
+    await takeBack(t, back);
+    for (let index = 0; index < 8; index += 1) await t.say(`Handover ${index}: ${"h".repeat(15_500)}`, t.helper);
+    await t.db.update(issues).set({ description: "April to July." }).where(eq(issues.id, t.issueId));
+    const sent: Sent[] = [];
+    for (const month of ["June", "July", "August", "September"]) sent.push(await t.send(`Check ${month}.`));
+    process.stderr.write(`[111 taken back] ${sent.map(({ turn }) => `${turn.compact ? "short" : "long"} ${Buffer.byteLength(turn.text)} bytes, ${
+      turn.messages.filter(({ id }) => back.includes(id)).length} notes, ${waitingIn(turn)} wait`).join("; ")}\n`);
+    expect(new Set([first, ...sent].map(({ turn }) => turn.thread)).size, "one conversation").toBe(1);
+    expect(sent.map(({ turn }) => turn.compact)).toEqual([false, true, true, true]);
+    const noted = sent.flatMap(({ turn }) => turn.messages.filter(({ id }) => back.includes(id)));
+    for (const { body } of noted) expect(body.slice(0, TAKEN_BACK.length)).toBe(TAKEN_BACK);
+    expect(noted.map(({ id }) => id).sort(), "each of them, once").toEqual([...back].sort());
+    expect(waitingIn(sent[1]!.turn), "the turn says how many wait").toBeGreaterThan(0);
+    expect(sent[1]!.turn.text).toContain("took them back: do not act on an older request that you have not looked up again.");
+    expect(t.ids(sent[3]!.turn)).toEqual([sent[3]!.comment.id]);
+  }, 300_000);
+
+  // The same number of messages that stand. Each wake brings a long one of its own.
+  realProcessIt.each([10, 100_000] as const)("brings 160 new messages whole over several short turns (wakes of %i characters)", async wakeSize => {
+    const t = await task();
+    const first = await t.send("Please check April.");
+    const all: Array<typeof issueComments.$inferSelect> = [];
+    for (let index = 0; index < 160; index += 1) all.push(await t.say(`Note ${index}: ${"n".repeat(6_000)} END`, index % 2 ? t.avery : t.blake));
+    const waiting = new Map(all.map(comment => [comment.id, comment.body])), left: number[] = [];
+    while (waiting.size) {
+      const { turn, comment } = await t.send(`Next: ${"w".repeat(wakeSize)}`);
+      expect(turn).toMatchObject({ compact: true, thread: first.turn.thread });
+      expect(Buffer.byteLength(JSON.stringify(turn.text)), "the size of one turn").toBeLessThan(260_000);
+      expect(t.ids(turn), "the wake's own").toContain(comment.id);
+      const before = [...waiting.keys()], whole = turn.messages.filter(({ bodyTruncated }) => !bodyTruncated);
+      waiting.set(comment.id, comment.body);
+      for (const { id, body } of whole) {
+        expect(body).toBe(waiting.get(id));
+        waiting.delete(id);
+      }
+      const came = whole.map(({ id }) => id).filter(id => id !== comment.id);
+      expect(came.length, `whole in turn ${left.length + 1}`).toBeGreaterThan(0);
+      if (waitingIn(turn)) expect(came, "the oldest of those that wait").toEqual(before.slice(0, came.length));
+      left.push(waiting.size);
+      const cut = turn.messages.filter(({ bodyTruncated }) => bodyTruncated).length;
+      expect(waitingIn(turn) + cut, "what the turn says").toBe(waiting.size);
+    }
+    process.stderr.write(`[160 new, wakes of ${wakeSize}] still to come after each turn: ${left.join(", ")}\n`);
+    const last = await t.send("Anything missing?");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  /** The messages that the turn shows cut for the last time. */
+  const notComing = (turn: Turn) => turn.compact ? json(json(JSON.parse(String(json(JSON.parse(turn.text.split("\n")[0]!)).events).split("\n")[0]!)).notComingWhole).messageIds as string[] ?? [] : [];
+
+  // Each one fits in a turn by itself, and only just. What the turn says of the others takes the room.
+  realProcessIt("does not promise 12 sheets again and again when none of them fits whole beside what the turn says", async () => {
+    const t = await task({ history: 6 });
+    const sheet = (index: number) => `Sheet ${String(index).padStart(2, "0")}: ${'"",'.repeat(14_972)}END`;
+    await t.send("Please check April.");
+    const zero = await t.say(sheet(0)), may = await t.send("Next.");
+    expect(may.turn.messages, "one of them arrives whole").toEqual([zero, may.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    const sheets: string[] = [];
+    for (let index = 1; index <= 12; index += 1) sheets.push((await t.say(sheet(index))).id);
+    const open = new Set(sheets), left: number[] = [];
+    while (open.size) {
+      const { turn, comment } = await t.send("June.");
+      expect(turn.compact).toBe(true);
+      expect(turn.messages.at(-1)).toMatchObject({ id: comment.id, body: comment.body });
+      expect(Buffer.byteLength(JSON.stringify(turn.text)), "the size of one turn").toBeLessThan(260_000);
+      const settled = notComing(turn);
+      for (const message of turn.messages) if (!message.bodyTruncated || settled.includes(message.id)) open.delete(message.id);
+      left.push(open.size);
+      expect(left.length, "turns until each came whole, or cut with the last word on it").toBeLessThan(14);
+    }
+    process.stderr.write(`[12 sheets] open after each turn: ${left.join(", ")}\n`);
+    const last = await t.send("Anything missing?");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  // Neither fits whole beside the other's excerpt. Many small ones go first in the second form.
+  realProcessIt.each([0, 100] as const)("brings two pastes whole that fill a turn each, one after the other (%i notes before them)", async count => {
+    const t = await task({ history: 6 });
+    await t.send("Please check April.");
+    for (let index = 0; index < count; index += 1) await t.say(`Note ${index}: ${"n".repeat(2_800)}`);
+    const paste = (label: string) => t.say(`${label} start. ${"r".repeat(126_990)}Required in the middle of ${label}.${"t".repeat(126_990)} End ${label}.`);
+    const pastes = [await paste("ONE"), await paste("TWO")], whole: string[][] = [];
+    for (let index = 0; whole.flat().length < 2 && index < 8; index += 1) {
+      const { turn } = await t.send("And?");
+      expect(turn.compact).toBe(true);
+      expect(notComing(turn)).toEqual([]);
+      whole.push(pastes.filter(({ id, body }) => turn.messages.some(message => message.id === id && message.body === body)).map(({ id }) => id));
+    }
+    process.stderr.write(`[two pastes, ${count} notes] whole in the turns: ${whole.map(ids => ids.length).join(", ")}\n`);
+    expect(whole.flat().sort(), "each whole, once").toEqual(pastes.map(({ id }) => id).sort());
+    const last = await t.send("Anything missing?");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  // Only the other agent wakes this one, so the person's paste stays the current request. The longer one has no room even beside
+  // the shortest cut of such a message: the second turn says to read it.
+  realProcessIt.each([[120_000, "whole"], [126_990, "not coming"]] as const)("is done with a person's request of 2 x %i characters although another agent's messages wake the agent: %s", async (half, end) => {
+    const t = await task({ history: 6 });
+    await t.send("Please check April.");
+    const paste = await t.say(`START. ${"r".repeat(half)}Required in the middle.${"t".repeat(half)} END.`), shown: string[][] = [];
+    for (let index = 0; index < 3; index += 1) {
+      const { turn, comment } = await t.send(`Update ${index}: ${"h".repeat(30_000)}`, { by: t.helper });
+      shown.push(turn.messages.filter(({ id }) => id === paste.id).map(({ bodyTruncated }) => notComing(turn).includes(paste.id) ? "not coming" : bodyTruncated ? "shortened" : "whole"));
+      expect(t.ids(turn)).toContain(comment.id);
+    }
+    expect(shown).toEqual([["shortened"], [end], []]);
+  }, 300_000);
+
+  realProcessIt("shows the current request in a turn that no message started, when more new ones wait than it can carry", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    for (let index = 0; index < 160; index += 1) await t.say(`Note ${index}: ${"n".repeat(6_000)} END`);
+    const request = await t.say("Check only the last ten.");
+    await wakeWithoutMessage(t);
+    const turn = (await t.turns()).at(-1)!;
+    expect(turn.compact).toBe(true);
+    expect(waitingIn(turn)).toBeGreaterThan(0);
+    expect(turn.messages.at(-1)).toMatchObject({ id: request.id, body: request.body });
+  }, 300_000);
+
+  // The list does not hold a message that waits for a turn of its own, and the call returns it.
+  realProcessIt("names calls that reach every message, also behind one that waits for a turn of its own", async () => {
+    const t = await task({ history: 6 });
+    const all: Array<typeof issueComments.$inferSelect> = [];
+    for (let index = 0; index < 106; index += 1) all.push(await t.say(`Note ${index}: ${"n".repeat(6_000)} END OF NOTE ${index}.`, index === 1 ? t.blake : t.avery));
+    const kept = [all[1]!, all[30]!].map(({ id }) => id);
+    for (const id of kept) {
+      await t.db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, source: "automation", reason: "issue_commented",
+        status: "cancelled", error: NOT_ON_THEIR_ACCESS, finishedAt: new Date(), payload: withQueuedCommentIdsInWakePayload({ issueId: t.issueId, [HANDED_ON_FOR]: t.blake }, [id]) });
+    }
+    await takeBack(t, [all[4]!.id]);
+    const first = await t.send("Please check all the others.");
+    const told = await t.readAsTold(first.turn), count = Number(/(\d+) of the older messages omitted here/.exec(first.turn.text)?.[1]);
+    const others = all.filter(({ id }) => id !== all[4]!.id && !kept.includes(id)).map(({ id }) => id);
+    expect(told.length, "the calls reach behind all three").toBeGreaterThan(30);
+    expect(told.map(({ id }) => id), "each of the others, in order").toEqual(others.slice(0, told.length));
+    expect(told.length - count, "beyond the number in the note").toBeLessThan(20);
+    expect(count).toBeGreaterThan(30);
+  }, 300_000);
+
+  realProcessIt("says once that a long paste was taken back, also while it is its sender's newest message", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const paste = await t.say(`START OF PASTE ${"p".repeat(300_000)} END OF PASTE`);
+    await takeBack(t, [paste.id]);
+    const sent: Sent[] = [];
+    for (let index = 0; index < 3; index += 1) sent.push(await t.send(`Handover ${index}.`, { by: t.helper }));
+    expect(sent.map(({ turn }) => turn.messages.filter(({ id }) => id === paste.id).map(({ body }) => body.slice(0, TAKEN_BACK.length))))
+      .toEqual([[TAKEN_BACK], [], []]);
   }, 300_000);
 
   realProcessIt("counts no delivery to a compaction between two wakes, and stays short after it", async () => {

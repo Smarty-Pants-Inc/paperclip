@@ -126,6 +126,8 @@ describe("instance settings service", () => {
       enableEnvironments: true,
       enableNativeRunner: false,
       remoteWorkspaceStorageEnabled: true,
+      enableStalledRunStop: false,
+      enableQueuedMessageSteerCountdown: false,
       enableAiConnectionRouters: false,
       enableManagedSandboxOnly: false,
       enableIsolatedWorkspaces: true,

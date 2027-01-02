@@ -55,6 +55,12 @@ export interface ExecutionAgentQueue {
 export interface ExecutionProjection {
   /** The board can Stop this run now: any queued or running run, or a failed native run whose retry is still pending. */
   canStop?: boolean;
+  /** The newest receipt about the run's start: whether it waits for the last turn to be saved. Not saving doesn't say that a turn has begun. */
+  turnStart?: { seq: number; saving: boolean; began?: boolean } | null;
+  /** Where the run was last taken up with a new Runner: its last receipt before that, and when. What came before belongs to turns that are over. */
+  attemptStart?: { seq?: number; at?: string } | null;
+  /** Set while the files of this run's ended turn are being saved. Absent once that save ends, or its server is gone. */
+  saving?: boolean;
   phase:
     | "working"
     | "waiting_for_provider"
@@ -103,6 +109,9 @@ export const EXECUTION_RECONCILIATION_CAUSES = [
   "native_continuation_requires_reconciliation",
   "native_provider_side_effect_pending",
   "legacy_execution_requires_reconciliation",
+  // Fork: a stalled turn's stop holds its task (services/stalled-turn.fork.ts). Only a person's message goes on from it.
+  "stalled_conversation_kept",
+  "stalled_stop_unsettled",
 ] as const;
 export function requiresExecutionReconciliation(
   cause: string | null | undefined,
@@ -194,6 +203,8 @@ export interface TaskInterruptionPresentation {
    * after an earlier one of the task had, in vain as well. Plain-language copy only.
    */
   savedFilesMissing?: { title: string; message: string; lost: string; lookedAgainAt?: string };
+  /** Fork: a press on Retry may begin a new conversation, and why. Only for one task that is read by itself. Plain-language copy only. */
+  retryConversation?: { message: string };
   /** With `userAction: "choose_model"`: the configured model id the provider rejected. */
   rejectedModel?: string;
   /** This saved Agent Chat turn can be retried with a different model, not unchanged. */
@@ -222,8 +233,12 @@ export interface TaskInterruptionPresentation {
   observedRunStatus?: string;
   /** That exact attempt carries a person's Stop receipt: the person stopped it, so it is not a failure. */
   observedRunPersonStopped?: boolean;
+  /** A Stop on a failed start withdrew its automatic retry. */
+  stoppedContinuation?: { userId: string | null };
   /** That attempt fell and the server starts again by itself: a Stop of that attempt ends that start, although no run is live. */
   observedRunStartOwed?: true;
+  /** Display only: automatic continuation of this company-stopped task, or its brief Resume window. */
+  companyStopContinuation?: "planned" | { until: string };
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
 }

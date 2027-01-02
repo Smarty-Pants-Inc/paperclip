@@ -1,10 +1,9 @@
 // Fork-only harness: one real operator-managed agy run on the local target, read back over HTTP.
 //
 // The Runner launches an operator's agy only as the OS user whose account home the operator assigned: it compares
-// the assignment with the account database (os.userInfo). A test cannot give itself another account or a private
-// account database here, so the harness runs only on a disposable hosted CI machine, and there it uses that
-// machine's own account and home. Under that home it writes only ~/.gemini (the two credits-off settings; the
-// stand-in adds its launch log) and refuses if ~/.gemini already exists. Everything else, the server stack's HOME
+// the assignment with the account database (os.userInfo). Use only a disposable hosted CI machine or an isolated
+// Linux test namespace with a dedicated temporary OS account. Under that home it writes only ~/.gemini (the two
+// credits-off settings and the stand-in's records) and refuses if ~/.gemini already exists. The stack's HOME
 // and the copy of Node it runs on included, is in its own temporary directory. It removes both when it closes.
 // Anywhere else it refuses. The worker (agy-operator-run.fork.test-worker.ts) runs the real server stack and one
 // wake of the agent; the caller reads the run back through the board's HTTP routes.
@@ -30,6 +29,11 @@ const runnerPackage = resolve(import.meta.dirname, "../../../../packages/papercl
 export const onDisposableCiMachine = process.platform === "linux" && process.env.GITHUB_ACTIONS === "true"
   && Boolean(process.env.RUNNER_TEMP?.trim());
 
+// An isolated Linux test namespace may instead give the process a throwaway OS home on tmpfs.
+export const disposableAgyAccount = onDisposableCiMachine || (process.platform === "linux"
+  && process.env.AGY_TEST_DISPOSABLE_ACCOUNT === "1" && userInfo().homedir === "/tmp/agy-disposable-account"
+  && process.env.HOME === userInfo().homedir);
+
 /** agy's token file when no keyring is available, in ~/.gemini/antigravity-cli. */
 const AGY_CREDENTIAL_FILE = "antigravity-oauth-token";
 
@@ -39,9 +43,65 @@ export const STAND_IN_AGY_REPLY = "Done. PCCONTROL-agy-stand-in-reply";
 /**
  * A stand-in for an installed agy (1.6.0). It answers --version and login --status, then speaks ACP: initialize,
  * session/new, and session/prompt with one reply (STAND_IN_AGY_REPLY) and end_turn. Every launch appends its argv
- * and update switch to <home>/.gemini/launches.
+ * and update switch to <home>/.gemini/launches, and every conversation it opens or resumes a line to
+ * <home>/.gemini/conversations: which one, and the agent's files that its instructions name, as it finds them there.
+ * With `handsIn` it also hands each message's work in, through the tool server that Paperclip named for the conversation.
  */
-export function standInAgy(nodePath = process.execPath): string {
+export function standInAgy(nodePath = process.execPath, handsIn = false): string {
+  const handIn = !handsIn ? "" : `
+let paperclip, current, reply, pending;
+async function handIn(prompt) {
+  const { completionContract, completion } = JSON.parse(prompt[0].text);
+  const ids = completionContract?.criteria.map(({ id }) => id) ?? completion.criterionIds;
+  const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+    ...Object.fromEntries((paperclip.headers ?? []).map(({ name, value }) => [name, value])) };
+  const call = (id, method, params) => fetch(paperclip.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) });
+  await call(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'stand-in', version: '1' } });
+  const hold = current.text.includes('HOLD-FOR-EDIT') && current.text.includes('NOTE-v1');
+  let action, direct;
+  if (hold) {
+    const list = await (await call(4, 'tools/list', {})).text();
+    direct = list.match(/"name"\\s*:\\s*"(app_[^"]*fruit[^"]*)"/)?.[1];
+    if (!direct) {
+      const response = await (await call(6, 'tools/call', { name: 'paperclip_search_assigned_tools', arguments: { query: 'fruit' } })).text();
+      const envelope = JSON.parse(response.slice(response.indexOf('{')));
+      const data = envelope.result?.structuredContent ?? (envelope.result?.content?.[0]?.text?.startsWith('{') ? JSON.parse(envelope.result.content[0].text) : {});
+      action = data.tools?.find(t => t.name.includes('fruit'));
+    }
+  }
+  if (/ENTRY-v[12]/.test(current.text)) {
+    const skill = await (await call(3, 'tools/call', { name: 'read_assigned_skill',
+      arguments: { skill: 'orchard', path: 'SKILL.md', offset: 0 } })).text();
+    const historyPath = store + '/history-' + current.sessionId;
+    const history = fs.existsSync(historyPath) ? JSON.parse(fs.readFileSync(historyPath, 'utf8')) : [];
+    // The model sees the saved messages, the current append and the read of the pinned skill.
+    // Only a new conversation chooses a word. Never recover it from the task or the wake.
+    const request = { history, initial: history[0]?.system ?? current.text, system: current.text, prompt: prompt[0].text, skill };
+    reply = request.history[0]?.word ?? 'orchid-' + require('node:crypto').randomBytes(6).toString('hex');
+    const entry = { prompt: request.prompt, word: reply, system: request.system };
+    fs.writeFileSync(historyPath, JSON.stringify([...history, entry]), { mode: 0o600 });
+    const evidence = message => ({ word: message.word, first: message.prompt.includes('Choose a flower') });
+    fs.appendFileSync(store + '/requests', JSON.stringify({ sessionId: current.sessionId, pid: process.pid,
+      prior: request.history.map(evidence), ...evidence(entry), original: request.initial.match(/NOTE-v[12]/)?.[0], skill: request.skill.match(/SKILL-v[12]/)?.[0],
+      note: request.system.match(/NOTE-v[12]/)?.[0], entry: request.system.match(/ENTRY-v[12]/)?.[0] }) + '\\n');
+  }
+  if (hold) {
+    await new Promise(resolve => {
+      const watch = fs.watch(store, check);
+      function check() { if (fs.existsSync(store + '/edited')) { watch.close(); resolve(); } }
+      check();
+    });
+    const tool = direct ? { name: direct, arguments: {} } :
+      { name: 'paperclip_call_assigned_tool', arguments: { name: action?.name, ref: action?.ref, arguments: {} } };
+    const result = await (await call(5, 'tools/call', tool)).text();
+    if (result.includes('NOTE-v2')) throw new Error('New instructions delivered to the old process');
+    return false;
+  }
+  await call(2, 'tools/call', { name: 'paperclip_finish', arguments: { reportedWorkDisposition: 'done', summary: 'Done.',
+    completionClaim: { contractRevision: String((completionContract ?? completion).revision), objectiveSatisfied: true, remainingWork: [],
+      criteria: ids.map(criterionId => ({ criterionId, status: 'satisfied', evidenceRefs: [] })) },
+    evidence: [], verification: [], artifacts: [], attentionRequests: [] } });
+}`;
   return `#!${nodePath}
 const fs = require('node:fs');
 const store = process.env.HOME + '/.gemini';
@@ -49,9 +109,10 @@ fs.appendFileSync(store + '/launches', JSON.stringify([process.env.AGY_CLI_DISAB
 if (process.argv[2] === '--version') { console.log('1.6.0'); process.exit(0); }
 if (process.argv[2] === 'login' && process.argv[3] === '--status') process.exit(0);
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
-const model = ${JSON.stringify(ANTIGRAVITY_API_KEY_DEFAULT_MODEL)};
-require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+const model = ${JSON.stringify(ANTIGRAVITY_API_KEY_DEFAULT_MODEL)};${handIn}
+require('node:readline').createInterface({ input: process.stdin }).on('line', ${handsIn ? "async " : ""}line => {
   const { id, method, params } = JSON.parse(line);
+  ${handsIn ? "if (method === 'session/cancel' && pending !== undefined) return send({ id: pending, result: { stopReason: 'cancelled' } });" : ""}
   if (id === undefined) return;
   if (method === 'initialize') return send({ id, result: { protocolVersion: 1,
     agentInfo: { name: 'Antigravity ACP Server', version: '1.6.0' },
@@ -59,12 +120,20 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     authMethods: [{ id: 'oauth-personal', name: 'Google' }] } });
   if (method === 'session/new' || method === 'session/resume') {
     const sessionId = (params && params.sessionId) || require('node:crypto').randomUUID();
+    const text = params?._meta?.antigravity?.systemPrompt?.append ?? '';
+    const files = /persistent agent directory \\(AGENT_HOME\\) is (.+?)\\. This is the current/.exec(text)?.[1] ?? null;
+    let entry = null;
+    try { entry = files && fs.readFileSync(files + '/AGENTS.md', 'utf8'); } catch (error) { entry = error.code; }
+    ${handsIn ? "current = { sessionId, text }; paperclip = params.mcpServers.find(server => server.name === 'paperclip');" : ""}
+    fs.appendFileSync(store + '/conversations', JSON.stringify({ method, sessionId, files, entry }) + '\\n');
     return send({ id, result: { sessionId, models: { currentModelId: model,
-      availableModels: [{ modelId: model, name: 'Stand-in model' }] } } });
+      availableModels: [{ modelId: model, name: 'Stand-in model' }, { modelId: 'gemini-3.8-flash-low', name: 'Other' }] } } });
   }
+  if (method === 'session/set_model') return send({ id, result: { models: { currentModelId: params.modelId } } });
   if (method === 'session/prompt') {
+    ${handsIn ? "pending = id; if (await handIn(params.prompt) === false) return; pending = undefined;" : ""}
     send({ method: 'session/update', params: { sessionId: params.sessionId,
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ${JSON.stringify(STAND_IN_AGY_REPLY)} } } } });
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ${handsIn ? "reply ?? " : ""}${JSON.stringify(STAND_IN_AGY_REPLY)} } } } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
   send({ id, result: {} });
@@ -79,6 +148,8 @@ export interface AgyOperatorRun {
   runId: string;
   status: string;
   errorCode: string | null;
+  /** Every run of the task, in the order of its messages; the one above is the first. */
+  runs: Array<{ runId: string; status: string; errorCode: string | null; before: string | null; after: string | null }>;
   /** The account home the operator assigned: this machine's own. */
   home: string;
   /** The harness's own temporary directory (on a hosted machine it is inside the home). */
@@ -143,9 +214,12 @@ async function prepareLaunchArtifacts(root: string) {
   return { node, launchArtifacts: modes };
 }
 
-/** Starts one operator-managed agy run with the given stand-in, and resolves once the run has finished. */
-export async function startAgyOperatorRun(options: { executableName?: string; timeoutMs?: number } = {}): Promise<AgyOperatorRun> {
-  if (!onDisposableCiMachine) throw new Error("The agy operator run harness uses the machine's own account; it runs only on a disposable hosted CI machine.");
+/**
+ * Starts one operator-managed agy run with the given stand-in, and resolves once the run has finished. With
+ * `instructions` the agent has that AGENTS.md; each of `comments` is a further message, sent when the one before it is done.
+ */
+export async function startAgyOperatorRun(options: { executableName?: string; timeoutMs?: number; instructions?: string; comments?: string[]; change?: AgyOperatorRunWorkerInput["change"] } = {}): Promise<AgyOperatorRun> {
+  if (!disposableAgyAccount) throw new Error("The agy operator run harness uses the machine's own account; it requires a disposable account.");
   const runnerd = defaultCapabilityRunnerdBinary();
   if (!existsSync(runnerd)) throw new Error(`The native Runner is not built: ${runnerd}`);
   ensureRunnerSidecarBundle();
@@ -185,13 +259,13 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
     const stackHome = join(root, "stack-home");
     await mkdir(stackHome, { mode: 0o700 });
     const agyPath = join(bin, options.executableName ?? "agy");
-    await writeFile(agyPath, standInAgy(), { mode: 0o500 });
+    await writeFile(agyPath, standInAgy(process.execPath, Boolean(options.comments)), { mode: 0o500 });
     const { node, launchArtifacts } = await prepareLaunchArtifacts(root);
 
     database = await startEmbeddedPostgresTestDatabase("agy-operator-run-");
     const operatorKey = randomBytes(32);
     const input: AgyOperatorRunWorkerInput = { root, osUser: username, home, agyPath, connectionString: database.connectionString,
-      operatorKey: operatorKey.toString("hex") };
+      operatorKey: operatorKey.toString("hex"), instructions: options.instructions, comments: options.comments, change: options.change };
     const started = spawn(node, ["--import", createRequire(import.meta.url).resolve("tsx"),
       resolve(import.meta.dirname, "agy-operator-run.fork.test-worker.ts")],
     { cwd: resolve(import.meta.dirname, "../../.."), env: { ...stackEnvironment(), HOME: stackHome, PAPERCLIP_AGY_OPERATOR_RUN: JSON.stringify(input) },
@@ -215,7 +289,7 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
     const baseUrl = result.baseUrl as string;
     return {
       baseUrl, companyId: result.companyId as string, agentId: result.agentId as string, runId: result.runId as string,
-      status: result.status as string, errorCode: result.errorCode as string | null, home, root, agyPath, launchArtifacts,
+      status: result.status as string, errorCode: result.errorCode as string | null, runs: result.runs as AgyOperatorRun["runs"], home, root, agyPath, launchArtifacts,
       credentialFile: AGY_CREDENTIAL_FILE, credentialMarker,
       stderr: () => stderr,
       stdout: () => stdout,

@@ -595,6 +595,8 @@ const PROVIDER_PROCESS_EXIT_CODE = /^process_exit(?::-?\d{1,3})?$/;
  * what run.attach returned for the frozen Pi of gate75 run 08fdf4bd, 12-05,
  * which this pattern then missed) and restore "failed to resume Pi provider: ". */
 const RUNNER_PI_START_NO_ANSWER = /^(?:failed to start Codex provider: |failed to resume Pi provider: )?failed to start pi_rpc provider: (?:Codex (initialize|thread\/start|thread\/resume) (response timed out|process exited before responding \(exitCode=(?:None|Some\(-?\d{1,3}\)), signal=(?:None|Some\((\d{1,3})\))\))|Provider (initialize|thread\/start|thread\/resume) exceeded its bounded response deadline)/;
+// Fork: the final read is part of opening a saved Pi thread only on an attachment or recovery probe.
+const RUNNER_PI_REOPEN_READ_TIMEOUT = /^(?:failed to start Codex provider: |failed to resume Pi provider: )?failed to start pi_rpc provider: (?:Codex thread\/read response timed out(?= stderrTail=|$)|Provider thread\/read exceeded its bounded response deadline$)/;
 const LINUX_CRASH_SIGNALS: Readonly<Record<string, string>> = { 4: "SIGILL", 5: "SIGTRAP", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV", 15: "SIGTERM" };
 
 /** Reads how the provider failed to start, or null when it did not fail that
@@ -614,13 +616,21 @@ export function providerStartFailure(failure: ProviderFailure | null | undefined
 function runnerProviderStartFailure(error: unknown, depth = 0): ProviderStartFailure | null {
   if (!error || typeof error !== "object" || depth > 5) return null;
   const value = error as Record<string, unknown>;
-  const detail = (value.runnerCommandResult as Record<string, unknown> | undefined)?.result as Record<string, unknown> | undefined;
+  const command = value.runnerCommandResult as Record<string, unknown> | undefined;
+  const detail = command?.result as Record<string, unknown> | undefined;
   const match = detail?.code === "command_execution_failed" && typeof detail.message === "string"
     ? RUNNER_PI_START_NO_ANSWER.exec(detail.message) : null;
   if (match) {
     const failedStage = (match[1] ?? match[4]) === "initialize" ? "initialize" as const : "thread_open" as const;
     if (match[3]) return { kind: "signal", signal: LINUX_CRASH_SIGNALS[match[3]] ?? `SIG${match[3]}`, failedStage };
     return { kind: match[2]?.startsWith("process exited") ? "exit" : "timeout", signal: null, failedStage };
+  }
+  if (command?.status === "failed" && (command.commandType === "run.attach" || (command.commandType === "runner.drain"
+      && typeof command.commandId === "string" && command.commandId.startsWith("command_resume_probe_")))
+    && detail?.code === "command_execution_failed" && detail.providerFailure === undefined
+    && (detail.classification === undefined || detail.classification === "provider_start_no_answer")
+    && typeof detail.message === "string" && RUNNER_PI_REOPEN_READ_TIMEOUT.test(detail.message)) {
+    return { kind: "timeout", signal: null, failedStage: "thread_open" };
   }
   return runnerProviderStartFailure(value.cause, depth + 1);
 }
@@ -817,6 +827,8 @@ export interface CancelledTurnSettlement {
 }
 
 export interface HarnessSession {
+  /** Consult the current controller before projecting a content-free command output notice into the run log. */
+  setCommandOutputPolicy?(record: (turnId: string) => Promise<boolean>): void;
   supportsTurnReasoning?(): boolean;
   downloadAttachment?: DownloadRunnerAttachment;
   turnControlCapabilities?(): NativeTurnControlCapabilities | null;

@@ -19,6 +19,7 @@ import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { workedAfter } from "./native-run-order.fork.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
@@ -26,8 +27,10 @@ import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WA
 import { endSaidWait, sayOwnerWait } from "./owner-wait-line.fork.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
+import { stalledStopProven } from "./kept-restart-source.fork.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
 import { savedFallenStart } from "./fallen-start.fork.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 import { onlyStatusUnsettled } from "./unsettled-status.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
@@ -300,6 +303,7 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   await handBackRefusedWaiterMessages(tx as unknown as Db, { run: ended, issueId: coordinator.issueId });
   // Its own claimed wake ends with it, as a run's end settles it.
   await settleNativeTerminalWake(tx as unknown as Db, ended);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })
@@ -493,13 +497,17 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
   } catch { /* measuring only */ }
 }
 
+/** Fork: how long after its time a try to write a result down is still waited for, how long after it the next look comes, and how long
+ * at most without a look: the try can come sooner than booked, or be given up. */
+const RESULT_RETRY_OVERDUE_MS = 60_000, RESULT_RETRY_LOOK_MS = 2_000, RESULT_RETRY_LOOK_EVERY_MS = 30_000;
+
 /** Bind a read of retained Runner lifecycle to the surviving sandbox and
  * return the directory that Runner wrote under. The ordinary admission owner
  * still checks current permissions before execution. */
 export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   companyId: string; issueId: string; runId: string;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
-}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" | "model_refusal" | "stopped_turn" }> {
+}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" | "stalled_stop" | "model_refusal" | "stopped_turn" }> {
   const { target } = input;
   if (target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !target.providerKey || !target.environmentId || !target.leaseId) {
@@ -538,6 +546,13 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     && owner.phase === "terminal_failure" && owner.failureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
     && (!owner.recoveryState || owner.recoveryState === "blocked")
     && await refusedTurnFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: input.runId }));
+  // Fork: a run whose turn hung is cancelled with no result (services/stalled-turn.fork.ts). Once its stop is proven, its
+  // conversation goes on, and its lease row for this exact sandbox binds the read. It too accepts nothing by itself: the
+  // Runner's own state must still say `suspended` for that run.
+  const stalledStop = !startFailureStopped && !stoppedFollower && !refusedTurnFollower && Boolean(owner && !owner.resultId
+    && owner.phase === "terminal_failure" && (!owner.recoveryState || owner.recoveryState === "blocked")
+    && (await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)))).some(stalledStopProven));
   // Fork: the failed attachment owns the suspension, not a result. The lease,
   // allocation and Runner's own settled identity must still match below.
   const modelRefusal = owner?.failureCode === "native_provider_model_rejected" && Boolean(await suspendedModelRefusal(db, input));
@@ -547,7 +562,7 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   // Fork: a stopped turn that ended by itself, with its own save after that end. It binds only this read too.
   const stoppedTurn = !stoppedFollower && owner?.failureCode === "native_retry_cancelled"
     && await stoppedTurnEndedAndSaved(db, { ...input, providerLeaseId: target.sandboxLeaseAcquisition.providerLeaseId ?? null });
-  const stoppedWithoutResult = filesLate || startFailureStopped || stoppedFollower || refusedTurnFollower || modelRefusal || stoppedTurn;
+  const stoppedWithoutResult = filesLate || startFailureStopped || stoppedFollower || refusedTurnFollower || stalledStop || modelRefusal || stoppedTurn;
   if (!owner || (!stoppedWithoutResult && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
@@ -562,13 +577,27 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     throw new NativeControllerRecoveryWaitingError(owner.leaseExpiresAt);
   }
   // Fork: a good turn whose task's status could not be settled binds this read as a committed one does.
-  if (owner.leaseOwner || (owner.phase !== "committed" && !stoppedWithoutResult && !await onlyStatusUnsettled(db, owner))) {
+  // A finished turn can bind this read while its task still needs evidence. The Runner must
+  // still prove suspension for this run; this does not authorize adoption of a live Runner.
+  const needsProof = owner.phase !== "committed" && !stoppedWithoutResult && !await onlyStatusUnsettled(db, owner);
+  const [finished] = needsProof && owner.leaseOwner === null && owner.resultId
+    ? await selectFinishedTurnAwaitingEvidence(db, input, owner.resultId, "read_sandbox") : [];
+  // Fork: that turn is over, but its result could not be written down yet: no decision about its task is saved, and the next try is
+  // booked. A message that came meanwhile waits for that try. Nobody made it a minute after it was due, or no other one is booked:
+  // refused as before. So is one whose task has its decision and only waits for a later one.
+  const nextTry = needsProof && !finished && !owner.leaseOwner && !owner.decisionId && owner.phase === "retryable_failure"
+    ? owner.nextAttemptAt?.getTime() : undefined;
+  if (nextTry !== undefined && nextTry > Date.now() - RESULT_RETRY_OVERDUE_MS) {
+    const now = Date.now();
+    throw new NativeControllerRecoveryWaitingError(new Date(Math.min(Math.max(nextTry, now) + RESULT_RETRY_LOOK_MS, now + RESULT_RETRY_LOOK_EVERY_MS)));
+  }
+  if (owner.leaseOwner || (needsProof && (!finished || finished.recoveryState !== null))) {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
   return { remoteCwd: recordedCwd,
     admittedBy: startFailureStopped ? "start_failure_stopped" : stoppedFollower ? "stopped_follower"
-      : refusedTurnFollower ? "refused_turn_follower" : modelRefusal ? "model_refusal" : stoppedTurn ? "stopped_turn" : "committed_result" };
+      : refusedTurnFollower ? "refused_turn_follower" : stalledStop ? "stalled_stop" : modelRefusal ? "model_refusal" : stoppedTurn ? "stopped_turn" : "committed_result" };
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards
@@ -576,6 +605,8 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
  * reads evidence; it grants neither command nor acknowledgement authority. */
 export async function resolveNativeControllerRecovery(db: Db, input: {
   companyId: string; agentId: string; issueId: string; normalizedSessionId: string; currentRunId: string;
+  /** Fork: the run whose files this server holds for the session, if it asks for a start of its own folder. */
+  folderRunId?: string;
 }): Promise<NativeControllerRecoveryOutcome> {
   if (!isNativeSessionId(input.normalizedSessionId)) return { kind: "missing_evidence", reason: "session_binding" };
   const [current] = await db.select({ createdAt: heartbeatRuns.createdAt, processPid: heartbeatRuns.processPid,
@@ -638,7 +669,9 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     || metadata.checkpoint.runnerInstanceId !== source.runnerInstanceId) {
     return { kind: "missing_evidence", reason: "snapshot_digest_or_checkpoint_binding" };
   }
-  const fallen = await savedFallenStart(db, { ...input, goodRunId: source.id, runnerInstanceId: source.runnerInstanceId });
+  // Fork: a second try that opens exactly the good turn's save goes on from that turn's own journal.
+  const back = await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId });
+  const fallen = back?.retry?.manifestSha256 ? null : await savedFallenStart(db, { ...input, goodRunId: source.id, runnerInstanceId: source.runnerInstanceId });
   if (fallen) return { kind: "suspended_model_follower", checkpoint: fallen, snapshot: snapshot as unknown as PersistedNativeSession, metadata };
   let checkpoint: DurablePrpCheckpoint | null;
   try {

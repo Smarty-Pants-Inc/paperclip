@@ -42,9 +42,12 @@ import { useRoutineEditRequest } from "@/components/routine-page/useRoutineEditR
 import { RoutineAuditActivity } from "@/pages/audit/RoutineAuditActivity";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
+import { isFloat } from "@/float/float";
+import { FloatRoutinePage } from "@/float/routine-page";
 import { useSidebar } from "@/context/SidebarContext";
 import { useToastActions } from "@/context/ToastContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
+import { hideAddWebhook } from "@/lib/short-menus-memory";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
 import { configurationWarningMessages } from "@/lib/configuration-warnings";
@@ -553,10 +556,11 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     <RoutineWebhookDialog {...webhook.dialogProps} routineTitle={routine.title} routineActive={routineActive} />
   );
   const descriptionDocument = routine.descriptionDocument;
+  const Body = isFloat() ? FloatRoutinePage : RoutinePage;
 
   const page =
     view === "routine" ? (
-      <RoutinePage
+      <Body
         routine={routine}
         agent={agent}
         project={project}
@@ -650,9 +654,9 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
 
   return (
     <div className="-m-4 md:-m-6">
-      {!actionsInToolbar && actions ? <div className="flex justify-end px-4 pt-3 md:px-8">{actions}</div> : null}
+      {!actionsInToolbar && actions ? <div data-float-above="" className="flex justify-end px-4 pt-3 md:px-8">{actions}</div> : null}
       {loadErrors.length > 0 ? (
-        <div className="mx-auto flex w-full max-w-6xl flex-col gap-2 px-4 pt-4 md:px-8">
+        <div data-float-above="" className="mx-auto flex w-full max-w-6xl flex-col gap-2 px-4 pt-4 md:px-8">
           {loadErrors.map((failure) => (
             <QueryErrorState
               key={failure.action}
@@ -693,6 +697,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
           onCreateSecret={options.createSecret}
           webhooks={webhooks}
           onOpenWebhook={(trigger) => webhook.show(trigger)}
+          canAddWebhook={!hideAddWebhook && !isFloat()}
           onRemoveWebhook={(trigger) => removeWebhook.mutate(trigger)}
           removedWebhooks={removedWebhooks}
           onRestoreWebhook={(trigger) => restoreWebhook.mutate(trigger)}

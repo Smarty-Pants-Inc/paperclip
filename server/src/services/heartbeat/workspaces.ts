@@ -1,3 +1,4 @@
+import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { RepositoryUnreadableError, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { hostCommandsRestricted, permittedHostFolder, repositorySourceAllowed } from "../managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
@@ -2166,6 +2167,7 @@ export function sessionCatalogDigest(models: readonly unknown[]) {
   return createHash("sha256").update(stableStringifyForFingerprint(models)).digest("hex");
 }
 
+const SESSION_OFFERS_EXCLUDED_KEY = "__paperclipOffersExcludedFingerprint";
 const SESSION_CONFIG_FINGERPRINT_KEY = "__paperclipConfigFingerprint";
 
 const SESSION_CONFIG_FINGERPRINT_VERSION_KEY =
@@ -2184,6 +2186,12 @@ const SESSION_SETTINGS_NOTICE_OWED_KEY = "__paperclipSettingsNoticeOwed";
 /** Fork: the trust level and model account the conversation ran under (conversation-keep-rule.fork.ts). */
 export const SESSION_CONVERSATION_IDENTITY_KEY = "__paperclipConversationIdentity";
 
+/** Fork: of the saved session, what retry-settings.fork.ts reads before a Retry. */
+export const SESSION_KEYS_READ_BEFORE_RETRY = [
+  "sessionId", SESSION_AI_CREDENTIAL_IDENTITY_KEY, SHARED_AUDIENCE_KEY, SESSION_CONVERSATION_IDENTITY_KEY, SESSION_CONFIGURED_MODEL_KEY,
+  SESSION_CONFIG_FINGERPRINT_KEY, SESSION_CONFIG_FINGERPRINT_VERSION_KEY, SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY,
+];
+
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_SETTINGS_NOTICE_OWED_KEY,
   SESSION_CONVERSATION_IDENTITY_KEY,
@@ -2193,6 +2201,7 @@ const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
   SESSION_OMITTED_CATALOG_KEY,
+  SESSION_OFFERS_EXCLUDED_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
   SESSION_CONFIG_FINGERPRINT_VERSION_KEY,
   SESSION_CONFIG_CATEGORIES_KEY,
@@ -2239,6 +2248,8 @@ export type EffectiveRunSessionConfigMetadata = {
   connectionSourceRunId?: string;
   /** Comparison only: the precise model list this writer left out of the fingerprint. */
   omittedCatalogDigest?: string;
+  /** Secondary comparison for managed adapters. The full fingerprint stays readable on rollback. */
+  offersExcludedFingerprint?: string;
   aiCredentialIdentity?: string;
   /** For an organization AI grant: the audience record of the conversation this run continued (run completion saves the next). */
   sharedAudience?: SharedAudienceCarry;
@@ -3036,7 +3047,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   retainEnvironmentConfigKeys?: readonly string[];
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
   /** Compatibility candidate only: the saved session's skill versions by key (smarty-dev#25608). */
-  previousSkillVersions?: Readonly<Record<string, string>>;
+  previousSkillVersions?: Readonly<Record<string, string | null>>;
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = input.managedInstructions ? {
@@ -3069,27 +3080,32 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   }
   // A selected immutable skill version is its identity; source is merely its
   // disposable projection. Unversioned/local skills retain their path boundary.
-  // A candidate replays the saved session's versions of the same selected skills.
-  // Only the version is replayed: key, name and every other input must still match.
+  // Reconstruct the saved selection for comparison only. Omit added keys
+  // without changing the skill files or preferences used by the launch.
   const previousSkillVersions = input.previousSkillVersions;
-  const replaySkillVersions = (value: unknown) => previousSkillVersions && Array.isArray(value) ? value.map(entry => {
+  const replaySkillVersions = <T>(entries: T[]): T[] => !previousSkillVersions ? entries : entries.flatMap(entry => {
     const skill = parseObject(entry);
     const key = readNonEmptyString(skill.key);
-    const previous = key && Object.prototype.hasOwnProperty.call(previousSkillVersions, key) ? previousSkillVersions[key] : null;
-    return previous && readNonEmptyString(skill.versionId) ? { ...skill, versionId: previous } : entry;
-  }) : value;
-  const versionedSkills = (value: unknown) => Array.isArray(value) ? value.map(entry => {
+    if (!key || !Object.hasOwn(previousSkillVersions, key)) return [entry];
+    const previous = previousSkillVersions[key];
+    if (previous === null) return [];
+    return [previous && readNonEmptyString(skill.versionId) ? { ...entry, versionId: previous } : entry];
+  });
+  const versionedSkills = (value: unknown) => Array.isArray(value) ? replaySkillVersions(value).map(entry => {
     const skill = parseObject(entry);
     return readNonEmptyString(skill.versionId)
       ? { key: skill.key, runtimeName: skill.runtimeName, versionId: skill.versionId }
       : entry;
   }) : value;
   if (effectiveAdapterConfig.paperclipRuntimeSkills !== undefined) {
-    effectiveAdapterConfig.paperclipRuntimeSkills = versionedSkills(replaySkillVersions(effectiveAdapterConfig.paperclipRuntimeSkills));
+    effectiveAdapterConfig.paperclipRuntimeSkills = versionedSkills(effectiveAdapterConfig.paperclipRuntimeSkills);
   }
   if (previousSkillVersions && Array.isArray(parseObject(effectiveAdapterConfig.paperclipSkillSync).desiredSkills)) {
-    const sync = parseObject(effectiveAdapterConfig.paperclipSkillSync);
-    effectiveAdapterConfig.paperclipSkillSync = { ...sync, desiredSkills: replaySkillVersions(sync.desiredSkills) };
+    // When the first pinned entry is omitted the writer uses bare keys again.
+    const { desiredSkillEntries } = readPaperclipSkillSyncPreference(effectiveAdapterConfig);
+    effectiveAdapterConfig.paperclipSkillSync = writePaperclipSkillSyncPreference(
+      effectiveAdapterConfig, replaySkillVersions(desiredSkillEntries),
+    ).paperclipSkillSync;
   }
   const previousPi = input.adapterType === "paperclip_runner" && effectiveAdapterConfig.provider === "pi_rpc" && !input.legacyComposition
     ? input.previousPiFingerprint : undefined;
@@ -3105,7 +3121,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     projectEnv: input.projectEnv,
     routineEnv: input.routineEnv,
     secretManifest,
-    runtimeSkills: versionedSkills(replaySkillVersions(input.runtimeSkills)),
+    runtimeSkills: versionedSkills(input.runtimeSkills),
     agentConfigRevision: input.agentConfigRevision ?? null,
     agentIdentityKeyId: input.agentIdentityKeyId,
     legacyComposition: input.legacyComposition,
@@ -3412,6 +3428,8 @@ export function attachPaperclipSessionMetadataToSessionParams(
     if (configMetadata.aiCredentialIdentity) next[SESSION_AI_CREDENTIAL_IDENTITY_KEY] = configMetadata.aiCredentialIdentity;
     if (configMetadata.omittedCatalogDigest) next[SESSION_OMITTED_CATALOG_KEY] = configMetadata.omittedCatalogDigest;
     else delete next[SESSION_OMITTED_CATALOG_KEY];
+    if (configMetadata.offersExcludedFingerprint) next[SESSION_OFFERS_EXCLUDED_KEY] = configMetadata.offersExcludedFingerprint;
+    else delete next[SESSION_OFFERS_EXCLUDED_KEY];
     next[SESSION_CONFIG_FINGERPRINT_KEY] = configMetadata.fingerprint;
     next[SESSION_CONFIG_FINGERPRINT_VERSION_KEY] = configMetadata.version;
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;
@@ -3539,6 +3557,8 @@ export function resolveTaskSessionConfigFreshness(input: {
     } else if (
       storedConfig &&
       storedConfig.fingerprint !== input.configMetadata.fingerprint &&
+      !(input.configMetadata.offersExcludedFingerprint &&
+        input.taskSessionParams?.[SESSION_OFFERS_EXCLUDED_KEY] === input.configMetadata.offersExcludedFingerprint) &&
       !input.compatibleConfigMetadata?.some(candidate => candidate.version === storedConfig.version && candidate.fingerprint === storedConfig.fingerprint)
     ) {
       changedCategories = changedEffectiveRunSessionConfigCategories({

@@ -67,10 +67,14 @@ import {
   type ActivityPublication,
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { advanceTaskMonitors } from "../services/issue-monitor-wake-when.fork.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
+import { settingsForNewHolder } from "../services/main-agent-task-settings.fork.js";
 import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
+import { wakeAssignedAgent } from "../services/headless-task-workflows.js";
+import { assertNoAgentChangeOpensStallHold, handOnStalledTask } from "../services/stalled-turn.fork.js";
 import {
   buildChannelViews,
   createChannelPost,
@@ -1103,6 +1107,7 @@ export function headlessChannelsSchemasRoutes(
 
       const publications: ActivityPublication[] = [];
       const committedEvents: BoardEventView[] = [];
+      let handedOn = null as "issue_assigned" | "issue_reopened" | null;
 
       const updatedView = await db.transaction(async (tx) => {
         // A move must read its project under the same lock as an ordinary edit.
@@ -1125,6 +1130,14 @@ export function headlessChannelsSchemasRoutes(
         const statusChanging = nextStatus !== undefined && nextStatus !== locked.status;
         const assigneeChanging =
           nextAssigneeAgentId !== undefined && nextAssigneeAgentId !== locked.assigneeAgentId;
+        // Fork: only a person hands on a task that a stall holds or sets it going, and it then changes hands as on the page.
+        await assertNoAgentChangeOpensStallHold(tx, actor.agentId, locked, { assigneeAgentId: nextAssigneeAgentId, status: nextStatus });
+        const movedOn = nextStatus === "todo" || nextStatus === "in_progress";
+        if ((statusChanging || assigneeChanging) && await handOnStalledTask(db, tx, locked, { actorUserId: actor.userId,
+          agentId: assigneeChanging ? nextAssigneeAgentId! : locked.assigneeAgentId, movedOn })) {
+          handedOn = assigneeChanging ? "issue_assigned" : movedOn ? "issue_reopened" : null;
+          if (statusChanging && nextStatus !== "blocked") Object.assign(updates, { unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null });
+        }
         if ((statusChanging || assigneeChanging) && locked.claimTokenHash !== null) {
           const claimToken = extractClaimToken(
             typeof b.claimToken === "string" ? b.claimToken : undefined,
@@ -1210,6 +1223,7 @@ export function headlessChannelsSchemasRoutes(
         }
         if (nextAssigneeAgentId !== undefined) {
           updates.assigneeAgentId = nextAssigneeAgentId;
+          Object.assign(updates, await settingsForNewHolder(tx, { task: locked, agentId: nextAssigneeAgentId, actor }));
         }
         if (typeof b.title === "string" && b.title.trim()) {
           updates.title = b.title.trim();
@@ -1231,6 +1245,8 @@ export function headlessChannelsSchemasRoutes(
           .set(updates)
           .where(eq(issues.id, locked.id))
           .returning();
+
+        if (statusChanging && saved) await advanceTaskMonitors(tx, saved);
 
         // A private project makes this channel-bearing task private; its former open channel path is withdrawn.
         // Fork: so is a replaced title.
@@ -1339,6 +1355,9 @@ export function headlessChannelsSchemasRoutes(
       }
       for (const evt of committedEvents) {
         publishCommittedBoardEvent(evt);
+      }
+      if (handedOn && updatedView.assigneeAgentId && !["backlog", "done", "cancelled"].includes(updatedView.status)) {
+        await wakeAssignedAgent(heartbeat, { issueId: updatedView.id, assigneeAgentId: updatedView.assigneeAgentId, reason: handedOn, actor, channelPath });
       }
       if (nextStatus === "done") {
         await dispatchManagedChannelPoolsForCompletedIssueBestEffort(

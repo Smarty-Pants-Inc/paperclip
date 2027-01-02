@@ -563,6 +563,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       latestRunSeenId?: string;
     },
   ) {
+    // A failed-turn retry deliberately withdrawn before dispatch is not itself a transient failure.
+    if (run.status === "cancelled" && !run.startedAt && run.errorCode === "native_status_retry_superseded") {
+      return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: "The failed-turn retry was superseded." };
+    }
     if (await refuseCapRetry(db, run)) {
       return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: CAP_START_MESSAGE };
     }
@@ -1011,14 +1015,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     const scheduleResult = await db.transaction(
       async (tx): Promise<ScheduledRetryTransactionResult> => {
-        // A person's Stop recorded on this run gave its input back to them: no automatic retry may carry
-        // that input again. Read it after this transaction's issue/run lock, as the Stop writes it under them.
+        // A person's Stop recorded on this run gave its input back to them, or ended a next try that had none: no automatic
+        // retry may follow. Read it after this transaction's issue/run lock, as the Stop writes it under them.
         const personStopRefusal = async (): Promise<ScheduledRetryTransactionResult | null> => {
           const [locked] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
             .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
           if (!parseObject(locked?.resultJson).personStop) return null;
           return { outcome: "not_scheduled", errorCode: "person_stopped", issueId, details: { personStopped: true },
-            reason: "A person stopped this run and its messages went back to them, so it is not retried automatically." };
+            reason: "A person stopped this run, so it is not retried automatically." };
         };
         // All automatic failure paths share the same predecessor claim. A
         // duplicate monitor, restart sweep or wake must reuse its successor.
@@ -1062,6 +1066,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             if (newer) return { outcome: "not_scheduled", errorCode: "newer_run_exists", issueId, details: { newerRunId: newer.id },
               reason: "Another run of this task has started since, so the older run isn't retried." };
           }
+          // Fork: a later message's start in this chat can come before this plan, and takes this run's message along.
+          if (issueId && await (await import("../native-runtime/unheard-chat-messages.fork.js")).laterStartHasMessage(tx as unknown as Db, run, issueId))
+            return { outcome: "not_scheduled", errorCode: "issue_execution_lock_changed", issueId, details: { issueId },
+              reason: "A later start in this chat already has this run's message, so it is not planned again." };
           if (opts?.workspaceWait && (opts.workspaceWait.issueId !== lockIssueId || !await opts.workspaceWait.stillNeeded(tx as unknown as Db))) {
             return { outcome: "not_scheduled", errorCode: "workspace_wait_changed", issueId, details: {},
               reason: "The task or its shared workspace wait changed before the retry was scheduled." };

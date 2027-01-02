@@ -11,13 +11,16 @@ import {
   rotateSecretSchema,
   rotateUserSecretValueSchema,
   secretProviderConfigDiscoveryPreviewSchema,
+  updateAgentSecretBindingPolicySchema,
   updateSecretProviderConfigSchema,
   updateSecretSchema,
   updateUserSecretDefinitionSchema,
   updateUserSecretValueSchema,
+  type AgentSecretSortChoice,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource } from "./authz.js";
+import { readableTaskIds, withoutUnreadableTasks } from "./task-reader-gate.fork.js";
 import { logActivity, secretService } from "../services/index.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
@@ -159,11 +162,6 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     return context;
   }
 
-  function agentProposalView(row: Awaited<ReturnType<typeof proposals.listForAgent>>[number]) {
-    const { valueFingerprintSha256: _fingerprint, valueLength: _length, ...safe } = row;
-    return safe;
-  }
-
   async function bindingApprovalDecision(req: Parameters<typeof assertBoard>[0], proposal: {
     kind: string;
     targetId: string | null;
@@ -215,7 +213,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
             configPath: body.configPath, justification: body.justification, bindingTargetPolicy: "self_and_reports",
           })
         : (() => { throw unprocessable("kind must be secret or binding"); })();
-    res.status(201).json(agentProposalView(await proposals.view(proposal)));
+    res.status(201).json(await withoutUnreadableTasks(db, req, await proposals.view(proposal)));
   });
 
   router.get("/agents/me/secret-proposals", async (req, res) => {
@@ -228,7 +226,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const hasMore = rows.length > page.limit;
     setProposalPaginationHeaders(res, page, hasMore);
     res.json({
-      proposals: rows.slice(0, page.limit).map(agentProposalView),
+      proposals: await withoutUnreadableTasks(db, req, rows.slice(0, page.limit)),
       nextOffset: hasMore ? page.offset + page.limit : null,
     });
   });
@@ -236,7 +234,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.delete("/agents/me/secret-proposals/:id", async (req, res) => {
     const context = await proposalAgentContext(req);
     const proposal = await proposals.transition(context.companyId, req.params.id as string, "withdrawn", { proposerAgentId: context.agentId });
-    res.json(agentProposalView(await proposals.view(proposal)));
+    res.json(await withoutUnreadableTasks(db, req, await proposals.view(proposal)));
   });
 
   router.get("/companies/:companyId/secret-proposals", async (req, res) => {
@@ -255,7 +253,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     });
     const hasMore = rows.length > page.limit;
     setProposalPaginationHeaders(res, page, hasMore);
-    res.json(await Promise.all(rows.slice(0, page.limit).map((proposal) => boardProposalView(req, proposal))));
+    res.json(await withoutUnreadableTasks(db, req, await Promise.all(rows.slice(0, page.limit).map((proposal) => boardProposalView(req, proposal)))));
   });
 
   router.post("/companies/:companyId/secret-proposals/:id/approve", async (req, res) => {
@@ -284,7 +282,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       }),
     });
     await notifySecretProposalResolution({ proposal, status: "approved", userId: resolvedByUserId, issues, heartbeat });
-    res.json(await boardProposalView(req, await proposals.view(approved)));
+    res.json(await withoutUnreadableTasks(db, req, await boardProposalView(req, await proposals.view(approved))));
   });
 
   router.post("/companies/:companyId/secret-proposals/:id/reject", async (req, res) => {
@@ -314,7 +312,40 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       issues,
       heartbeat,
     });
-    res.json(await boardProposalView(req, await proposals.view(proposal)));
+    res.json(await withoutUnreadableTasks(db, req, await boardProposalView(req, await proposals.view(proposal))));
+  });
+
+  // The company's agent secret binding policy: whether an agent's binding of a
+  // company secret onto itself or a report applies at once (`automatic`, the
+  // default) or waits for a person (`approval`), and the
+  // secrets a company admin marked as holding a client's or another party's
+  // data, whose bindings always wait for a person, and the secrets that wait
+  // for an admin to sort them once (every company secret starts so, unless the
+  // admin who makes it sorts it in the same request). Company admins
+  // only, for reading, changing and sorting alike; no agent reaches either route.
+  router.get("/companies/:companyId/agent-secret-binding-policy", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertSecretDefinitionAdmin(req, companyId);
+    const policy = await proposals.getBindingPolicy(companyId);
+    if (!policy) throw notFound("Company not found");
+    res.json(policy);
+  });
+
+  router.put("/companies/:companyId/agent-secret-binding-policy", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertSecretDefinitionAdmin(req, companyId);
+    const parsed = updateAgentSecretBindingPolicySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw unprocessable(parsed.error.issues.map((issue) => issue.message).join("; "));
+    }
+    const actor = userSecretDefinitionActivityActor(req);
+    res.json(await proposals.updateBindingPolicy(companyId, {
+      mode: parsed.data.mode,
+      personApprovalSecretIds: parsed.data.personApprovalSecretIds,
+      sort: parsed.data.sort,
+      expectedRevision: parsed.data.expectedRevision,
+      actor: { ...actor, userId: req.actor.userId ?? null },
+    }));
   });
 
   router.get("/agents/me/secrets", async (req, res) => {
@@ -900,6 +931,10 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     next();
   }, validate(createSecretSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
+    // Only a company admin sorts the secret it makes, for the agent secret
+    // binding policy; anyone else's request is refused before it writes.
+    const agentSort = req.body.agentSort as AgentSecretSortChoice | undefined;
+    if (agentSort !== undefined) assertSecretDefinitionAdmin(req, companyId);
     const provider = req.body.provider ?? defaultProvider;
     const actor = { userId: req.actor.userId ?? "board", agentId: null };
 
@@ -944,6 +979,12 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
         entityId: created.id,
         details: { name: created.name, provider: created.provider },
       });
+    }
+    // For a link made again this is the secret that already links the field: it
+    // gets a first sort only, and a sort that differs from its own is refused.
+    if (agentSort !== undefined) {
+      const sorter = userSecretDefinitionActivityActor(req);
+      await proposals.sortNewSecret(companyId, created.id, agentSort, { ...sorter, userId: req.actor.userId ?? null });
     }
 
     res.status(201).json(created);
@@ -1116,7 +1157,10 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     );
     if (!existing) return;
     const bindings = await svc.listBindingReferences(existing.companyId, existing.id);
-    res.json({ secretId: existing.id, bindings });
+    const readable = await readableTaskIds(db, req, bindings.map((binding) => binding.target.type === "issue" ? binding.target.id : null));
+    // Fork: a task the reader may not open stays counted, without its title.
+    res.json({ secretId: existing.id, bindings: bindings.map((binding) => binding.target.type !== "issue" || readable.has(binding.target.id) ? binding
+      : { ...binding, target: { ...binding.target, label: "Private task", href: null } }) });
   });
 
   router.get("/secrets/:id/access-events", async (req, res) => {

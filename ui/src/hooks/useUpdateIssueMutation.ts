@@ -8,8 +8,7 @@ import {
 import { useAccountBoundMutation } from "./useAccountBoundMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "./useTaskCancellation";
 import type { Issue } from "@paperclipai/shared";
-import { ApiError } from "@/api/client";
-import { describeError, isTransientError } from "@/api/errors";
+import { classifyError, describeError, isTransientError } from "@/api/errors";
 import { issuesApi, type IssueUpdateResponse } from "@/api/issues";
 import { useToastActions } from "@/context/ToastContext";
 import { useConnectivityStore } from "@/lib/connectivity";
@@ -17,11 +16,11 @@ import { applyOptimisticIssueFieldUpdate, matchesIssueRef } from "@/lib/optimist
 import { queryKeys } from "@/lib/queryKeys";
 
 export interface UpdateIssueVariables {
-  /** Read and confirm the edit's base in its existing issue write turn. Client-only. */
-  expectedDescription?: { read: () => string; confirm: (saved: string) => void };
   /** Issue id or identifier. */
   id: string;
   data: Record<string, unknown>;
+  /** Let a small write finish after pagehide. Never part of the issue data. */
+  keepalive?: boolean;
 }
 
 /** One cached copy of the issue, as it was before and right after the optimistic update. */
@@ -44,6 +43,9 @@ const NON_REPLAYABLE_FIELDS = [
   "reopen",
   "expectedExecutionStageId",
   "expectedExecutionStageAttemptId",
+  // The text owner retries the submitted snapshot itself. A second,
+  // nested retry loop would hold the task queue ahead of a correction.
+  "textSaveId",
 ] as const;
 
 /** True when sending this update twice has the same effect as once. */
@@ -232,17 +234,11 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
 
   const mutationOptions = {
     waitForTurn: (variables: UpdateIssueVariables) => issueWriteTurns.get(variables)?.ready,
-    mutationFn: async ({ id, data, expectedDescription }: UpdateIssueVariables, { assertCurrentAccount }: { assertCurrentAccount: () => void }) => {
-      if (expectedDescription !== undefined) {
-        const current = await issuesApi.getCore(id, { cache: "no-store", fresh: true });
-        assertCurrentAccount();
-        if ((current.description ?? "") !== expectedDescription.read()) {
-          throw new ApiError("The body changed elsewhere. Your text is still here.", 409, {});
-        }
-      }
-      return data.status === "cancelled" ? cancelTask(id, data) : issuesApi.update(id, data);
+    mutationFn: async ({ id, data, keepalive }: UpdateIssueVariables) => {
+      if (data.status === "cancelled") return cancelTask(id, data);
+      return keepalive ? issuesApi.update(id, data, { keepalive }) : issuesApi.update(id, data);
     },
-    onMutate: async ({ id, data, expectedDescription }: UpdateIssueVariables): Promise<UpdateIssueContext> => {
+    onMutate: async ({ id, data }: UpdateIssueVariables): Promise<UpdateIssueContext> => {
       const refs = new Set([id]);
       const cached = queryClient.getQueryData<Issue>(queryKeys.issues.detail(id));
       if (cached?.id) refs.add(cached.id);
@@ -256,7 +252,7 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
       return {
         refs,
         rollback:
-          expectedDescription !== undefined || data.status === "cancelled" ||
+          data.status === "cancelled" || data.expectedTitle !== undefined || data.expectedDescription !== undefined ||
           data.expectedExecutionStageId !== undefined ||
           data.expectedExecutionStageAttemptId !== undefined
             ? []
@@ -264,12 +260,13 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
       };
     },
     onSuccess: (result: IssueUpdateResponse, variables: UpdateIssueVariables) => {
-      variables.expectedDescription?.confirm(result.description ?? "");
       onSuccess?.(result, variables);
     },
     onError: (error: Error, _variables: UpdateIssueVariables, context: UpdateIssueContext | undefined) => {
       if (context) rollbackOptimisticIssueUpdate(queryClient, context.refs, context.rollback);
       if (error instanceof TaskCancellationDismissedError) return;
+      if ((_variables.data.expectedTitle !== undefined || _variables.data.expectedDescription !== undefined)
+        && classifyError(error) === "conflict") return;
       if (error instanceof SubtaskCancellationError) {
         pushToast({ title: "Some subtasks could not be canceled", body: error.message, tone: "error" });
         return;

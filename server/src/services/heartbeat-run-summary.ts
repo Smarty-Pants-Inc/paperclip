@@ -315,6 +315,9 @@ export function completedPlanProposalIds(rows: readonly { payload: unknown }[]):
   return ids;
 }
 
+/** Pi ends an interrupted turn with "Stopped.", alone or below what the agent had written. */
+const withoutStopMarker = (text: string) => text === "Stopped." ? "" : text.replace(/\n\nStopped\.$/, "");
+
 export function nativeFinalReplyKey(runId: string, itemId: string) {
   return `native-final:${runId}:${itemId}`;
 }
@@ -326,6 +329,8 @@ export function readCompletedAssistantMessageCandidate(input: {
   nativeSource?: { runId: string; sourceEventId: string | null; protocolSchemaVersion: number | null };
   /** Item ids with a recorded proposal; other replies keep their plan text. */
   proposedItemIds?: ReadonlySet<string>;
+  /** Fork: the turn that the platform's watchdog interrupted. Nobody pressed Stop on it: its reply is what the agent wrote before. */
+  stalledTurnId?: string;
 }): CompletedFinalAgentMessageCandidate | null {
   const prpEvent = record(input.prpEvent);
   const payload = record(prpEvent.payload);
@@ -344,12 +349,13 @@ export function readCompletedAssistantMessageCandidate(input: {
   const itemId = typeof prpEvent.itemId === "string" ? prpEvent.itemId
     : typeof payload.itemId === "string" ? payload.itemId : null;
   const proposed = itemId !== null && input.proposedItemIds?.has(itemId) === true;
-  const text = readCommentText(
-    typeof payload.text === "string" && proposed ? withoutProposedPlanBlock(payload.text) : payload.text,
+  const turnId = readCommentText(prpEvent.turnId);
+  const stalled = input.stalledTurnId !== undefined && turnId === input.stalledTurnId && typeof payload.text === "string";
+  const text = readCommentText(stalled ? withoutStopMarker(payload.text as string)
+    : typeof payload.text === "string" && proposed ? withoutProposedPlanBlock(payload.text) : payload.text,
   );
   if (!text) return null;
   const sourceEventId = readCommentText(prpEvent.sourceEventId);
-  const turnId = readCommentText(prpEvent.turnId);
   const replyKey = itemId && typeof prpEvent.runId === "string" ? nativeFinalReplyKey(prpEvent.runId, itemId) : undefined;
   // Pi gives its standalone Stop item its own exact id. A partial reply plus
   // the same suffix still belongs to the original assistant item.
@@ -413,7 +419,7 @@ export function hasAcceptedSemanticResult(
   );
 }
 
-function hasYieldedSemanticResult(resultJson: Record<string, unknown>) {
+export function hasYieldedSemanticResult(resultJson: Record<string, unknown>) {
   return semanticResultCandidates(resultJson).some(
     (candidate) =>
       candidate.schema === "paperclip.run_result.v1" &&
@@ -571,6 +577,10 @@ function chooseHeartbeatRunResponse(input: {
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
    * answer stands for it, not only `existingComment`. */
   runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null }> | null;
+  /** A task's turn that itself ended waiting (`waitingTurnPresentsAnswer`), whose closing message is still its answer. */
+  waitingTurnFinished?: boolean;
+  /** The closing message as `addComment` saves it, if that differs: it shortens a link on a made-up Paperclip host. */
+  finalTextAsSaved?: string | null;
   externalChatResponseWakeSummaryAuthorized?: boolean;
   /** Server-only proof of the exact accepted response after durable status
    * finalization. Never read this capability from provider/context JSON. */
@@ -793,6 +803,14 @@ function chooseHeartbeatRunResponse(input: {
       text: null,
       decision: decision("none", { commentAction: "none", reasonCodes: ["native_conversation_final_response_unavailable"] }),
     };
+  }
+  // Fork: a task's turn that ended waiting posts its agent's closing message, whole. Never the finish's summary, which can be the server's
+  // own line. If a comment of this run already holds the message, a progress report too, all stays as without this rule.
+  if (input.waitingTurnFinished && explicitProviderFinal && finalAgentText &&
+    !isStructuredSemanticResultText(finalAgentText) &&
+    !input.runComments?.some(comment => [finalAgentText, input.finalTextAsSaved ?? finalAgentText].some(text =>
+      holdsWholeLines(readCommentText(comment.body) ?? "", text)))) {
+    return resolveCompletedUpstreamResponse()!;
   }
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.

@@ -4,6 +4,7 @@ import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
+import { stoppedFailedStartSql } from "./person-stop-result.js";
 
 const ACTIONABLE_APPROVAL_STATUSES = ["pending", "revision_requested"];
 
@@ -99,6 +100,7 @@ async function loadFailureCandidates(
     .where(
       and(
         inArray(latestRuns.status, ["failed", "timed_out"]),
+        not(stoppedFailedStartSql(latestRuns.id)),
         mineCondition,
       ),
     );

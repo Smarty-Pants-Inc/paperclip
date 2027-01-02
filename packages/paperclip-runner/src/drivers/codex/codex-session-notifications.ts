@@ -472,6 +472,11 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         return;
       }
       const canonicalPayload = record(params.payload);
+      // The Runner samples root command output. Decide before emit assigns a sequence number:
+      // dropping an already numbered event would leave a gap on recovery.
+      if (params.eventType === "tool.execution.progressed" && canonicalPayload.transport === "process"
+        && canonicalPayload.progress === "Command produced output" && canonicalPayload.output === null
+        && (!turnId || !await state.recordCommandOutput?.(turnId))) return;
       if (params.eventType === "auth.credentials.updated") {
         if (!isPrpAuthCredentialsUpdated(canonicalPayload)) {
           state.failProtocol("credential_update_invalid", "Invalid credential update notification.");
@@ -974,7 +979,15 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       if (state.codexUsageBaseline) state.codexUsageBaseline.accounted = { ...state.codexUsageBaseline.latest };
       state.emit(
         "item.completed",
-        { kind: "usage", usage: state.usageSnapshot },
+        {
+          kind: "usage",
+          usage: state.usageSnapshot,
+          // Only Pi's proxy reports the answering model here. Keep it on this
+          // receipt, not in the accounting snapshot or the session defaults.
+          ...(state.driverKind === "pi_rpc" && params.provider === "pi_rpc"
+            && typeof params.model === "string" && params.model.trim()
+            ? { provider: params.provider, model: params.model } : {}),
+        },
         {
           turnId,
           itemId: `${turnId}:usage:${state.sourceSequence + 1}`,

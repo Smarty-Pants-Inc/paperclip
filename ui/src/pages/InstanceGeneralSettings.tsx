@@ -20,6 +20,7 @@ import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { savedShortMenus } from "@/lib/short-menus-memory";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
@@ -106,8 +107,10 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
-  const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
-  const showSignOut = !hiddenSettings.has("instance.general.signOut");
+  // The short Settings has neither feedback sharing nor a third "Sign out".
+  const shortMenus = savedShortMenus();
+  const showFeedbackDataSharing = !shortMenus && !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
+  const showSignOut = !shortMenus && !hiddenSettings.has("instance.general.signOut");
   const showUiTheme = UI_THEMES.length > 0 && !hiddenSettings.has("instance.general.uiTheme");
   const uiTheme = offeredUiTheme(generalQuery.data?.uiTheme);
   // The server writes a name only into a page it marked with themes.

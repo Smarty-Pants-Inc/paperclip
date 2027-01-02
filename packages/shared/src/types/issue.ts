@@ -200,6 +200,8 @@ export interface IssueDocumentSummary {
   sourceTrust?: SourceTrustMetadata | null;
   createdAt: Date;
   updatedAt: Date;
+  /** A Smart: it opens in the editor. Only there while Smarts are switched on. */
+  smart?: true;
 }
 
 export interface IssueDocument extends IssueDocumentSummary {
@@ -785,6 +787,9 @@ export interface IssueExecutionStage {
 
 export interface IssueExecutionMonitorPolicy {
   nextCheckAt: string;
+  wakeWhen?: string[];
+  /** Bound by the monitor tool, never accepted as caller input. */
+  wakeBooking?: { agentId: string; userIds: string[]; event?: string; bookedFor?: string; checkEnded?: boolean };
   notes: string | null;
   scheduledBy: IssueMonitorScheduledBy;
   kind?: IssueExecutionMonitorKind | null;
@@ -824,6 +829,13 @@ export interface IssueExecutionPolicy {
 }
 
 export interface IssueExecutionMonitorState {
+  github?: {
+    booking: string; agentId: string; responsibleUserId: string | null;
+    bookedAt: number; nextPollAt: number; seen: string[];
+    /** Per-name queue age and provider backoff survive a change of polling server. */
+    deferredSince?: Record<string, number>;
+    retryAt?: Record<string, number>;
+  };
   status: IssueExecutionMonitorStateStatus;
   nextCheckAt: string | null;
   lastTriggeredAt: string | null;
@@ -1244,6 +1256,12 @@ export interface IssueQueuedCommentEntry {
   position: number;
   canEdit: boolean;
   canDiscard: boolean;
+  /**
+   * Shown with the queue but not owned by its wake (for example a chat message
+   * held by the agent's daily limit), so the board keeps it out of reorder and
+   * queue mutations. Display only.
+   */
+  displayOnly?: true;
   /** An explicit Steer was recorded for this revision and is waiting for a safe send. */
   steeringPending?: true;
   /**
@@ -1502,6 +1520,7 @@ export interface ConversationTaskHandoffPage {
 export interface AskUserQuestionsQuestionOption {
   id: string;
   label: string;
+  recommended?: boolean;
   description?: string | null;
   /**
    * When true, selecting this option reveals an inline free-text field instead

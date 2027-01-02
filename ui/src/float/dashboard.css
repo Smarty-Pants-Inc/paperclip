@@ -1,0 +1,24 @@
+/* The Dashboard in the Float look. */
+
+/* The column lets a long word break anywhere, which also splits the dates under today's charts. */
+html[data-ui-float] .fl-page.fl-dash { overflow-wrap: break-word; }
+
+/* The four numbers are one kind of card. With the menus short, the last one leads nowhere and is no link. */
+html[data-ui-float] .fl-dash div.grid[class~="xl:grid-cols-4"] > div.rounded-lg,
+html[data-ui-float] .fl-dash div.grid[class~="xl:grid-cols-4"] > a > div.rounded-lg {
+  border: 0;
+  border-radius: var(--float-r-group);
+  background: var(--float-card);
+  color: var(--card-foreground);
+  box-shadow: var(--float-edge), var(--float-shadow-1);
+}
+html[data-ui-float] .fl-dash div.grid[class~="xl:grid-cols-4"] > a:hover > div.rounded-lg { background: var(--float-muted); }
+
+/* What an agent is at: in this column a card is narrow, so the task's number goes under its title, which may take two lines. */
+html[data-ui-float] .fl-dash .dashboard-agent-card a > span.flex.items-baseline { flex-wrap: wrap; row-gap: 2px; }
+html[data-ui-float] .fl-dash .dashboard-agent-card a > span.flex.items-baseline > span.flex-1 { flex-basis: 100%; align-items: flex-start; }
+html[data-ui-float] .fl-dash .dashboard-agent-card a > span.flex.items-baseline > span.flex-1 > :first-child { align-self: flex-start; margin-top: 2px; }
+html[data-ui-float] .fl-dash .dashboard-agent-card a > span.flex.items-baseline > span.flex-1 > .truncate { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
+/* A long file name breaks inside the word, and large digits stay in their box. */
+html[data-ui-float] .fl-dash .dashboard-agent-card a > span.flex.items-baseline > * { overflow-wrap: anywhere; }
+html[data-ui-float] .fl-dash .dashboard-agent-card a > span.flex.items-baseline > .font-mono { flex-shrink: 1; min-width: 0; }

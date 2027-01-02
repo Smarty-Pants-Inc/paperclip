@@ -1,4 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { isFloat } from "@/float/float";
+import { PhoneTop } from "@/float/PhoneTop";
 import { Link } from "@/lib/router";
 import { Menu, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -82,14 +84,15 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   const taskPanelOpen = breadcrumbPanelControl?.open ?? panelVisible;
   const toggleTaskPanel = breadcrumbPanelControl?.onToggle ?? togglePanelVisible;
   const canToggleProperties = showPropertiesToggle || (isMobile && Boolean(breadcrumbPanelControl));
+  const propertiesLabel = `${taskPanelOpen ? "Hide" : "Show"} ${isFloat() ? "details" : "properties"}`;
   const propertiesToggle = canToggleProperties ? (
     <Button
       variant="ghost"
       size="icon-sm"
       className="ml-1 size-9 shrink-0 text-muted-foreground md:ml-5"
       onClick={toggleTaskPanel}
-      aria-label={taskPanelOpen ? "Hide properties" : "Show properties"}
-      title={taskPanelOpen ? "Hide properties" : "Show properties"}
+      aria-label={propertiesLabel}
+      title={propertiesLabel}
     >
       {taskPanelOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
     </Button>
@@ -122,6 +125,8 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
       <Menu className="h-5 w-5" />
     </Button>
   ));
+
+  if (isMobile && coordinatorEnabled && isFloat()) return <PhoneTop tools={<>{globalToolbarSlots}{propertiesToggle}</>} />;
 
   if (isMobile && mobileToolbar) {
     return (

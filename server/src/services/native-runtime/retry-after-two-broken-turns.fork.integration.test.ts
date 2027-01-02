@@ -115,8 +115,9 @@ describeEmbeddedPostgres("Retry after the server's own second try broke off too"
     expect((await talk.heard()).slice(known).map(turn => turn.thread), await report()).toEqual([first]);
   }, 300_000);
 
-  boxIt.each([["task", "refused", "refused"], ["task", "broken", "refused"], ["chat", "refused", "refused"], ["chat", "broken", "refused"],
-    ["task", "rejected", "rejected"], ["chat", "broken", "rejected"]] as const)(
+  // Not on a task that is refused at once: it waits for the person after one start and offers no Retry (refused-turn-goes-on).
+  boxIt.each([["task", "broken", "refused"], ["chat", "refused", "refused"], ["chat", "broken", "refused"],
+    ["task", "rejected", "rejected"], ["chat", "broken", "rejected"], ["task", "rejected", "nothing"]] as const)(
     "what the provider refused or rejected isn't sent once more into the same conversation: %s, %s and then %s", async (where, first, second) => {
       const { talk, report, quiet, retry, first: old } = await brokenOff(where, first, second), known = (await talk.heard()).length;
       await retry();

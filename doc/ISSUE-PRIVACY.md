@@ -130,6 +130,37 @@ them. The complete inventory of issue-derived reads and their disposition:
 - **Interactions** — `issues.listInteractions`: a private task yields no
   interaction payloads.
 
+Private projects, archived ones too, follow the same rule through
+`getPluginReadableProject` and `requirePluginReadableProject`. A call that names
+one answers as it does for a project that does not exist:
+
+- **Reads** — `projects.list` leaves it out before it cuts a page. `projects.get`,
+  `projects.getPrimaryWorkspace` and `authorization.policies.get` return `null`,
+  and `projects.listWorkspaces` returns an empty list.
+  `projects.getWorkspaceForIssue` also asks whether the plugin may read the task.
+  `projects.getInstanceSecrets` and `projects.readSnapshots` report it as
+  unavailable. `authorization.audit.search` leaves out the project's own rows.
+  It also leaves out the rows of a deleted project, because nothing shows any more
+  whether that project was private.
+- **Writes** — a task or a managed routine cannot be put into it, and its
+  authorization policy cannot be changed or previewed. If a managed routine's
+  `projectRef` names it, the routine gets the status `missing_refs`. A routine that
+  is already in the project stays there, and reconcile changes nothing on it, so a
+  schedule that a person removed does not come back.
+- **Events** — `project.*` events about it are not sent. If the database does not
+  answer the question, the event and those after it wait until it does.
+- **Managed projects** — when a person makes the plugin's own managed project
+  private, the plugin gets the status `missing`. Reconcile and reset then change
+  nothing and make no second project.
+- **Git credentials** — `projects.resolveGitCredential` answers for a private
+  project only inside the workspace preparation of one run, which the host starts
+  and whose access it checks.
+
+Project lifecycle events still arrive for a private project, so that a provider can
+remove what it keeps for it. They hold its id and the action. A plugin with
+`projects.instance-secrets` also gets back the secrets that it stored for that
+project itself.
+
 A synthetic `{ type: "none" }` actor resolves to the same public-only scope as
 any other non-member. This is why a digest broadcast to a shared channel —
 whose audience is non-members by definition — cannot carry private issue
@@ -215,6 +246,7 @@ it protects:
 | Private-project list and direct read | `projects-list-archived-routes.test.ts` |
 | Project task count (full list, summary view, `list_projects`) | `project-task-count-privacy.fork.integration.test.ts` |
 | Plugin issue reads (list, get, comments, attachments, orchestration, subtree, relations, interactions, documents) | `plugin-orchestration-apis.test.ts` |
+| Plugin project calls | `plugin-private-projects.fork.integration.test.ts` |
 
 Adding a new task-derived read surface requires a non-member fixture in this
 gate before the surface can ship.

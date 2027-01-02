@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
+import { returnedByPersonStop } from "../steered-wake-release.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../native-runtime/completion-contracts.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -366,9 +367,11 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
     const write = async () => {
       const now = new Date();
       await db.update(issueComments).set({ createdAt: now }).where(eq(issueComments.id, t.commentId));
-      await db.update(agentWakeupRequests).set({ requestedAt: now }).where(eq(agentWakeupRequests.id, t.requestId));
+      await db.update(agentWakeupRequests).set({ requestedAt: now, status: "deferred_issue_execution" }).where(eq(agentWakeupRequests.id, t.requestId));
     };
     try {
+      // Not written yet when the presses come: a press gives its author's own waiting words back.
+      if (order === "after") await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, t.requestId));
       await press();
       if (order !== "after") await write();
       if (order === "missed") {
@@ -384,6 +387,15 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
     await t.look();
     await t.pass();
     expect((await t.starts()).map(start => start.context?.wakeCommentId)).toEqual(order === "after" || order === "missed" ? [t.commentId] : []);
+  }, 60_000);
+
+  // A Pause of the task leaves the same receipt on the run as a Stop, and takes nothing back. What is sent later than that is new.
+  it.each(["a Stop", "a Pause of the task", "a Stop before it was sent again"])("the run's receipt takes the message back after a Stop only (%s)", async what => {
+    const t = await saved({ hold: "restored" }), [message] = await db.select({ sent: sql<string>`${issueComments.createdAt}::text` }).from(issueComments).where(eq(issueComments.id, t.commentId));
+    await db.update(heartbeatRuns).set({ resultJson: { personStop: { userId: person, requestedAt: message!.sent, returned: [t.commentId], returnedSentAt: { [t.commentId]: message!.sent } },
+      ...(what === "a Pause of the task" ? { treeHoldTurnStop: { holdId: randomUUID() } } : {}) } }).where(eq(heartbeatRuns.id, t.runId));
+    if (what.endsWith("again")) await db.update(issueComments).set({ createdAt: new Date() }).where(eq(issueComments.id, t.commentId));
+    expect([...await returnedByPersonStop(db, companyId, [t.commentId])]).toEqual(what === "a Stop" ? [t.commentId] : []);
   }, 60_000);
 
   it.each(["blocked", "backlog"] as const)("a colleague's message survives a refused first try after %s", async status => {

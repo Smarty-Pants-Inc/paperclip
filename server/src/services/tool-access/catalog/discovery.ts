@@ -18,7 +18,7 @@ import { mcpDiscoveryHttpFailure, withMcpConnectionFailure } from "../../mcp-con
 import { BROWSER_USE_TOOLS, MCP_SKILLS_EXTENSION_ID } from "@paperclipai/shared";
 import { browserUseClient, isBrowserUseConnection } from "../../browser-use-client.js";
 import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl } from "../../cognee-connection.js";
-import { isMemoryConnectorId } from "@paperclipai/shared";
+import { isGoogleWorkspaceConnectionConfig, isMemoryConnectorId } from "@paperclipai/shared";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, toolConnections } from "@paperclipai/db";
@@ -33,6 +33,7 @@ import {
   isModernMcpProtocolVersion,
   knownMcpProtocolVersion,
   knownMcpServerCapabilities,
+  mcpServerAcceptsFileUploads,
   mcpServerDeclaresExtension,
   rememberMcpServerCapabilities,
   MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION,
@@ -215,11 +216,14 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     // PAP-17098 closed for the OAuth endpoints.
     let listRequestId = "paperclip-catalog-refresh";
     let sessionHeaders = headers;
-    const sendRemote = (init: RequestInit) => withMcpConnectionFailure(() => requestRemoteHttpEndpoint(new URL(endpoint), init));
-    const sendToolsList = (requestHeaders: Record<string, string>, cursor?: string) => {
+    const ownAddress = workspaceEndpoint === undefined && !isGoogleWorkspaceConnectionConfig(connection.config);
+    const sendRemote = (init: RequestInit) => withMcpConnectionFailure(() => requestRemoteHttpEndpoint(new URL(endpoint), init, { ownAddress }));
+    const sendToolsList = async (requestHeaders: Record<string, string>, cursor?: string) => {
       sessionHeaders = requestHeaders;
+      // A server lists its file actions only to a client that can send files, and hears of it only if it takes them.
+      const declareFileUploads = await mcpServerAcceptsFileUploads({ send: sendRemote, headers: requestHeaders, requestId: `${listRequestId}-files`, eraKey });
       return sendRemote(mcpHttpRequestInit(requestHeaders, { id: listRequestId, method: "tools/list", params: cursor ? { cursor } : {} }, {
-        declareClientCredentials: usesClientCredentials(connection),
+        declareClientCredentials: usesClientCredentials(connection), declareFileUploads,
       }));
     };
     const connectionConfig = asRecord(connection.config);
@@ -747,8 +751,9 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     if (!isModernMcpProtocolVersion(protocolVersion)) return null;
     const headers = { ...projectedConnectionHeaders(connection), ...(await resolveCredentialHeaders(connection, actor)) };
     const requestHeaders = { ...headers, "MCP-Protocol-Version": protocolVersion };
+    const ownAddress = !isGoogleWorkspaceConnectionConfig(connection.config);
     const request = async (method: string, params: Record<string, unknown>, id: string, maxBytes?: number) => {
-      const response = await withMcpConnectionFailure(() => requestRemoteHttpEndpoint(new URL(endpoint), mcpHttpRequestInit(requestHeaders, { id, method, params })));
+      const response = await withMcpConnectionFailure(() => requestRemoteHttpEndpoint(new URL(endpoint), mcpHttpRequestInit(requestHeaders, { id, method, params }), { ownAddress }));
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
         return null;

@@ -1,9 +1,9 @@
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
@@ -11,6 +11,8 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { issueReadSqlCondition } from "./authorization.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
+import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES } from "./native-runtime/saved-work-under-way.fork.js";
+import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY } from "./native-runtime/first-turn-queued-input.js";
@@ -84,6 +86,9 @@ async function conversationTurnHoldsReport(db: Connection, input: { companyId: s
 }
 
 const HELD_FOR_TURN = "chat_completion_held";
+/** Fork: a day's limit is a wait, not a failed try, whether it met the wake or the run before its start. */
+const atDailyLimit = (reason: string | null | undefined) => reason?.startsWith("heartbeat.daily_") === true;
+const nextDay = () => new Date(new Date().setUTCHours(24, 0, 0, 0));
 
 /** The conversation's turn ended (any outcome). A report held for it goes now, as a deferred wake would be promoted at
  * run end, instead of after its claim lease. Only deliveries this hold marked are released; backoff stays. */
@@ -96,6 +101,22 @@ export async function releaseHeldChatCompletionReports(db: Db, input: { companyI
     // The delivery worker is signalled only from inside the transaction that made the work due.
     if (released.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
   });
+}
+
+/** A save can finish before the lease expires. Only the refusal receipt knows what held this wake. */
+function refusedForFileRecovery(wake: typeof agentWakeupRequests.$inferSelect) {
+  const wait = wake.payload?.executionWait as { savedWorkUnderWay?: unknown } | undefined;
+  return wake.status === "skipped" && !wake.runId && wake.reason === "execution_reconciliation_required"
+    && wait?.savedWorkUnderWay === true;
+}
+
+/** The report was queued behind a turn whose files then could not be saved. The new save hold refused its run before the start:
+ * the same wait as a refused wake. It can't repeat without another failed save, because the hold now refuses the wake itself. */
+async function cancelledForFileRecovery(db: Connection, run: typeof heartbeatRuns.$inferSelect | undefined) {
+  const holdId = (run?.resultJson?.executionWait as { recoveryActionId?: unknown } | undefined)?.recoveryActionId;
+  if (!run || typeof holdId !== "string" || !await isPreDispatchExecutionWaitVerified(db as Db, run)) return false;
+  return (await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, run.companyId),
+    eq(issueRecoveryActions.id, holdId), inArray(issueRecoveryActions.cause, [...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES]))).limit(1)).length > 0;
 }
 
 /** Human-confirmed suggestions use the same durable audience as native create_task.
@@ -274,6 +295,8 @@ async function earlierCompletionReply(tx: Connection, row: NonNullable<Awaited<R
       and handoff_read.event_type = ${COMPLETED_HANDOFF_READ_EVENT} and handoff_read.payload->>'taskId' = ${task.id}
       and (handoff_read.payload->>'statusVersion')::bigint >= ${delivery.statusVersion}
       and handoff_read.created_at <= ${issueComments.createdAt}
+      -- A failed turn's text reports nothing, however it reads: a note can link the task it is still checking.
+      and answer_run.status not in ('failed', 'timed_out')
       -- A progress link is not a report. A later reply from the same run can still report the task.
       and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
         then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
@@ -438,17 +461,45 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
   if (!left && joined?.runId === run.id && Array.isArray(joined.commentIds) && joined.commentIds.length) throw new ChatCompletionSupersededError();
   return null;
 }
+/** Of the texts a turn saved, the one that may settle its report: the first that links a reported task, else the
+ * first. A message that joined the turn can be answered before the report is written. */
+export async function reportingReply<T extends { text: string }>(tx: Connection, runId: string, replies: T[]): Promise<T> {
+  const [run] = await tx.select({ updates: sql<Array<{ identifier?: string | null }> | null>`${heartbeatRuns.contextSnapshot}->'chatCompletionUpdates'` })
+    .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const reported = new Set((run?.updates ?? []).flatMap(update => update.identifier ? [update.identifier.toUpperCase()] : []));
+  return replies.find(reply => extractIssueReferenceMatches(reply.text)
+    .some(match => reported.has(match.identifier.toUpperCase()))) ?? replies[0]!;
+}
+
 /** The opening reply owns only the frozen input; later steering requires explicit attribution.
  * Returns the reported tasks that were opened again before this reply. */
 export async function acknowledgeChatCompletionReply(tx: Connection, runId: string, commentId: string, answers?: string[]) {
-  const [run] = await tx.select(completionReplyRunColumns()).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-  const reported = answers ?? (run ? ids(run) : []);
+  const [run] = await tx.select({ ...completionReplyRunColumns(),
+    updates: sql<Array<{ identifier?: string | null }> | null>`${heartbeatRuns.contextSnapshot}->'chatCompletionUpdates'`,
+    joined: sql<boolean>`coalesce(jsonb_path_exists(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
+      '$.* ? (@.status == "acknowledged")'), false)`,
+  }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  let reported = answers ?? (run ? ids(run) : []);
+  // A message that joined the report's turn can draw the text to itself. Then only a task the text links is
+  // reported; the others stay queued, and the delivery's own repeat reports them.
+  if (!answers && run?.joined && reported.length) {
+    const [comment] = await tx.select({ body: issueComments.body }).from(issueComments)
+      .where(and(eq(issueComments.id, commentId), eq(issueComments.companyId, run.companyId)));
+    const linked = new Set(extractIssueReferenceMatches(comment?.body ?? "").map(match => match.identifier.toUpperCase()));
+    // The frozen updates are in the order of the delivery ids (prepareChatCompletionTurn).
+    reported = reported.filter((_, index) => {
+      const identifier = run.updates?.[index]?.identifier;
+      return !identifier || linked.has(identifier.toUpperCase());
+    });
+  }
   if (!run || !reported.length) return [];
   const mine = reportsOfRun(run, reported);
   await setReopenedReportsAside(tx, mine);
   const reopened = await reopenedTasksForReader(tx, run.companyId, mine);
   await tx.update(deliveries).set({ status: "delivered", responseCommentId: commentId, error: null })
-    .where(and(mine, eq(deliveries.status, "queued")));
+    .where(and(mine, eq(deliveries.status, "queued"),
+      // A failed turn's text, a first note for example, reports nothing: the delivery's own repeat does.
+      sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${runId} and ${heartbeatRuns.status} in ('failed', 'timed_out'))`));
   // A report that was set aside stays so. It only keeps the answer that told of it, which is posted once.
   await tx.update(deliveries).set({ responseCommentId: commentId }).where(and(mine, eq(deliveries.status, "superseded")));
   return reopened;
@@ -528,6 +579,18 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), lte(deliveries.nextAttemptAt, new Date())))
       .returning().then(rows => rows[0]);
     if (!claimed) return;
+    const key = `chat-completion:${id}:${claimed.attempts}`;
+    const sameDelivery = and(eq(deliveries.id, id), eq(deliveries.companyId, claimed.companyId),
+      inArray(deliveries.status, [...pending]), eq(deliveries.statusVersion, claimed.statusVersion),
+      claimed.targetRunId ? eq(deliveries.targetRunId, claimed.targetRunId) : isNull(deliveries.targetRunId));
+    const sameNumber = eq(deliveries.attempts, claimed.attempts);
+    const ownsLease = eq(deliveries.nextAttemptAt, claimed.nextAttemptAt);
+    const ownClaim = and(sameDelivery, sameNumber, ownsLease);
+    const sameClaim = and(ownClaim, gt(deliveries.nextAttemptAt, sql`clock_timestamp()`));
+    // A refused wake and a run refused before dispatch both give back the number. Only the worker
+    // that wrote the delivery can release its key, in the same transaction.
+    const releaseKey = (tx: Tx) => tx.update(agentWakeupRequests).set({ idempotencyKey: null }).where(and(
+      eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
     try {
       const row = await loadAudience(db, id);
       if (!row || !current(row)) {
@@ -535,7 +598,6 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       }
       const [agent] = await db.select().from(agents).where(and(eq(agents.id, row.handoff.agentId), eq(agents.companyId, claimed.companyId)));
       if (!agent || ["paused", "terminated"].includes(agent.status)) return;
-      const key = `chat-completion:${id}:${claimed.attempts}`;
       const wakes = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
       const runId = claimed.targetRunId ?? wakes.find(w => w.runId)?.runId;
       if (runId) {
@@ -563,28 +625,23 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           });
           if (deferred) return;
         }
+        const capped = run?.status === "cancelled" && !run.startedAt && atDailyLimit(run.errorCode);
+        const costsNothing = capped || await cancelledForFileRecovery(db, run);
         const advanced = await db.transaction(async tx => {
-
-
           const [task] = await tx.select({ status: issues.status }).from(issues)
             .where(and(eq(issues.id, claimed.taskId), eq(issues.companyId, claimed.companyId))).for("update");
           if (task?.status !== "done") return false;
-          const sameClaim = and(eq(deliveries.id, id), eq(deliveries.companyId, claimed.companyId),
-            inArray(deliveries.status, [...pending]), eq(deliveries.statusVersion, claimed.statusVersion),
-            eq(deliveries.attempts, claimed.attempts),
-            eq(deliveries.nextAttemptAt, claimed.nextAttemptAt),
-            claimed.targetRunId ? eq(deliveries.targetRunId, claimed.targetRunId) : isNull(deliveries.targetRunId));
           const [latest] = await tx.select({ id: deliveries.id }).from(deliveries).where(sameClaim).for("update");
           if (!latest) return false;
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
-          const updated = await tx.update(deliveries).set({ status: claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
-            attempts: claimed.attempts + 1, targetRunId: null, nextAttemptAt: new Date(),
+          const updated = await tx.update(deliveries).set({ status: !costsNothing && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
+            attempts: claimed.attempts + (costsNothing ? 0 : 1), targetRunId: null, nextAttemptAt: capped ? nextDay() : new Date(),
             error: run?.error ?? "Completion turn ended without a reply" }).where(sameClaim).returning({ id: deliveries.id });
+          if (costsNothing && updated.length) await releaseKey(tx);
           return updated.length > 0;
         });
 
-
-        if (advanced && claimed.attempts + 1 < MAX_ATTEMPTS) await deliver(id);
+        if (advanced && !capped && (costsNothing || claimed.attempts + 1 < MAX_ATTEMPTS)) await deliver(id);
         return;
       }
       const held = { companyId: claimed.companyId, conversationId: row.handoff.conversationId, agentId: row.handoff.agentId };
@@ -600,14 +657,23 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       }
       if (wakes.some(w => ["queued", "claimed", "deferred_issue_execution", "coalesced"].includes(w.status))) return;
       if (wakes.length) {
-        // Terminal receipts must advance the key; reusing them collides forever.
-        const dailyCap = wakes.some(w => w.reason?.startsWith("heartbeat.daily_"));
-        const next = new Date(Date.now() + LEASE_MS);
-        if (dailyCap) next.setUTCHours(24, 0, 0, 0);
-        await db.update(deliveries).set({ attempts: claimed.attempts + 1, targetRunId: null,
-          status: !dailyCap && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
-          nextAttemptAt: next, error: wakes[0].reason ?? "Completion wake did not start" })
-          .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])));
+        // Ordinary terminal receipts advance the attempt. A save refusal and a day's limit reuse the same number.
+        const dailyCap = wakes.some(w => atDailyLimit(w.reason));
+        const costsNothing = dailyCap || wakes.some(refusedForFileRecovery);
+        await db.transaction(async tx => {
+          const updated = await tx.update(deliveries).set({ attempts: claimed.attempts + (costsNothing ? 0 : 1), targetRunId: null,
+            status: !costsNothing && claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
+            nextAttemptAt: dailyCap ? nextDay() : new Date(Date.now() + LEASE_MS), error: wakes[0].reason ?? "Completion wake did not start" })
+            .where(sameClaim).returning({ id: deliveries.id });
+          if (costsNothing && updated.length) await releaseKey(tx);
+        });
+        return;
+      }
+      // The fifth failure can arrive after takeover, and its replacement can disappear before
+      // settling it. The next owner closes it without sending a sixth wake. An older server counted a
+      // day's limit too, and a held turn then wrote over that reason: neither is a failed try.
+      if (claimed.attempts >= MAX_ATTEMPTS && claimed.error && !atDailyLimit(claimed.error) && claimed.error !== HELD_FOR_TURN) {
+        await db.update(deliveries).set({ status: "exhausted" }).where(ownClaim);
         return;
       }
       // One undispatched head per conversation. Its turn absorbs the remaining
@@ -649,11 +715,20 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), sql`${deliveries.targetRunId} is null`));
     } catch (error) {
       const receipts = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
-        .where(and(eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, `chat-completion:${id}:${claimed.attempts}`)));
-      await db.update(deliveries).set({ error: error instanceof Error ? error.message : String(error),
-        ...(receipts.length ? {} : { attempts: claimed.attempts + 1,
-          status: claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" as const : "pending" as const }) })
-        .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])));
+        .where(and(eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
+      const message = error instanceof Error ? error.message : String(error);
+      if (receipts.length) {
+        await db.update(deliveries).set({ error: message }).where(ownClaim);
+        return;
+      }
+      // Workers sharing one wake key share one try. Count its failure once even after takeover,
+      // without changing the other worker's lease or target. Only the owner can close the report,
+      // including when its predecessor has just counted the last try.
+      const next = claimed.attempts + 1;
+      const last = next >= MAX_ATTEMPTS;
+      await db.update(deliveries).set({ error: message, attempts: next,
+        ...(last ? { status: sql`case when ${ownsLease} then 'exhausted' else ${deliveries.status} end` } : {}) })
+        .where(and(sameDelivery, last ? sql`(${sameNumber} or (${ownsLease} and ${deliveries.attempts} = ${next}))` : sameNumber));
     }
   }
   async function sweepPending(scope?: { companyId: string; taskId: string }) {

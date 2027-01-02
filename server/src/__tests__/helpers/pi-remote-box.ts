@@ -116,7 +116,7 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", work
 // use UUIDs; keep the mapping stable across both packs and controllers.
 const piThread = "20000000-0000-4000-8000-000000000001";
 const threads = new Map();
-let model = null, text = null;
+let model = null, text = null, finish = null;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line.replaceAll("codex-thread-1", piThread));
   if (frame.result && threads.has(frame.id)) {
@@ -128,8 +128,15 @@ createInterface({ input: child.stdout }).on("line", line => {
   }
   if (frame.method === "item/tool/call") {
     // The fixture model reads its answer once per process; each turn here has its own.
-    frame.params.arguments = JSON.parse(readFileSync(workspace + "/result.json", "utf8"));
-    text = frame.params.arguments.summary;
+    const { request, ...answer } = JSON.parse(readFileSync(workspace + "/result.json", "utf8"));
+    frame.params.arguments = answer;
+    text = answer.summary;
+    if (request) {
+      finish = frame;
+      process.stdout.write(JSON.stringify({ ...frame, id: "before-finish",
+        params: { ...frame.params, ...request, callId: "before-finish" } }) + "\\n");
+      return;
+    }
   }
   if (frame.method === "turn/completed") {
     appendFileSync(transcript, JSON.stringify({ type: "message", role: "assistant", text }) + "\\n");
@@ -138,7 +145,15 @@ createInterface({ input: child.stdout }).on("line", line => {
   process.stdout.write(JSON.stringify(frame) + "\\n");
 });
 createInterface({ input: process.stdin }).on("line", line => {
-  const { id, method, params } = JSON.parse(line);
+  const { id, method, params, result } = JSON.parse(line);
+  if (!method && id === "before-finish" && finish) {
+    const receipt = JSON.parse(result.contentItems[0].text);
+    const reply = receipt.result ?? receipt;
+    log({ event: "tool", status: reply.status, error: receipt.error?.message ?? reply.data?.error ?? reply.error?.message });
+    process.stdout.write(JSON.stringify(finish) + "\\n");
+    finish = null;
+    return;
+  }
   if (method === "turn/start") log({ event: method, thread: params.threadId });
   if (method === "thread/start" || method === "thread/resume") {
     model = params.model;
@@ -237,7 +252,7 @@ async function ingress(root: string, box: { socket: string }) {
 }
 
 type DriverEntry = { label: string; pid: number; event: string; command?: string; thread?: string; model?: string;
-  session?: string; replies?: string[]; text?: string };
+  session?: string; replies?: string[]; text?: string; status?: number; error?: string };
 
 export function usePiBox() {
   const environment = nativeRestartFixture();
@@ -277,7 +292,8 @@ export function usePiBox() {
     let turns = 0;
 
     /** The person's next message: one run of the conversation on the pack the environment maps now, or on the server's one pack. */
-    const send = async (message: { reply: string; pack: { root: string }; unmapped?: boolean; model?: string; olderRunnerd?: boolean; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string> }) => {
+    const send = async (message: { request?: { tool: string; arguments: Record<string, unknown> }; beforeRun?: (runId: string) => Promise<void>;
+      reply: string; pack: { root: string }; unmapped?: boolean; model?: string; olderRunnerd?: boolean; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string> }) => {
       let runId = first.runId, runnerInstanceId = native.runnerInstanceId;
       if (turns++ > 0) {
         runId = randomUUID();
@@ -290,6 +306,7 @@ export function usePiBox() {
         runnerInstanceId = prepared.runnerInstanceId;
         await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
       }
+      if (message.beforeRun) await message.beforeRun(runId);
       const [bound] = await db.select({ id: heartbeatRuns.completionContractId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contracts = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
       const contract = contracts.find(row => row.id === bound?.id) ?? contracts[0]!;
@@ -309,7 +326,7 @@ export function usePiBox() {
           normalizedSessionId: native.normalizedSessionId, beforeCreatedAt: run!.createdAt }) });
       expect(checkpoint === null, "only the first message has no saved session").toBe(turns === 1);
       await writeFile(join(workspace, "result.json"), JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
-        summary: message.reply, completionClaim: { contractRevision: execution.completionContract.contract.revision, objectiveSatisfied: true,
+        request: message.request, summary: message.reply, completionClaim: { contractRevision: execution.completionContract.contract.revision, objectiveSatisfied: true,
           criteria: execution.completionContract.contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })),
           remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
       const leaseId = randomUUID();
@@ -412,7 +429,7 @@ export function usePiBox() {
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700);
       }
     };
-    return { db, issueId, packA, packB, uploadedPack, send, park, driverLog, starts, launches, driverReads, transcript, close,
+    return { db, issueId, agentId, companyId, server: environment.current.server!, packA, packB, uploadedPack, send, park, driverLog, starts, launches, driverReads, transcript, close,
       runner, runnerState, remoteCwd, transcriptPath, native, logs };
   }
 

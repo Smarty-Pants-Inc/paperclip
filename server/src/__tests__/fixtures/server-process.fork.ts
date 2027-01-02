@@ -8,12 +8,16 @@ import { setupRunnerPrpWebSocketServer } from "../../realtime/runner-prp-ws.js";
 import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { deploymentNotifications } from "../../services/deployment-notifications.js";
+import { keptPredecessorStop } from "../../services/environment-run-orchestrator.js";
+import { environmentRuntimeService } from "../../services/environment-runtime.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
 import { crossProcessWorkEnabled } from "../../services/cross-process-work.js";
+import { startBackgroundWork } from "../helpers/server-background-work.fork.js";
 import { joinSplitServers } from "../helpers/split-server.fork.js";
+import { reconcileRetainedWorkspaces } from "../../services/workspace-recovery.js";
 
 type Reply = { reply: number; value?: unknown; error?: { code: number; message: string } };
 const answers = new Map<number, (reply: Reply) => void>();
@@ -33,6 +37,8 @@ process.on("message", (message: Partial<Reply>) => {
 const supportedMethods = JSON.parse(process.env.SERVER_PROCESS_METHODS!) as string[];
 const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }), call } as unknown as PluginWorkerManager;
 
+// A test that shortens this wait in its own process says it here too.
+if (process.env.TEST_KEPT_STOP_WAIT_MS) keptPredecessorStop.waitMs = Number(process.env.TEST_KEPT_STOP_WAIT_MS);
 const server = createServer();
 registerLocalRuntimeApiServer(server);
 await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -58,7 +64,7 @@ if (process.env.SERVER_PROCESS_SHARES_WORK) {
 
 type Comment = { owner: string; companyId: string; issueId: string; body: string };
 type Press = Parameters<ReturnType<typeof createQueuedCommentQueue>["steerQueuedComment"]>;
-process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true }) => {
+process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true } | { ask: number; recover: true } | { ask: number; works: true }) => {
   if ("beginSharing" in message || "endSharing" in message || "reply" in message) return;
   void (async () => {
     if ("drain" in message) return heartbeat.drainActiveRunExecutions();
@@ -68,6 +74,11 @@ process.on("message", (message: { beginSharing: boolean } | { endSharing: boolea
       return;
     }
     if ("press" in message) return void await createQueuedCommentQueue(db, {} as never).steerQueuedComment(...message.press);
+    if ("works" in message) return void await startBackgroundWork(db, heartbeat, pluginWorkerManager);
+    if ("recover" in message) {
+      await Promise.all(await reconcileRetainedWorkspaces(db, environmentRuntimeService(db, { pluginWorkerManager }), heartbeat.resumeRemoteStopComments, true) ?? []);
+      return;
+    }
     if ("takesOver" in message) await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     else if (!message.wake) return void await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
     else await heartbeat.wakeup(...message.wake);

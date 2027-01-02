@@ -1,0 +1,99 @@
+/* The question card in Float: Paperclip's question form in Float's look. Without `data-ui-float` none of it applies. */
+/* The card's own ink, also where a theme sets it apart from the page's. */
+[data-ui-float] .tc-question-page { --foreground: var(--card-foreground); color: var(--card-foreground); font: 400 var(--float-lead) var(--float-font); }
+[data-ui-float] .tc-question-page :is([data-needs-you-panel]) { padding: 0; background: transparent; }
+[data-ui-float] .tc-question-page .paperclip-markdown:is(.tc-question-markdown, .tc-question-markdown-inline),
+[data-ui-float] .tc-question-page .paperclip-markdown:is(.tc-question-markdown, .tc-question-markdown-inline) p { font-size: inherit; line-height: inherit; }
+[data-ui-float] .tc-question-page [role="region"].max-h-96 { color: inherit; font: 400 var(--float-lead) var(--float-font); }
+
+/* The number before a question stays in one piece. */
+[data-ui-float] .tc-question-page [id$="-prompt"] > span:first-child { flex: none; white-space: nowrap; }
+
+/* One option is one wide button: its name, a note under it, and "Suggested" at the right. */
+[data-ui-float] .tc-question-option {
+  box-sizing: border-box;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 6px 14px;
+  border-radius: var(--float-r-field);
+  background: var(--float-muted);
+  transition: background var(--float-fast);
+}
+[data-ui-float] .tc-question-option:hover:not([aria-disabled="true"]) { background: var(--float-selected); }
+[data-ui-float] .tc-question-option[data-recommended="true"] { background: var(--float-accent); }
+[data-ui-float] .tc-question-option[data-selected="true"] { background: var(--float-selected); box-shadow: inset 0 0 0 2px var(--float-primary); }
+[data-ui-float] .tc-question-option > span:first-child { margin-top: 0; }
+[data-ui-float] .tc-question-option > span:last-child > span:first-child { flex-wrap: wrap; gap: 2px 8px; font: 600 var(--float-row-title) var(--float-font); }
+[data-ui-float] .tc-question-option > span:last-child > span:first-child > :first-child { flex: 1 1 7em; min-width: 0; }
+[data-ui-float] .tc-question-option > span:last-child > div { margin-top: 0; font: 400 var(--float-note) var(--float-font); }
+[data-ui-float] .tc-question-option [data-float-suggested] { padding: 0; background: none; color: var(--float-primary); font: 600 var(--float-small) var(--float-font); }
+/* Where one tap answers, there is nothing to tick. */
+[data-ui-float] .tc-question-page[data-one-tap] .tc-question-option > span[aria-hidden] { display: none; }
+
+/* What the free answer asks for, above its field */
+[data-ui-float] .tc-question-page .fl-own-label { margin-top: 4px; font: 600 var(--float-row-title) var(--float-font); overflow-wrap: anywhere; }
+[data-ui-float] .tc-question-page .fl-own-label > * + * { font: 400 var(--float-note) var(--float-font); }
+
+/* Writing one's own answer, or a written answer */
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"],
+[data-ui-float] .tc-question-page [data-testid="question-option-answer-composer"],
+[data-ui-float] .tc-question-page [data-testid="question-text-answer-composer"] {
+  border: 0;
+  border-radius: var(--float-r-field);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--float-hairline);
+  font-size: var(--float-field-text);
+}
+[data-ui-float] .tc-question-page [data-testid$="answer-composer"]:focus-within { box-shadow: inset 0 0 0 2px var(--float-ring); }
+[data-ui-float] .tc-question-page [data-testid$="answer-composer"] :is(textarea, [contenteditable="true"]) { font-size: var(--float-field-text); }
+
+/* One's own answer is one line, with the screenshot button at its end. It grows as one writes. */
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] { display: flex; flex-wrap: wrap; align-items: center; column-gap: 6px; min-height: var(--float-control); padding: 0 4px 0 14px; }
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] > :first-child { box-sizing: content-box; flex: 1 1 0; min-width: 0; padding: calc((var(--float-control) - 22px) / 2) 0; }
+/* A line is as tall as its letters need, also where a browser's smallest letters are large. */
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] :is(textarea, [contenteditable="true"], [class*="min-h-"], .mdxeditor-root-contenteditable) { min-height: 0; line-height: 1.3; }
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] [contenteditable="true"] :is(p, span) { line-height: inherit; }
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] textarea { height: 1lh; field-sizing: content; }
+/* On a narrow phone the hint stays one line. */
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] textarea:placeholder-shown { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The whole box shows that it has the focus, so the text inside draws no second ring. */
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] [contenteditable="true"]:focus-visible { outline: none; }
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] [contenteditable="true"] p { margin: 0; }
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] > .mt-2 { align-self: flex-end; margin: 0; }
+[data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] > .mt-2 button { width: var(--float-control); height: var(--float-control); }
+
+/* The buttons under the question */
+[data-ui-float] .tc-question-page [data-slot="button"],
+[data-ui-float] .coordinator-workspace .tc-question-page [data-slot="button"] { min-height: var(--float-control); padding-inline: var(--float-control-x); border-radius: calc(var(--float-control) / 2); font-size: var(--float-control-text); }
+[data-ui-float] .tc-question-page [data-slot="button"][data-size="icon-xs"] { width: var(--float-control); height: var(--float-control); padding: 0; }
+
+/* On a phone the question's name has a line of its own, and its buttons go under it. With large letters they wrap as well. */
+[data-ui-float] [data-mobile-chat-question] [data-testid="task-chat-composer-takeover-header"] { flex-wrap: wrap; gap: 4px 8px; }
+[data-ui-float] [data-mobile-chat-question] [data-testid="task-chat-composer-takeover-header"] > div:first-of-type { flex: 1 1 10em; }
+[data-ui-float] [data-mobile-chat-question] [data-testid="task-chat-composer-takeover-header"] > div:last-of-type { flex-shrink: 1; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+
+@media (width < 48rem), (pointer: coarse) {
+  /* The task's link under the card is pressed too. */
+  [data-ui-float] .tc-question-page a[data-attention-task-link] { min-height: var(--float-control); }
+  /* Under a long question the buttons stand in a row of their own, outside the part that scrolls. */
+  [data-ui-float] [data-mobile-chat-question] [data-decision-footer] [data-slot="button"] { min-height: var(--float-control); padding-inline: var(--float-control-x); border-radius: calc(var(--float-control) / 2); }
+  [data-ui-float] [data-mobile-chat-question] [data-decision-footer] a[data-attention-task-link] { min-height: var(--float-control); }
+}
+
+@media (width < 22rem) {
+  /* The narrowest phone: the hint fits beside the screenshot button. */
+  [data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] { column-gap: 0; padding-left: 10px; }
+  [data-ui-float] .tc-question-page [data-testid="question-other-answer-composer"] textarea { font-size: 16px; }
+}
+
+/* While an answer given by a button waits, what says so stands where the buttons were. */
+.fl-held-mark[data-held] ~ :not(.fl-held) { display: none !important; }
+
+.fl-held { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: var(--float-control); font: 500 var(--float-lead) var(--float-font); color: var(--card-foreground); }
+.fl-held svg { flex: none; }
+.fl-held > svg { color: var(--float-done); }
+.fl-held p { flex: 1 1 9em; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.fl-held b { font-weight: 600; }
+.fl-held button { display: inline-flex; flex: none; align-items: center; gap: 5px; height: var(--float-control); padding: 0 var(--float-control-x); border: 0; border-radius: var(--float-r-full); background: var(--float-muted); color: inherit; font: 600 var(--float-control-text) var(--float-font); cursor: pointer; }
+.fl-held button:hover { background: var(--float-selected); }

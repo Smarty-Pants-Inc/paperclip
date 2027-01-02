@@ -177,7 +177,7 @@ export async function stampReadTrackedRun(db: Db, input: { companyId: string; ru
  */
 export const TASK_OWN_WAKE_FIELDS = new Set([
   "reason", "addressedInteraction", "nativeStatusRetry", "runnerLost", "attachmentOmissions", "externalChatProvider",
-  "githubReviewConfigurations", "recovery", "issue", "childIssueSummaryTruncated", "dispositionRepair",
+  "githubReviewConfigurations", "recovery", "issue", "childIssueSummaryTruncated", "childIssueSummaryOmittedCount", "dispositionRepair",
   "livenessContinuation", "interactionKind", "interactionStatus", "interactionId", "sourceRunId",
   "externalChatQuestionResponse", "externalInteractionContinuation", "checkboxSelection", "checkedOutByHarness",
   "externalChatExecutionBound", "simplifiedEnglishInteractions", "dependencyBlockedInteraction", "treeHoldInteraction",
@@ -645,6 +645,12 @@ async function steeredInAndAloneSince(db: Db, input: { companyId: string; person
 async function writerMayResume(db: Db, input: { companyId: string; responsibleUserId: string | null;
   managedAiRuntime: { sharedIdentity?: true }; agentId?: string; nativeSessionId?: string | null }): Promise<boolean> {
   if (!input.managedAiRuntime.sharedIdentity || !input.agentId || !input.nativeSessionId || !isUuidLike(input.nativeSessionId)) return true;
+  return sessionWordsMayReach(db, { ...input, agentId: input.agentId, nativeSessionId: input.nativeSessionId });
+}
+
+/** Fork: what a native session holds may reach this person: no turn of it that also acted for somebody else read anything through that person. */
+export async function sessionWordsMayReach(db: Db, input: { companyId: string; agentId: string; nativeSessionId: string;
+  responsibleUserId: string | null }): Promise<boolean> {
   const lineage = await nativeSessionLineage(db, { companyId: input.companyId, agentId: input.agentId, nativeSessionId: input.nativeSessionId });
   const foreign = lineage.runs.filter(run => run.actors.some(actor => actor !== input.responsibleUserId));
   if (foreign.length === 0) return true;

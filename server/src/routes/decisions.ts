@@ -14,12 +14,14 @@ import { validate } from "../middleware/validate.js";
 import { decisionService, type DecisionServiceOptions } from "../services/decisions.js";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { attentionService } from "../services/attention.js";
+import { withdrawnCardGuidance } from "../services/withdrawn-card-guidance.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import { canReadDecisionSource } from "../services/decision-queues.js";
 import { hashAttentionArchiveManifest } from "../services/decision-retention.js";
 import { forbidden, unprocessable } from "../errors.js";
 import { assertMayAnswerDecision } from "./primary-agent-gates.js";
+import { readableTasks } from "./task-reader-gate.fork.js";
 
 const createSchema = z.object({
   title: z.string().trim().min(1).max(500),
@@ -158,7 +160,7 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
     const companyId = req.params.companyId as string; assertBoard(req); assertCompanyAccess(req, companyId);
     const query = listQuerySchema.safeParse(req.query);
     if (!query.success) { res.status(400).json({ error: "Invalid decision filters", details: query.error.flatten() }); return; }
-    res.json(await svc.list(companyId, query.data));
+    res.json(await svc.list(companyId, { ...query.data, readCondition: await readableTasks(db, req) })); // Fork: as the feed shows them.
   });
   /**
    * Gardener telemetry contract:
@@ -215,8 +217,10 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
     const handledFor = actor.actorType === "user"
       ? await attentionHandledFor(db, decision.companyId, { sourceKind: "decision", sourceId: decision.id }, actor.actorId)
       : null;
-    res.json(await svc.cancel(decision.id, { actorType: actor.actorType, actorId: actor.actorId, runId: actor.runId },
-      { activityDetails: attentionHandledDetails(handledFor, "withdrawn") }));
+    const cancelled = await svc.cancel(decision.id, { actorType: actor.actorType, actorId: actor.actorId, runId: actor.runId },
+      { activityDetails: attentionHandledDetails(handledFor, "withdrawn") });
+    const guidance = await withdrawnCardGuidance(db, decision.originIssueId, actor);
+    res.json(guidance ? { guidance, ...cancelled } : cancelled);
   });
   return router;
 }

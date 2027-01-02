@@ -9,7 +9,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree, flattenPlan, flattenRawPlan } from "./helpers/query-plan.js";
 import {
   obsoleteExecutionConversationHold,
   unresolvedExecutionDispositions,
@@ -333,7 +333,8 @@ describe("issue_recovery_actions query plans under force_generic_plan", () => {
 
     const listQuery = queries.find((q) => q.query.includes('from "issue_recovery_actions" inner join "issues"'));
     expect(listQuery).toBeDefined();
-    const listNodes = await explainGenericPlan(db, listQuery!);
+    const listTree = await explainGenericPlanTree(db, listQuery!);
+    const listNodes = flattenPlan(listTree);
     const deadlineCapture = await captureClientQueries(db, () =>
       nextFreshContinuationCheckAt(db, now),
     );
@@ -341,8 +342,15 @@ describe("issue_recovery_actions query plans under force_generic_plan", () => {
       q.query.includes('from "issue_recovery_actions" inner join "issues"'),
     );
     expect(deadlineQuery).toBeDefined();
-    const deadlineNodes = await explainGenericPlan(db, deadlineQuery!);
     const deadlineTree = await explainGenericPlanTree(db, deadlineQuery!);
+    const deadlineNodes = flattenPlan(deadlineTree);
+    for (const tree of [listTree, deadlineTree]) {
+      const decisions = flattenRawPlan(tree).filter(node => node.Alias === "gone_on");
+      expect(decisions.length).toBeGreaterThan(0);
+      for (const decision of decisions) {
+        expect(flattenPlan(decision).some(n => n.index === "issue_recovery_actions_source_run_idx")).toBe(true);
+      }
+    }
     expect(listNodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_recovery_actions")).toBe(false);
     expect(listNodes.some((n) => n.index === "issue_recovery_actions_held_fresh_continuation_idx")).toBe(true);
     expect(deadlineNodes.some((n) => n.type === "Seq Scan" && n.relation === "issue_recovery_actions")).toBe(false);

@@ -15,11 +15,9 @@ import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execut
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { nativeSha256 } from "./canonical.js";
 import { reconciledInterveningExecutions } from "./native-reconstruction-intervening-executions.js";
+import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, savedWorkUnderWayPredicate, supersededAfterSavePredicate } from "./saved-work-under-way.fork.js";
 
-export const NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES = [
-  "native_workspace_sync_out_unrecoverable",
-  "native_workspace_sync_out_retry_exhausted",
-] as const;
+export { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES };
 const causes: string[] = [...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const changed = () => conflict("The lost workspace recovery changed. Refresh the task before continuing.", { code: "workspace_reconstruction_stale" });
@@ -35,14 +33,33 @@ export function unreconciledNativeExportPredicate() {
     ), and(eq(issueRecoveryActions.status, "resolved"),
       sql`${issueRecoveryActions.evidence}->'executionReconciliation'->'workspaceReconstruction'->>'schema' = 'paperclip.workspace-reconstruction.v1'`,
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
-    )),
+    ), supersededAfterSavePredicate()),
     sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${issueRecoveryActions.companyId}
       and ${heartbeatRuns.nativeIssueId} = ${issueRecoveryActions.sourceIssueId}
       and ${heartbeatRuns.id}::text = ${issueRecoveryActions.evidence}->>'runId'
       and ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
       and (${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'
-        or ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'))`,
+        or ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'
+        -- Fork: saved, but the rescue isn't settled: its stop is still to be booked or confirmed. A start now would count as a
+        -- writer, and the rescue would give up with a card. Its own deadline and number of tries end this wait, and so does
+        -- whoever resolves the hold: no rescue takes up a resolved one (workspaceRecoveryActionEligible).
+        or (${issueRecoveryActions.status} in ('active', 'escalated')
+          and coalesce(${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state') in ('saved', 'finalized')
+          and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))
+        or ${savedResultStillPending()}))`,
   );
+}
+
+/** Fork: the run's files are saved, but its recovery has not ended: it still stops the box, and then the run's own saved result
+ * goes through the finalizer. A run that starts before that can't use the box or take over the conversation, and as the newer
+ * run it keeps the result from being applied. A recovery or a finalizer that gave up holds nothing here, nor does a task that
+ * another agent has now. */
+function savedResultStillPending() {
+  return sql`((${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'finalized'
+      or ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'saved')
+    and ${savedWorkUnderWayPredicate()}
+    and exists (select 1 from issues task where task.company_id = ${heartbeatRuns.companyId}
+      and task.id = ${issueRecoveryActions.sourceIssueId} and task.assignee_agent_id = ${heartbeatRuns.agentId}))`;
 }
 
 export async function validateNativeWorkspaceReconstruction(db: Db, input: {
