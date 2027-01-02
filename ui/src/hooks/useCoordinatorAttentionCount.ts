@@ -53,7 +53,7 @@ export function useCoordinatorAttentionCount(
   const taskPage = coordinatorWorkspaceEnabled !== false && isAttentionTasksLocation(location.pathname, location.search ?? "");
   const queryClient = useQueryClient();
   // Fork: only the coordinator Inbox lists finished work, so only its badge counts it.
-  const finished = useFinishedWork(companyId, userId, canRead && coordinatorWorkspaceEnabled !== false && chatChromeReady);
+  const { tasks: finished } = useFinishedWork(companyId, userId, canRead && coordinatorWorkspaceEnabled !== false && chatChromeReady);
   const { feed: attention, summary } = useCoordinatorAttentionCounts(companyId, {
     view: "mine",
     enabled: canRead,

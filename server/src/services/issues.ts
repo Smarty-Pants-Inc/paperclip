@@ -14182,6 +14182,8 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // Fork: choosing Done on a finished task finishes nothing, so the task keeps its finish time.
+        if (patch.status === "done" && receiptExisting.status === "done" && receiptExisting.completedAt) patch.completedAt = receiptExisting.completedAt;
         // A descriptor-only PATCH may have validated while a release was
         // uncommitted. Its action belongs only on a still-blocked task.
         if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {

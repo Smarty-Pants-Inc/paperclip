@@ -1,9 +1,11 @@
 import { useState } from "react";
+import { Loader2 } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
-import type { FinishedTask } from "@/api/attention";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { InboxArchiveButton } from "@/components/IssueRow";
+import { QueryErrorState } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
+import type { useReadyToLookAt } from "@/hooks/useFinishedWork.fork";
 import { useTaskArchiveAction } from "@/hooks/useTaskArchiveAction";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { timeAgo } from "@/lib/timeAgo";
@@ -12,13 +14,19 @@ import { NeedsYouAnchor } from "./NeedsYouCardKit";
 
 const FIRST_ROWS = 5;
 
-/** Fork: one line per finished task above the cards: what it is, who finished it and when. */
-export function ReadyToLookAt({ tasks, companyId, userId, agentMap }: {
-  tasks: readonly FinishedTask[] | null; companyId: string; userId: string | null; agentMap: ReadonlyMap<string, Agent>;
+/**
+ * Fork: one line per finished task above the cards: what it is, who finished it and when. A list that could not be read
+ * says so. `alone`: nothing else is on the page, so it also says when it is still loading.
+ */
+export function ReadyToLookAt({ ready, alone, companyId, userId, agentMap }: {
+  ready: ReturnType<typeof useReadyToLookAt>; alone: boolean; companyId: string; userId: string | null; agentMap: ReadonlyMap<string, Agent>;
 }) {
   const [all, setAll] = useState(false);
   const archiveAction = useTaskArchiveAction(companyId, userId);
-  if (!tasks?.length) return null;
+  if (!ready) return null;
+  const tasks = ready.tasks ?? [];
+  if (!tasks.length && !ready.error) return ready.tasks || !alone ? null
+    : <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Loading finished work…</p>;
   return <section aria-label="Ready to look at" className="space-y-2" data-ready-to-look-at>
     <h2 className="text-base font-medium">Ready to look at</h2>
     <ul className="divide-y divide-border">{(all ? tasks : tasks.slice(0, FIRST_ROWS)).map(task => {
@@ -37,5 +45,6 @@ export function ReadyToLookAt({ tasks, companyId, userId, agentMap }: {
       </li>;
     })}</ul>
     {!all && tasks.length > FIRST_ROWS ? <Button variant="ghost" size="sm" onClick={() => setAll(true)}>Show all {tasks.length}</Button> : null}
+    {ready.error ? <QueryErrorState error={ready.error} action="load finished work" onRetry={ready.retry} retrying={ready.isFetching} /> : null}
   </section>;
 }
