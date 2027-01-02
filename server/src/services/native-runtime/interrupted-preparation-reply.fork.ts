@@ -99,5 +99,5 @@ export async function readInterruptedPreparationReply(tx: Db, issue: typeof issu
   // Give the resolver no summary to fall back to. Only final prose can qualify.
   const reply = resolveHeartbeatRunResponse({ resultJson: null, finalAgentMessage });
   if (reply.decision.chosenSource !== "final_agent_message" || !reply.sourceText || !reply.text) return null;
-  return { source: { agentId }, replyText: reply.text, sourceReplyText: reply.sourceText };
+  return { source: { agentId }, replyParts: [reply.sourceText] };
 }
