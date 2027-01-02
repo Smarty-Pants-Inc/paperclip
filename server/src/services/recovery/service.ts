@@ -615,6 +615,7 @@ type RecoveryWakeupOptions = {
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string | null;
+    latestRunId?: string | null;
     withoutSuccessorOfRunId?: string;
     workspaceWait?: StrandedWorkspaceRetry;
   };
@@ -2833,16 +2834,17 @@ export function recoveryService(
     return queued;
   }
 
-  async function enqueueInitialAssignedTodoDispatch(
+  async function enqueueWaitingAssignment(
     issue: RecoveryIssue,
     agentId: string,
+    latestRunId: string | null,
   ) {
     return deps.enqueueWakeup(agentId, {
       source: "assignment",
       triggerDetail: "system",
       reason: "issue_assigned",
       // A new wait can commit after the sweep selected this todo.
-      issueStateGuard: { statuses: ["todo"], assigneeAgentId: agentId },
+      issueStateGuard: { statuses: [issue.status], assigneeAgentId: agentId, latestRunId },
       payload: withRecoveryContext(
         {
           issueId: issue.id,
@@ -3294,6 +3296,7 @@ export function recoveryService(
 
   async function ensureSourceScopedStrandedRecoveryAction(input: {
     issue: RecoveryIssue;
+    invalidAssignee: boolean;
     notice?: StrandedRecoveryNoticeSeed | null;
     latestRun: LatestIssueRun;
     previousStatus: StrandedPreviousStatus;
@@ -3332,8 +3335,9 @@ export function recoveryService(
       ownerType: refusal?.maker ? "agent" : isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
       ownerAgentId: refusal?.maker?.agentId ?? null,
       ownerUserId: null,
-      previousOwnerAgentId: input.issue.assigneeAgentId,
-      returnOwnerAgentId: routing.returnOwnerAgentId,
+      // Do not write a missing or foreign agent into the board's recovery action.
+      previousOwnerAgentId: input.invalidAssignee ? null : input.issue.assigneeAgentId,
+      returnOwnerAgentId: input.invalidAssignee ? null : routing.returnOwnerAgentId,
       cause: recoveryCause,
       fingerprint: strandedRecoveryActionFingerprint({
         issue: input.issue,
@@ -4975,8 +4979,13 @@ export function recoveryService(
         eq(heartbeatRuns.issueId, input.issue.id)));
       if (source && await refuseCapRetry(tx as unknown as Db, source)) return null;
     }
+    const sourceAssignee = input.issue.assigneeAgentId
+      ? await getAgent(input.issue.assigneeAgentId, tx)
+      : null;
+    const danglingAssignee = Boolean(input.issue.assigneeAgentId && !sourceAssignee);
     const recoveryAction = await ensureSourceScopedStrandedRecoveryAction({
       issue: input.issue,
+      invalidAssignee: Boolean(input.issue.assigneeAgentId && sourceAssignee?.companyId !== input.issue.companyId),
       notice: input.notice,
       previousStatus: input.previousStatus,
       latestRun: input.latestRun,
@@ -5012,6 +5021,8 @@ export function recoveryService(
     );
     const updated = await transactionIssuesSvc.update(input.issue.id, {
       status: "blocked",
+      // A dangling reference would also prevent the system notice from being saved.
+      ...(danglingAssignee ? { assigneeAgentId: null } : {}),
       blockedByIssueIds: blockerIds,
       companyGuard: input.issue.companyId,
     }, tx, publications, postCommitActions);
@@ -5023,9 +5034,6 @@ export function recoveryService(
 
     const recoveryOwner = recoveryAction.ownerAgentId
       ? await getAgent(recoveryAction.ownerAgentId, tx)
-      : null;
-    const sourceAssignee = input.issue.assigneeAgentId
-      ? await getAgent(input.issue.assigneeAgentId, tx)
       : null;
     let notice: SuccessfulRunHandoffNotice | null = null;
     if (
@@ -5241,7 +5249,7 @@ export function recoveryService(
       },
     }, publications);
 
-    if (!sourceAssigneePreserved) {
+    if (!sourceAssigneePreserved && !danglingAssignee) {
       logger.error(
         {
           issueId: input.issue.id,
@@ -5839,6 +5847,11 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // Resume can remove the last hold while the pause worker still owns
+      // the stop. The subsequent resuming phase already waits in isAgentAwaitingSetup.
+      const waitingForResume = agent?.status === "paused" && agent.companyId === issue.companyId &&
+        ((agent.lifecycleHolds.length === 1 && agent.lifecycleHolds[0] === "manual") ||
+          (agent.lifecycleState === "pausing" && agent.lifecycleHolds.length === 0));
       // A person paused this agent (or stopped its run) on purpose. Escalating its
       // assigned work to `blocked` while the pause lasts fights that decision and
       // strands the issue after resume; leave it for the resumed agent.
@@ -5848,15 +5861,13 @@ export function recoveryService(
         latestRun?.agentId === agentId &&
         latestRun.status === "cancelled" &&
         (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId)
-          || (agent.lifecycleHolds.includes("manual") && isManualPauseStop(latestRun)))
+          || (waitingForResume && (latestRun.errorCode === "agent_not_invokable" || isManualPauseStop(latestRun))))
       ) {
         result.skipped += 1;
         continue;
       }
       if (
-        agent?.status === "paused" &&
-        agent.companyId === issue.companyId &&
-        agent.lifecycleHolds.includes("manual") &&
+        waitingForResume &&
         (issue.status === "todo" || issue.status === "in_progress") &&
         (!latestRun ||
           // A task waiting on its own durable path (a check its agent scheduled,
@@ -5900,8 +5911,8 @@ export function recoveryService(
             previousStatus: issue.status as StrandedPreviousStatus,
             latestRun,
             stopGate: await agentStopGate(issue, agentId, agent), // Fork
-            comment:
-              `${agent && agent.companyId === issue.companyId ? agent.name : "The assigned agent"} can't run right now, so Paperclip stopped this task instead of retrying it. ` +
+            comment: !agent ? "The assigned agent no longer exists. Assign this task to another agent to continue." :
+              `${agent.companyId === issue.companyId ? agent.name : "The assigned agent"} can't run right now, so Paperclip stopped this task instead of retrying it. ` +
               "It is still assigned to them. To continue, resume or fix the agent, or assign the task to someone else.",
           });
           if (updated) {
@@ -6028,6 +6039,7 @@ export function recoveryService(
         result.operatorCancelExempted += 1;
         continue;
       }
+      let pausedBeforeDispatch = false;
       if (
         executionRecoverySource &&
         executionRecoverySource.agentId === agentId &&
@@ -6055,6 +6067,8 @@ export function recoveryService(
           result.issueIds.push(issue.id);
           continue;
         }
+        pausedBeforeDispatch = source?.status === "cancelled" && source.errorCode === "agent_not_invokable" &&
+          parseObject(source.resultJson?.executionRecovery).agentPauseBeforeDispatch === true;
       }
       const budgetBlock = await readInvocationBudgetBlock(issue, agentId);
       if (budgetBlock?.cause === "company_paused") {
@@ -6631,6 +6645,18 @@ export function recoveryService(
         continue;
       }
 
+      // This assignment never reached the adapter. It is not a failed
+      // continuation and must not consume the transient failure retry budget.
+      if (pausedBeforeDispatch && latestRun && agentInvokable && agent?.lifecycleState === "ready"
+        && agent.lifecycleHolds.length === 0 && company?.status === "active") {
+        const queued = await enqueueWaitingAssignment(issue, agentId, latestRun.id);
+        if (queued) {
+          result.assignmentDispatched += 1;
+          result.issueIds.push(issue.id);
+        } else result.skipped += 1;
+        continue;
+      }
+
       if (issue.status === "todo") {
         if (!latestRun) {
           // The onboarding first task is deliberately created without a wake:
@@ -6658,10 +6684,7 @@ export function recoveryService(
             continue;
           }
 
-          const queued = await enqueueInitialAssignedTodoDispatch(
-            issue,
-            agentId,
-          );
+          const queued = await enqueueWaitingAssignment(issue, agentId, null);
           if (queued) {
             result.assignmentDispatched += 1;
             result.issueIds.push(issue.id);

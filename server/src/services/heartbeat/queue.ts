@@ -6607,6 +6607,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "deferred" as const };
           }
           const issueStateGuard = opts.issueStateGuard;
+          // A competing pass or the readiness callback can have started work
+          // since recovery read the assignment. Check again under the issue lock,
+          // before coalescing or creating a deferred wake for a second turn.
+          if (issueStateGuard?.latestRunId !== undefined) {
+            const [latest] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId), eq(boundRunIssueIdSql(), issue.id),
+            )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+            if ((latest?.id ?? null) !== issueStateGuard.latestRunId) return { kind: "skipped" as const };
+          }
           const workspaceWait = issueStateGuard?.workspaceWait;
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
             return { kind: "skipped" as const };

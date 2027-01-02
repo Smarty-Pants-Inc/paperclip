@@ -953,6 +953,8 @@ export interface WakeupOptions {
     statusVersion?: number;
     monitorNextCheckAt?: string;
     monitorWakeRequestedAt?: string;
+    /** Assignment recovery: null means the issue has never run. */
+    latestRunId?: string | null;
     /** Skip when a wake or run that continues this run already exists. */
     withoutSuccessorOfRunId?: string;
     workspaceWait?: StrandedWorkspaceRetry;

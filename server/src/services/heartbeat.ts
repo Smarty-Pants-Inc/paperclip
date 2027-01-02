@@ -9,7 +9,7 @@ import { configurationChangedBeforeLaunch, ConfigurationSupersededFailure } from
 import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueConfigurationSupersession, recoverConfigurationSupersessions } from "./heartbeat/configuration-supersession.js";
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { hasRecordedUserStopRequest, recordedStopRequest } from "./acknowledged-native-stop.js";
-import { readRunCancellation } from "./run-cancellation.js";
+import { readRunCancellation, requestedRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
 import { freshAfterUnfinishedRun, freshAskedFor } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
@@ -120,7 +120,7 @@ import {
 } from "./heartbeat/scheduling.js";
 import { canApplyTaskWorkspaceSelectionAtAdmission, taskWorkspaceRuntimeSelectionEnabled } from "./execution-workspace-policy.js";
 import { agentExecutionStopBlocker } from "./agent-execution-stop.js";
-import { withoutQueuedRunsKeptForCompanyPause } from "./pause-turn-before-cancel.js";
+import { manualOnly, withoutQueuedRunsKeptForCompanyPause } from "./pause-turn-before-cancel.js";
 import {
   cancelHeartbeatNativeRun,
   terminateHeartbeatRunProcess,
@@ -4732,20 +4732,39 @@ export function heartbeatService(
           );
           const abortReason =
             "Cancelled: agent not invokable at execution-start";
-          await setRunStatus(run.id, "cancelled", {
-            finishedAt: new Date(),
+          // Only this preparation owner knows that the adapter never ran. A
+          // rejected reattach, or the same error from a retry gate, proves no such thing.
+          const [paused] = await db.select({ lifecycleState: agents.lifecycleState,
+            lifecycleHolds: agents.lifecycleHolds, lifecycleOperation: agents.lifecycleOperation })
+            .from(agents).where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId), eq(agents.status, "paused")));
+          const pausedBeforeDispatch = paused && !runOptions.nativeRestartRecovery && !runOptions.nativeLeaseOwner
+            && run.runtimeMode === "legacy" && run.executionStage === "preparing"
+            && (paused.lifecycleState === "pausing" && manualOnly(paused)
+              || paused.lifecycleState === "paused" && paused.lifecycleHolds.length === 1 && paused.lifecycleHolds[0] === "manual");
+          const finishedAt = new Date();
+          const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
+            finishedAt,
             error: abortReason,
             errorCode: "agent_not_invokable",
-            ...(agent
-              ? {
-                  resultJson: mergeRunStopMetadataForAgent(agent, "cancelled", {
-                    resultJson: parseObject(run.resultJson),
-                    errorCode: "agent_not_invokable",
-                    errorMessage: abortReason,
-                  }),
-                }
-              : {}),
-          });
+            resultJson: mergeRunStopMetadataForAgent(agent, "cancelled", {
+              resultJson: {
+                ...parseObject(run.resultJson),
+                ...(pausedBeforeDispatch ? {
+                  cancellation: requestedRunCancellation(null, abortReason),
+                  executionRecovery: { kind: "bootstrap", providerWorkStarted: false, agentPauseBeforeDispatch: true },
+                  executionCancellation: { state: "acknowledged", proof: "cancelled_before_start", acknowledgedAt: finishedAt.toISOString() },
+                } : {}),
+              },
+              errorCode: "agent_not_invokable",
+              errorMessage: abortReason,
+            }),
+          }, undefined, pausedBeforeDispatch ? { writeCondition: and(
+            eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
+            eq(heartbeatRuns.executionStage, "preparing"),
+            sql`${heartbeatRuns.usageJson}#>'{budgetDispatch,handedOffAt}' is null`,
+            sql`${heartbeatRuns.resultJson}->'executionCancellation' is null`,
+          ) } : undefined);
+          if (!cancelled.updated) return;
           await setWakeupStatus(run.wakeupRequestId, "cancelled", {
             finishedAt: new Date(),
             error: abortReason,
