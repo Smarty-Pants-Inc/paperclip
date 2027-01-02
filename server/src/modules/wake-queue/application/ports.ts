@@ -191,11 +191,13 @@ export interface WakeQueueTransaction {
     commentIds: string[] }): Promise<string | null>;
   /** Apply the resolved-answer checkout status without creating another run or clearing execution policy state. */
   resumeConsumedInteractionIssue(input: { companyId: string; issueId: string; agentId: string }): Promise<IssueSnapshot | null>;
+  /** Fork: one line on the task for a person's answer that was called off because other work still blocks its finished task. */
+  tellAnswerStartedNothing?(input: { companyId: string; issueId: string; interactionId: string }): Promise<void>;
   /**
    * Whether the wake carries a person's saved answer to an interaction on this task that no run has received yet and
    * that was saved before the task was completed. Such an answer is owed input, like the person's own queued message.
    * "deliver" when the task can run now; "blocked" when unresolved blockers keep it from in_progress.
-   * Fork: "while_blocked" for a person's answer to a question of the task's own agent. It's heard while the task goes on waiting (question-answer-reopens.fork.ts).
+   * Fork: "while_blocked" for a person's answer to a question of the task's own agent, or their yes to its confirmation. It's heard while the task goes on waiting (question-answer-reopens.fork.ts, waiting-answer-on-blocked-task.fork.ts).
    * A verified annotation question behind a quota retry reopens like a person's comment, not an answer continuation.
    */
   owedInteractionAnswer(input: { companyId: string; issueId: string; wakeId: string; actorId: string | null;

@@ -537,14 +537,16 @@ async function promoteDeferredWake(
   ) {
     const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id,
       wakeId: workingCandidate.id, actorId: workingCandidate.requestedByActorId, payload: workingCandidate.payload });
-    // Fork: on a task that waits for another one, the answer to its agent's own question is heard as well, and the task goes on waiting.
+    // Fork: on a task that waits for another one, the answer to its agent's own question, or a yes, is heard as well, and the task goes on waiting.
     // Also when the person's message that started the turn that asked would open the task: it would be opened as ready for work.
     if (owed === "while_blocked") { shouldReopen = true; reopenForAnswer = "blocked"; }
     if (!shouldReopen && owed === "blocked") {
-      await ports.transaction.cancelDeferredWake({
+      const calledOff = await ports.transaction.cancelDeferredWake({
         companyId: run.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
         reason: "Queued answer cannot continue a task with unresolved blockers", now: input.now,
       });
+      if (calledOff && typeof workingCandidate.payload.interactionId === "string") await ports.transaction.tellAnswerStartedNothing?.({
+        companyId: run.companyId, issueId: currentIssue.id, interactionId: workingCandidate.payload.interactionId });
       return null;
     }
     if (!shouldReopen && owed === "deliver") { shouldReopen = true; reopenForAnswer = "in_progress"; }
@@ -614,7 +616,8 @@ async function promoteDeferredWake(
 
   const promotedContextSeed: Record<string, unknown> = { ...workingCandidate.deferredContextSeed };
   // Fork: the other task can have come between the answer and now, so the saved wake doesn't always say it yet. Without it the turn would be refused at its start.
-  if (reopenForAnswer === "blocked") promotedContextSeed.dependencyBlockedInteraction = true;
+  // The saved wake of a yes doesn't carry its mark as an answer (a question's does), and a blocked task lets in only what has it.
+  if (reopenForAnswer === "blocked") Object.assign(promotedContextSeed, { dependencyBlockedInteraction: true, mutation: "interaction" });
   if (pauseHold.activePauseHold) {
     promotedContextSeed.treeHoldInteraction = true;
     promotedContextSeed.activeTreeHold = {

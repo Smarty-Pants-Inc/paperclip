@@ -4,6 +4,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { issueService } from "./issues.js";
 import { answerWouldStartTurn, personsAnswerStartsTurn } from "./question-answer-mark.fork.js";
+import { yesGoesOnWhileBlocked } from "./waiting-answer-on-blocked-task.fork.js";
 
 type AnsweredCard = { companyId: string; issueId: string; interactionId: string };
 
@@ -17,13 +18,13 @@ export async function answerWouldBeHeard(tx: Db, card: Parameters<typeof answerW
   return true;
 }
 
-/** Whether this saved answer is one that opens its finished task again, though the task waits for another one. For the road on which it waited behind a turn at work. */
+/** Whether this saved answer, or a yes, is one that opens its finished task again, though the task waits for another one. For the road on which it waited behind a turn at work. */
 export async function answerGoesOnWhileBlocked(tx: Pick<Db, "select">, card: AnsweredCard) {
   const [row] = await tx.select({ card: issueThreadInteractions, assigneeAgentId: issues.assigneeAgentId }).from(issueThreadInteractions)
     .innerJoin(issues, and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, issueThreadInteractions.companyId)))
     .where(and(eq(issueThreadInteractions.id, card.interactionId), eq(issueThreadInteractions.companyId, card.companyId), eq(issueThreadInteractions.issueId, card.issueId),
       eq(issueThreadInteractions.status, "answered")));
-  return Boolean(row && personsAnswerStartsTurn(row.card, row.assigneeAgentId));
+  return Boolean(row && personsAnswerStartsTurn(row.card, row.assigneeAgentId)) || await yesGoesOnWhileBlocked(tx, card);
 }
 
 /**

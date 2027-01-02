@@ -84,7 +84,7 @@ import {
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { answerGoesOnWhileBlocked } from "../../../services/question-answer-reopens.fork.js";
-import { heardBlockedQuestion, scopeWaitingAnswer, turnThatHeardAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
+import { heardBlockedQuestion, scopeWaitingAnswer, tellAnswerStartedNothing, turnThatHeardAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -818,6 +818,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
       if (readiness.unresolvedBlockerIssueIds.length === 0) return "deliver";
       return await answerGoesOnWhileBlocked(tx, { companyId, issueId, interactionId: response.source.interactionId }) ? "while_blocked" : "blocked";
+    },
+
+    async tellAnswerStartedNothing(card) {
+      await tellAnswerStartedNothing(tx as unknown as Db, card);
     },
 
     async getCommentSelfAuthorship({ companyId, issueId, finishingRunId, commentIds, systemWakeId }) {
