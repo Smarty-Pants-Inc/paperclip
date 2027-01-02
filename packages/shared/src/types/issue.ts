@@ -833,6 +833,12 @@ export interface IssueExecutionMonitorState {
     booking: string; agentId: string; responsibleUserId: string | null;
     bookedAt: number; nextPollAt: number; seen: string[];
     /** Per-name queue age and provider backoff survive a change of polling server. */
+    versions?: {
+      fleet: string; at: number | null; claim?: string;
+      names: Record<string, {
+        since?: number; retryAt?: number; login?: string; contains?: Record<string, boolean>;
+      }>;
+    };
     deferredSince?: Record<string, number>;
     retryAt?: Record<string, number>;
   };

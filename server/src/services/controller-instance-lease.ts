@@ -5,6 +5,8 @@ import {
   controllerInstanceLeaseDbWithoutStatementTimeout, controllerInstances, parseDirectDatabaseEndpoints,
   setDatabaseConnectionFence, type Db,
 } from "@paperclipai/db";
+import { readBuildCommit } from "../build-commit.js";
+import { publishDatabaseWorkHint } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
 import {
   UNKNOWN_PROCESS_SPACE, currentControllerBootId, currentProcessSpaceHash, onControllerStamp,
@@ -147,6 +149,7 @@ export function installControllerConnectionFence(connectionStrings: readonly (st
   }
   setDatabaseConnectionFence({
     bootId: currentControllerBootId(),
+    buildCommit: readBuildCommit(),
     directEndpoints: parseDirectDatabaseEndpoints(process.env.PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS),
     onRefused: (error) => {
       if ((error as { code?: unknown } | null)?.code !== DATABASE_CONNECTION_FENCED) {
@@ -445,6 +448,8 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
     .where(crossProcessWorkEnabled() ? and(eq(controllerInstances.bootId, bootId), lockControllerRowForUpdate(bootId))
       : eq(controllerInstances.bootId, bootId))
     .catch(error => logger.warn({ err: error }, "controller instance stop record failed"));
+  if (crossProcessWorkEnabled()) await publishDatabaseWorkHint(db, DELIVERY_QUEUES.githubMonitors)
+    .catch(() => logger.warn("Could not announce a stopped server to version monitors"));
 }
 
 const MAX_TERMINAL_BOOT_CACHE_ENTRIES = 1024;
