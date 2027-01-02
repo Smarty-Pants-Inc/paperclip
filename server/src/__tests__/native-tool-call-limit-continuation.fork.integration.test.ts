@@ -583,7 +583,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(turns).toMatchObject(person === "different" ? [
       { id: plan.id, status: "succeeded", responsibleUserId: userId, contextSnapshot: { executionContinuation: { objective: "Ship the release notes" } } }, heard,
     ] : [{ id: plan.id, ...heard }]);
-    expect(turns.filter(turn => JSON.stringify(turn.contextSnapshot?.executionContinuation)?.includes(comment.id))).toHaveLength(1);
+    // The earlier turn's saved context may name it among the messages that wait for a turn of their own. It was told of none of them.
+    expect(turns.filter(turn => (turn.contextSnapshot?.executionContinuation as { messages: Array<{ id: string }> }).messages.some(message => message.id === comment.id))).toHaveLength(1);
     expect(await receipt()).toMatchObject([{ status: person === "same" ? "coalesced" : person === "unnamed" ? "cancelled" : "completed" }]);
   }, 60_000);
 
