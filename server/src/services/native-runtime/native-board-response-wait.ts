@@ -1,4 +1,3 @@
-import { redactNativeReplyText } from "../../redaction.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
@@ -204,7 +203,7 @@ export async function readNativeBoardResponseWaitSource(
   db: Db,
   binding: Binding,
   locked = false,
-): Promise<{ source: NativeBoardResponseWaitSource; summary: string; replyText: string; sourceReplyText: string } | null> {
+): Promise<{ source: NativeBoardResponseWaitSource; summary: string; replyParts: string[] } | null> {
   const runQuery = db
     .select()
     .from(heartbeatRuns)
@@ -375,10 +374,10 @@ export async function readNativeBoardResponseWaitSource(
     return null;
   // Presentation only: completed prose never changes the receipt or its authority.
   const finalAgentMessage = await readBoundBoardFinal(db, binding, run.nativeSessionId, accepted.result.turnId);
-  // The final carries the answer; a question asked only in the summary must not be lost. The reply is posted masked
-  // as the run's events are (replyText); it is compared with the run's comments as written (sourceReplyText).
-  const sourceReplyText = !finalAgentMessage ? result.summary.trim() : flat(finalAgentMessage.text).includes(flat(result.summary))
-    ? finalAgentMessage.text : `${finalAgentMessage.text}\n\n${result.summary.trim()}`;
+  // The final carries the answer; a question asked only in the summary must not be lost. The committer posts
+  // each of the two that no comment of this run holds yet.
+  const final = finalAgentMessage?.text ?? "";
+  const summary = flat(final).includes(flat(result.summary)) ? "" : result.summary.trim();
   return {
     source: {
       schema: "paperclip.native_board_response_wait.v1",
@@ -400,8 +399,7 @@ export async function readNativeBoardResponseWaitSource(
       contractSha256: accepted.contract.canonicalSha256,
     },
     summary: result.summary.trim(),
-    replyText: redactNativeReplyText(sourceReplyText),
-    sourceReplyText,
+    replyParts: [final, summary].filter(Boolean),
   };
 }
 

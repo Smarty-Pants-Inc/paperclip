@@ -2779,24 +2779,28 @@ export async function commitNativeStatusDecision(input: {
       }
     }
     if (boardReply) {
-      // The answer is posted masked. The agent may already have posted the same answer itself, as written: that
-      // comment is the answer (addComment reuses only an identical body, and the masked body differs). It is
-      // compared as addComment stored it, after the same link and name changes.
+      // The answer is posted masked. The agent may already have posted the same answer itself, as written, by itself or
+      // inside a longer note: that comment is the answer (addComment reuses only an identical body, and the masked body
+      // differs). It is compared as addComment stored it, after the same link and name changes, line by line. Only what
+      // no comment of this run holds yet is posted.
       // Compared here, not in SQL: the answer as written is never bound into a query, whose error text keeps its values.
-      const storedAnswer = boardReplyForComparison(
-        await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardReply.sourceReplyText),
-      );
-      const postedAsWritten = (await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
+      const lines = (body: string) => `\n${boardReplyForComparison(body)}\n`;
+      const posted = (await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
         eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
         eq(issueComments.createdByRunId, input.runId), eq(issueComments.authorType, "agent"),
         eq(issueComments.authorAgentId, boardReply.source.agentId),
         isNull(issueComments.deletedAt),
-      ))).some(comment => boardReplyForComparison(comment.body) === storedAnswer);
+      ))).map(comment => lines(comment.body));
+      const missing: string[] = [];
+      for (const part of boardReply.replyParts) {
+        const stored = lines(await storedAgentCommentBody(tx as unknown as Db, input.companyId, part));
+        if (!posted.some(body => body.includes(stored))) missing.push(part);
+      }
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
-      if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
+      if (missing.length) await issueService(tx as unknown as Db).addComment(
         input.issueId,
-        boardReply.replyText,
+        redactNativeReplyText(missing.join("\n\n")),
         { agentId: boardReply.source.agentId, runId: input.runId },
         undefined,
         tx,

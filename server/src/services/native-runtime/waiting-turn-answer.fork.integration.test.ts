@@ -117,6 +117,11 @@ const cases: Array<[string, Turn, Left]> = [
   // The same where somebody still has to answer another card.
   ["a person asked, earlier card, the answer stands in a longer note", { waits: "a message", card: "earlier", by: "a person", posted: around(ANSWER) },
     { onTask: [around(ANSWER)], comment: "not_applicable" }],
+  ["a person asked, no card", { waits: "a message", by: "a person" }, { onTask: [`${ANSWER}\n\n${SUMMARY}`], comment: "satisfied" }],
+  ["a person asked, no card, the answer stands in a longer note", { waits: "a message", by: "a person", posted: around(ANSWER) },
+    { onTask: [around(ANSWER), SUMMARY], comment: "satisfied" }],
+  ["a person asked, no card, the answer stands there by itself, the summary in a note", { waits: "a message", by: "a person", posted: ANSWER, another: around(SUMMARY) },
+    { onTask: [ANSWER, around(SUMMARY)], comment: "not_applicable" }],
   ["a person asked, no card, only a summary", { waits: "a message", by: "a person", closing: null }, { onTask: [SUMMARY], comment: "satisfied" }],
   ["only the summary, no closing message", { waits: "a message", card: "earlier", closing: null }, { onTask: [], comment: "not_applicable" }],
   ["a finished turn", { by: "an assignment" }, { onTask: [ANSWER], comment: "satisfied" }],
