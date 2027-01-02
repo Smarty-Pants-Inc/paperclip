@@ -45,6 +45,9 @@ changes that behavior. Low-trust containment applies in two directions:
   Board users can always inspect quarantined tasks and raw artifacts to review
   and promote them. On non-quarantined or promoted tasks, unpromoted quarantined
   comments and documents remain redacted when read by standard-trust agents.
+  The one exception is a reader that a human named for this agent's `result`
+  document; see "Named readers of a low-trust agent's result" in
+  `doc/agent-interaction-permissions.md`.
 
 Low-trust agents cannot read or mutate privileged agent configuration or company
 skill configuration through direct grants. Persistent instruction edits are also

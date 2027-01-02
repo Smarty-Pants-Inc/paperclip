@@ -492,6 +492,7 @@ export function registerAgentCommands(program: Command): void {
       const source = Object.hasOwn(value.overrides, key) ? "explicit" : "default";
       console.log(`${key}: ${value.effective[key]} (${source})`);
     }
+    console.log(`quarantinedResultReaderAgentIds: ${value.overrides.quarantinedResultReaderAgentIds?.join(", ") || "none"}`);
   }
 
   addCommonClientOptions(agent.command("interaction-permissions")
@@ -509,7 +510,7 @@ export function registerAgentCommands(program: Command): void {
   addCommonClientOptions(agent.command("interaction-permissions:update")
     .description("Set individual interaction restrictions; null restores a default (human permission managers only)")
     .argument("<agentId>", "Agent UUID")
-    .requiredOption("--payload-json <json>", "Partial interaction permissions map: true, false, or null")
+    .requiredOption("--payload-json <json>", "Partial interaction permissions map: true, false, or null; quarantinedResultReaderAgentIds takes a list of agent UUIDs")
     .action(async (agentId: string, opts: AgentJsonPayloadOptions) => {
       try {
         const ctx = resolveCommandContext(opts);

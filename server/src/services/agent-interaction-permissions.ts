@@ -1,11 +1,11 @@
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, ne } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
 import {
   agentInteractionPermissionsSchema, resolveAgentInteractionPermissions, updateAgentInteractionPermissionsSchema,
   type AgentInteractionPermissionsPatch, type AgentInteractionPermissionsState,
 } from "@paperclipai/shared";
-import { conflict, forbidden, notFound } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { accessService } from "./access.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -42,9 +42,17 @@ export async function updateAgentInteractionPermissions(db: Db, actor: Authoriza
     if (!agent) throw notFound("Agent not found");
     if (agent.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
     const before = state(agent).overrides;
+    const { quarantinedResultReaderAgentIds: readers, ...restrictions } = patch;
     const overrides = { ...before };
-    for (const key of Object.keys(patch) as Array<keyof typeof patch>) {
-      const value = patch[key];
+    if (readers?.length) {
+      const ids = [...new Set(readers.map(id => id.toLowerCase()))];
+      const known = await tx.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, companyId), inArray(agents.id, ids), ne(agents.id, agentId), ne(agents.status, "terminated")));
+      if (known.length !== ids.length) throw unprocessable("Each reader must be another agent of this company", { code: "invalid_quarantined_result_readers" });
+      overrides.quarantinedResultReaderAgentIds = ids;
+    } else if (readers !== undefined) delete overrides.quarantinedResultReaderAgentIds;
+    for (const key of Object.keys(restrictions) as Array<keyof typeof restrictions>) {
+      const value = restrictions[key];
       if (value === null) delete overrides[key];
       else if (value !== undefined) overrides[key] = value;
     }

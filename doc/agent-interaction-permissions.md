@@ -66,6 +66,28 @@ skill/tool assignments, and restores. Shared company resources retain their
 existing permissions; changing a shared skill is not treated as editing every
 agent that uses it. Initial hiring remains governed by hiring authorization.
 
+## Named readers of a low-trust agent's result
+
+`quarantinedResultReaderAgentIds` is a list of agent UUIDs, not a restriction.
+It is saved on the low-trust agent whose output is quarantined. Absent or empty,
+nobody is named. Each named agent must be another agent of the same company.
+
+A named reader gets the text of the document `result` when it reads that one
+document by key (`GET /api/issues/:id/documents/result`), on a task that its
+author holds. The setting opens nothing else: lists, revisions, other documents,
+comments and wakes stay redacted. The document stays quarantined, every other
+agent still gets the placeholder, and nothing starts. The text is untrusted
+input; the reader must treat it as data.
+
+```sh
+paperclipai agent interaction-permissions:update <low-trust-agent-id> \
+  --payload-json '{"quarantinedResultReaderAgentIds":["<reader-agent-id>"]}'
+```
+
+The list replaces the saved one; `null` or `[]` removes it. A server version
+without this setting rejects the saved list as an unknown key on this endpoint,
+so clear it before going back to one.
+
 ## CLI and API
 
 Use a board-authenticated CLI context whose human has `users:manage_permissions`.
@@ -88,7 +110,7 @@ values. Both commands support `--json`.
 
 The underlying endpoints are `GET /api/agents/:id/interaction-permissions` and
 `PATCH /api/agents/:id/interaction-permissions`. PATCH accepts a nonempty partial map
-of the setting names to booleans or `null`. Unknown keys and malformed values
+of the setting names to booleans or `null`, and the list above. Unknown keys and malformed values
 are rejected. Responses contain `agentId`, `companyId`, sparse `overrides`, and
 the resolved `effective` map. Effective values describe this restriction layer,
 not the outcome of every other authorization rule.
