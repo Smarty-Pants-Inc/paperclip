@@ -1,0 +1,8 @@
+{
+  "name": "paperclip-no-computer-test-provider",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.11.0" },
+  "paperclipPlugin": { "manifest": "./manifest.js", "worker": "./worker.js" }
+}

@@ -242,8 +242,10 @@ export function attentionDetailLine(item: AttentionItem): string | null {
     case "blocker": {
       const b = detail.blockingIssue;
       if (!b) return null;
-      const id = b.identifier ? `${b.identifier} ` : "";
-      return b.title ? `Blocked by ${id}${b.title}` : b.identifier ? `Blocked by ${b.identifier}` : null;
+      const names = [b, ...(detail.additionalBlockingIssues ?? [])]
+        .map(issue => [issue.identifier, issue.title].filter(Boolean).join(" "))
+        .filter(Boolean);
+      return names.length ? `Blocked by ${names.join("; ")}` : null;
     }
     case "budget":
       // Budget amounts are cents, like the Spend line of the budget card.

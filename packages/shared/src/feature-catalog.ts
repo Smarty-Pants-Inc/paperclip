@@ -155,6 +155,11 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     description: "Connect your personal Meta Muse through its managed background receiver and the external Paperclip Runner. Experimental; requires authenticated public HTTPS and Paperclip Runner.",
     tier: "managed", cloudDefault: false, selfHostedDefault: false,
   },
+  enableOwnComputer: {
+    title: "A person's own computer",
+    description: "Let a person connect the Claude Code or Codex on their own computer as their agent. It does only the work that this person started. Experimental; requires authenticated public HTTPS and Paperclip Runner.",
+    tier: "managed", cloudDefault: false, selfHostedDefault: false,
+  },
   enableChatConnectors: {
     title: "Chat connectors",
     description:
@@ -461,6 +466,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     description:
       "Let you start Google Antigravity's native swarm by starting a comment on a task with /swarm. Helper actions are approved automatically by Antigravity's auto mode. Paperclip does not sandbox the helpers: their shell commands can write outside the task folder, for example in temp directories. Local computers with a Google sign-in only.",
     tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableAssistantQuestionCards: {
+    title: "Question cards for personal assistants",
+    description:
+      "Let a person's connected assistant read that person's own question cards and answers on a task, and nobody else's. Only an administrator of the instance can turn it on.",
+    tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
   },

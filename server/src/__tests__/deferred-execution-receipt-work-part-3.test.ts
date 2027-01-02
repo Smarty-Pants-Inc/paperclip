@@ -149,23 +149,22 @@ describe("deferred receipt durable dispatch (part 3)", () => {
     await waitForReal(() => expect(deps.resumeQueuedCommentInterrupt).toHaveBeenCalledExactlyOnceWith(f.companyId, wake.id));
     await quiet();
   });
-  it("reactivates a held task Retry when the authorized subtree hold is released without wakeAgents", async () => {
+  it("refuses Retry on a held task, stays quiet, and accepts and runs it after the subtree hold is released without wakeAgents", async () => {
     const f = await fixture(), tree = issueTreeControlService(ctx.db);
     const actor = { actorType: "user" as const, actorId: f.actorId, userId: f.actorId };
     const hold = await tree.createHold(f.companyId, f.issue.id, { mode: "pause", actor });
     await ctx.heartbeat.registerDeferredReceiptWork(ctx.coordinator, () => !ctx.drain).ready;
     await ctx.heartbeat.registerRunDispatchWork(ctx.coordinator, () => !ctx.drain).ready;
     await ctx.heartbeat.registerScheduledRetryCancellationWork(ctx.coordinator, () => !ctx.drain).ready;
-    const request = await requestTaskRetry({ db: ctx.db, companyId: f.companyId, issueId: f.issue.id, actorId: f.actorId,
+    const press = () => requestTaskRetry({ db: ctx.db, companyId: f.companyId, issueId: f.issue.id, actorId: f.actorId,
       observedRunId: f.source.id, idempotencyKey: randomUUID() });
-    expect(request.requestId).toBeTruthy();
-    await waitForReal(async () => {
-      const [wake] = await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request.requestId!));
-      expect(wake.payload?.executionWait).toMatchObject({ reason: "issue_tree_hold_active" });
-      expect(wake.runId).toBeNull();
-    }, { timeout: 5_000 });
+    // A board hold refuses every Retry (assertTaskNotHeld), so no request may stay behind that a release would have to wake.
+    await expect(press()).rejects.toMatchObject({ status: 409, details: { code: "task_retry_held" } });
+    expect(await ctx.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.reason, "task_retry")))).toHaveLength(0);
     await waitForReal(() => { expect(ctx.coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0); }, { timeout: 40_000 });
-    await tree.releaseHold(f.companyId, f.issue.id, hold.hold.id, { actor, reason: "Resume saved Retry" });
+    await tree.releaseHold(f.companyId, f.issue.id, hold.hold.id, { actor, reason: "Allow Retry again" });
+    const request = await press();
+    expect(request.requestId).toBeTruthy();
     let runId: string | null = null;
     await waitForReal(async () => {
       const [wake] = await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request.requestId!));

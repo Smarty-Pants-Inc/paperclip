@@ -9,6 +9,7 @@ import { and, asc, eq, like } from "drizzle-orm";
 import { afterEach, describe, expect, vi } from "vitest";
 import { agents, environmentLeases, heartbeatRunEvents, issueComments, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -23,7 +24,7 @@ const FAILS = "Check March.", WORDS = "Can you look at April as well?";
 describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
   describe.each([["servers that share the work", "true"], ["servers that each do their own", ""]])("%s", (_servers, shared) => {
     let t: Awaited<ReturnType<typeof refusingSandboxTask>>, other: Awaited<ReturnType<typeof t.otherServer>>, ends: (() => Promise<unknown> | void)[] = [], mended = false;
     afterEach(async () => {
@@ -240,6 +241,17 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
       expect.soft(last.before).toBe(0);
       expect.soft(await toldOfNewSession(), "the person is told, and why").toEqual([UNSAVED]);
       expect.soft(last.text, "the words of the turn that failed").toContain(FAILS);
+    }, 500_000);
+
+    // Until the next turn has a process of its own, its run names the one of the turn before, and that is gone. Two servers serve together in every upgrade.
+    boxIt("lets the other server start the next turn while this one clears the locks of lost runs", async () => {
+      await failedTurn(true, false, false);
+      let clearing = true;
+      const clears = (async () => { while (clearing) { await t.heartbeat.sweepStaleIssueLocks(); await new Promise(resolve => setTimeout(resolve, 50)); } })();
+      ends.push(async () => { clearing = false; await clears; });
+      void t.say(WORDS, {}, other.wakeup).catch(() => undefined);
+      await answered(60);
+      expect.soft((await t.runs()).map(run => run.status), await seen()).toEqual(["succeeded", "failed", "succeeded"]);
     }, 500_000);
 
     // Written while the turn still ran, the message follows the failed run as its repeat. That one waited for the stop, for as long as it wasn't confirmed.

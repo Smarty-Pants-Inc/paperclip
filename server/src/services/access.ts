@@ -29,10 +29,11 @@ import {
   userSecretDeclarations,
 } from "@paperclipai/db";
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
-import { conflict } from "../errors.js";
+import { conflict, forbidden } from "../errors.js";
 import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService } from "./authorization.js";
+import { settingsForNewHolder } from "./main-agent-task-settings.fork.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
@@ -51,6 +52,14 @@ type GrantInput = {
   permissionKey: PermissionKey;
   scope?: Record<string, unknown> | null;
 };
+
+// Only the named, instance-admin grant route may assign this permission. Company grant replacements
+// can neither create it nor remove it as a side effect of saving unrelated permissions.
+function assertCompanyGrants(grants: Pick<GrantInput, "permissionKey">[]) {
+  if (grants.some(grant => grant.permissionKey === "run_slots:manage")) {
+    throw forbidden("Use the individual agent permission grant route to delegate instance run slots");
+  }
+}
 
 type MemberArchiveInput = {
   reassignment?: {
@@ -109,6 +118,24 @@ export function accessService(db: Db) {
       && affectedAudienceRows.filter((row) => row.grantId === grantId).length === 1,
     ));
 
+    const ownGrant = and(
+      eq(connectionGrants.companyId, companyId),
+      eq(connectionGrants.kind, "user"),
+      eq(connectionGrants.subjectUserId, userId),
+    );
+    // Fork: lock first, then read. What is written below are lists of
+    // credentials, other people's among them, and an edit, a reconnect or a
+    // renewal may be changing them. Grants come before connections.
+    const lockedConnectionIds = [...new Set((await tx.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants).where(ownGrant))
+      .map((grant) => grant.connectionId))];
+    if (lockedConnectionIds.length > 0) {
+      await tx.select({ id: connectionGrants.id }).from(connectionGrants)
+        .where(and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.connectionId, lockedConnectionIds)))
+        .orderBy(connectionGrants.id).for("update");
+      await tx.select({ id: toolConnections.id }).from(toolConnections)
+        .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, lockedConnectionIds)))
+        .orderBy(toolConnections.id).for("update");
+    }
     const ownedGrants = await tx.select({
       id: connectionGrants.id,
       connectionId: connectionGrants.connectionId,
@@ -118,11 +145,7 @@ export function accessService(db: Db) {
       subjectAgentId: connectionGrants.subjectAgentId,
       providerTenant: connectionGrants.providerTenant,
       credentialSecretRefs: connectionGrants.credentialSecretRefs,
-    }).from(connectionGrants).where(and(
-      eq(connectionGrants.companyId, companyId),
-      eq(connectionGrants.kind, "user"),
-      eq(connectionGrants.subjectUserId, userId),
-    ));
+    }).from(connectionGrants).where(ownGrant);
     const grantIds = ownedGrants.map((grant) => grant.id);
     const ownedGrantIds = new Set(grantIds);
     const affectedConnectionIds = [...new Set(ownedGrants.map((grant) => grant.connectionId))];
@@ -279,19 +302,6 @@ export function accessService(db: Db) {
     const connectionSecretIdsToRemove = new Set(
       ownedSecretIds.filter((secretId) => !sharedConnectionSecretIds.has(secretId)),
     );
-    const affectedGrantIds = [...new Set([...grantIds, ...grantRefs
-      .filter(grant => affectedConnections.has(grant.connectionId))
-      .map(grant => grant.id)])];
-    if (affectedGrantIds.length > 0) {
-      await tx.select({ id: connectionGrants.id }).from(connectionGrants)
-        .where(and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.id, affectedGrantIds)))
-        .orderBy(connectionGrants.id).for("update");
-    }
-    if (affectedConnectionIds.length > 0) {
-      await tx.select({ id: toolConnections.id }).from(toolConnections)
-        .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, affectedConnectionIds)))
-        .orderBy(toolConnections.id).for("update");
-    }
     if (secretIdsToDelete.length > 0) {
       await tx.select({ id: companySecrets.id }).from(companySecrets)
         .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIdsToDelete)))
@@ -530,6 +540,7 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    assertCompanyGrants(grants);
     await assertInboxReadGrantScopes(db, companyId, grants);
     const member = await db.transaction(async (tx) => {
       const found = await tx.select().from(companyMemberships)
@@ -544,6 +555,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, found.principalType),
             eq(principalPermissionGrants.principalId, found.principalId),
+            ne(principalPermissionGrants.permissionKey, "run_slots:manage"),
           ),
         );
       if (grants.length > 0) {
@@ -582,6 +594,7 @@ export function accessService(db: Db) {
     },
     grantedByUserId: string | null,
   ) {
+    assertCompanyGrants(data.grants);
     await assertInboxReadGrantScopes(db, companyId, data.grants);
     const result = await memberAccessTransaction(async (tx) => {
       await tx.execute(sql`
@@ -667,6 +680,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, existing.principalType),
             eq(principalPermissionGrants.principalId, existing.principalId),
+            ne(principalPermissionGrants.permissionKey, "run_slots:manage"),
           ),
         );
       if (data.grants.length > 0) {
@@ -816,6 +830,14 @@ export function accessService(db: Db) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyStatusCardIssueChange(tx, companyId);
+      if (assignmentPatch.assigneeAgentId) {
+        const moving = await tx.select({ id: issues.id, companyId: issues.companyId, assigneeAgentId: issues.assigneeAgentId,
+          assigneeAdapterOverrides: issues.assigneeAdapterOverrides }).from(issues).where(assignedOpenIssueWhere).for("update");
+        for (const task of moving) {
+          const patch = await settingsForNewHolder(tx, { task, agentId: assignmentPatch.assigneeAgentId, actor: {} });
+          if (Object.keys(patch).length > 0) await tx.update(issues).set(patch).where(eq(issues.id, task.id));
+        }
+      }
       const resetInProgress = await tx
         .update(issues)
         .set({
@@ -1097,6 +1119,7 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    assertCompanyGrants(grants);
     await assertInboxReadGrantScopes(db, companyId, grants);
     await db.transaction(async (tx) => {
       await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, grants);
@@ -1107,6 +1130,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, principalType),
             eq(principalPermissionGrants.principalId, principalId),
+            ne(principalPermissionGrants.permissionKey, "run_slots:manage"),
           ),
         );
       if (grants.length === 0) return;
@@ -1187,6 +1211,7 @@ export function accessService(db: Db) {
     grantedByUserId: string | null,
     scope?: Record<string, unknown> | null,
   ) {
+    assertCompanyGrants([{ permissionKey }]);
     if (!enabled) {
       await db
         .delete(principalPermissionGrants)

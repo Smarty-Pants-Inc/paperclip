@@ -2,6 +2,7 @@ import { homeLeftOutHeld, homeLeftOutHeldSql } from "./home-left-out.fork.js";
 import { and, eq, inArray, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { leaseBackupSavedThroughSql } from "./native-runtime/native-backup-saved-through.fork.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql } from "./remote-workspace-abandoned-files-hold.js";
 import type { OwnerProof } from "./owner-proof.js";
@@ -188,8 +189,7 @@ function alwaysHeldSql() {
     -- here, each destroy would only become the next stop.
     or (${reusableSandboxRetiredSql()} and coalesce(${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'onlyCopy', '') = 'true')
     or (${reusableSandboxRetiredSql()} and coalesce((select run.finished_at is null
-        or not coalesce(case when ${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$'
-          then (${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}')::timestamptz >= date_trunc('milliseconds', run.finished_at) end, false)
+        or not coalesce(${leaseBackupSavedThroughSql()} >= date_trunc('milliseconds', run.finished_at), false)
           -- A start that a person's Stop ended left no turn: the runs before it are asked when the sandbox is destroyed.
           and coalesce(run.result_json->>'providerStartEndedByStop', '') <> 'true'
       from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}), false))
@@ -227,8 +227,18 @@ function onlyForRetainedOrphans(
   return and(
     retainedOrphanCandidateCondition(),
     preFilter,
-    sql`not ${localAlwaysHeldSql()}`,
-    sql`(case when ${candidate} then ${condition} else false end)`,
+    // Except for failed and ephemeral leases, both warm paths require a moved task
+    // and no remaining binding. Reject bound workspaces before opening lease metadata.
+    // Keep the exact move, newest-row and hold checks (and the locked recheck) intact.
+    // Fork: ask for the binding through its index. A list of all bound workspaces that outgrows work_mem is read again
+    // for each lease. A sandbox stopped for its agent's home goes while its task is still bound to the workspace.
+    sql`case when ${environmentLeases.status} = 'failed' or ${environmentLeases.leasePolicy} = 'ephemeral'
+      or (${environmentLeases.executionWorkspaceId} is not null and not exists (select 1 from issues still_bound
+        where still_bound.company_id = ${environmentLeases.companyId}
+          and still_bound.execution_workspace_id = ${environmentLeases.executionWorkspaceId}))
+      or ${environmentLeases.metadata}->${ORPHANED_SANDBOX_RECOVERY_KEY}->>'homeLeftOut' = 'true'
+      then not ${localAlwaysHeldSql()} and (case when ${candidate} then ${condition} else false end)
+      else false end`,
   );
 }
 

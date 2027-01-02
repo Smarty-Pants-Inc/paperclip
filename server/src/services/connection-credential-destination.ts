@@ -444,7 +444,7 @@ export async function lockConnectionAddress(
   return locked;
 }
 
-const lockUnavailable = (error: unknown) => {
+export const lockUnavailable = (error: unknown) => {
   const failure = error as { code?: string; cause?: { code?: string } };
   return (failure?.cause?.code ?? failure?.code) === "55P03";
 };

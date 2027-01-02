@@ -4,7 +4,7 @@ import { assertNoInitialAgentInteractionPermissions, preserveAgentInteractionPer
 import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
-import { agentAppearanceSchema, randomAgentAppearance } from "@paperclipai/shared";
+import { agentAppearanceSchema, appearanceForRole, randomAgentAppearance } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { agents, toolConnections, toolConnectionInstalls, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -14,6 +14,8 @@ import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, norm
 import { CEO_HIRING_DENIAL_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS,
   newStandardAgentGrantScope } from "../lib/agent-permissions.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
+import { restoreHiddenSettings } from "../lib/hidden-agent-settings.fork.js";
+import { redactEventPayload } from "../redaction.js";
 import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
@@ -74,7 +76,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
   const providerApiDraft = options?.setupOnly === true && isProviderApiSetupDraft(profile);
   const providerApi = providerApiDraft ? null : resolveProviderApiPlacement({ agent: profile });
   if (providerApi) assertProviderApiPlacementPolicy(await instanceSettingsService(db).getGeneral());
-  const taskDriver = !providerApiDraft && !providerApi && adapterType === "paperclip_runner" && !["openai_dot", "grok_bot", "muse"].includes(String(adapterConfig.provider))
+  const taskDriver = !providerApiDraft && !providerApi && adapterType === "paperclip_runner" && !["openai_dot", "grok_bot", "muse", "own_computer"].includes(String(adapterConfig.provider))
     ? await resolveAgentRunnerTaskDriverForCompany(db, companyId, data.defaultEnvironmentId) : undefined;
   const runtimeConfig = normalizeRuntimeConfigForNewAgent(data.runtimeConfig, taskDriver?.defaultMaxConcurrentRuns);
   if (runtimeConfig.quotaFallbackAgentId != null) {
@@ -90,7 +92,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     decision: assertClaudeOAuthBindingInvariant({ adapterType, nextConfig: adapterConfig }),
   });
   return { ...data, name: uniqueName,
-    appearance: data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance),
+    appearance: appearanceForRole(data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance), role),
     role, adapterType, adapterConfig, permissions: normalizedPermissions, runtimeConfig };
 }
 
@@ -158,6 +160,10 @@ export async function initializeAgentHireWithMembership(txDb: Db, created: Agent
 export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireRecord, approvedPayload?: Record<string, unknown> | null): Promise<AgentConfigurationPatch> {
   const approvedPatch = approvedPayload ? configPatchFromApprovalPayload(approvedPayload) : {};
   const patch = { ...approvedPatch } as AgentConfigurationPatch;
+  // Fork: the request was filed as the pages show it, so each hidden value comes from the waiting agent.
+  for (const key of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
+    if (patch[key]) patch[key] = restoreHiddenSettings(patch[key], existing[key], redactEventPayload(existing[key] as Record<string, unknown> | null)) as Record<string, unknown>;
+  }
   // Fork: any member can file and approve a proposal for a waiting agent, so its reserved places stay as they are.
   if (patch.runtimeConfig) patch.runtimeConfig = withSavedReservedRuns(patch.runtimeConfig, existing.runtimeConfig);
   // The approved hire becomes a live report: serialize with a manager's retirement and refuse a retired manager.

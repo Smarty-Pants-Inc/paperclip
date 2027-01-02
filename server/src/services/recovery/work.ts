@@ -1,3 +1,4 @@
+import { currentProcessSpaceHash } from "../controller-process-identity.js";
 import { registerTaskWatchdogWork } from "../task-watchdog-work.js";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
@@ -219,6 +220,7 @@ export function registerIssueRecoveryWork(
           await pending.save();
         }
       },
+      reset() { this.suppressed(); deferred.clear(); },
       suppressed() {
         completedAt.clear(); changedAt.clear(); scans.clear(); unsaved.length = 0;
         distrustBefore = Date.now();
@@ -258,6 +260,27 @@ export function registerIssueRecoveryWork(
     worker.invalidate(JSON.stringify({ companyId: scope.companyId, everyTask: true }));
     return true;
   }
+  // Fork: the lock sweep proves the child; assigned work can also prove a lapsed legacy controller.
+  // Share one read of running rows. Never record a partial scan as a company pass.
+  async function localRuns() {
+    const host = currentProcessSpaceHash();
+    return db.execute<{ companyId: string; issueId: string; assigned: boolean }>(sql`
+      with local_runs as materialized (
+        select id, company_id, context_snapshot->>'issueId' as task,
+          runtime_mode = 'legacy' and controller_process->>'hostHash' = ${host} as owned
+        from heartbeat_runs where status = 'running' and (
+          ((process_pid is not null or process_group_id is not null) and (process_host_hash is null or process_host_hash = ${host}))
+          or (runtime_mode = 'legacy' and controller_process->>'hostHash' = ${host})))
+      select r.company_id as "companyId", i.id as "issueId", false as assigned from local_runs r
+        join issues i on i.company_id = r.company_id and (i.checkout_run_id = r.id or i.execution_run_id = r.id)
+      union select company_id, task::uuid, true from local_runs where owned and task ~* '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'`);
+  }
+  let looking: ReturnType<typeof localRuns> | undefined;
+  const localHints = (assigned: boolean) => async () => {
+    // Never answer a later commit from a read already sent to PostgreSQL.
+    const rows = await (looking ??= Promise.resolve().then(() => { looking = undefined; return localRuns(); }));
+    return rows.filter(row => row.assigned === assigned).map(({ companyId, issueId }) => JSON.stringify({ companyId, issueId }));
+  };
   function register(queue: DeliveryQueue, statuses: string[] | null, check: (scope: Scope) => Promise<unknown>, eligible?: SQL) {
     const isStrandedQueue = queue === DELIVERY_QUEUES.strandedAssignments;
     const cursors = new Map<string, { id: string; updatedAtText: string }>();
@@ -266,6 +289,8 @@ export function registerIssueRecoveryWork(
     let pass = createRecoveryPassReads();
     const worker: ReturnType<typeof registerScopedDeadlineWork<Entry, IssueRecoveryScope>> = registerScopedDeadlineWork<Entry, IssueRecoveryScope>(coordinator, {
       queue,
+      localHints: queue === DELIVERY_QUEUES.staleIssueLocks ? localHints(false) : undefined,
+      resetScan: () => { cursors.clear(); passes.reset(); graphs.clear(); },
       reconstructionIntervalMs,
       initialHint: ISSUE_RECOVERY_RELOAD_HINT,
       backstop: passes.backstop,
@@ -273,6 +298,8 @@ export function registerIssueRecoveryWork(
       beforeChecks: entries => { pass = createRecoveryPassReads(entries.map(entry => entry.id)); },
       decodeScope: decodeIssueRecoveryHint,
       matches: issueRecoveryScopeMatches,
+      // Fork: only a single-task hint can name the entry directly.
+      scopeEntryId: scope => scope?.issueId || undefined,
       ...(isStrandedQueue
         ? { priority: (entry: Entry) => -(entry.updatedAt ?? 0) }
         : {}),
@@ -343,6 +370,8 @@ export function registerIssueRecoveryWork(
     let batchPrefetchByCompany = new Map<string, Promise<Map<string, PrefetchedAssignedWork>>>();
     const worker: ReturnType<typeof registerScopedDeadlineWork<Suspect, IssueRecoveryScope>> = registerScopedDeadlineWork<Suspect, IssueRecoveryScope>(coordinator, {
       queue: DELIVERY_QUEUES.assignedWorkInvariant,
+      localHints: localHints(true),
+      resetScan: () => { cursors.clear(); passes.reset(); },
       reconstructionIntervalMs,
       initialHint: ISSUE_RECOVERY_RELOAD_HINT,
       backstop: passes.backstop,
@@ -360,6 +389,7 @@ export function registerIssueRecoveryWork(
       },
       decodeScope: decodeIssueRecoveryHint,
       matches: issueRecoveryScopeMatches,
+      scopeEntryId: scope => scope?.issueId || undefined,
       priority: entry => entry.updatedAt,
       mergeEntry: (pending, loaded) => pending.unchanged && !loaded.fromBackstop ? loaded
         : { ...loaded, dueAt: Math.max(pending.dueAt, loaded.dueAt), ...(pending.unchanged ? { unchanged: true as const } : {}) },
@@ -414,6 +444,7 @@ export function registerIssueRecoveryWork(
     let enabled = false;
     return registerScopedDeadlineWork<CompanyEntry, IssueRecoveryScope>(coordinator, {
       queue,
+      resetScan: () => cursors.clear(),
       // The same gate may reopen just after it closed. Keep the normal
       // company scan limit, but act on that change in the next pass.
       reconstructionIntervalMs: scope => scope?.stallGate ? 0 : 30_000,

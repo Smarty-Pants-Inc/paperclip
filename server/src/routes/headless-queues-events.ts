@@ -362,6 +362,7 @@ export function headlessQueuesEventsRoutes(
       actor,
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
+      req.actor.type === "agent" ? req.actor.runId : null,
     );
     await dispatchManagedChannelPoolsForCompletedIssueBestEffort(
       db,
@@ -403,6 +404,7 @@ export function headlessQueuesEventsRoutes(
       heartbeat,
       authorizeTargetAssignee: (tx, targetAgentId) =>
         assertCanAssignTask(tx, req, issue, targetAgentId),
+      actorRunId: req.actor.type === "agent" ? req.actor.runId : null,
     });
     res.json(result);
   });
@@ -425,6 +427,7 @@ export function headlessQueuesEventsRoutes(
         heartbeat,
         authorizeTargetAssignee: (tx, targetAgentId) =>
           assertCanAssignTask(tx, req, issue, targetAgentId),
+        actorRunId: req.actor.type === "agent" ? req.actor.runId : null,
       },
     );
     res.json(result);
@@ -445,6 +448,7 @@ export function headlessQueuesEventsRoutes(
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
       { heartbeat },
+      req.actor.type === "agent" ? req.actor.runId : null,
     );
     if (result.channelId) {
       await dispatchManagedChannelPoolBestEffort(db, issue.companyId, result.channelId, {
@@ -468,6 +472,7 @@ export function headlessQueuesEventsRoutes(
     }
     const result = await reopenTask(db, issue.id, actor, req.body, {
       heartbeat,
+      actorRunId: req.actor.type === "agent" ? req.actor.runId : null,
     });
     res.json(result);
   });
@@ -499,6 +504,7 @@ export function headlessQueuesEventsRoutes(
       actor,
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
+      req.actor.type === "agent" ? req.actor.runId : null,
     );
     res.json(result);
   });
@@ -517,6 +523,7 @@ export function headlessQueuesEventsRoutes(
       actor,
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
+      req.actor.type === "agent" ? req.actor.runId : null,
     );
     res.json(result);
   });
@@ -535,6 +542,7 @@ export function headlessQueuesEventsRoutes(
       actor,
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
+      req.actor.type === "agent" ? req.actor.runId : null,
     );
     res.json(result);
   });

@@ -78,6 +78,16 @@ configuration permission as saving the upgrade. The server checks the saved
 computer and its company binding. Company owners do not need instance-admin
 access for this step; general instance environment management remains restricted.
 
+When the server enables personal computers (off by default), a person can
+connect their own computer for their primary agent. The server gives a new
+agent the general role. A moved agent keeps its instructions and skills, not
+the former model, AI account, pool, trial or environment settings. The computer
+asks for work and uses the person's own sign-in. Only the owner starts work or
+answers the agent's questions. This includes manually started routines, not
+scheduled starts. The server can continue the owner's work; a request from
+another agent counts only when it belongs to the owner and is working on a
+turn the owner started.
+
 Paperclip supports several ways to run an agent's heartbeat:
 
 1. **Local CLI/session adapters** — Paperclip starts or resumes local coding-tool sessions such as Claude Code, Codex, Gemini, OpenCode, Pi, and Cursor, then tracks the run.
@@ -182,8 +192,10 @@ Task lists, board columns, filters, search, recent navigation and task propertie
 use the same read-only display state. The task retains its execution lifecycle
 status, and the monitor banner shows when the next check is due.
 While a task-linked run is queued or running, hide its monitor banner and
-composer notice. Restore them after the run ends if a monitor is still scheduled.
-The saved schedule remains in place while work runs.
+composer notice. For a check the agent scheduled itself, keep both hidden until
+an hour after the last message from a person, even if the run ends sooner.
+Overdue checks, review requests, paused checks and system waits still appear
+as usual. The schedule and **Check now** in task properties are unchanged.
 
 Automatic monitor checks pause when a task is blocked. A person can use Check now
 to request one check of a retained monitor through normal execution admission.
@@ -594,7 +606,15 @@ recipient, with the affected tasks, agents and run logs inside. When the account
 reported reset is unknown, each task’s linked retry attempts share one card.
 Automatic retries update its attempt count and preserve a personal archive.
 A collapsible group brings these task cards together. Each card shows its own
-retry state and distinguishes a scheduled recheck from a reported reset. Exhausted retries
+retry state and distinguishes a scheduled recheck from a reported reset.
+For ordinary usage waits, the first three retries follow the provider clock,
+then retries wait at least 15 minutes and, after six missed resets, an hour.
+Daily checks before a reported reset and work held before dispatch do not
+count. A successful turn, an account change, a person's reply or Retry resets
+the task's pace. A reply or Retry lifts the extra wait until the next turn
+starts. If the provider moves the reset before then, the task still waits for
+that reset. A refusal on that turn starts a new count. These waits do not
+exhaust a retry budget. Exhausted retries
 return to Needs attention when someone must act. Resumed or closed tasks leave the
 group. **History** includes decision receipts and failed or
 provider-held runs on accessible tasks. Open a card’s ellipsis menu to choose

@@ -10,10 +10,12 @@ import { basename, dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, expect, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { shortenProviderWait } from "../../__tests__/helpers/short-provider-wait.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -25,9 +27,9 @@ import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { settleAnsweredFailureNotice } from "./answered-failure-notice.fork.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
-import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
 import { liveWarmConversationOwner } from "./native-restart-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { LOST_SAVE } from "./unread-saved-conversation.fork.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 
 const WORDS = "Check April too.";
@@ -38,8 +40,12 @@ type Command = Parameters<Decide["runner"]["execute"]>[0];
 describeEmbeddedPostgres("a start that fell before its turn", () => {
   let t: Task;
   const fixture = nativeRestartFixture();
-  objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const store = objectStorage(fixture);
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 4);
+  // A save that the store calls gone is asked for again after a minute. No case waits that long.
+  const { secondLookMs } = LOST_SAVE;
+  beforeAll(() => { LOST_SAVE.secondLookMs = 200; });
+  afterAll(() => { LOST_SAVE.secondLookMs = secondLookMs; });
   beforeEach(async () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
@@ -53,7 +59,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await signals.ready();
   });
   let stopSignals: undefined | (() => Promise<void>);
-  afterEach(async () => { await stopSignals?.(); stopSignals = undefined; await t?.close(); });
+  afterEach(async () => { await stopSignals?.(); stopSignals = undefined; delete store.refuse; await t?.close(); });
 
   /** One finished turn. Its session then closes as idle and its box stops, as before a message on the next morning. */
   async function sleepingConversation() {
@@ -88,6 +94,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   /** The model never answers this start's resume. Cut off: once the Runner has said so, no order of the server reaches
    * it any more, and its box stops with the Runner still up. */
   async function fall(begin: () => Promise<unknown>, cutOff: boolean, live: () => string | undefined) {
+    shortenProviderWait();
     await t.holdNextResume();
     // The Runner writes its answer down before it sends it.
     if (cutOff) t.provider.cutOff = () => {
@@ -235,6 +242,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const first = await sleepingConversation(), NEXT = "Check May as well.";
     let live: string | undefined, pressed: Promise<void> | undefined;
     t.provider.beforeArchive = async path => { live = path; };
+    shortenProviderWait();
     await t.holdNextResume();
     // The Runner writes down that the conversation didn't open before it tells the server.
     if (when === "as it gives up") t.provider.cutOff = () => {
@@ -414,6 +422,25 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     return join(t.controller, path!);
   };
 
+  /** One file of it is damaged: letters are changed, and no entry is missing. Returns the whole one. */
+  async function damageOwnCopy() {
+    const copy = await ownCopy(), whole = await readFile(copy, "utf8");
+    await chmod(copy, 0o600);
+    await writeFile(copy, whole.replaceAll("Checked", "Chexked"));
+    expect(await readFile(copy, "utf8")).not.toBe(whole);
+    return whole;
+  }
+
+  /** The store calls every save up to now gone, those of the earlier cases as well: nothing shows that it is sound. A new save can be read.
+   * Returns how often it was asked. */
+  async function callEverySaveGone() {
+    const older = (await t.db.select().from(nativeHarnessBackups)).flatMap(({ reference }) => (reference as { objectKey?: string } | null)?.objectKey ?? []);
+    expect(older).not.toEqual([]);
+    let asked = 0;
+    store.refuse = (method, path) => method === "GET" && older.some(key => decodeURIComponent(path).includes(key)) && ++asked && 404;
+    return () => asked;
+  }
+
   // A sandbox that was just woken can show an older version of a file, for a moment or for good.
   boxIt.each((["still shows it", "shows the whole conversation again", "is gone"] as const).flatMap(then => (["this server", "another server"] as const).map(who => [then, who] as const)))(
     "an older version of the conversation, shown while a start falls and ends in order, never becomes the save: afterwards the sandbox %s, and the next start comes from %s", async (then, who) => {
@@ -440,12 +467,12 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     }
     await expect.poll(async () => { await pass(20, other?.wakeup as never); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
     const last = (await t.turns()).at(-1)!, [opened] = await t.opens();
-    const told = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.includes(NATIVE_FRESH_SESSION_MARKER));
+    const told = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.startsWith("New session ·"));
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded" });
     if (then === "still shows it") {
       // A conversation that lacks the last turn is not gone on with, and the person reads that this is a new one.
       expect(last.thread).not.toBe(opened!.thread);
-      expect(told).toHaveLength(1);
+      expect(told.map(comment => comment.body), "which of the lines it is depends on what was lost").toEqual([expect.stringMatching(/^New session · .*Earlier messages are still available\.$/)]);
       expect(await readFile(file, "utf8"), "nothing was added to it").toBe(one);
     } else {
       expect(last).toMatchObject({ thread: opened!.thread, before: 2 });
@@ -456,17 +483,80 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id)), "never, not even for a while").toEqual([]);
   }, 400_000);
 
-  boxIt("a start that falls and ends in order puts its whole copy in the place of a save with a damaged file, and the conversation goes on", async () => {
-    const { first } = await twoTurnsAsleep(), copy = await ownCopy(), whole = await readFile(copy, "utf8");
-    await chmod(copy, 0o600);
-    await writeFile(copy, whole.replaceAll("Checked", "Chexked"));
-    expect(await readFile(copy, "utf8")).not.toBe(whole);
+  boxIt.each(["gives the save out", "says at every look that it is gone"])("a start that falls and ends in order puts its whole copy in the place of a save with a damaged file, and the conversation goes on: the store %s", async says => {
+    const { first } = await twoTurnsAsleep(), whole = await damageOwnCopy(), asked = says === "gives the save out" ? null : await callEverySaveGone();
     await fall(() => t.say(WORDS), false, () => undefined);
+    delete store.refuse;
+    if (asked) expect(asked(), "this save twice, and another one").toBeGreaterThan(2);
     expect(await readFile(await ownCopy(), "utf8")).toBe(whole);
     await expect.poll(async () => { await pass(20); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
     expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
+  }, 400_000);
+
+  boxIt.each(["gives the save out again", "still calls it gone"])("a save with a damaged file stays when the sandbox shows an older version while the store calls it gone, and the conversation goes on once the sandbox shows it whole: the store then %s", async then => {
+    const { first, second, one } = await twoTurnsAsleep(), whole = await damageOwnCopy();
+    await callEverySaveGone();
+    let live: string | undefined, file = "";
+    t.provider.beforeArchive = async path => {
+      if (live) return;
+      await writeFile(file = join(dirname(live = path), "pi-sessions", "model", "session.jsonl"), one);
+    };
+    const fallen = await fall(() => t.say(WORDS), false, () => live);
+    expect(await savedRuns()).toEqual([second.id]);
+    expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id))).toEqual([]);
+    await writeFile(file, whole);
+    if (then === "gives the save out again") delete store.refuse;
+    await expect.poll(async () => { await pass(20); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+    expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
+  }, 400_000);
+
+  boxIt("an older version in the sandbox isn't gone on with either when the server's own copy has lost its entries and the store calls every save gone: a new conversation answers and says so", async () => {
+    const { second, one } = await twoTurnsAsleep(), copy = await ownCopy();
+    let live: string | undefined, file = "";
+    t.provider.beforeArchive = async path => {
+      if (live) return;
+      await writeFile(file = join(dirname(live = path), "pi-sessions", "model", "session.jsonl"), one);
+    };
+    await fall(() => t.say(WORDS), false, () => live);
+    expect(await savedRuns()).toEqual([second.id]);
+    // As after a crash of the computer: the file is as long as before, and no line of it can be read.
+    await chmod(copy, 0o600);
+    await writeFile(copy, Buffer.alloc((await readFile(copy)).length));
+    await callEverySaveGone();
+    await expect.poll(async () => { await pass(20); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded" });
+    expect((await t.turns()).map(turn => turn.before), "never on without the last turn").toEqual([0, 1, 0]);
+    expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.startsWith("New session ·"))).toHaveLength(1);
+    expect(await readFile(file, "utf8"), "nothing was added to it").toBe(one);
+  }, 400_000);
+
+  boxIt.each(["gives it out", "says once that it is gone"])("an older version of the conversation never becomes the save when the server's own copy is damaged: the store is asked, and %s", async says => {
+    const { first, second, one } = await twoTurnsAsleep(), other = await t.otherServer(), [sandbox] = t.boxes.keys();
+    let gone404 = 0;
+    const whole = await damageOwnCopy();
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => {
+      if (live) return;
+      await writeFile(join(dirname(live = path), "pi-sessions", "model", "session.jsonl"), one);
+      if (says !== "gives it out") store.refuse = (method, path) => method === "GET" && path.includes("/native-harness-backups/") && !gone404++ && 404;
+    };
+    const fallen = await fall(() => t.say(WORDS), false, () => live);
+    delete store.refuse;
+    if (says !== "gives it out") expect(gone404, "asked a second time").toBeGreaterThan(1);
+    expect(await savedRuns()).toEqual([second.id]);
+    expect(await readFile(await ownCopy(), "utf8"), "the server's own copy is whole again").toBe(whole);
+    // The sandbox is gone after the fallen start's files are dealt with. Only the store has the last turn now.
+    let gone = false;
+    t.provider.before = async method => { gone ||= method === "environmentResumeLease" && (await t.holds()).some(h => h.evidence.runId === fallen.id
+      && (h.evidence.systemRecovery as { state?: string } | undefined)?.state === "complete"); };
+    t.provider.resume = box => gone && box === sandbox ? "expired" : undefined;
+    await expect.poll(async () => { await pass(20, other.wakeup as never); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
   }, 400_000);
 
   const idleClose = () => closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
@@ -542,7 +632,10 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
 
   boxIt.each(["the model doesn't open the conversation", "an upload is refused"])("a task's first run, an assignment, that falls before its turn is followed by one that answers: %s", async why => {
     if (why.includes("upload")) t.provider.refuse = tr => { if (tr.direction !== "in") return false; t.provider.refuse = () => false; return true; };
-    else await t.holdNextStart();
+    else {
+      shortenProviderWait();
+      await t.holdNextStart();
+    }
     await assign();
     const [fallen] = await t.drain();
     expect(fallen!.status, fallen!.error ?? "first run").toBe("failed");
@@ -572,8 +665,10 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const card = () => issueRecoveryActionService(t.db).getActiveForIssue(t.companyId, t.issueId);
     await expect.poll(async () => { await pass(); return card(); }, { timeout: 60_000 }).toMatchObject({ cause: "native_checkpoint_resume_refused", ownerType: "board",
       nextAction: "Your message is saved, so you don’t need to send it again. Press Retry to get an answer. Your agent may have to start fresh and no longer remember what’s above. If something in it still matters, remind it." });
-    const answer = await pressRetry();
-    expect(answer, answer.error ?? "answer").toMatchObject({ status: "succeeded" });
+    await pressRetry();
+    // The press waits while the failed start's files are still being saved, and then starts by itself.
+    await expect.poll(async () => { const runs = await pass(); return [runs.length, runs.at(-1)!.status]; }, { timeout: 120_000 }).toEqual([4, "succeeded"]);
+    const answer = (await t.runs()).at(-1)!;
     expect(answer.nativeSessionId).not.toBe(first.nativeSessionId);
     expect(await t.heard(WORDS)).toBe(1);
     const lines = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(comment => comment.body).filter(body => body.startsWith("New session"));

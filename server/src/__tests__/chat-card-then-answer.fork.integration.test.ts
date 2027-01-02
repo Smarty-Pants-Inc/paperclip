@@ -174,6 +174,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
           }),
         };
         const playing = (async () => {
+          // As the Runner records what it hands to the model. It is read before a person's answer is put into the turn.
+          emit("turn.submitted", { text });
           emit("turn.started", {});
           await item({ kind: "userMessage", content: [] }, `${turnId}:input:opening`);
           await script(turn);
@@ -711,7 +713,10 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     if (order.startsWith("Backlog, then")) await set("backlog");
     if (order === "Backlog, then a message") {
       expect((await person().post(`/api/issues/${f.issueId}/comments`).send({ body: "Blue, please." })).status).toBe(201);
-      await waitForCondition("the message's run", async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "queued")))).length > 0, 30_000);
+      // The page's own service, which has no stand-in session, saves the run and only then looks whether runs may start. It has to find
+      // that closed: opened in between, it starts the run itself, without the stand-in. So first the saved run, then the end of its wake.
+      await waitForCondition("the message's run, left for our service", async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "queued")))).length > 0
+        && heartbeat.getTaskDrainStatus().pendingWakes === 0, 30_000);
     } else await f.answer(card!.id);
     if (order.startsWith("the answer, then Blocked")) await set("blocked");
     if (order.startsWith("the answer, then Backlog")) await set("backlog");
@@ -794,7 +799,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     // Once: the turn after that has nothing to bring.
     await f.send("And the leeks?");
     await waitForCondition("the third turn's reply", async () => (await f.replies()).length > 2, 60_000);
-    expect(turns.map(turn => turn.opening.includes(`"interactionId":"${card!.id}"`))).toEqual([false, true, false]);
+    // It comes with their message, as an answer that was saved for it does.
+    expect(turns.map(turn => turn.opening.split("Which colour?: Blue").length - 1)).toEqual([0, 1, 0]);
     expect(await f.waiting()).toBe(0);
   }, 150_000);
 

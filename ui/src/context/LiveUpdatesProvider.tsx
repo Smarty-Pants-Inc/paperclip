@@ -5,7 +5,7 @@ import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { leaveChatListToRead } from "../lib/pending-chat-reads";
-import { invalidateCommentInputFacts, mergeLiveIssueActivity } from "../lib/issue-chat-history-queries";
+import { invalidateCommentInputFacts, knownRecentIssueRuns, mergeLiveIssueActivity, recentIssueRunWindowQueryKey, type RecentIssueRunWindow } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery, isVisibilityReconciledQuery, startsWithQueryKey } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
@@ -109,7 +109,7 @@ const TOAST_COOLDOWN_WINDOW_MS = 10_000;
 const TOAST_COOLDOWN_MAX = 3;
 const RECONNECT_SUPPRESS_MS = 2000;
 /** Reads that can miss a change made before the socket subscribed while they were in flight. */
-const READ_AGAIN_AFTER_OPEN = [["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"]] as const;
+const READ_AGAIN_AFTER_OPEN = [["issues", "detail"], ["issues", "runs"], ["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"]] as const;
 const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
@@ -1134,6 +1134,23 @@ function applyRunLiveStatusPatchToCaches(
   }
 
   return changed;
+}
+
+/**
+ * Fork: a reply that waits for the save of the turn before asks again every few seconds, and the startup step of each try
+ * names the wait and takes the name back. The run list knows the whole wait. Read it once for a run it doesn't show as
+ * waiting yet: the page may have met that run while it was still being prepared.
+ */
+function readRunsForSaveWait(queryClient: QueryClient, pathname: string, payload: Record<string, unknown>) {
+  const context = resolveVisibleIssueRouteContext(queryClient, pathname);
+  if (!context || !runEventMatchesVisibleIssue(context, payload)) return;
+  for (const issueRef of context.issueRefs) {
+    const recent = queryClient.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(issueRef));
+    const runs = queryClient.getQueryData<RunForIssue[]>(queryKeys.issues.runs(issueRef)) ?? [];
+    if (![...runs, ...knownRecentIssueRuns(recent)].some(run => run.runId === payload.runId && run.execution?.turnStart?.saving)) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueRef) });
+    }
+  }
 }
 
 function shouldSuppressAgentStatusToastForVisibleIssue(
@@ -2846,6 +2863,13 @@ function invalidateActivityQueries(
         // Continuous replies update run receipts without ending the run.
         // Hidden tabs have no foreground poll to hand the live answer over.
         if (action === "issue.comment_added" && actorType === "agent") {
+          // A history read sent before the reply was saved may still be under way, and the next one would share its
+          // request: read once more after it. Reads of runs by id are always sent anew.
+          for (const queryKey of [queryKeys.issues.runs(ref), recentIssueRunWindowQueryKey(ref)]) {
+            for (const history of queryClient.getQueryCache().findAll({ queryKey, exact: true })) {
+              readAgainAfterInFlightRead(queryClient, history);
+            }
+          }
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
         }
         // A server hold on a message (or its release) reaches the open page now, not on a reload.
@@ -3130,6 +3154,8 @@ function invalidateActivityQueries(
   }
 
   if (entityType === "company" && !action?.startsWith("inbox.") && !action?.startsWith("attention.")) {
+    // An emergency stop or its end changes what each agent waits for, not only the company.
+    if (action?.startsWith("company.emergency_")) queryClient.invalidateQueries({ queryKey: ["agents"] });
     queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
   }
 }
@@ -3247,6 +3273,7 @@ function handleLiveEvent(
         liveStatusPatch,
       )
     : false;
+  if (liveStatusPatch?.startupStage === "saving_last_turn") readRunsForSaveWait(queryClient, pathname, payload);
   // The startup stage only patches cached runs; the next run read carries it too.
   if (event.type === "heartbeat.run.log" || event.type === "heartbeat.run.activity"
     || event.type === "heartbeat.run.startup_stage") {
