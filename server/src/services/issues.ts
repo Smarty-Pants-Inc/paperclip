@@ -5109,7 +5109,30 @@ async function listIssueBlockerAttentionMap(
   issueRows: IssueBlockerAttentionInputNode[],
   options?: ListBlockerAttentionOptions,
 ) {
-  return (await readIssueBlockerAttentionBatch(dbOrTx, companyId, issueRows, options)).attention;
+  const { attention, deferredRootIds } = await readIssueBlockerAttentionBatch(dbOrTx, companyId, issueRows, options);
+  if (deferredRootIds.size === 0 || issueRows.length < 2) return attention;
+
+  // A shared budget can cut off otherwise small trees. Retry only those roots,
+  // breadth first, so one oversized tree cannot consume all the retries.
+  const split = (rows: IssueBlockerAttentionInputNode[], deferred: Set<string>) => {
+    const unread = rows.filter(row => deferred.has(row.id));
+    return chunkList(unread, Math.max(1, Math.ceil(unread.length / 2)));
+  };
+  const pending = split(issueRows, deferredRootIds);
+  // Enough for two halves and four quarters. A shared tree may never fit.
+  const maxExtraReads = 6;
+  for (let i = 0; i < pending.length && i < maxExtraReads; i++) {
+    const rows = pending[i]!;
+    const batch = await readIssueBlockerAttentionBatch(dbOrTx, companyId, rows, {
+      ...options, preloadedGraph: undefined,
+    });
+    // Keep the original evidence for any tree we still couldn't fully read.
+    for (const [id, state] of batch.attention) {
+      if (!batch.deferredRootIds.has(id)) attention.set(id, state);
+    }
+    if (rows.length > 1 && batch.deferredRootIds.size) pending.push(...split(rows, batch.deferredRootIds));
+  }
+  return attention;
 }
 
 type RecursiveBlockerGraphEdgeRow = BlockerGraphEdgeRow & {
