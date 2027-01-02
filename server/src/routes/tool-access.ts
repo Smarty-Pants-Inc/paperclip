@@ -11,6 +11,8 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { loadPluginAppCatalog } from "../services/plugin-app-catalog.js";
 import { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema } from "@paperclipai/shared";
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
+import { withDatabaseReadSignal } from "@paperclipai/db";
+import { cancellableRequest } from "./cancellable-request.js";
 import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
@@ -775,6 +777,23 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   const access = accessService(db);
   const managementGuard = connectionManagementGuard(db, "tool");
+
+  function rosterRead(work: (req: Request, res: Response, signal: AbortSignal, next: NextFunction) => Promise<unknown>): RequestHandler {
+    return (req, res, next) => cancellableRequest(req, res, async signal => {
+      try {
+        await withDatabaseReadSignal(signal, () => work(req, res, signal, next));
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+    });
+  }
+
+  function rosterGuard(operation: string) {
+    const guard = managementGuard("connections:read", operation, { personal: true });
+    return rosterRead(async (req, res, signal, next) => {
+      await guard(req, res, error => { if (!signal.aborted) next(error); });
+    });
+  }
   const contentDeletion = createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
 
   async function assertBoardToolPermission(req: Request, companyId: string, permissionKey: PermissionKey) {
@@ -934,7 +953,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
   async function describeConnectionCapabilities(
     req: Request,
     connection: { id: string; companyId: string },
-    readOptions?: { knownIsManagerPromise?: Promise<boolean>; schedule?: ConcurrencyScheduler },
+    readOptions?: { knownIsManagerPromise?: Promise<boolean>; schedule?: ConcurrencyScheduler; signal?: AbortSignal },
   ) {
     return describeConnectionCapabilitiesRead({
       db,
@@ -945,6 +964,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       toolGateway: options.toolGateway,
       knownIsManagerPromise: readOptions?.knownIsManagerPromise,
       schedule: readOptions?.schedule,
+      signal: readOptions?.signal,
     });
   }
 
@@ -2434,11 +2454,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.json(setup);
   });
 
-  router.get("/tool-connections/:connectionId/grants", managementGuard("connections:read", "GET /tool-connections/:connectionId/grants", { personal: true }), async (req, res) => {
+  router.get("/tool-connections/:connectionId/grants", rosterGuard("GET /tool-connections/:connectionId/grants"), rosterRead(async (req, res, signal) => {
     assertBoardOrAgent(req);
     const ref = resolveAuthorizedConnectionRef(req);
-    res.json(await loadConnectionGrantsPayload({
+    const payload = await loadConnectionGrantsPayload({
       db,
+      signal,
       req,
       ref,
       membership: toolMembershipRole(req, ref.companyId),
@@ -2448,8 +2469,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
       describeConnectionCapabilities,
       describeGrantCapabilities,
       canShareDedicatedAccount,
-    }));
-  });
+    });
+    signal.throwIfAborted();
+    res.json(payload);
+  }));
 
   router.put(
     "/tool-connections/:connectionId/grants/:grantId/members", managementGuard("connections:profiles", "PUT /tool-connections/:connectionId/grants/:grantId/members", { personal: true }),
@@ -2694,15 +2717,17 @@ function connectorEnrollmentPrincipal(req: Request): string {
     },
   );
 
-  router.get("/tool-connections/:connectionId/test-agents", managementGuard("connections:read", "GET /tool-connections/:connectionId/test-agents", { personal: true }), async (req, res) => {
+  router.get("/tool-connections/:connectionId/test-agents", rosterGuard("GET /tool-connections/:connectionId/test-agents"), rosterRead(async (req, res, signal) => {
     assertBoardOrAgent(req);
     if (!options.toolGateway) {
       res.status(501).json({ error: "Tool gateway service is not configured" });
       return;
     }
     const connection = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
+    signal.throwIfAborted();
     if (!connection) return;
     await assertBoardAnyToolPermission(req, connection.companyId, ["tools:use", "tools:manage_connections"]);
+    signal.throwIfAborted();
     const rows = await db
       .select({
         id: agents.id,
@@ -2714,14 +2739,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
       })
       .from(agents)
       .where(eq(agents.companyId, connection.companyId));
+    signal.throwIfAborted();
     const orgDepthByAgentId = agentOrgDepths(rows);
     const candidates = [];
     for (const agent of rows) {
+      signal.throwIfAborted();
       try {
         await assertCanTestAsAgent(req, connection.companyId, agent.id, agent);
       } catch {
+        signal.throwIfAborted();
         continue;
       }
+      signal.throwIfAborted();
       candidates.push({
         id: agent.id,
         name: agent.name,
@@ -2733,7 +2762,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     }
     candidates.sort((a, b) => a.orgDepth - b.orgDepth || a.name.localeCompare(b.name));
     res.json({ agents: candidates });
-  });
+  }));
 
   router.get("/tool-connections/:connectionId/test-agents/:agentId/access", managementGuard("connections:read", "GET /tool-connections/:connectionId/test-agents/:agentId/access", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);

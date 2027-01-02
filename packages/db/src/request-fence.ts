@@ -9,6 +9,14 @@ export type DatabaseRequestFence = {
   checkOwner(tx: postgres.TransactionSql, hold: boolean): Promise<void>;
 };
 const current = new AsyncLocalStorage<DatabaseRequestFence>();
+
+// Opt-in only. A disconnected reader stops dispatching even inside a nested
+// service. It doesn't revoke a run or interrupt an outstanding transaction.
+const reader = new AsyncLocalStorage<AbortSignal>();
+export function withDatabaseReadSignal<T>(signal: AbortSignal, work: () => T): T {
+  signal.throwIfAborted();
+  return reader.run(signal, work);
+}
 // A timer or worker started by a completed request can inherit its async context. Only live handlers and
 // unfinished, fenced work belong to the request; independent work must not inherit a settled run's lease.
 function requestFence() {
@@ -27,7 +35,7 @@ type Control = () => postgres.Sql;
 // the request that happened to wake it. A timer keeps the async context it was created in, so a timer made inside a
 // fenced call would run every later flush under that call's fence, and lose them all once that call's lease is gone.
 export function outsideDatabaseRequestFence<T>(action: () => T): T {
-  return current.exit(action);
+  return reader.exit(() => current.exit(action));
 }
 
 export function withDatabaseRequestFence<T>(fence: DatabaseRequestFence, action: () => T): T {
@@ -83,6 +91,7 @@ async function fenced<T>(tx: postgres.TransactionSql, fence: DatabaseRequestFenc
 // after setup, rather than wrapping the driver's begin twice. The outer transaction covers all savepoints.
 export function runRequestTransaction<T extends { _: { session: unknown } }>(control: Control,
   start: (callback: (tx: T) => unknown) => unknown, work: (tx: T) => unknown) {
+  reader.getStore()?.throwIfAborted();
   const fence = requestFence();
   if (!fence) return start(work);
   fence.signal.throwIfAborted();
@@ -137,6 +146,7 @@ function standalone(pending: Pending, client: postgres.Sql, fence: DatabaseReque
 export function requestFencedClient(client: postgres.Sql, control: Control): postgres.Sql {
   const begin = ((options: string | ((tx: postgres.TransactionSql) => Promise<unknown>),
     callback?: (tx: postgres.TransactionSql) => Promise<unknown>) => {
+    reader.getStore()?.throwIfAborted();
     const fence = requestFence();
     const work = typeof options === "string" ? callback! : options;
     const config = typeof options === "string" ? options : "";
@@ -145,6 +155,7 @@ export function requestFencedClient(client: postgres.Sql, control: Control): pos
     return client.begin(config, tx => fenced(tx, fence, control, () => work(tx)));
   }) as postgres.Sql["begin"];
   const unsafe = ((...args: Parameters<postgres.Sql["unsafe"]>) => {
+    reader.getStore()?.throwIfAborted();
     const fence = requestFence();
     if (!fence) return client.unsafe(...args);
     fence.signal.throwIfAborted();
@@ -154,6 +165,7 @@ export function requestFencedClient(client: postgres.Sql, control: Control): pos
   }) as postgres.Sql["unsafe"];
   return new Proxy(Object.assign(client.bind(null), client, { begin, unsafe }), {
     apply(target, self, args) {
+      reader.getStore()?.throwIfAborted();
       const result = Reflect.apply(target, self, args);
       const fence = requestFence();
       if (fence && Array.isArray(args[0]?.raw) && result instanceof Promise) {

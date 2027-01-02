@@ -24,7 +24,7 @@ export type ConnectionManagementContext = {
 type CapturedConnectionRun = RunIdentityCapture<"task_authorization">;
 const connectionReadRuns = new WeakMap<ConnectionManagementContext, CapturedConnectionRun>();
 
-type AuthorizationOptions = { targetAgentIds?: string[]; mutation?: boolean; afterHumanAction?: boolean; expandedProfile?: boolean; gatewayContextChecked?: boolean; readContext?: ConnectionManagementContext; capabilityProbe?: boolean; probeScope?: CapabilityProbeScope };
+type AuthorizationOptions = { signal?: AbortSignal; targetAgentIds?: string[]; mutation?: boolean; afterHumanAction?: boolean; expandedProfile?: boolean; gatewayContextChecked?: boolean; readContext?: ConnectionManagementContext; capabilityProbe?: boolean; probeScope?: CapabilityProbeScope };
 
 /**
  * Shares one actor's own reads (agent, run identity and task) across the
@@ -337,6 +337,7 @@ export function connectionManagementService(db: Db) {
 
   async function evaluateTarget(prepared: PreparedAuthorization, targetAgentId: string | undefined, companyTargets?: ReadonlySet<string>): Promise<AuthorizationDecision> {
     const { actor, action, resource, responsibleUserId } = prepared;
+    prepared.options.signal?.throwIfAborted();
     const resolved = { ...resource, ...(targetAgentId ? { targetAgentId } : {}) };
     const reusableBoardReadDecision =
       actor.type === "board" &&
@@ -377,12 +378,14 @@ export function connectionManagementService(db: Db) {
         if (!targetDecision.allowed) throw forbidden(targetDecision.explanation, authorizationDeniedDetails(targetDecision));
       }
     }
+    prepared.options.signal?.throwIfAborted();
     return decision;
   }
 
   async function finishAuthorization(prepared: PreparedAuthorization): Promise<ConnectionManagementContext> {
     const { actor, action, resource, options, responsibleUserId, workContext, capturedRun,
       expandedTargets, referencedConnections, currentGatewayResource } = prepared;
+    options.signal?.throwIfAborted();
     const targets = [...new Set([...expandedTargets, ...(resource.targetAgentId ? [resource.targetAgentId] : [])])];
     // Preserve the ordinary lookup for noncanonical UUID spellings. Decisions
     // remain per target, including scoped grants and agent interaction checks.
@@ -480,15 +483,17 @@ export function connectionManagementService(db: Db) {
     actor: AuthorizationActor,
     resource: ConnectionManagementResource,
     candidateAgentIds: readonly string[],
-    options: { readContext?: ConnectionManagementContext } = {},
+    options: { readContext?: ConnectionManagementContext; signal?: AbortSignal } = {},
   ): Promise<ConnectionCapability[]> {
+    options.signal?.throwIfAborted();
     if (!candidateAgentIds.length) return [];
     const candidates = [...candidateAgentIds];
     const base = { ...resource, readOnly: false };
-    const probeOptions = { readContext: options.readContext, capabilityProbe: true, mutation: true };
+    const probeOptions = { signal: options.signal, readContext: options.readContext, capabilityProbe: true, mutation: true };
     const results: ConnectionCapability[] = [];
     const describeRemaining = async (start: number) => {
       for (let i = start; i < candidates.length; i++) {
+        options.signal?.throwIfAborted();
         results.push(await capability(actor, "connections:profiles", { ...base, targetAgentId: candidates[i] }, probeOptions));
       }
       return results;
@@ -501,6 +506,7 @@ export function connectionManagementService(db: Db) {
       results.push(deniedCapability(error, base.operation));
       return describeRemaining(1);
     }
+    options.signal?.throwIfAborted();
     const resolved = prepared.resource;
     const isCanonicalAgentId = (id: string) => isUuidLike(id) && id === id.toLowerCase();
     // Direct AI accounts use the same target checks. Pools with members still
@@ -542,6 +548,7 @@ export function connectionManagementService(db: Db) {
       return candidates.map(() => ({ ...denied }));
     }
     for (const targetAgentId of candidates) {
+      options.signal?.throwIfAborted();
       try {
         // With no retained targets, the named candidate is the first policy
         // target: a targetless preflight can incorrectly deny scoped grants.

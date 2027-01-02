@@ -1,6 +1,7 @@
 import { filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId, requiredConnectionUserAction } from "./connection-management-authz.js";
 import { assertSupportSessionMayMintCredentials, isCloudSupportSession, SUPPORT_SESSION_GOOGLE_DATA_CODE } from "../services/cloud-support-session.js";
 import { Router, type Request, type Response } from "express";
+import { cancellableRequest } from "./cancellable-request.js";
 import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { JsonRpcCallError, readHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
@@ -73,21 +74,6 @@ function callerHeaders(req: { headers: Record<string, string | string[] | undefi
 function callerErrorDetails(details: Record<string, unknown>): Record<string, unknown> {
   const { execution: _auditOnly, ...rest } = details;
   return rest;
-}
-
-async function cancellableRequest<T>(req: Request, res: Response, work: (signal: AbortSignal) => Promise<T>) {
-  const controller = new AbortController();
-  const aborted = () => controller.abort();
-  const closed = () => { if (!res.writableEnded) controller.abort(); };
-  req.once("aborted", aborted);
-  res.once("close", closed);
-  if (req.aborted || res.destroyed) controller.abort();
-  try {
-    return await work(controller.signal);
-  } finally {
-    req.removeListener("aborted", aborted);
-    res.removeListener("close", closed);
-  }
 }
 
 async function handleMcpGatewayProtocol(
