@@ -103,6 +103,7 @@ createInterface({input:child.stdout}).on('line', line => {
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
   if (id !== undefined) requests.set(id, {method, params});
+  if (method === 'turn/interrupt') appendFileSync(${JSON.stringify(join(root, "interrupts"))}, params.turnId + '\\n');
   if (method === 'turn/start') {
     appendFileSync(${JSON.stringify(turns)}, 'turn\\n');
     appendFileSync(${JSON.stringify(inputs)}, JSON.stringify(params.input ?? []) + '\\n');
@@ -130,6 +131,17 @@ createInterface({input:process.stdin}).on('line', line => {
         return;
       }
     }
+  }
+  const gate = ${JSON.stringify(join(root, "hold-start"))};
+  if (method === 'turn/start' && existsSync(gate)) {
+    const watcher = require('node:fs').watch(${JSON.stringify(root)}, release);
+    function release() {
+      if (existsSync(gate)) return;
+      watcher.close();
+      child.stdin.write(line+'\\n');
+    }
+    release();
+    return;
   }
   child.stdin.write(line+'\\n');
 });

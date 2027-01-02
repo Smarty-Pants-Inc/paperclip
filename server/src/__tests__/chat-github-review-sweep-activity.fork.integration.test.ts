@@ -1,16 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { chatActions, chatConversations, chatDeliveries, issues } from "@paperclipai/db";
-import { createConnectionManagementHarness, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
+import { writeProbeCommand, createConnectionManagementHarness, type ConnectionManagementServer } from "./helpers/connection-management-harness.js";
+import { fakeCodexAppServer } from "./helpers/native-restart-fixture.js";
 
-vi.mock("../services/agent-lifecycle-driver.js", () => ({
-  createLifecycleDriver: () => ({ requiredPluginIds: async () => [], runPlugin: async () => "complete", runHost: async () => "complete" }),
-}));
-
-vi.mock("../services/chat-channels/github/webhook-recovery-work.js", async importOriginal => {
-  const original = await importOriginal<typeof import("../services/chat-channels/github/webhook-recovery-work.js")>();
-  return { ...original, registerGitHubWebhookRecoveryWork: (...args: Parameters<typeof original.registerGitHubWebhookRecoveryWork>) =>
-    original.registerGitHubWebhookRecoveryWork(args[0], args[1], () => false) };
+let providerCommand: string;
+vi.mock("../../../packages/paperclip-runner/src/drivers/codex/codex-command.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../../packages/paperclip-runner/src/drivers/codex/codex-command.js")>();
+  return { ...original, resolveCodexCommand: () => providerCommand };
 });
 
 // A review sweep line names a repository, a pull request and its head. Through the
@@ -19,6 +16,7 @@ vi.mock("../services/chat-channels/github/webhook-recovery-work.js", async impor
 describe("chat endpoint activity: review sweep lines", () => {
   let server!: ConnectionManagementServer;
   const harness = createConnectionManagementHarness(() => null);
+  beforeAll(async () => { providerCommand = await writeProbeCommand(harness.server, fakeCodexAppServer); });
   beforeAll(() => { server = harness.server; });
 
   it("shows an agent a sweep line only when it may see the pull request's task", async () => {

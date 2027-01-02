@@ -1,4 +1,11 @@
 [
+  "server/src/services/heartbeat/run-completion-notice-debt.fork.integration.test.ts",
+  "server/src/services/native-runtime/runner-connection-lost.fork.integration.test.ts",
+  "server/src/__tests__/held-stop-outlives-its-server.fork.integration.test.ts",
+  "server/src/__tests__/setup-failure-after-same-run-retry.fork.integration.test.ts",
+  "server/src/__tests__/chat-github-review-sweep-activity.fork.integration.test.ts",
+  "server/src/__tests__/connection-call-text-holders-only.integration.test.ts",
+  "server/src/__tests__/github-review-policy-retired-key.fork.integration.test.ts",
   "server/src/__tests__/agy-launch-record.fork.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts",
