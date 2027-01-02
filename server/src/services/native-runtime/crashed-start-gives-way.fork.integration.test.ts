@@ -700,4 +700,21 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(checked).toBe(24);
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
   }, 400_000);
+
+  // After two falls, both starts look for what waits once their files are saved, at the same time. A busy server lets the first one's look win.
+  boxIt("the message by itself goes on with the saved conversation when the look of the first fallen start comes first", async () => {
+    const first = await sleepingConversation();
+    let live: string | undefined;
+    t.provider.beforeArchive = async path => { live = path; };
+    const fallen = await fall(() => t.say(WORDS), false, () => live);
+    const again = await fall(async () => { await expect.poll(async () => (await pass()).length, { timeout: 120_000 }).toBe(3); }, false, () => live);
+    // The agent is paused while the files are saved, so that neither look starts anything.
+    await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+    await filesSaved();
+    expect((await t.runs()).at(-1)!.id).toBe(again.id);
+    await t.db.update(agents).set({ status: "idle" }).where(eq(agents.id, t.agentId));
+    await t.heartbeat.resumeRemoteStopComments(fallen);
+    await expect.poll(async () => { const last = (await t.drain()).at(-1)!; return [(await t.runs()).length, last.status]; }, { timeout: 120_000 }).toEqual([4, "succeeded"]);
+    await expectSameConversation(first, 3);
+  }, 400_000);
 });
