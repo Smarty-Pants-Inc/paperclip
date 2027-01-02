@@ -123,6 +123,11 @@ const unarchive: Steps = async (x) => {
   await x.step('among the projects again', async () => { await x.go('/projects'); await x.see(x.project.name); });
 };
 const archived = async ({ admin, world }: Make) => { await admin.patch(`/api/projects/${world.project.id}`, { archivedAt: new Date().toISOString() }); return {}; };
+const refusedTo = (name: string): Steps => async (x) => {
+  const archivedAt = async () => (await x.stored(`/api/projects/${x.project.id}`)).archivedAt, before = await archivedAt();
+  await x.go(`/projects/${x.project.id}/configuration`);
+  await x.step('refused, and says why', async () => { await button(x.main, name).click(); await button(x.main, NAME.confirm).click(); await readsWhy(x); expect(await archivedAt()).toBe(before); });
+};
 const second = (status: string) => async ({ maker, world }: Make) => ({ second: await maker.post(`/api/companies/${world.company.id}/issues`, { title: 'Book the hall', projectId: world.project.id, status }) });
 
 export default [
@@ -134,8 +139,8 @@ export default [
   { name: 'project: a new task in it', covers: [...COVERS.one, 'components/NewIssueDialog.tsx'], roles: { owner: newTask, operator: newTask, viewer: newTaskRefused } },
   { name: 'project: search its tasks', covers: COVERS.one, roles: { owner: findTask, operator: findTask, viewer: findTask }, prepare: second('todo') },
   { name: 'project: its board', covers: [...COVERS.one, 'components/KanbanBoard.tsx'], sizes: ['computer'], roles: { owner: board, operator: board, viewer: board }, prepare: second('done') },
-  { name: 'project: archive it', covers: ['pages/ProjectDetail.tsx', 'components/ProjectProperties.tsx', 'pages/Projects.tsx'], roles: { owner: archive, operator: archive } },
-  { name: 'project: take it back from the archive', covers: ['pages/ProjectDetail.tsx', 'components/ProjectProperties.tsx', 'pages/Projects.tsx'], roles: { owner: unarchive, operator: unarchive }, prepare: archived },
+  { name: 'project: archive it', covers: ['pages/ProjectDetail.tsx', 'components/ProjectProperties.tsx', 'pages/Projects.tsx'], roles: { owner: archive, operator: archive, viewer: refusedTo(NAME.archive) } },
+  { name: 'project: take it back from the archive', covers: ['pages/ProjectDetail.tsx', 'components/ProjectProperties.tsx', 'pages/Projects.tsx'], roles: { owner: unarchive, operator: unarchive, viewer: refusedTo(NAME.unarchive) }, prepare: archived },
   { name: 'project: search', covers: COVERS.list, roles: { owner: find, operator: find, viewer: find } },
   { name: 'project: open it and see its task', covers: ['pages/Projects.tsx', 'pages/ProjectDetail.tsx', 'components/IssuesList.tsx'], roles: { owner: open, operator: open, viewer: open } },
 ] satisfies PaperclipFlow[];
