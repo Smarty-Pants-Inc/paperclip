@@ -56,6 +56,32 @@ export async function agentInteractionDenial(
   db: Db | DbTransaction,
   input: AgentInteractionInput,
 ): Promise<AgentInteractionDenial | null> {
+  return interactionDenial(db, input);
+}
+
+const interactionFields = { id: agents.id, companyId: agents.companyId, permissions: agents.permissions };
+type InteractionRow = Pick<typeof agents.$inferSelect, keyof typeof interactionFields>;
+
+/** One install description only. Use the ordinary configure rules, including
+ * the actor's outgoing and each named peer's incoming switch. Never for locks. */
+export async function readInstallTargets(db: Db, companyId: string, actorAgentId: string, targets: string[]) {
+  const rows = await db.select(interactionFields).from(agents)
+    .where(and(eq(agents.companyId, companyId), inArray(agents.id, [...targets, actorAgentId])));
+  const byId = new Map(rows.map(row => [row.id, row]));
+  return {
+    companyTargets: new Set(byId.keys()),
+    async assertConfigure(targetAgentId: string) {
+      const input = { companyId, actorAgentId, operation: "configure" as const, targetAgentId };
+      throwIfDenied(await interactionDenial(db, input, byId));
+    },
+  };
+}
+
+async function interactionDenial(
+  db: Db | DbTransaction,
+  input: AgentInteractionInput,
+  retained?: ReadonlyMap<string, InteractionRow>,
+): Promise<AgentInteractionDenial | null> {
   const origin = currentPluginInteractionOrigin();
   const actorCompanyId = input.actorCompanyId ?? input.companyId;
   if (origin && origin.companyId !== actorCompanyId) throw notFound("Company resource not found");
@@ -78,7 +104,9 @@ export async function agentInteractionDenial(
   const agentQuery = db.select({ id: agents.id, companyId: agents.companyId, permissions: agents.permissions }).from(agents)
     .where(or(and(eq(agents.companyId, input.companyId), inArray(agents.id, agentIds)),
       and(eq(agents.companyId, actorCompanyId), eq(agents.id, actorAgentId)))).orderBy(agents.id);
-  const rows = await (input.lock ? agentQuery.for(input.lock === "update" ? "no key update" : "share") : agentQuery);
+  const rows = retained
+    ? agentIds.flatMap(id => retained.get(id) ?? [])
+    : await (input.lock ? agentQuery.for(input.lock === "update" ? "no key update" : "share") : agentQuery);
   const byId = new Map(rows.map(row => [row.id, row.permissions]));
   if (!rows.some(row => row.id === actorAgentId && row.companyId === actorCompanyId)
     || (input.targetAgentId && !rows.some(row => row.id === input.targetAgentId && row.companyId === input.companyId))) {
@@ -164,6 +192,9 @@ export async function agentInteractionDenial(
 }
 
 export async function assertAgentInteraction(db: Db | DbTransaction, input: AgentInteractionInput): Promise<void> {
-  const denial = await agentInteractionDenial(db, input);
+  throwIfDenied(await agentInteractionDenial(db, input));
+}
+
+function throwIfDenied(denial: AgentInteractionDenial | null) {
   if (denial) throw forbidden(`Agent interaction is disabled by ${denial.permission}. A human permission manager can change this setting.`, denial);
 }
