@@ -373,7 +373,8 @@ export async function prepareConversationTurn(
 /** Park a turn with a durable response, interaction, /new, or terminal model-selection refusal. */
 export async function settleConversationTurn(
   db: Db,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot"> & { errorCode?: string | null },
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot"> & { errorCode?: string | null;
+    /** Fork: its answer won't be posted any more, and the run keeps why. The turn has ended all the same. */ answerGivenUp?: boolean },
   /** Ours: a run-end caller asks for the fixed chat line when the turn parks on its own card (chat-card-wait-notice.ts). */
   options: { cardWaitNotice?: boolean } = {},
 ) {
@@ -433,7 +434,7 @@ export async function settleConversationTurn(
     // A deterministic model refusal already committed on the run. Its system
     // notice can be repaired independently; a failed insert must not strand
     // this turn or prevent claim cleanup.
-    if (!response && !interaction && context.conversationReset !== true && !modelSelectionFailed) return false;
+    if (!response && !interaction && context.conversationReset !== true && !modelSelectionFailed && !run.answerGivenUp) return false;
     if (
       context.conversationSessionGeneration !==
       issue.conversationSessionGeneration
@@ -578,6 +579,7 @@ export async function settleConversationTurnForRun(
 ) {
   const [run] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+    answerGivenUp: sql<boolean>`coalesce(${heartbeatRuns.resultJson} #>> '{responsePublication,state}' = 'failed', false)`,
     contextSnapshot: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
       then jsonb_build_object(
         'issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
