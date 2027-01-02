@@ -455,6 +455,9 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
         if (cut === "killed") await t.db.update(heartbeatRuns).set({ errorCode: "agent_not_invokable" }).where(eq(heartbeatRuns.id, held.heartbeatRunId!));
         // The save of a turn that its holder ended can wake the sandbox, but never with the agent's program in it.
         const turns = (await t.turns()).length, runs = (await t.runs()).length;
+        const seen = new Map<string, number[]>();
+        const often = setInterval(() => { for (const line of box.everyProgram()) { const name = line.replace(/\/\S*\//g, "").slice(0, 60); seen.set(name, [...(seen.get(name) ?? []), Date.now() - pressed]); } }, 5);
+        setTimeout(() => { clearInterval(often); writeFileSync(process.env.STOP_TRACE ?? "/dev/null", JSON.stringify({ where, seen: [...seen].map(([name, at]) => [name, at[0], at.at(-1), at.length]) }) + "\n", { flag: "a" }); }, 29_000);
         await forSeconds(cut === "long save" ? 45 : 30, () => {
           expect(box.running()).toEqual([]);
           if (cut) expect({ stops, late }, "stopped once, and nobody asks it again").toEqual({ stops: 1, late: [] });
