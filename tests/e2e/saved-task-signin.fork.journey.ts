@@ -47,7 +47,16 @@ const composer = (tab: Page) => tab.getByTestId("task-chat-composer-input").last
 test.setTimeout(150_000);
 test.use({ screenshot: "off", video: "off", trace: "off" });
 
-test("saved task stays concealed before its browser session is verified", async ({ browser, page }) => {
+async function withSavedTask(page: Page, run: (task: {
+  origin: string;
+  company: { id: string; issuePrefix: string };
+  issue: { id: string };
+  url: string;
+  terms: { subject: string; description: string; comment: string; draft: string };
+  email: string;
+  password: string;
+  post: (request: APIRequestContext, route: string, data: object) => Promise<unknown>;
+}) => Promise<void>) {
   const { origin, config, server, stop } = await authenticatedServer();
   const headers = { Origin: origin };
   try {
@@ -80,6 +89,14 @@ test("saved task stays concealed before its browser session is verified", async 
     });
     await post(page.request, `issues/${issue.id}/comments`, { body: terms.comment, clientRequestId: randomUUID() });
     const url = `${origin}/${company.issuePrefix}/issues/${issue.identifier}`;
+    await run({ origin, company, issue, url, terms, email, password, post });
+  } finally {
+    await stop();
+  }
+}
+
+test("saved task stays concealed before its browser session is verified", async ({ browser, page }) => {
+  await withSavedTask(page, async ({ origin, issue, url, terms, email, password, post }) => {
     const writer = await browser.newPage({ serviceWorkers: "block" });
     await post(writer.request, "auth/sign-in/email", { email, password });
     await writer.goto(url);
@@ -162,7 +179,87 @@ test("saved task stays concealed before its browser session is verified", async 
         await tab.close();
       }
     });
-  } finally {
-    await stop();
-  }
+  });
 });
+
+async function stagedFiles(page: Page) {
+  return page.evaluate(async () => {
+    const name = "paperclip:issue-draft-files";
+    if (!(await indexedDB.databases()).some(db => db.name === name)) return [];
+    return new Promise<string[]>((resolve, reject) => {
+      const open = indexedDB.open(name);
+      open.onerror = () => reject(open.error);
+      open.onupgradeneeded = () => open.transaction!.abort();
+      open.onsuccess = () => {
+        const db = open.result;
+        const read = db.transaction("files").objectStore("files").getAll();
+        read.onsuccess = () => resolve(read.result.flat().map(item => item.file.name));
+        read.onerror = () => reject(read.error);
+        db.close();
+      };
+    });
+  });
+}
+
+for (const [device, viewport] of Object.entries({
+  desktop: { width: 1280, height: 900 },
+  phone: { width: 390, height: 844 },
+})) {
+  test(`drafts and staged files belong only to the account that wrote them on ${device}`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await withSavedTask(page, async ({ origin, company, issue, url, terms }) => {
+      const draftKey = `paperclip:issue-comment-draft:${issue.id}`;
+      const draft = () => page.evaluate(key => localStorage.getItem(key), draftKey);
+      const handoff = "paperclip:agent-setup-progress:example";
+      const tabState = () => page.evaluate(key => sessionStorage.getItem(key), handoff);
+      const filename = "unsent-example.txt";
+
+      await page.goto(`${origin}/${company.issuePrefix}/issues`);
+      await page.getByRole("button", { name: /^New task$/i }).first().click();
+      const dialog = page.getByRole("dialog", { name: "New task", exact: true });
+      await dialog.locator('input[type="file"]').first().setInputFiles({
+        name: filename, mimeType: "text/plain", buffer: Buffer.from("example"),
+      });
+      await expect.poll(() => stagedFiles(page)).toEqual([filename]);
+      await page.goto(url);
+      await expect(page.getByText(terms.comment, { exact: true }).first()).toBeVisible();
+      await composer(page).fill(terms.draft);
+      await expect.poll(draft).toContain(terms.draft);
+      await page.evaluate(key => sessionStorage.setItem(key, "example"), handoff);
+
+      // A refresh with the same session must not discard work.
+      await page.reload();
+      await expect.poll(() => composer(page).evaluate(el => el instanceof HTMLTextAreaElement ? el.value : el.textContent)).toContain(terms.draft);
+      expect(await stagedFiles(page)).toEqual([filename]);
+      expect(await tabState()).toBe("example");
+      expect((await page.request.get(`${origin}/api/issues/${issue.id}`)).status()).toBe(200);
+
+      const cleared = async () => {
+        await expect.poll(draft).toBeNull();
+        await expect.poll(tabState).toBeNull();
+        await expect.poll(() => stagedFiles(page)).toEqual([]);
+      };
+
+      if (device === "phone") await page.getByRole("button", { name: /^Open sidebar/ }).first().click();
+      await page.getByRole("button", { name: "Open account menu" }).click();
+      await page.getByRole("button", { name: "Sign out" }).click();
+      await expect(page.getByRole("heading", { name: "Sign in to Paperclip" })).toBeVisible();
+      expect((await page.request.get(`${origin}/api/auth/get-session`)).status()).toBe(401);
+      await cleared();
+      await page.getByRole("button", { name: "Create one" }).click();
+      await page.getByLabel("Name").fill("Other person");
+      const email = `${randomUUID()}@example.invalid`;
+      await page.getByLabel("Email").fill(email);
+      await page.getByLabel("Password").fill(randomUUID());
+      await page.getByRole("button", { name: "Create Account" }).click();
+      await expect(page.getByRole("heading", { name: "No organization access" })).toBeVisible();
+      const session = await page.request.get(`${origin}/api/auth/get-session`);
+      expect((await session.json()).user.email).toBe(email);
+      const result = await page.request.get(`${origin}/api/issues/${issue.id}`);
+      expect([403, 404]).toContain(result.status());
+      expect(await result.text()).not.toContain(terms.subject);
+      await expect(page.getByText(terms.comment, { exact: true })).toHaveCount(0);
+      await cleared();
+    });
+  });
+}
