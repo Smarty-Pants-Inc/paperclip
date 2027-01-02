@@ -107,6 +107,17 @@ describe("manual checkpoint movement", () => {
     return id;
   }
 
+  it("reports a database timeout, not bad arguments, when the dry scan cannot acquire its lock", async () => {
+    t = await sandboxConversation(fixture);
+    const result = await t.db.transaction(async tx => {
+      await tx.execute(sql`lock table native_runner_checkpoints in access exclusive mode`);
+      return launch("dry", t.companyId).done;
+    });
+    expect(result.code, result.output).toBe(1);
+    expect(result.output).toContain("timed out");
+    expect(result.output).not.toContain("check arguments");
+  }, 60_000);
+
   it("previews without writes, refuses a different digest, and resumes ten independently checked conversations", async () => {
     t = await sandboxConversation(fixture);
     const server = await t.startController(), entries: Entry[] = [], tasks: string[] = [];

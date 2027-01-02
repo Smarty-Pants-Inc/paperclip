@@ -7,7 +7,7 @@ import { getStorageService } from "../src/storage/index.js";
 import { createStorageProviderFromConfig } from "../src/storage/provider-registry.js";
 import { bounded } from "../src/services/native-runtime/checkpoint-restore.fork.js";
 import { UnreadCheckpoint } from "../src/services/native-runtime/checkpoint-file.fork.js";
-import { assertServerCutoff, candidate, InvalidServerCutoff, moveCheckpoint, Refused, walk } from "../src/services/native-runtime/checkpoint-move.fork.js";
+import { assertServerCutoff, candidate, checkpointTimeout, InvalidServerCutoff, moveCheckpoint, Refused, walk } from "../src/services/native-runtime/checkpoint-move.fork.js";
 import { reference, receiveObject } from "../src/services/native-runtime/native-harness-object.js";
 
 async function verifyStore(db: Db, companyId: string) {
@@ -80,7 +80,7 @@ export async function checkpointMove(db: Db, command: "dry" | "move", args: stri
   if (confirmation) console.error(confirmation.operatorConfirmation);
   let eligible = 0, refused = 0, moved = 0, records = 0;
   const report = (id: string, error: unknown) => {
-    console.error(id, reason(error));
+    console.error(id, command === "dry" ? checkpointTimeout(error) ?? reason(error) : reason(error));
     refused++;
   };
   if (command === "dry") {

@@ -5,6 +5,7 @@ import type { Db } from "@paperclipai/db";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { getStorageService } from "../../storage/index.js";
 import { controllerInstanceEffectiveExpirySql } from "../controller-instance-lease.js";
+import { postgresErrorCode } from "../transient-lock-contention.js";
 import { readNativeControllerRecovery } from "./controller-recovery-metadata.fork.js";
 import { loadNativeRunnerCheckpoint, nativeRunnerCheckpointRevisionSql } from "./native-runner-checkpoint.js";
 import { bounded, fetchPiece, type Tx } from "./checkpoint-restore.fork.js";
@@ -22,6 +23,16 @@ const revision = nativeRunnerCheckpointRevisionSql(sql`c`);
 const MiB = 1024 * 1024;
 export class Refused extends Error {}
 export class InvalidServerCutoff extends Refused {}
+
+export function checkpointTimeout(error: unknown) {
+  switch (postgresErrorCode(error)) {
+    case "57014": return "database query timed out or was cancelled";
+    case "55P03": return "database lock wait timed out";
+    case "25P03": return "idle database transaction timed out";
+    default: return undefined;
+  }
+}
+
 const refuse = (reason: string): never => { throw new Refused(reason); };
 
 // A live lease contradicts the operator's statement for the whole batch.
@@ -206,7 +217,10 @@ async function inspect(db: Db, run: Candidate, expected?: string) {
   const hash = createHash("sha256");
   for (const row of rows) hash.update(JSON.stringify([run.companyId, run.issueId, run.runId, row.part, row.at, row.material]) + "\n");
   if (expected !== undefined && hash.digest("hex") !== expected) refuse("archive comparison mismatch");
-  const journal = await bounded(db, tx => loadNativeRunnerCheckpoint(tx, run)).catch(() => null);
+  const journal = await bounded(db, tx => loadNativeRunnerCheckpoint(tx, run)).catch(error => {
+    if (expected === undefined && checkpointTimeout(error)) throw error;
+    return null;
+  });
   if (!journal || journal.recoveryEvidence.runnerInstanceId !== run.runner
     || journal.recoveryEvidence.normalizedSessionId !== run.session) refuse("unproved journal");
   match(versions, await bounded(db, tx => tx.execute<Version>(sql`select c.part, ${revision} as revision

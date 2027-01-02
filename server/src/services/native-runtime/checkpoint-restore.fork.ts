@@ -9,7 +9,8 @@ import { digest, listing, MovedCheckpoint, openCheckpointPiece, UnreadCheckpoint
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export function bounded<T>(db: Db, work: (tx: Tx) => Promise<T>) {
   return db.transaction(async tx => {
-    await tx.execute(sql`select set_config('lock_timeout','5s',true), set_config('statement_timeout','30s',true)`);
+    await tx.execute(sql`select set_config('lock_timeout','5s',true), set_config('statement_timeout','30s',true),
+      set_config('idle_in_transaction_session_timeout','30s',true)`);
     return work(tx);
   });
 }

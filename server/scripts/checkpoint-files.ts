@@ -61,24 +61,38 @@ async function restoreListed(companyId: string, file: string) {
   return remaining;
 }
 
-async function visit() {
+// Bound even an empty search by ranges of the partial header index.
+// Use headers only as boundaries, not a join: a marker whose header is
+// missing must still be reported. Both passes use the same company scope.
+async function* markers(): AsyncGenerator<SavedRun> {
   const scope = company ? sql`and company_id=${company}::uuid` : sql``;
+  const batchSize = 100;
   let after: string | undefined;
   for (;;) {
-    const page = await bounded(db, tx => tx.execute<{ companyId: string; issueId: string; runId: string }>(sql`
-      select company_id as "companyId", issue_id as "issueId", run_id as "runId" from native_runner_checkpoints
-      where part='moved' ${scope} ${after ? sql`and run_id>${after}::uuid` : sql``} order by run_id limit 100`));
-    if (!page.length) break;
-    for (const run of page) {
-      after = run.runId;
-      await inspect(run);
-    }
+    const lower = after ? sql`and run_id>${after}::uuid` : sql``;
+    const { page, end } = await bounded(db, async tx => {
+      const [end] = await tx.execute<{ id: string }>(sql`
+        select run_id as id from native_runner_checkpoints
+        where part='header' ${lower} order by run_id offset 2047 limit 1`);
+      const page = await tx.execute<SavedRun>(sql`
+        select company_id as "companyId", issue_id as "issueId", run_id as "runId"
+        from native_runner_checkpoints where part='moved' ${scope} ${lower}
+          ${end ? sql`and run_id<=${end.id}::uuid` : sql``} order by run_id limit ${batchSize}`);
+      return { page, end };
+    });
+    yield* page;
+    after = page.length === batchSize ? page.at(-1)!.runId : end?.id;
+    if (!after) return;
   }
+}
+
+async function visit() {
+  for await (const run of markers()) await inspect(run);
   if (command === "restore") {
-    const remaining = await bounded(db, tx => tx.execute<{ id: string }>(sql`
-      select run_id as id from native_runner_checkpoints where part='moved' ${scope}`));
-    for (const row of remaining) console.error(row.id, "still moved");
-    if (remaining.length) process.exitCode = 1;
+    for await (const run of markers()) {
+      console.error(run.runId, "still moved");
+      process.exitCode = 1;
+    }
   }
 }
 
@@ -121,9 +135,11 @@ try {
   else await visit();
 } catch (error) {
   if (manual || listed) {
-    const { Refused } = await import("../src/services/native-runtime/checkpoint-move.fork.js");
+    const { Refused, checkpointTimeout } = await import("../src/services/native-runtime/checkpoint-move.fork.js");
     const specific = listed || options.includes("--servers-ended-before");
-    console.error("Checkpoint command refused:", specific && error instanceof Refused ? error.message : "check arguments, manifest and configured store");
+    const timeout = command === "dry" ? checkpointTimeout(error) : undefined;
+    console.error("Checkpoint command refused:", timeout ??
+      (specific && error instanceof Refused ? error.message : "check arguments, manifest and configured store"));
   } else console.error("Checkpoint inspection interrupted");
   failed++;
 } finally { await db.$client.end(); }
