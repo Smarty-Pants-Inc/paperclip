@@ -784,6 +784,45 @@ if (process.argv[2] === "--report-server") {
       expect(heard).toEqual([...words.slice(0, 4).filter((_word, index) => index !== gone), words[4]!]);
     }, 120_000);
 
+    it.each(["a check that came due", "an answered card", "an answered card about the opening"])("texts given back together that wait behind %s go in before a newer one", async what => {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, provider: "pi_rpc", model: "example/first" } }).where(eq(agents.id, agentId));
+      const finish = hold(0), next = hold(1);
+      await start(); const opening = await send("Prepare the garden."); const live = await turn(0);
+      if (what === "a check that came due") await monitor();
+      else await answerCard(await askCard(what === "an answered card" ? {} : { sourceCommentId: opening }));
+      await send(words[0]!); await send(words[1]!); await look();
+      expect(inputs(live)).toEqual(["", ...words.slice(0, 2)]);
+      windDown(); await look(); finish("unread");
+      await turn(1); await send(words[2]!); await look(); next();
+      const heard = (await settled()).slice(1).flat().flatMap(text => text.split("+")).filter(Boolean);
+      expect(heard).toEqual(words.slice(0, 3));
+    }, 120_000);
+
+    it("each text that joined from one request and came back can be discarded", async () => {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, provider: "pi_rpc", model: "example/first" } }).where(eq(agents.id, agentId));
+      const finish = hold(0), next = hold(1), sent: string[] = [];
+      const pause = (status: string) => db.update(agents).set({ status }).where(eq(agents.id, agentId));
+      const back = (run: string) => waitForCondition("the two to come back", async () => Object.keys(((await db.select({ result: heartbeatRuns.resultJson })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, run)))[0]?.result?.steeredWakeReleases ?? {}) as object).length === 2, 30_000);
+      const kept = and(eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"));
+      await start(); await send("Prepare the garden."); const live = await turn(0);
+      for (const word of words.slice(0, 2)) sent.push(await send(word));
+      await look(); windDown(); await look(); await pause("paused"); finish("unread"); await back(live.run);
+      // As a start that failed leaves the request: kept, with no run of its own. The next reply takes both texts from it, one by one.
+      const [wake] = await db.select().from(agentWakeupRequests).where(kept);
+      await db.update(agentWakeupRequests).set({ payload: { ...wake!.payload, preDispatchInputOnly: true } }).where(eq(agentWakeupRequests.id, wake!.id));
+      await pause("idle"); await monitor(); const second = await turn(1); await look(); await look();
+      expect(inputs(second).filter(Boolean)).toEqual(words.slice(0, 2));
+      windDown(); await pause("paused"); next("unread"); await back(second.run);
+      for (const id of [...sent].reverse()) {
+        const { queueId, revision } = await queue();
+        await request(app).delete(`${chat}/queued-comments/${id}`).send({ queueId, revision }).expect(200);
+      }
+      await pause("idle");
+    }, 120_000);
+
     // The reply has taken the second text in, but the agent has not read it yet when it asks. The card's wake-up then names that text.
     it.each(["before", "after"])("texts written after a card about a text that joined still join the running reply: that text was saved %s it began", async when => {
       const finish = hold(0, when === "before"), next = hold(1);
