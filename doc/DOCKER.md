@@ -10,7 +10,20 @@ All commands below assume you are in the **project root** (the directory contain
 docker build -t paperclip-local .
 ```
 
-The Dockerfile installs common agent tools (`git`, `gh`, `curl`, `wget`, `ripgrep`, `python3`) and the Claude, Codex, and OpenCode CLIs.
+The Dockerfile installs common agent tools (`git`, `gh`, `curl`, `wget`, `ripgrep`, `python3`) and the Claude Code, Codex, OpenCode, Gemini and Kimi CLIs.
+
+The server installs the five commands in `/usr/local/bin` from
+`docker/server-cli/package-lock.json`. The build checks each release date,
+tarball URL and SHA-512 sum against npm, including aliases and packages for
+other platforms. It runs install scripts and checks all five versions offline.
+The Debian package list is in `/usr/local/share/paperclip-image-packages.txt`.
+
+See [the CLI refresh instructions](../docker/server-cli/README.md) for weekly updates and urgent repairs.
+To check a built image, run:
+
+```sh
+docker run --rm --network none --user node --entrypoint node paperclip-local /opt/paperclip-cli/verify-versions.mjs
+```
 
 Build arguments:
 
@@ -18,15 +31,13 @@ Build arguments:
 |-----|---------|---------|
 | `USER_UID` | `1000` | UID for the container `node` user (match your host UID to avoid permission issues on bind mounts) |
 | `USER_GID` | `1000` | GID for the container `node` group |
-| `CLI_TOOLS_CACHE_EPOCH` | empty | Refresh the CLI-install layer; CI supplies the current ISO week |
+| `CLI_TOOLS_CACHE_EPOCH` | empty | Refresh Debian packages; CI supplies the current ISO week |
 | `PAPERCLIP_BUILD_VERSION` | empty | Runtime version when Git metadata is unavailable |
 | `PAPERCLIP_BUILD_COMMIT` | empty | Source commit written into the server build stamp and runtime environment |
 | `PAPERCLIP_RUNNER_EXPECT_INPUTS_DIGEST` | empty | Inputs digest of the published Runner image a build was given as `runner-artifacts`; the build fails on any other Runner. Leave it empty for a build that makes its own Runner |
 
-Changing the build version or commit preserves the CLI-install cache. The
-tool layer refreshes when its weekly epoch, base image, installation command,
-or earlier build inputs change. Local builds can set a new epoch explicitly
-to refresh tools without clearing the entire build cache.
+Changing the build version, commit or weekly epoch does not select new CLI versions.
+Local builds can set a new epoch to refresh Debian packages without clearing the entire build cache.
 
 ```sh
 docker build -t paperclip-local \
