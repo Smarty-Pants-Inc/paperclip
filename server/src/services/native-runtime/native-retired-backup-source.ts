@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq, exists, gt, inArray, isNull, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
-import { givenUpReason } from "../cleanup-first-reason.fork.js";
+import { givenUpReason, PENDING_CLEANUP_RETRY } from "../cleanup-first-reason.fork.js";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
@@ -84,14 +84,18 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
     // Done, Cancelled, or a destroy after the turn, retires the reusable lease even when the provider stops rather than destroys the sandbox.
     // Fork: so does having given it up for another sandbox, whatever the start that did so had met there.
+    // A later try of the cleanup writes its own name over the reason. The first one is kept beside it and decides. An earlier version of the
+    // server kept none: then the confirmed stop is enough, if nothing that kept the save back while that try was under way still does.
+    const stoppedByCleanup = lease.failureReason === PENDING_CLEANUP_RETRY;
+    const reason = givenUpReason(lease);
     const obsoleteStopped = lease.status === "expired"
-      && (reusableSandboxRetired(lease)
-        || ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(givenUpReason(lease) ?? ""))
+      && (reusableSandboxRetired(lease) || (stoppedByCleanup && reason === null)
+        || ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(reason ?? ""))
       && termination?.state === "stopped" && typeof termination.confirmedAt === "string" && Number.isFinite(Date.parse(termination.confirmedAt))
       && hasRemoteTerminationReceipt(lease) && !(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), ne(heartbeatRuns.id, input.currentRunId),
         notInArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
-      )).limit(1)).length;
+      )).limit(1)).length && !(stoppedByCleanup && await sourceStillNeeded(db, lease, input.currentRunId));
     const destroyed = ["expired", "failed"].includes(lease.status) && hasRemoteTerminationReceipt(lease)
       && termination?.state === "destroyed";
     let stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
@@ -133,6 +137,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     // A released lease can still be selected for resume; only a retired one is final.
     const idleSource = !destroyed && !obsoleteStopped && !await settledRestoreHoldRetiresSource(db, lease);
     if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, { ...input, claimedByAnother })) return false;
+    // Fork: a start can have claimed this save for its own sandbox before the cleanup had stopped the old one. The stop doesn't end that claim.
+    if (obsoleteStopped && !claimedByAnother && await priorRestoreClaimStillHolds(db, lease, input)) return false;
     // Fork: this run has decided to go on without these turns, and says so (last-saved-turn.fork.ts). Work of any other turn still counts.
     const pin = await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId });
     const givenUp = pin ? runsPassedOver(pin) : [];
@@ -227,6 +233,24 @@ async function priorRestoreClaimStillHolds(
 }
 
 /**
+ * What keeps a save in its sandbox, whether or not the provider has confirmed that the sandbox is stopped: another run that tries the
+ * only copy of a turn once more, a restore hold, a pending shutdown settlement, and files that were not fetched yet. Reuse skips these too.
+ * Nothing is destroyed on this answer, so only this company's files count: a provider's ids can repeat.
+ */
+async function sourceStillNeeded(db: Db, lease: typeof environmentLeases.$inferSelect, currentRunId: string): Promise<boolean> {
+  const triedBy = (lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { triedBy?: unknown } | undefined)?.triedBy;
+  if (typeof triedBy === "string" && triedBy !== currentRunId) {
+    const [trying] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, triedBy))).limit(1);
+    if (trying && !TERMINAL_SOURCE_RUN_STATUSES.has(trying.status)) return true;
+  }
+  return lease.leasePolicy !== "reuse_by_environment"
+    || Object.hasOwn(lease.metadata ?? {}, LEGACY_WORKSPACE_RECOVERY_KEY)
+    || (lease.metadata?.legacyShutdownWorkspaceSettlement as { state?: unknown } | undefined)?.state === "pending"
+    || await nativeWorkspaceExportPendingForResource(db, lease, currentRunId, lease.companyId);
+}
+
+/**
  * A warm reusable lease whose run has ended and that no run holds. Its sandbox
  * may still be running or queued for stop/destroy cleanup, but only a run does
  * provider work there, and the caller's later-work check proves none did after
@@ -251,22 +275,12 @@ async function idleWarmSourceRetiresBackup(
     && !hasNativeWorkspaceExportResume(lease)
     && lease.metadata?.pendingCleanupInFlight !== true
     && reusableSandboxRetired(lease);
-  const triedBy = (lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { triedBy?: unknown } | undefined)?.triedBy;
-  if (typeof triedBy === "string" && triedBy !== input.currentRunId) {
-    const [trying] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, triedBy))).limit(1);
-    if (trying && !TERMINAL_SOURCE_RUN_STATUSES.has(trying.status)) return false;
-  }
   // The marker of a start that asked for another sandbox. Its stop still has to be proved below, unless the sandbox was given up: no start
   // gets it then, also while its removal is on its way (`pendingCleanupInFlight`).
   const replacement = nonExportPendingCleanup && !reusableSandboxRetired(lease) && !hasStopOnlyCleanup(lease) && !Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup")
     ? readReplaceBeforeReuseMarker(lease.metadata) : null;
-  if (lease.leasePolicy !== "reuse_by_environment"
-    || (!idleRetainedOrReleased && !nonExportPendingCleanup && !replacedPending)
-    || !lease.heartbeatRunId || lease.heartbeatRunId === input.currentRunId
-    // A restore hold or a pending shutdown settlement still protects the files; reuse skips these too.
-    || Object.hasOwn(lease.metadata ?? {}, LEGACY_WORKSPACE_RECOVERY_KEY)
-    || (lease.metadata?.legacyShutdownWorkspaceSettlement as { state?: unknown } | undefined)?.state === "pending") return false;
+  if ((!idleRetainedOrReleased && !nonExportPendingCleanup && !replacedPending)
+    || !lease.heartbeatRunId || lease.heartbeatRunId === input.currentRunId) return false;
   const [run] = await db.select({ sourceRunStatus: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId))).limit(1);
   if (!run || !TERMINAL_SOURCE_RUN_STATUSES.has(run.sourceRunStatus)) return false;
@@ -279,7 +293,7 @@ async function idleWarmSourceRetiresBackup(
       || !run.finishedAt || !lease.releasedAt || !(stopped > run.finishedAt.getTime() && stopped >= lease.acquiredAt.getTime()
         && stopped <= lease.releasedAt.getTime() && stopped <= Date.now())) return false;
   }
-  return !await nativeWorkspaceExportPendingForResource(db, lease, input.currentRunId);
+  return !await sourceStillNeeded(db, lease, input.currentRunId);
 }
 
 // The later-work scan excludes this run. A missing file must not rewind a Runner launched
