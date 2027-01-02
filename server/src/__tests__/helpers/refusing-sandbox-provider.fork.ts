@@ -472,9 +472,13 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   const storage = createMaintenanceS3Boundary();
   /** True: this request to the storage gets no answer of use. A number is the answer: 404 for a file that is gone. */
   // Called, it says what the storage was asked for.
-  const control = Object.assign(() => storage.snapshot(), {} as { refuse?: (method: string, path: string) => boolean | number });
+  const control = Object.assign(() => storage.snapshot(), {} as { refuse?: (method: string, path: string) => boolean | number;
+    /** Asked first. The request waits for as long as this does. */
+    hold?: (method: string, path: string) => Promise<void> | undefined });
   const [answer] = storage.server.listeners("request") as ((req: IncomingMessage, res: ServerResponse) => void)[];
-  storage.server.removeAllListeners("request").on("request", (req: IncomingMessage, res: ServerResponse) => {
+  storage.server.removeAllListeners("request").on("request", async (req: IncomingMessage, res: ServerResponse) => {
+    const held = control.hold?.(req.method!, req.url!);
+    if (held) await held;
     const refused = control.refuse?.(req.method!, req.url!);
     if (!refused) return answer!(req, res);
     res.statusCode = refused === true ? 503 : refused;
@@ -832,14 +836,16 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const endServer = await crossProcessServer(db, temporary.connectionString, heartbeat);
 
   const others: ChildProcess[] = [];
-  /** Another server on the same database, storage and provider: a process of its own, with its own disk. `sameDisk`: with this one's, as after a restart. */
-  async function otherServer(options: { sharesWork?: boolean | "later"; sameDisk?: boolean } = {}) {
-    const own = join(root, `server${others.length}`);
+  /** Another server on the same database, storage and provider: a process of its own, with its own disk. `sameDisk`: with this one's, as after a restart.
+   * `diskOf`: with that of an earlier one, by its place. `storesFinishedTurns`: it looks for finished turns that are in no save, as index.ts has it. */
+  async function otherServer(options: { sharesWork?: boolean | "later"; sameDisk?: boolean; diskOf?: number; storesFinishedTurns?: boolean } = {}) {
+    const own = join(root, `server${options.diskOf ?? others.length}`);
     await mkdir(join(own, "home"), { recursive: true });
     const child = fork(join(import.meta.dirname, "../fixtures/server-process.fork.ts"), { stdio: ["ignore", "inherit", "inherit", "ipc"],
       serialization: "advanced", execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
       env: { ...process.env, ...(options.sameDisk ? {} : { PAPERCLIP_HOME: join(own, "home"), PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller") }),
         NODE_EXTRA_CA_CERTS: join(root, "c"),
+        ...(options.storesFinishedTurns ? { SERVER_PROCESS_STORES_FINISHED_TURNS: "true" } : {}),
         ...(options.sharesWork ? { SERVER_PROCESS_SHARES_WORK: String(options.sharesWork) } : {}), SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
     others.push(child);
     const asked = new Map<number, (error?: string) => void>();
@@ -864,7 +870,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       child.on("message", answered).send(word === "begun" ? { beginSharing: true } : { endSharing: true });
     });
     return {
-      child,
+      child, /** Where it keeps the conversations. */ controller: options.sameDisk ? join(root, "controller") : join(own, "controller"),
       /** With `sharesWork: "later"`: it is up, and from now on it takes its share of the work. */
       beginSharing: () => share("begun"),
       /** This server finishes what it does of the shared work, and takes no more of it. It stays up. */

@@ -58,6 +58,10 @@ if (process.env.SERVER_PROCESS_SHARES_WORK) {
     if (message.endSharing) void Promise.resolve(sharing).then(end => end?.()).then(() => process.send!({ sharing: "ended" }));
   });
 } else if (crossProcessWorkEnabled()) await joinSplitServers(db, process.env.DATABASE_URL!, heartbeat);
+if (process.env.SERVER_PROCESS_STORES_FINISHED_TURNS) {
+  const { registerFinishedTurnSaves } = await import("../../services/native-runtime/finished-turn-save.fork.js");
+  registerFinishedTurnSaves(db, createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => console.error(error) }), () => true);
+}
 
 type Comment = { owner: string; companyId: string; issueId: string; body: string };
 type Press = Parameters<ReturnType<typeof createQueuedCommentQueue>["steerQueuedComment"]>;

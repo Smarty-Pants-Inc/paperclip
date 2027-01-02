@@ -20,6 +20,8 @@ export type NativeHarnessObjectReference = NativeHarnessObjectBinding & {
   providerArtifacts?: NativeProviderArtifactReceipt;
   /** Fork: whose broken-off turn this is a record of (broken-off-turn.fork.ts). */
   brokenOff?: Record<string, unknown>;
+  /** Fork: the server that stores a finished turn from its disk (finished-turn-save.fork.ts). */
+  uploader?: { bootId: string };
   /** Fork: what the store said about the version that the save made: its own SHA-256, as S3 writes it, and its size. */
   storeCheck?: { versionId: string; sha256: string; byteSize: number; at: string };
   /** Fork: the version that was last fetched in full and opened. */

@@ -380,5 +380,8 @@
   "server/src/services/native-runtime/unread-save-keeps-conversation.part-2.fork.integration.test.ts",
   "server/src/services/native-runtime/unread-save-keeps-conversation.part-3.fork.integration.test.ts",
   "server/src/services/native-runtime/unread-save-keeps-conversation.part-4.fork.integration.test.ts",
-  "server/src/services/native-runtime/unread-save-keeps-conversation.part-5.fork.integration.test.ts"
+  "server/src/services/native-runtime/unread-save-keeps-conversation.part-5.fork.integration.test.ts",
+  "server/src/services/native-runtime/finished-turn-save.fork.integration.test.ts",
+  "server/src/services/native-runtime/finished-turn-save.part-2.fork.integration.test.ts",
+  "server/src/services/native-runtime/finished-turn-save.part-3.fork.integration.test.ts"
 ]
