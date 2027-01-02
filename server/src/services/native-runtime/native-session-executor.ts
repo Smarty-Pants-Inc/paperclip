@@ -1641,6 +1641,9 @@ type WarmNativeSession = {
   closeFailureEvidenceLogged?: boolean;
   /** Fork: a newer start has the sandbox and no Runner of this session is left there: a close that failed is over. */
   leftSandbox?: boolean;
+  /** Fork: a newer start has the sandbox, and the last turn still has to be saved from there: how often that failed so far, and
+   * whether the last look found no Runner of this session there. */
+  owedLastSave?: { failed: number; runnerGone: boolean };
   /** Closes of this owner that failed (each one recorded on the owner run). */
   failedCloses?: number;
   /** A successor's retirement of this owner failed; it stays registered for its own sandbox. */
@@ -2600,7 +2603,7 @@ function handOverIdleWarmNativeSessions(scope: object, owners: readonly { compan
 
 /** Fork: between two tries only the database is asked: it knows when the sandbox was stopped or deleted meanwhile. */
 async function letGoWhenProvenGone(sessionId: string, entry: WarmNativeSession): Promise<void> {
-  if (!entry.askedCloses || entry.askedCloses.reading) return;
+  if (!entry.askedCloses || entry.askedCloses.reading || entry.owedLastSave) return;
   entry.askedCloses.reading = true;
   try {
     await letGoWhenDatabaseProves(sessionId, entry);
@@ -3013,37 +3016,89 @@ async function idleWarmRunnerMayReturn(sessionId: string): Promise<boolean> {
   return false;
 }
 
-/** Fork: ends a warm session whose close failed because a newer start has its sandbox and no Runner of this session is left there.
- * Its files are still in the sandbox, so its last turn is saved from them, once, without a Runner. True when it is saved. When it
- * can't be, the close stays failed, and the session is let go all the same (leftSandbox): nothing there will ever answer it.
- * Once the retries of the close are over, only the database is asked (warmCloseFailureProvesOwnerGone): a command could wake the sandbox. */
-async function leaveSandboxToNewerStart(entry: WarmNativeSession): Promise<boolean> {
-  const { sandboxLeaseDb: db, sandboxRunner, runId, ownerToken } = entry;
-  if (!db || !sandboxRunner || entry.released || entry.leftSandbox || (entry.idleCloseRetries ?? 0) > WARM_IDLE_CLOSE_MAX_RETRIES) return false;
+/** Fork: whether the task's run is a newer start that isn't over, with another conversation than this session's or none yet. */
+async function newerStartIsUnderWay(db: Db, entry: WarmNativeSession): Promise<boolean> {
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(issues)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, entry.companyId)))
+    .where(and(eq(issues.id, entry.issueId), eq(issues.companyId, entry.companyId), ne(heartbeatRuns.id, entry.runId), isNull(heartbeatRuns.finishedAt),
+      or(isNull(heartbeatRuns.nativeSessionId), ne(heartbeatRuns.nativeSessionId, entry.normalizedSessionId)))).limit(1);
+  return Boolean(run);
+}
+
+/** Fork: whether the store would take a save of this session's last turn now: the same question that the save itself asks. */
+async function storeTakesLastTurn(db: Db, entry: WarmNativeSession): Promise<boolean> {
+  if (!durableNativeHarnessStorage()) return true;
   try {
-    if (!await newerStartHasSandbox(db, entry)) return false;
-    const inspection = await inspectSandboxSessionRunner({ runner: sandboxRunner.runner,
-      stateDirectory: remoteRunnerStateDirectory(sandboxRunner.remoteCwd, entry.normalizedSessionId) });
-    if (!inspection?.procfs || inspection.unreadableProcesses !== 0 || inspection.processes.some(process => process.carriesRunnerId)) return false;
+    await assertNativeHarnessBackupOwner(db, await nativeHarnessBackupOwner(db, { companyId: entry.companyId, issueId: entry.issueId,
+      runId: entry.runId, bootId: currentControllerBootId() }));
+    return true;
+  } catch (error) {
+    const refusal = error instanceof Error ? error.message : "";
+    if (refusal === "native_runner_checkpoint_owner_lost" || refusal === "native_harness_storage_owner_superseded") return false;
+    // No accepted turn of that run is this server's: waiting changes nothing, and the save itself says what it makes of it.
+    if (refusal === "native_harness_storage_owner_missing") return true;
+    throw error;
+  }
+}
+
+/** Fork: whether a close that failed has to be tried again because the last turn can still be saved from the sandbox. */
+async function lastSaveIsOwed(entry: WarmNativeSession, db = entry.sandboxLeaseDb): Promise<boolean> {
+  return entry.owedLastSave !== undefined && !(db && await warmSandboxTerminated(db, entry).catch(() => false));
+}
+
+/** Fork: ends a warm session whose close failed because a newer start has its sandbox and no Runner of this session is left there.
+ * Its files are still in the sandbox, so its last turn is saved from them, without a Runner. True when it is saved. Otherwise the
+ * close stays failed. Then the save is owed (owedLastSave): the idle close tries again, and the session stays here until then.
+ * - Between two owners of the newer start's run nobody holds it, and no save is taken beside it. That passes: it is waited for
+ *   as long as that run isn't over, and only the database is asked.
+ * - A save that fails is tried as often as a close. After that the session is let go all the same (leftSandbox).
+ * Once the retries of a close that owes no save are over, only the database is asked (warmCloseFailureProvesOwnerGone): a command
+ * could wake the sandbox. */
+async function leaveSandboxToNewerStart(entry: WarmNativeSession): Promise<boolean> {
+  const { sandboxLeaseDb: db, sandboxRunner, runId, ownerToken, checkpointWarm, owedLastSave } = entry;
+  if (!db || !sandboxRunner || entry.released || entry.leftSandbox
+    || !owedLastSave && (entry.idleCloseRetries ?? 0) > WARM_IDLE_CLOSE_MAX_RETRIES) return false;
+  const failed = owedLastSave?.failed ?? 0, mayFailAgain = checkpointWarm !== undefined && failed < WARM_IDLE_CLOSE_MAX_RETRIES;
+  const log = (lastTurn: string, message: string) => logger.info({ runId, issueId: entry.issueId, environmentId: entry.environmentId,
+    providerLeaseId: entry.providerLeaseId ?? null, lastTurn, ...(failed ? { failedSaves: failed } : {}) }, message);
+  let taken = false, runnerGone = false;
+  const owe = (failedSaves: number, lastTurn: string): false => {
+    entry.owedLastSave = { failed: failedSaves, runnerGone };
+    log(lastTurn, "a newer start has the sandbox of this warm native session; its last turn is still to be saved");
+    return false;
+  };
+  entry.owedLastSave = undefined;
+  try {
+    taken = await newerStartHasSandbox(db, entry);
+    if (!taken) return false;
     const isSaved = async () => (await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
       eq(nativeHarnessBackups.companyId, entry.companyId), eq(nativeHarnessBackups.runId, runId), eq(nativeHarnessBackups.status, "current"))).limit(1)).length > 0;
     const current = await isSaved();
+    const refused = !current && checkpointWarm !== undefined && !await storeTakesLastTurn(db, entry);
+    if (refused && await newerStartIsUnderWay(db, entry)) return owe(failed, "waits_for_newer_start");
+    if (refused && mayFailAgain) return owe(failed + 1, "not_saved_yet");
+    const inspection = await inspectSandboxSessionRunner({ runner: sandboxRunner.runner,
+      stateDirectory: remoteRunnerStateDirectory(sandboxRunner.remoteCwd, entry.normalizedSessionId) });
+    // A sandbox that gave no answer this time can still have the turn.
+    if (!inspection && !current && mayFailAgain) return owe(failed + 1, "not_saved_yet");
+    if (!inspection?.procfs || inspection.unreadableProcesses !== 0 || inspection.processes.some(process => process.carriesRunnerId)) return false;
+    runnerGone = true;
     // A copy that was set aside for this close is published by nobody any more: the close has failed. While it is reserved, a new
     // save would be set aside for it as well, count as done, and be removed when the close ends.
     const staged = entry.handoverCapture?.staging?.root;
     delete entry.handoverCapture;
     if (staged) await removeNativeHarnessBackup(staged).catch(() => undefined);
     // Where the store keeps the saves, only one that stands there counts.
-    const saved = current || await entry.checkpointWarm?.(runId, () => entry.runId === runId && entry.ownerToken === ownerToken) === true
+    const saved = current || !refused && await checkpointWarm?.(runId, () => entry.runId === runId && entry.ownerToken === ownerToken) === true
       && (!durableNativeHarnessStorage() || await isSaved());
-    logger.info({ runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null,
-      lastTurn: current ? "saved_before" : saved ? "saved_now" : "not_saved" }, "a newer start has the sandbox of this warm native session; closed the session");
+    if (!saved && mayFailAgain) return owe(failed + 1, "not_saved_yet");
+    log(current ? "saved_before" : saved ? "saved_now" : "not_saved", "a newer start has the sandbox of this warm native session; closed the session");
     entry.leftSandbox = true;
     if (saved) rememberProvenWarmOwnerClose(entry);
     return saved;
   } catch (error) {
     logger.warn({ ...boundedErrorFields(error), runId }, "could not leave the warm native session's sandbox to a newer start");
-    return false;
+    return taken && mayFailAgain ? owe(failed + 1, "not_saved_yet") : false;
   }
 }
 
@@ -3051,7 +3106,8 @@ async function leaveSandboxToNewerStart(entry: WarmNativeSession): Promise<boole
 async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb,
   allowUnsettledStop = true, asksSandbox = true): Promise<boolean> {
   const diagnostic = readRemoteRunnerRecoveryError(error);
-  if (entry.leftSandbox || diagnostic?.stage === "process_verification" && diagnostic.reason === "process_not_running") return true;
+  // A start of this server that puts the session away doesn't wait for a last save that failed (lastSaveIsOwed).
+  if (entry.leftSandbox || entry.owedLastSave?.runnerGone || diagnostic?.stage === "process_verification" && diagnostic.reason === "process_not_running") return true;
   const runnerIdMissing = diagnostic?.stage === "process_verification" && diagnostic.reason === "process_runner_id_missing";
   const logEvidence = Boolean(entry.sandboxRunner) && !entry.closeFailureEvidenceLogged
     && (diagnostic !== null || error instanceof NativeSessionCloseUnrecoverableError);
@@ -3301,7 +3357,8 @@ async function closeIdleWarmNativeSessions(input: {
           busy += 1;
           return;
         }
-        if (!detach && await warmCloseFailureProvesOwnerGone(entry, error, input.db ?? entry.sandboxLeaseDb,
+        const owed = !detach && await lastSaveIsOwed(entry, input.db);
+        if (!detach && !owed && await warmCloseFailureProvesOwnerGone(entry, error, input.db ?? entry.sandboxLeaseDb,
           input.forceStopUnsettled !== false)) {
           logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
             providerLeaseId: entry.providerLeaseId ?? null, reason: input.reason, ...warmCloseFailureFields(error) },
@@ -3316,7 +3373,7 @@ async function closeIdleWarmNativeSessions(input: {
           if (input.forceStopUnsettled === false) entry.forbidUnsettledStop = true;
           if (input.onLaterClose) entry.afterIdleClose = input.onLaterClose;
         }
-        if (!detach && (entry.idleCloseRetries !== undefined || input.retryIdleCloseOnFailure)) retryIdleCloseAfterSweep.push([sessionId, entry]);
+        if (!detach && (owed || entry.idleCloseRetries !== undefined || input.retryIdleCloseOnFailure)) retryIdleCloseAfterSweep.push([sessionId, entry]);
         const forced = forcedStopFailure === undefined ? "" : `; forced Runner stop failed: ${describeWarmCloseFailure(forcedStopFailure)}`;
         failures.push({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
           providerLeaseId: entry.providerLeaseId ?? null,
@@ -13697,7 +13754,9 @@ function armWarmNativeSessionIdleTimer(
         // Fork: once the last retry returned its earlier failure, only the database is asked. A command in the sandbox could
         // wake it, or keep it from stopping by itself, every few minutes for as long as this owner is kept.
         const asksSandbox = !repeated || (current.idleCloseRetries ?? 0) <= WARM_IDLE_CLOSE_MAX_RETRIES;
-        return warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop, asksSandbox).then(gone => {
+        return lastSaveIsOwed(current).then(async owed => {
+          if (owed) { retry = "close_retry"; return; }
+          const gone = await warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop, asksSandbox);
           if (gone) {
             logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
               providerLeaseId: current.providerLeaseId ?? null },
@@ -13732,8 +13791,10 @@ function armWarmNativeSessionIdleTimer(
         releaseIdleSessionToolAuthority(sessionId);
         // A timer that fires while cleanup still holds busy would drop the retry.
         // Fork: a close that was asked for starts no quick retries. The next one is due when the session is asked for again.
-        if (retry === "close_retry" && armOrigin === "asked_again" && current.idleCloseRetries === undefined) return;
-        if (retry === "close_retry") armWarmIdleCloseRetry(sessionId, current, repeatedLate || armOrigin === "asked_again" ? warmIdleCloseRetryTiming.backoffMaxMs : undefined);
+        // A save that is owed is not left to that.
+        const askedOnly = armOrigin === "asked_again" && !current.owedLastSave;
+        if (retry === "close_retry" && askedOnly && current.idleCloseRetries === undefined) return;
+        if (retry === "close_retry") armWarmIdleCloseRetry(sessionId, current, repeatedLate || askedOnly ? warmIdleCloseRetryTiming.backoffMaxMs : undefined);
         else if (retry === "agent_directory_busy" && warmNativeSessions.get(sessionId) === current) {
           armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs(), retry);
         }
@@ -20546,6 +20607,7 @@ async function executePaperclipNativeSessionAttempt(
                   existing.sandboxRunner = warmSandboxRunner(input.runnerExecutionTarget);
                   existing.closeFailureEvidenceLogged = false;
                   existing.leftSandbox = undefined;
+                  existing.owedLastSave = undefined;
                   existing.askedCloses = undefined;
                   existing.runId = input.execution.binding.runId;
                   existing.controllerGeneration = controllerGeneration;
