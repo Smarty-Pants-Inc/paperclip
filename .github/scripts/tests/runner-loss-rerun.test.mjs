@@ -302,7 +302,7 @@ test("PR job acts only on failed first attempts of the canonical PR workflow", (
     "github.event.workflow_run.conclusion == 'failure' &&",
     "github.event.workflow_run.run_attempt == 1",
   ].join(" "));
-  assert.match(workflow, /^on:\n {2}workflow_run:\n {4}workflows: \[PR, Count start\]\n {4}types: \[completed\]$/m);
+  assert.match(workflow, /^on:\n {2}workflow_run:\n {4}workflows: \[PR, Count start, Fix-line CI\]\n {4}types: \[completed\]$/m);
   assert.match(workflow, /^ {2}group: ci-runner-loss-rerun-\$\{\{ github\.event\.workflow_run\.id \}\}$/m);
   const permissions = workflow.match(/^permissions:\n((?: {2}.+\n)+)/m)[1]
     .split("\n").filter((line) => /^ {2}[a-z-]+:/.test(line)).map((line) => line.trim());

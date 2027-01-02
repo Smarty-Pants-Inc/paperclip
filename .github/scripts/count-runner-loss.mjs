@@ -21,11 +21,37 @@ function lostRunner(job) {
     note.message?.startsWith("The hosted runner lost communication with the server."));
 }
 
+const lines = ["future-line", "fix-line"];
+
+// Check the concurrency group, not just the original SHA. A new push can
+// replace the head, and a second count can also use exactly the same head.
+function staleReason(run, pr) {
+  if (!firstFailure(get(runPath))) return "Another attempt has started.";
+  if (pr) {
+    const pull = get(`pulls/${pr}`);
+    if (pull.state !== "open" || pull.head.repo?.full_name !== repo || pull.head.sha !== run.head_sha ||
+        pull.head.ref !== run.head_branch || !lines.includes(pull.base.ref)) return "Pull request closed or moved.";
+  }
+  const filter = `branch=${encodeURIComponent(run.head_branch)}${pr ? "&event=pull_request" : ""}`;
+  const since = encodeURIComponent(`>=${run.created_at}`);
+  const list = get(`actions/workflows/${run.workflow_id}/runs?${filter}&created=${since}&per_page=100`);
+  // Use one current snapshot. If it cannot prove freshness, only report the loss.
+  if (list.workflow_runs.length !== list.total_count || !list.workflow_runs.some(item => item.id === run.id)) {
+    return "Could not verify the latest run.";
+  }
+  const newer = list.workflow_runs.find(other => other.run_number > run.run_number &&
+    (pr ? other.display_title === run.display_title : other.status !== "completed"));
+  if (newer) return `Superseded by run ${newer.id} (${newer.status}).`;
+}
+
 function rerun() {
   const run = get(runPath);
-  const pr = /^Count #([1-9]\d*)$/.exec(run.display_title)?.[1];
-  if (!pr || !firstFailure(run) || run.event !== "pull_request" || run.path !== ".github/workflows/count-start.yml" ||
-      run.head_repository?.full_name !== repo) return "Not a failed first count on this repository.";
+  const pr = run.event === "pull_request" && run.path === ".github/workflows/count-start.yml" &&
+    /^Count #([1-9]\d*)$/.exec(run.display_title)?.[1];
+  const line = run.event === "push" && run.path === ".github/workflows/fix-line-ci.yml" && lines.includes(run.head_branch);
+  if (!(pr || line) || !firstFailure(run) || run.head_repository?.full_name !== repo) {
+    return "Not a failed first count or line push on this repository.";
+  }
 
   const jobs = pages(`${runPath}/attempts/1/jobs?per_page=100`).flatMap(page => page.jobs);
   const lost = jobs.filter(lostRunner);
@@ -35,15 +61,8 @@ function rerun() {
   const evidence = `Hosted runner lost: ${lost.map(item => item.id).join(", ")}.`;
   const target = `actions/jobs/${job.id}/rerun`;
 
-  // A stale re-run could cancel the new count in the same concurrency group.
-  const pull = get(`pulls/${pr}`);
-  if (pull.state !== "open" || pull.head.repo?.full_name !== repo || pull.head.sha !== run.head_sha ||
-      !["future-line", "fix-line"].includes(pull.base.ref)) return `${evidence} Pull request closed or moved.`;
-  const counts = pages(`actions/workflows/count-start.yml/runs?event=pull_request&head_sha=${run.head_sha}&per_page=100`)
-    .flatMap(page => page.workflow_runs);
-  if (counts.some(other => other.id > run.id && other.display_title === run.display_title) || !firstFailure(get(runPath))) {
-    return `${evidence} Superseded count or attempt.`;
-  }
+  const stale = staleReason(run, pr);
+  if (stale) return `${evidence} ${stale}`;
   if (!process.argv.includes("--apply")) return `${evidence} Dry run: would POST ${target}.`;
   api(target, "--method", "POST");
   return `${evidence} Requested job ${job.id} only. GitHub also runs its dependents.`;
