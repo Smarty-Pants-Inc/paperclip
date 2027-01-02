@@ -117,8 +117,10 @@ createInterface({ input: child.stdout }).on("line", line => {
   if (frame.method === "item/tool/call" || waiting.some(entry => entry.name === "hold-answer")) return unless("hold-answer", () => told(line));
   told(line);
 });
+const startFile = home + "/start.json";
 function told(line) {
   const frame = JSON.parse(line);
+  if (frame.method === "turn/completed" && existsSync(startFile)) writeFileSync(startFile, JSON.stringify({ ...JSON.parse(readFileSync(startFile, "utf8")), ended: true }));
   if (frame.method === "turn/started") turn = frame.params.turn.id;
   if (frame.method === "turn/started" && existsSync(shared + "/limit-next-turn")) {
     renameSync(shared + "/limit-next-turn", shared + "/limited");
@@ -225,6 +227,25 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   // The model server behind this stand-in hears the Stop too: when the conversation is opened again, no turn of it runs.
   if (method === "turn/interrupt" && endless && existsSync(shared + "/answers-stop")) stopping = params.reason ?? "cancel";
+  // As Pi's driver does: what it was asked is written down first. After a restart, the conversation says whether Pi took it in. If so, the same
+  // run's input isn't put in again; Pi is told to go on with it.
+  const users = () => lines().filter(entry => entry.message?.role === "user").length, last = existsSync(startFile) ? JSON.parse(readFileSync(startFile, "utf8")) : null;
+  const cutOff = process.env.PAPERCLIP_PI_RUNTIME_DIR && last && !last.ended && users() > last.after;
+  if (method === "thread/turns/list") {
+    if (process.env.PAPERCLIP_PI_RUNTIME_DIR && existsSync(shared + "/older-driver")) return void process.stdout.write(JSON.stringify({ id, error: { code: -32601, message: "Unsupported Pi proxy method" } }) + "\\n");
+    if (cutOff) return void process.stdout.write(JSON.stringify({ id, result: { data: [{ id: "turn-of-" + last.at, status: "failed",
+      error: { code: "provider_turn_lost_on_restore", recoverable: true, message: "Lost." } }], nextCursor: null } }) + "\\n");
+  }
+  if (method === "turn/start") {
+    const asked = JSON.stringify(params.input);
+    if (cutOff && last.run === params.paperclipRunId && last.asked === asked) params.input = [{ type: "text", text: "Go on. The request is above." }];
+    writeFileSync(startFile, JSON.stringify({ at: Date.now(), run: params.paperclipRunId, after: users(), asked }));
+  }
+  // Still at its own work before the turn, as when Pi compacts first: it has not taken the message in.
+  if (method === "turn/start" && existsSync(shared + "/hold-next-turn-start")) {
+    renameSync(shared + "/hold-next-turn-start", shared + "/turn-start-held");
+    return;
+  }
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
@@ -279,6 +300,18 @@ createInterface({ input: process.stdin }).on("line", line => {
       stoppable = "turn-" + randomUUID();
       const turn = { id: stoppable, status: "inProgress", items: [] };
       for (const frame of [{ id, result: { turn } }, { method: "turn/started", params: { threadId: thread, turn } }]) process.stdout.write(JSON.stringify(frame) + "\\n");
+      return;
+    }
+    if (existsSync(shared + "/answer-next-turn-late")) {
+      const ms = Number(readFileSync(shared + "/answer-next-turn-late", "utf8")), turn = { id: "late-" + randomUUID(), status: "inProgress", items: [] };
+      renameSync(shared + "/answer-next-turn-late", shared + "/turn-answered-late");
+      // The Runner waits 30 seconds from the last word it got, the server 30 seconds in all.
+      setTimeout(() => process.stdout.write(JSON.stringify({ method: "warning", params: { threadId: thread, message: "Still opening." } }) + "\\n"), ms / 2);
+      setTimeout(() => {
+        // Only now Pi has a turn. Its process takes it along when it ends.
+        writeFileSync(home + "/provider.json", JSON.stringify({ ...(existsSync(home + "/provider.json") ? JSON.parse(readFileSync(home + "/provider.json", "utf8")) : {}), activeTurnId: turn.id }));
+        for (const frame of [{ id, result: { turn } }, { method: "turn/started", params: { threadId: thread, turn } }]) process.stdout.write(JSON.stringify(frame) + "\\n");
+      }, ms);
       return;
     }
     if (existsSync(shared + "/hold-next-turn")) {
@@ -934,6 +967,12 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** The next provider process holds its turn open until the turn is interrupted. */
     holdTurnOfNextProvider: (options: string[] = []) => writeFile(join(shared, "hold-turn-of-next-provider"), JSON.stringify(options)),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    /** Pi does not answer the next turn's start, and the message is not in the conversation. */
+    holdNextTurnStart: () => writeFile(join(shared, "hold-next-turn-start"), ""),
+    /** Pi's driver is from before the time when it could tell what became of a start. */
+    olderDriver: () => writeFile(join(shared, "older-driver"), ""),
+    /** Pi answers the next turn's start only after this time. */
+    answerNextTurnLate: (ms: number) => writeFile(join(shared, "answer-next-turn-late"), String(ms)),
     /** The running turn's report waits until the test lets it go on. */
     waitForInput: () => writeFile(join(shared, "hold-answer"), ""),
     releaseAnswer: () => rm(join(shared, "hold-answer"), { force: true }),
