@@ -244,6 +244,7 @@ import { RAILWAY_SSH_SECRET_PATH, runRailwaySshCommand } from "./railway-ssh.js"
 import { saveMcpNegotiation } from "./tool-access/mcp-protocol-config.js";
 import { hasMcpUploadTargets, mcpFileCallNeverRan, mcpFileCallNotRepeatedMessage, mcpFileHandles, McpFileUploadError, mcpPublicPaths, mcpUploadSecrets, prepareMcpFileCall, readMcpUploadRequest, sendMcpFiles, unopenedMcpFiles, withoutMcpUploadSecrets, type McpFileTransferRecord, type McpPreparedFileCall } from "./mcp-file-uploads.js";
 import { heldMcpFileCall, mcpFileCallConflict, releaseUnsentFileKey, transitionMcpFileAction } from "./mcp-file-call-guard.js";
+import { appAnsweredNo, beforeWrite, isGuardedWrite, saveAppAnsweredNo, saveNotRun, saysSessionEnded, UNCLEAR_WRITE_HELD, unclearWriteHeld, UNSENT_WRITE } from "./unclear-write-guard.fork.js";
 import { changedMcpFile, watchMcpFileRun, mcpTaskFileOpener, type RunWorkspaceFileOpener } from "./mcp-task-files.js";
 import {
   initializeMcpHttpSession,
@@ -2107,6 +2108,13 @@ export function createToolGatewayService(
     };
   }
 
+  /** Fork: the call as unclear-write-guard.fork.ts knows it. */
+  const writeOf = ({ companyId, actor, runContext, request }: ToolAccessDecisionInput) => ({
+    companyId, actorType: actor.actorType, agentId: actor.agentId ?? null, issueId: runContext?.issueId ?? null, runId: runContext?.heartbeatRunId ?? null,
+    connectionId: request.connectionId ?? null, providerType: request.providerType ?? null, riskLevel: request.riskLevel ?? null,
+    toolName: request.toolName, argumentsHash: toolRequestIdentityHash(request.arguments, options.toolActionSigningSecret),
+  });
+
   async function recordToolInvocation(
     input: ToolAccessDecisionInput,
     decision: ToolAccessDecision,
@@ -2128,6 +2136,9 @@ export function createToolGatewayService(
     try {
       const { connectionId, toolName, contentIdentity } = input.request;
       const issueId = input.runContext?.issueId;
+      if (!contentIdentity && isGuardedWrite(writeOf(input))) {
+        decision = { ...decision, policyExplanation: { ...decision.policyExplanation, ...UNSENT_WRITE } };
+      }
       if (issueId && connectionId && contentIdentity) {
         return await db.transaction(async tx => {
           const conflict = await mcpFileCallConflict(tx, {
@@ -7184,6 +7195,7 @@ export function createToolGatewayService(
     tool: ToolGatewayDescriptor,
     parameters: unknown,
     requestedTimeoutMs: number | undefined,
+    invocationId: string,
   ) {
     const [connection] = await db.select().from(toolConnections).where(and(
       eq(toolConnections.companyId, session.companyId),
@@ -7198,7 +7210,7 @@ export function createToolGatewayService(
       tool,
     );
     return runWithTimeout(
-      runPluginConnectionTool(session, tool.upstreamToolName, connection, identity, parameters, executionTimeoutMs),
+      runPluginConnectionTool(session, tool.upstreamToolName, connection, identity, parameters, executionTimeoutMs, writeBoundary(session, tool, invocationId)),
       executionTimeoutMs,
     );
   }
@@ -7210,6 +7222,7 @@ export function createToolGatewayService(
     identity: NonNullable<ReturnType<typeof pluginConnectionIdentity>>,
     parameters: unknown,
     executionTimeoutMs: number,
+    beforeSend: () => Promise<void>,
   ) {
     const grant = await resolveConnectionGrant(session, connection);
     let credential: { kind: "api_key"; value: string } | undefined;
@@ -7220,6 +7233,7 @@ export function createToolGatewayService(
       await assertConnectionAddressCurrent(connection);
     }
     let result: Awaited<ReturnType<typeof executePluginConnectionWorkerTool>>;
+    await beforeSend();
     try {
       result = await executePluginConnectionWorkerTool(db, {
         pluginKey: identity.pluginKey,
@@ -7997,6 +8011,8 @@ export function createToolGatewayService(
     timeoutMs: number;
     /** Receives the call's `notifications/progress`; its token is sent with tools/call. */
     progressReporter?: ToolCallProgressReporter | null;
+    /** Fork: awaited right before the request that can carry a write out. */
+    beforeSend?: () => Promise<void>;
   },
   /** One restart and one deadline are shared by every protocol recovery in a call. */
   recovery: { restarted: boolean; deadline: number } = { restarted: false, deadline: Date.now() + input.timeoutMs },
@@ -8012,8 +8028,9 @@ export function createToolGatewayService(
         tool: input.entry?.toolName ?? "", parameters: asRecord(input.parameters) ?? {},
         signal: AbortSignal.timeout(input.timeoutMs),
         request: async (url, init) => {
+          if (options.remoteHttpRequest) await input.beforeSend?.();
           const response = options.remoteHttpRequest ? await options.remoteHttpRequest(String(url), init)
-            : await guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions());
+            : await guardedRemoteHttpFetch(url, init, { ...remoteHttpFetchOptions(), beforeSend: input.beforeSend });
           const body = await readBoundedRemoteResponse(response);
           if (!response.ok) throw new ToolGatewayHttpError(502,
             `Cognee Cloud request failed (HTTP ${response.status}).`, "cognee_api_error");
@@ -8271,6 +8288,7 @@ export function createToolGatewayService(
           `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`,
         );
       }
+      await input.beforeSend?.();
       try {
         result = await request(
           input.protocolMethod ?? "tools/call",
@@ -10383,7 +10401,34 @@ export function createToolGatewayService(
     )).limit(1);
     if (!entry) return null;
     return (await executeRemoteHttpTool(session, { ...tool, catalogEntryId: entry.id }, parameters, ms, invocationId, callerHeaders, false,
-      { run: signals.run, caller: signals.caller })).result;
+      { run: signals.run, caller: signals.caller, readsFirst: true })).result;
+  }
+
+  /** Fork: the actions with which this agent can look in an app, by name. */
+  async function readActionsFor(session: ToolGatewaySession, connectionId: string): Promise<string[]> {
+    const names: string[] = [];
+    const cache: ToolAccessDecisionCache = new Map();
+    for (const tool of await connectedMcpToolsForConnection(session.companyId, connectionId)) {
+      if (tool.risk !== "read" || !isModelVisibleTool(tool)) continue;
+      if ((await policyService.decide(policyInputForTool({ session, tool }), { cache })).allowed) names.push(tool.upstreamToolName ?? tool.name);
+      if (names.length === 3) break;
+    }
+    return names;
+  }
+
+  /**
+   * Fork: what a call passes before its first request that can carry a write out. A read passes freely. `stopped` keeps the refusal,
+   * because an app's own client may wrap it in an error of its own, and the agent has to read why its call was held.
+   */
+  function writeBoundary(session: ToolGatewaySession, tool: ToolGatewayDescriptor, invocationId: string, { goesOn = false, readsFirst = false } = {}) {
+    let passed = readsFirst || tool.risk === "read" || !tool.connectionId;
+    const pass: { (): Promise<void>; stopped?: ToolGatewayHttpError } = async () => {
+      if (passed) return;
+      const stopped = await beforeWrite(db, session.companyId, invocationId, { goesOn, readActions: () => readActionsFor(session, tool.connectionId!) });
+      if (stopped) throw pass.stopped = new ToolGatewayHttpError(409, stopped.refused, stopped.code, { connectionId: tool.connectionId, tool: tool.name });
+      passed = true;
+    };
+    return pass;
   }
 
   async function executeRemoteHttpTool(
@@ -10395,8 +10440,19 @@ export function createToolGatewayService(
     callerHeaders?: ExecuteGatewayToolInput["callerHeaders"],
     useDefaultTimeout = false,
     /** `run` aborts when the run is stopped (the task is cancelled); `caller` when the caller leaves (it is kept). */
-    taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null; files?: OpenedMcpFiles; approval?: { fingerprint: unknown } } = {},
+    taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null; files?: OpenedMcpFiles; approval?: { fingerprint: unknown };
+      /** Fork: the app had asked something, and this call carries the answer. */ goesOn?: boolean;
+      /** Fork: a read that Paperclip makes before the write itself, under the write's own row. */ readsFirst?: boolean } = {},
   ): Promise<RemoteHttpExecutionResult> {
+    // Fork: passed once, right before the first request that can carry a write out (unclear-write-guard.fork.ts).
+    const beforeSend = writeBoundary(session, tool, invocationId, taskSignals);
+    /** For an app with an HTTP interface of its own: a request that only reads carries nothing out. */
+    const sendRest = async (url: string, init: RequestInit, fetchOptions = remoteHttpFetchOptions()) => {
+      const guard = ["GET", "HEAD"].includes((init.method ?? "GET").toUpperCase()) ? undefined : beforeSend;
+      if (!options.remoteHttpRequest) return guardedRemoteHttpFetch(url, init, { ...fetchOptions, beforeSend: guard });
+      await guard?.();
+      return options.remoteHttpRequest(url, init);
+    };
     const { entry, connection, sourceTemplateKey } = await resolveConnectedRemoteTool(
       session,
       tool,
@@ -10421,9 +10477,8 @@ export function createToolGatewayService(
       const deadlineAt = Date.now() + budgetMs;
       const signal = AbortSignal.timeout(budgetMs);
       const client = restConnector.client(connection, await resolveCredentialHeaders(session, connection, grant),
-        (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
-          : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()), signal, deadlineAt);
-      const data = await client.invoke(entry.toolName, parameters);
+        (url, init) => sendRest(url, init), signal, deadlineAt);
+      const data = await client.invoke(entry.toolName, parameters).catch((error: unknown) => { throw beforeSend.stopped ?? error; });
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     const nativeProvider = nativeProviderCatalogFor(connection);
@@ -10453,18 +10508,18 @@ export function createToolGatewayService(
       await protect(parameters);
       const data = await nativeProvider.execute({ binding: session, connection,
         headers: await resolveCredentialHeaders(session, connection, grant),
-        request: (url, init) => options.remoteHttpRequest ? options.remoteHttpRequest(url, init)
-          : guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions()),
+        request: (url, init) => sendRest(url, init),
         toolName: entry.toolName, parameters, signal, deadlineAt }).catch(async (error: unknown) => {
         // A scrubbed copy goes on (the request log prints the stack, which repeats the message); the provider's error is
         // never changed, and scrubbing never throws, so the call's failure is still recorded.
-        throw (await scrubToolError(session, parameters, error)).error;
+        throw beforeSend.stopped ?? (await scrubToolError(session, parameters, error)).error;
       });
       await protect(data);
       // The value is protected above, before any form of the result leaves, so a bare value in `content` is masked like its JSON form was.
       return { result: { content: nativeProvider.resultText?.(entry.toolName, data) ?? JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
     if (isBrowserUseConnection(connection)) {
+      await beforeSend();
       const data = await browserUseService(db, options.remoteHttpRequest).execute(session, grant, invocationId!, entry.toolName, parameters);
       return { result: { content: JSON.stringify(data), data: { structuredContent: data, transport: "rest_api" } } };
     }
@@ -10618,7 +10673,7 @@ export function createToolGatewayService(
           throw new ToolGatewayHttpError(403, "This Google action is not covered by the current permission grant.", "oauth_insufficient_scope");
         }
       };
-      const dispatchRemote = async (target: string, init: RequestInit, onDispatch?: () => Promise<void>) => {
+      const dispatchRemote = async (target: string, init: RequestInit, onDispatch?: () => Promise<void>, guard?: () => Promise<void>) => {
         // Refresh can reduce consent. Recheck the selected grant after refreshing
         // credentials and before every dispatch (including an authorization retry).
         await assertWorkspaceGrantCurrent();
@@ -10628,10 +10683,12 @@ export function createToolGatewayService(
           await onDispatch();
           if (fileCall) controller.signal.throwIfAborted();
         }
+        if (options.remoteHttpRequest) await guard?.();
         return options.remoteHttpRequest
           ? options.remoteHttpRequest(target, init)
           : guardedRemoteHttpFetch(target, init, {
               ...remoteHttpFetchOptions(),
+              beforeSend: guard,
               // This call site owns a caller-set budget that can exceed the
               // transport's default response deadline, so hand it down rather than
               // letting the tighter default cut a legitimately slow tool short.
@@ -10699,9 +10756,7 @@ export function createToolGatewayService(
           maxResultBytes: GOOGLE_WORKSPACE_REST_MAX_RESULT_BYTES,
           credentialHeaders,
           signal,
-          fetch: (url, init) => options.remoteHttpRequest
-            ? options.remoteHttpRequest(url, init)
-            : guardedRemoteHttpFetch(url, init, { ...remoteHttpFetchOptions(), responseTimeoutMs: ms }),
+          fetch: (url, init) => sendRest(url, init, { ...remoteHttpFetchOptions(), responseTimeoutMs: ms }),
         });
         if (signal.aborted) throw new DOMException("The Google Workspace call was cancelled.", "AbortError");
         if (!outcome.ok && outcome.authFailure === "insufficient_scope") {
@@ -10732,7 +10787,7 @@ export function createToolGatewayService(
         const client = createRailwayClient({
           authorization: credentialHeaders.Authorization ?? "",
           signal: controller.signal,
-          request: dispatchRemote,
+          request: (target, init) => dispatchRemote(target, init, undefined, beforeSend),
           runCommand: ssh?.grantId === grant.id && ssh?.enabled === true && sshRef
             ? async (input) => runRailwaySshCommand({
                 ...input,
@@ -11018,7 +11073,7 @@ export function createToolGatewayService(
       // all cross the same boundary. A non-2xx response is not a receipt. Do not negotiate
       // another send, recycle an answer, or offer an authentication retry for this action.
       async function dispatchToolCall() {
-        const reply = await dispatchRemote(endpoint, toolCallInit(), fileCall ? (filesSent ? beforeFileAction : checkFileClaim) : undefined);
+        const reply = await dispatchRemote(endpoint, toolCallInit(), fileCall ? (filesSent ? beforeFileAction : checkFileClaim) : undefined, beforeSend);
         if (filesSent) {
           execution.response = { httpStatus: reply.status, contentType: null, bodySizeBytes: 0, upstreamRequestId: null };
           if (!reply.ok) {
@@ -11230,6 +11285,7 @@ export function createToolGatewayService(
         if (response.status === 401 || response.status === 403) {
           await markCallHealth("error", "Remote MCP server returned an HTTP error.");
         }
+        if (sessionExpired && saysSessionEnded(body)) await saveNotRun(db, session.companyId, invocationId);
         throw new ToolGatewayHttpError(
           502,
           sessionExpired ? "Remote MCP session expired. Retry the action explicitly to start a new session." : "Remote MCP server returned an HTTP error",
@@ -11500,11 +11556,15 @@ export function createToolGatewayService(
           "ok",
           "Remote MCP server responded to tools/call.",
         );
+        if (result.data.isError) await saveAppAnsweredNo(db, session.companyId, invocationId);
         const errorDetails = workspaceTarget?.transport === "google_mcp" && result.data.isError ? googleWorkspaceMcpErrorDetails(callResult, { readOnly: tool.risk === "read" }) : undefined;
         return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution,
           ...(fileCall ? { fileAction } : {}) };
       }
-    } catch (error) {
+    } catch (failure) {
+      let error = beforeSend.stopped ?? failure;
+      if (beforeSend.stopped) execution.request.dispatched = false;
+      if (error instanceof ToolGatewayHttpError && appAnsweredNo(error.reasonCode, error.details.code)) await saveAppAnsweredNo(db, session.companyId, invocationId);
       if (fileAction === "unknown") await spendFileState().catch(() => undefined);
       // The app never got the answers this call carried: the next identical call sends them.
       if (elicitationClaim) await releaseElicitationRound(elicitationClaim.row).catch(() => undefined);
@@ -11637,13 +11697,14 @@ export function createToolGatewayService(
       grant,
     );
     const progressReporter = template.templateId === "paperclip.cognee-cloud" ? null : toolCallProgressReporterFor(session, tool, invocationId);
-    const invoke = () => callLocalStdioMcp({ connection, entry, template, env, parameters, progressReporter,
+    const beforeSend = invocationId ? writeBoundary(session, tool, invocationId) : undefined;
+    const invoke = () => callLocalStdioMcp({ connection, entry, template, env, parameters, progressReporter, beforeSend,
       timeoutMs: useProviderDefaultTimeout && template.templateId === "paperclip.cognee-cloud" ? 60_000 : ms })
       .finally(() => progressReporter?.finish());
     // Cognee is a bundled HTTP client. Provider failures are tool failures, not
     // crashed local processes, and must never consume slots or restart budgets.
     const result = template.templateId === "paperclip.cognee-cloud"
-      ? await invoke()
+      ? await invoke().catch((error: unknown) => { throw beforeSend?.stopped ?? error; })
       : await runtimeSupervisor.useConnectionSlot(
       {
         companyId: session.companyId,
@@ -11663,12 +11724,15 @@ export function createToolGatewayService(
       },
       async (handle) => {
         handle.appendLog("stdout", `calling ${entry.toolName}`);
-        return invoke();
+        // A call that was held back is no failure of the program: that would put its next start off, and with it the look.
+        return invoke().catch((error: unknown) => { if (!beforeSend?.stopped) throw error; });
       },
     );
-    return {
-      result: normalizeMcpToolResult(result, template.templateId === "paperclip.cognee-cloud" ? "cognee_cloud" : "local_stdio", template.templateId !== "paperclip.cognee-cloud"),
-    };
+    if (beforeSend?.stopped) throw beforeSend.stopped;
+    const normalized = normalizeMcpToolResult(result, template.templateId === "paperclip.cognee-cloud" ? "cognee_cloud" : "local_stdio", template.templateId !== "paperclip.cognee-cloud");
+    // Cognee's own client reports a lost connection as a tool error too, so that one is no answer of the app.
+    if (invocationId && normalized.data.isError && template.templateId !== "paperclip.cognee-cloud") await saveAppAnsweredNo(db, session.companyId, invocationId);
+    return { result: normalized };
   }
 
   async function runWithTimeout<T>(
@@ -12839,7 +12903,7 @@ export function createToolGatewayService(
               )
             : args.tool.providerType === "paperclip_plugin_connection"
               // Test calls run plugin connector tools through the same worker path.
-              ? { result: await executePluginConnectionTool(args.session, args.tool, args.parameters, args.timeoutMs) } as unknown as Awaited<ReturnType<typeof executeLocalStdioTool>>
+              ? { result: await executePluginConnectionTool(args.session, args.tool, args.parameters, args.timeoutMs, args.invocationId) } as unknown as Awaited<ReturnType<typeof executeLocalStdioTool>>
               : null;
       if (!connectedMcpExecution) {
         throw new ToolGatewayHttpError(
@@ -13782,7 +13846,7 @@ export function createToolGatewayService(
               parameters,
               executionTimeoutMs,
               invocation.id,
-              undefined, false, { approval: { fingerprint: prepared.fileFingerprint } },
+              undefined, false, { approval: { fingerprint: prepared.fileFingerprint }, goesOn: invocation.errorCode === "elicitation_required" },
             ))
           : tool.providerType === "mcp_local_stdio"
             ? await executeLocalStdioTool(
@@ -13797,7 +13861,7 @@ export function createToolGatewayService(
       const result = connectedMcpExecution
         ? connectedMcpExecution.result
         : tool.providerType === "paperclip_plugin_connection"
-          ? await executePluginConnectionTool(session, tool, parameters, executionTimeoutMs)
+          ? await executePluginConnectionTool(session, tool, parameters, executionTimeoutMs, invocation.id)
         : tool.providerType !== "paperclip_plugin"
           ? await runWithTimeout(
               executeBuiltinTool(session, tool, parameters, invocation.id),
@@ -16887,6 +16951,8 @@ export function createToolGatewayService(
       let recoveredGitHubPublication: { content: string; data: unknown } | undefined;
       /** A keyed retry collecting its provider task (MCP Tasks); it may only attach to that task. */
       let retryingMcpTaskRecordId: string | null = null;
+      /** Fork: the app had asked something, and this call carries the answer. */
+      let goesOn = false;
       let effectiveParameters: unknown = requestedParameters;
       let effectiveArgumentsSummary: ReturnType<typeof summarizeToolValue>;
 
@@ -16895,6 +16961,8 @@ export function createToolGatewayService(
           companyId: session.companyId, issueId: session.issueId, runId: session.runId,
           connectionId: tool.connectionId, toolName: tool.name, risk: tool.risk,
           providerType: tool.providerType, upstreamToolName: tool.upstreamToolName,
+          guarded: isGuardedWrite(writeOf(policyInputForTool({ session, tool })))
+            ? { agentId: session.agentId!, argumentsHash: toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret) } : null,
         });
         if (unresolved) throw new ToolGatewayHttpError(409,
           "A previous operation has an unconfirmed outcome. Reconcile it before repeating this operation; reads and independent work remain available.",
@@ -17347,15 +17415,11 @@ export function createToolGatewayService(
         invocationId = storedInvocation.id as typeof invocationId;
         effectiveParameters = storedParameters;
         effectiveArgumentsSummary = storedArgumentValidation.forEvents(storedInvocation);
-        await db
-          .update(toolInvocations)
-          .set({
-            status: "executing",
-            approvalState: "approved",
-            startedAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(eq(toolInvocations.id, invocationId));
+        goesOn = storedInvocation.errorCode === "elicitation_required";
+        // Fork: only who still holds the claim starts it. After a long pause the sweep may have ended it, and another call may have gone out.
+        if (!(await startToolInvocation(db, invocationId, { actionRequestId: claimed.id, invocationId, claimedAt }))) {
+          throw new ToolGatewayHttpError(409, "Tool action execution claim is no longer current", "action_already_consumed");
+        }
       } else {
         const savedRead = completedRead?.policyDecision === "allow" ? completedRead : null;
         if (savedRead) decisionInput.consumeRateLimit = false;
@@ -17420,11 +17484,16 @@ export function createToolGatewayService(
           if (files?.call && !accessDecision.allowed) reviewedFiles = { fingerprint: files.call.fingerprint, names: files.call.files.map(({ file }) => file.name) };
         }
         if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, effectiveParameters);
+        // Fork: nobody is asked to approve a call that would be held back.
+        const write = writeOf(decisionInput);
+        const unclear = accessDecision.decision === "require_approval" && !openFiles.of && isGuardedWrite(write)
+          ? await unclearWriteHeld(db, write, () => readActionsFor(session, write.connectionId!)) : null;
+        if (unclear) accessDecision = { ...accessDecision, allowed: false, decision: "deny", reasonCode: UNCLEAR_WRITE_HELD, explanation: unclear };
         const recorded = savedRead ? { invocation: savedRead, replayed: true, actionRequest: null } : await recordToolInvocation(
           decisionInput,
           accessDecision,
           {
-            ...(accessDecision.reasonCode === "github_repo_outside_app_installations" ? { claimIdempotencyKey: false } : {}),
+            ...(accessDecision.reasonCode === "github_repo_outside_app_installations" || unclear ? { claimIdempotencyKey: false } : {}),
             decidedContext: decided.context,
           },
         );
@@ -17478,6 +17547,7 @@ export function createToolGatewayService(
           // to reach the app.
           && await elicitationRetryMatches(session.companyId, recorded.invocation.id, tool.name, effectiveParameters, openFiles.of?.call?.fingerprint);
         const retryingMcpTask = Boolean(retryingMcpTaskRecordId) || retryingElicitation;
+        goesOn = retryingElicitation;
         // A call with files whose action certainly did not run goes out again. The claim lets one of two repeats at the same moment run.
         const retryingUnsentFiles = retryCandidate && accessDecision.allowed && !retryingMcpTask && Boolean(openFiles.of)
           && recorded.invocation.agentId === session.agentId && recorded.invocation.runId === session.runId
@@ -17628,7 +17698,9 @@ export function createToolGatewayService(
           .where(and(
             eq(toolInvocations.id, invocationId),
             // A stale direct claim may have been retired, or another carrier may have started this answer.
-            openFiles.of?.call ? eq(toolInvocations.status, retryingElicitation ? recorded.invocation.status : "authorized") : undefined,
+            openFiles.of?.call ? eq(toolInvocations.status, retryingElicitation ? recorded.invocation.status : "authorized")
+              // Fork: nor does a write start that was ended while it was held up.
+              : !recorded.replayed && isGuardedWrite(write) ? eq(toolInvocations.status, "authorized") : undefined,
             recorded.replayed
               ? sql`coalesce(${toolInvocations.resultSummary}->>'contentDeletedAt', ${toolInvocations.argumentsSummary}->>'contentDeletedAt') is null`
               : undefined,
@@ -17643,6 +17715,7 @@ export function createToolGatewayService(
               throw new ToolGatewayHttpError(409, held.message, held.code);
             }
           }
+          if (!recorded.replayed) throw new ToolGatewayHttpError(409, "This call was NOT sent. It was held up, and another try has taken its place. Look in the app before you call it again.", "tool_call_superseded");
           throw new ToolGatewayHttpError(
             409,
             "The saved data of this call was deleted, so it cannot continue. Call the tool again with a new idempotency key to start over.",
@@ -17705,6 +17778,7 @@ export function createToolGatewayService(
                   caller: input.signal,
                   attachToTaskRecordId: retryingMcpTaskRecordId,
                   files: openFiles.of,
+                  goesOn,
                 },
               ))
             : tool.providerType === "mcp_local_stdio"
@@ -17721,7 +17795,7 @@ export function createToolGatewayService(
         const result = recoveredGitHubPublication ?? (connectedMcpExecution
           ? connectedMcpExecution.result
           : tool.providerType === "paperclip_plugin_connection"
-            ? await executePluginConnectionTool(session, tool, effectiveParameters, input.timeoutMs)
+            ? await executePluginConnectionTool(session, tool, effectiveParameters, input.timeoutMs, invocationId)
           : tool.providerType === "paperclip_plugin"
             ? await runWithTimeout(
                 pluginToolDispatcher!.executeTool(
