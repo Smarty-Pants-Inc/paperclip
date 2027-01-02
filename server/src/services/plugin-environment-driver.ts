@@ -768,6 +768,7 @@ export async function resumePluginEnvironmentLease(input: {
 
 export async function destroyPluginEnvironmentLease(input: {
   db: Db;
+  dispatch: (call: () => Promise<unknown>) => Promise<boolean>;
   workerManager: PluginWorkerManager;
   companyId: string;
   environmentId: string;
@@ -775,9 +776,9 @@ export async function destroyPluginEnvironmentLease(input: {
   config: PluginEnvironmentConfig;
   providerLeaseId: string | null;
   leaseMetadata?: Record<string, unknown>;
-}): Promise<void> {
+}): Promise<boolean> {
   const { plugin } = await resolvePluginEnvironmentDriver(input);
-  await input.workerManager.call(plugin.id, "environmentDestroyLease", {
+  return input.dispatch(() => input.workerManager.call(plugin.id, "environmentDestroyLease", {
     driverKey: input.config.driverKey,
     companyId: input.companyId,
     environmentId: input.environmentId,
@@ -785,7 +786,7 @@ export async function destroyPluginEnvironmentLease(input: {
     config: input.config.driverConfig,
     providerLeaseId: input.providerLeaseId,
     leaseMetadata: input.leaseMetadata,
-  });
+  }));
 }
 
 export async function realizePluginEnvironmentWorkspace(input: {
