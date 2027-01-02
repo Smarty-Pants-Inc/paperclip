@@ -15225,9 +15225,10 @@ export function issueService(db: Db) {
         const actorAgentId = actor.type === "agent" ? actor.agentId : null;
         const [task] = await tx.select({ id: issues.id, companyId: issues.companyId, parentId: issues.parentId,
           executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, id)).for("update");
-        if (task) await assertAgentInteraction(tx, { companyId: task.companyId, actorAgentId,
+        if (!task) return null;
+        await assertAgentInteraction(tx, { companyId: task.companyId, actorAgentId,
           operation: "edit", issueId: id, lock: true });
-        if (task && !(await isPersonsOwnClick(tx, actor, task.companyId))) await assertNoTaskRecord(tx, task);
+        if (!(await isPersonsOwnClick(tx, actor, task.companyId))) await assertNoTaskRecord(tx, task);
         const attachmentAssetIds = await tx
           .select({ assetId: issueAttachments.assetId })
           .from(issueAttachments)
