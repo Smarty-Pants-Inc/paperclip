@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agentApiKeys, agents, agentWakeupRequests, authUsers, chatActions, chatDeliveries, companies, companyMemberships, createDb,
-  heartbeatRuns, issueComments, issueRelations, issueRequirementLinks, issues, museAgentBindings, museMailboxItems, museRunnerAssignments, primaryAgentLinks, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
+  activityLog, agentApiKeys, agents, agentWakeupRequests, authUsers, chatActions, chatCompletionDeliveries, chatDeliveries, chatTaskHandoffs, companies, companyMemberships, createDb,
+  heartbeatRuns, issueComments, issueRelations, issueRequirementLinks, issues, issueThreadInteractions, museAgentBindings, museMailboxItems, museRunnerAssignments, primaryAgentLinks, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -87,16 +87,18 @@ describe("what the server starts by itself on a person's own computer", () => {
       return made;
     };
     /** A message from GitHub under her name: her own, or one that an event wrote by itself because she stands behind that connection. */
-    const github = async (event: Record<string, unknown>) => {
+    const eventWrote = async (event: Record<string, unknown>) => {
       const commentId = await writes({ authorUserId: anna, authorType: "user" }), deliveryId = randomUUID(), endpointId = randomUUID();
       await db.transaction(async tx => {
         await tx.execute(sql`set local session_replication_role = replica`);
         await tx.insert(chatDeliveries).values({ id: deliveryId, companyId, endpointId, providerEventId: deliveryId, deduplicationKey: deliveryId, eventKind: "message", normalizedEvent: { message: {}, ...event }, state: "processed" } as typeof chatDeliveries.$inferInsert);
         await tx.insert(chatActions).values({ companyId, endpointId, deliveryId, kind: "inbound_wakeup", providerActionId: "inbound_wakeup:" + deliveryId, status: "processed", payload: { issueId, agentId: hers, commentId, requestedByActorType: "user", requestedByActorId: anna } });
       });
-      return start("external_chat_message", { payload: { mutation: "external_chat_message" }, context: { wakeCommentId: commentId }, as: "user", by: anna });
+      return commentId;
     };
-    return { anna, bob, companyId, hers, second, bindingId, issueId, asks, does, writes, turn, start, stopped, recordMet, next, part, partDone, partStep, herTurn, github };
+    const github = async (event: Record<string, unknown>) =>
+      start("external_chat_message", { payload: { mutation: "external_chat_message" }, context: { wakeCommentId: await eventWrote(event) }, as: "user", by: anna });
+    return { anna, bob, companyId, hers, second, bindingId, issueId, asks, does, writes, turn, start, stopped, recordMet, next, part, partDone, partStep, herTurn, github, eventWrote };
   }
   type Scene = Awaited<ReturnType<typeof scene>>;
 
@@ -184,6 +186,83 @@ describe("what the server starts by itself on a person's own computer", () => {
     await db.insert(runIdentityContexts).values({ companyId: s.companyId, runId: turn.id, revision: 2, cause: "steering", responsibleUserId: s[who], correlationId: randomUUID(), createdAt: s.next(), acceptedAt: s.next() });
     await s.does("agent", s.second, "issue.updated", { changes: { status: { from: "backlog", to: "todo" } } });
     expect(await s.start("issue_assignment_recovery")).toEqual(Array(3).fill(who === "anna" ? "hers" : "refused"));
+  });
+
+  // One start can carry several things, and it names one of them apart: the last one. Which one that is must decide nothing. So each of these
+  // runs in both orders, and each kind has a case in which everything is hers.
+  const answered = async (s: Scene, userId: string) => {
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId: s.companyId, issueId: s.issueId, kind: "ask_user_questions", status: "answered", payload: { version: 1, questions: [] },
+      createdByAgentId: s.hers, resolvedByUserId: userId, resolvedAt: s.next() } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
+    if (userId !== s.anna) await s.does("user", userId, "issue.thread_interaction_answered", { interactionId: question!.id });
+    return question!.id;
+  };
+  /** Her chat handed this task on, and it's done. Its report waits for the chat. */
+  const handedOn = async (s: Scene) => {
+    const taskId = await s.part({ createdByUserId: s.anna, parentId: null });
+    await db.insert(chatTaskHandoffs).values({ taskId, companyId: s.companyId, conversationId: s.issueId, agentId: s.hers, sessionGeneration: 1 });
+    const [report] = await db.insert(chatCompletionDeliveries).values({ companyId: s.companyId, taskId, statusVersion: 1 }).returning();
+    return { taskId, id: report!.id };
+  };
+  const byServer = () => "native-status-wake-dispatch:" + randomUUID();
+  const doneParts = (s: Scene, ids: string[], last: string, over: Record<string, unknown> = { childIssueIds: ids }) =>
+    s.start("issue_children_completed", { payload: { completedChildIssueId: last }, context: { completedChildIssueId: last, ...over }, by: byServer() });
+  const comment = (s: Scene, ids: string[], more: Parameters<Scene["start"]>[1] = {}) =>
+    s.start("issue_commented", { payload: { commentId: ids.at(-1)! }, context: { wakeCommentIds: ids, wakeCommentId: ids.at(-1)! }, ...more });
+  const his = (s: Scene) => s.writes({ authorUserId: s.bob, authorType: "user" }), her = (s: Scene) => s.writes({ authorUserId: s.anna, authorType: "user" });
+  const several: Record<string, ["hers" | "refused", (s: Scene, turned: boolean) => Promise<string[]>]> = {
+    "parts, all hers": ["hers", async (s, turned) => { const ids = [await s.part({ createdByUserId: s.anna }), await s.part({ createdByUserId: s.anna })]; return doneParts(s, ids, ids[turned ? 0 : 1]!); }],
+    "parts, the newer one a teammate's": ["refused", async (s, turned) => { const ids = [await s.part({ createdByUserId: s.anna }), await s.part({ createdByUserId: s.bob })]; return doneParts(s, ids, ids[turned ? 0 : 1]!); }],
+    "parts, the newer one a teammate's, and only the summaries name it": ["refused", async (s, turned) => { const ids = [await s.part({ createdByUserId: s.anna }), await s.part({ createdByUserId: s.bob })];
+      return doneParts(s, ids, ids[0]!, { childIssueSummaries: (turned ? [...ids].reverse() : ids).map(id => ({ id, title: "Rye", summary: "Done" })) }); }],
+    "parts, one of hers opened again by a teammate": ["refused", async (s, turned) => { const ids = [await s.part({ createdByUserId: s.anna }), await s.part({ createdByUserId: s.anna })];
+      await s.partStep(ids[0]!, s.bob, { reopened: true, reopenedFrom: "done" }); return doneParts(s, ids, ids[turned ? 0 : 1]!); }],
+    "parts, a teammate's that was there when she asked": ["hers", async (s, turned) => { const ids = [await s.part({ createdByUserId: s.bob }), await s.part({ createdByUserId: s.anna })]; await s.asks(s.anna); return doneParts(s, ids, ids[turned ? 0 : 1]!); }],
+    "parts, one that nobody knows who made": ["refused", async (s, turned) => { const ids = [await s.part({ createdByUserId: s.anna }), await s.part({})]; return doneParts(s, ids, ids[turned ? 0 : 1]!); }],
+    ...Object.fromEntries((["anna", "bob"] as const).map(who => [`tasks it waited for, one opened again by ${who === "anna" ? "her" : "a teammate"}`, [who === "anna" ? "hers" : "refused", async (s: Scene, turned: boolean) => {
+      const ids = [await s.part({ createdByUserId: s.anna, parentId: null }), await s.part({ createdByUserId: s.anna, parentId: null })];
+      for (const id of ids) await db.insert(issueRelations).values({ companyId: s.companyId, issueId: id, relatedIssueId: s.issueId, type: "blocks", createdByUserId: s.anna, createdAt: s.next() });
+      await s.partStep(ids[0]!, s[who], { reopened: true, reopenedFrom: "done" });
+      return s.start("issue_blockers_resolved", { payload: { resolvedBlockerIssueId: ids[turned ? 0 : 1]!, blockerIssueIds: ids }, by: byServer() });
+    }] as const])),
+    ...Object.fromEntries((["anna", "bob"] as const).map(who => [`finished tasks of her chat, one opened again by ${who === "anna" ? "her" : "a teammate"}`, [who === "anna" ? "hers" : "refused", async (s: Scene, turned: boolean) => {
+      const tasks = [await handedOn(s), await handedOn(s)], first = tasks[turned ? 0 : 1]!;
+      await s.partStep(tasks[0]!.taskId, s[who], { reopened: true, reopenedFrom: "done" });
+      return s.start("chat_task_completed", { payload: { chatCompletionDeliveryIds: [first.id] }, context: { chatCompletionDeliveryIds: [first.id] }, by: "chat_completion_delivery" });
+    }] as const])),
+    "answers, all hers": ["hers", async (s, turned) => { const ids = [await answered(s, s.anna), await answered(s, s.anna)]; return s.start("issue_commented", { payload: { interactionId: ids[turned ? 0 : 1]! }, context: { interactionIds: ids } }); }],
+    "answers, the last one a teammate's": ["refused", async (s, turned) => { const ids = [await answered(s, s.anna), await answered(s, s.bob)]; return s.start("issue_commented", { payload: { interactionId: ids[turned ? 0 : 1]! }, context: { interactionIds: ids } }); }],
+    "answers, all of teammates": ["refused", async (s, turned) => { const ids = [await answered(s, s.bob), await answered(s, s.bob)]; await s.asks(s.anna); return s.start("issue_commented", { payload: { interactionId: ids[turned ? 0 : 1]! }, context: { interactionIds: ids } }); }],
+    "messages, her agent's and a teammate's": ["refused", async (s, turned) => { const ids = [await s.writes({ authorAgentId: s.hers, authorType: "agent" }), await his(s)]; return comment(s, turned ? ids.reverse() : ids); }],
+    "messages, hers and an event's on GitHub": ["hers", async (s, turned) => { const ids = [await her(s), await s.eventWrote({ githubAutomatic: { context: {} } })]; return comment(s, turned ? ids.reverse() : ids, { as: "user", by: s.anna }); }],
+    "messages, a teammate's and an event's on GitHub that carries her name": ["refused", async (s, turned) => { const ids = [await his(s), await s.eventWrote({ githubAutomatic: { context: {} } })]; return comment(s, turned ? ids.reverse() : ids, { as: "user", by: s.anna }); }],
+  };
+  for (const [name, [says, road]] of Object.entries(several)) for (const turned of [false, true]) it(`${says === "hers" ? "carries on" : "doesn't start"} for several ${name}${turned ? ", the other way round" : ""}`, async () => {
+    expect(await road(await scene(), turned)).toEqual(Array(3).fill(says));
+  });
+  // Each message has a start of its own. A teammate's is refused at the door, because a start belongs to whoever wrote the message that it names.
+  // Hers goes on, also when his has come to it meanwhile, whichever of the two is named then.
+  for (const last of ["hers", "a teammate's"]) it(`carries on her message with a teammate's beside it, the last one ${last}`, async () => {
+    const s = await scene(), ids = [await her(s), await his(s)];
+    expect(await comment(s, last === "hers" ? ids.reverse() : ids)).toEqual([last === "hers" ? "hers" : "refused", "hers", "hers"]);
+  });
+  it("carries on her message with a report about a teammate's newer part beside it, because she wrote and the turn reads the whole task anyway", async () => {
+    const s = await scene(), commentId = await her(s), part = await s.part({ createdByUserId: s.bob });
+    expect(await s.start("issue_commented", { payload: { commentId }, context: { wakeCommentId: commentId, completedChildIssueId: part, childIssueIds: [part] }, as: "user", by: s.anna })).toEqual(Array(3).fill("hers"));
+  });
+  for (const [who, others] of [["her alone", ["anna", "anna"]], ["a teammate and then her", ["bob", "anna"]], ["her and then a teammate", ["anna", "bob"]]] as const) it(`${who === "her alone" ? "goes on with" : "stops"} a turn that messages of ${who} joined`, async () => {
+    const s = await scene(), run = await s.turn(s.hers, (await s.asks(s.anna)).id, {}, { status: "running", startedAt: s.next() });
+    let active = run.activeIdentityContextId;
+    for (const [at, by] of others.entries()) active = (await db.insert(runIdentityContexts).values({ companyId: s.companyId, runId: run.id, revision: at + 2, cause: "steering", responsibleUserId: s[by], correlationId: randomUUID(), createdAt: s.next(), acceptedAt: s.next() }).returning())[0]!.id;
+    expect(await refuseOwnComputerRun(db, { run: { ...run, activeIdentityContextId: active }, ownerId: s.anna })).toBe(who === "her alone" ? null : "not_owner");
+  });
+  for (const who of ["anna", "bob"] as const) it(`${who === "anna" ? "carries on after" : "doesn't start after"} three steps of one instant, ${who === "anna" ? "all hers" : "one of them a teammate's"}`, async () => {
+    const s = await scene(), at = s.next();
+    for (const userId of [s.anna, s.anna, s[who]]) await db.insert(activityLog).values({ companyId: s.companyId, actorType: "user", actorId: userId, entityType: "issue", entityId: s.issueId, action: "issue.updated", details: { changes: { status: { from: "todo", to: "backlog" } } }, createdAt: at });
+    expect(await s.start("issue_assignment_recovery")).toEqual(Array(3).fill(who === "anna" ? "hers" : "refused"));
+  });
+  for (const who of ["anna", "bob"] as const) it(`${who === "anna" ? "carries on for" : "doesn't start for"} a part that is stuck and that ${who === "anna" ? "she" : "a teammate"} made`, async () => {
+    const s = await scene(), stalledIssueId = await s.part({ createdByUserId: s[who] });
+    expect(await s.start("issue_blocker_stalled", { payload: { stalledIssueId }, context: { blockerStall: { stalledIssueId, relation: "child" } }, by: "issue-blocker-stall" })).toEqual(Array(3).fill(who === "anna" ? "hers" : "refused"));
   });
 
   // Whoever holds a key of an agent can act as that agent, also while it works for her.
