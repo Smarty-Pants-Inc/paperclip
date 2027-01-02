@@ -53,6 +53,7 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
     errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
     contextSnapshot: heartbeatRuns.contextSnapshot, person: heartbeatRuns.responsibleUserId,
     remote: sql<boolean>`${heartbeatRuns.runnerProfileJson}->>'remoteWorkspace' is not null`,
+    folder: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`, synced: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'`,
     adopted: sql<boolean>`${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery' is not null`,
     resultJson: heartbeatRuns.resultJson, sessionIdAfter: heartbeatRuns.sessionIdAfter,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
@@ -164,6 +165,10 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
   if (row.phase === "terminal_failure" && !row.decisionId && row.detail?.providerEventsExist === false && row.journal &&
       checkpoint.cursor == null && record(checkpoint.identity).runId === row.id
       && await attachmentNeverLeft(db, { companyId: row.companyId, runId: row.id })) {
+    // Its folder can still have been set aside, for example after a set-up command had run there. The next start gets another
+    // one, where this conversation can't be opened. Held to it, that start would be refused and the message never answered.
+    const { isAbandonedPreparedRemoteWorkspace } = await import("../remote-workspace-abandoned-preparation.js");
+    if (await isAbandonedPreparedRemoteWorkspace(db as Db, { id: row.id, companyId: row.companyId, runnerProfileJson: { remoteWorkspace: row.folder, nativeWorkspaceSync: row.synced } })) return null;
     const saved = await savedTaskSession(db, { ...row, issueId: row.issueId });
     return saved?.providerSessionId && saved.sessionId === row.sessionId && saved.lastRunId !== row.id &&
       saved.providerSessionId === checkpoint.providerSessionId && saved.threadId === checkpoint.sessionId &&
