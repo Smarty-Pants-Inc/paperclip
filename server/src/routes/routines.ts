@@ -28,6 +28,7 @@ import { responsibilitiesDisabledError } from "../services/responsibilities-disa
 import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
+import { boardMayAssignTasksOnRead } from "./routine-authz.js";
 import { badRequest, forbidden, unauthorized, unprocessable, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -126,16 +127,7 @@ export function routineRoutes(
     }
   }
 
-  async function canChangeResponsibleUser(req: Request, companyId: string) {
-    if (req.actor.type !== "board") return false;
-    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
-    // Match assertCompanyAccess's write restrictions even on this GET route.
-    if (Array.isArray(req.actor.memberships)) {
-      const membership = req.actor.memberships.find((item) => item.companyId === companyId);
-      if (!membership || membership.status !== "active" || membership.membershipRole === "viewer") return false;
-    }
-    return access.canUser(companyId, req.actor.userId, "tasks:assign");
-  }
+  const canChangeResponsibleUser = (req: Request, companyId: string) => boardMayAssignTasksOnRead(access, req, companyId);
 
   function assertCanManageCompanyRoutine(req: Request, companyId: string, assigneeAgentId?: string | null) {
     assertCompanyAccess(req, companyId);
