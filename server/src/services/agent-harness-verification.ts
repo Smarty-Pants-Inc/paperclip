@@ -1,5 +1,6 @@
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { managedSandboxRequired, permittedWorkingFolderConfig } from "./managed-sandbox-host-floor.js";
+import { isMuseWireProvider } from "@paperclipai/shared";
 import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
@@ -111,7 +112,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       const binding = await dotRunnerBroker(db).bindingForAgent(agent.companyId, agent.id);
       return binding?.status === "ready" && binding.wakeVerified && binding.id === agent.adapterConfig[agent.adapterConfig.provider === "grok_bot" ? "externalBindingId" : "dotBindingId"] ? "complete" : "pending";
     }
-    if (agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "muse") {
+    if (agent.adapterType === "paperclip_runner" && isMuseWireProvider(agent.adapterConfig.provider)) {
       const binding = await museRunnerBroker(db).bindingForAgent(agent.companyId,agent.id);
       // A successful read of these external facts has no retry deadline. The
       // real confirmation/configuration producer rechecks this phase durably.

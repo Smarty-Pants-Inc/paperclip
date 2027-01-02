@@ -1,3 +1,4 @@
+import { instanceSettingsService } from "../instance-settings.js";
 import { endRunSandboxUse } from "../run-sandbox-use.fork.js";
 import { recordedRunnerTurnItemIds, runnerApplicationFrontier, appliedRunnerEventIds, recordRunnerJournalGap } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
@@ -80,7 +81,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 export { nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage } from "./native-usage-accounting.js";
 import { measureRunnerOperation, measureRunnerOperationForRun, recordRunnerTimingReceipt } from "./runner-operation-timing.js";
 import { formatNativeRunLogEvent } from "./native-run-log-export.js";
-import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
+import { isOwnComputerBinding, notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { releaseRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { registerIdleLocalWorkProbe, type IdleLocalWork } from "../idle-local-work.js";
@@ -144,7 +145,7 @@ import { materializeNativeResumeRefusedContinuation } from "./native-provider-ca
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
-import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, mayBeginAnew, runMayBeginAnew, NATIVE_SAVED_WORK_HOLD_CAUSES, NATIVE_TERMINAL_HOLD_CAUSE, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
+import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, mayBeginAnew, runMayBeginAnew, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
 import { earlierTriesRefusedBeforePi, findNativeCheckpointResumeRefusal, refusedBeforePi, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
@@ -16182,7 +16183,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     );
     if ((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") && isCloudManagedInstance()
         && (!input.useRunnerd || input.runnerExecutionTarget?.kind !== "remote"
-          || input.runnerExecutionTarget.transport !== "sandbox")) {
+          || input.runnerExecutionTarget.transport !== "sandbox")
+        && !(input.execution.provider.kind === "muse" && await isOwnComputerBinding(input.db, input.execution.binding,
+          input.execution.provider.binding, await instanceSettingsService(input.db).getReadOnly()))) {
       throw new Error(input.execution.provider.kind === "muse" ? "muse_cloud_requires_managed_runner" : "dot_cloud_requires_managed_runner");
     }
     if (!input.useRunnerd) {
@@ -21861,7 +21864,7 @@ async function executePaperclipNativeSessionAttempt(
         // run need not have that conversation, its hold stays the system's and the task as it is: the comment comes back for a new conversation.
         const beginsAnew = requireSameSession && !crashResumeOpened && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && refusedBeforePi(error) && earlierTriesRefusedBeforePi(updated.recoveryHistory) && await mayBeginAnew(tx as unknown as Db, input.execution.binding, updatedRun.contextSnapshot);
-        if (beginsAnew) recoveryProjection = { ...recoveryProjection, issueStatus: null, recoveryActionOwnerType: "system", recoveryActionCause: NATIVE_TERMINAL_HOLD_CAUSE };
+        if (beginsAnew) recoveryProjection = { ...recoveryProjection, issueStatus: null, recoveryActionOwnerType: "system", recoveryActionCause: NATIVE_PROVIDER_CRASH_HOLD_CAUSE };
         const replaceRefusedResume = !requireSameSession && preTurnRetrySession == null && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
           // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
@@ -24349,7 +24352,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
       ),
     );
   } catch {
-    throw new Error("runner_remote_authority_archive_failed");
+    throw new Error("runner_remote_authority_archive_failed: runner_state_invalid_json");
   }
 }
 
@@ -29926,6 +29929,10 @@ async function createRunnerdBackendWithinSessionClaim(
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             if ((error as { archiveOutOfSight?: unknown } | null)?.archiveOutOfSight === true) transientResumeProviderStateReadFailure = error as Error;
+            // Fork: whether that file is damaged is asked of the file itself. A comment gets a new conversation only then (comment-after-crash.fork.ts).
+            if (error instanceof Error && await runMayBeginAnew(input.db, input.execution.binding)
+              && await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory }).then(() => false, unread => unread instanceof SyntaxError))
+              error.message += ": runner_state_invalid_json";
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
             // nothing of it. Bring the save in and read it first, as a first rotation does. Anywhere else the answer stands.
             // Or this run goes back behind a turn that was cut: the cut Runner's state is in its place. The restore moves that aside first.

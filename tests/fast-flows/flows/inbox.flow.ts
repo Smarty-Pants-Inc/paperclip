@@ -5,7 +5,7 @@ import { button, readsWhy, visible, type Make, type PaperclipFlow, type Steps, t
 const NAME = {
   search: 'Search decisions', nothing: "You're caught up.", inbox: /^Inbox/, close: 'Close…', archive: 'Archive for me', restore: /^Restore/, notHidden: 'Could not hide this card', view: 'View', archived: /^Archived/,
   submit: 'Submit answers', other: 'Other', ownAnswer: 'Type your answer', words: 'editable markdown', yes: 'Approve', no: 'Decline', history: 'History', hire: 'Approve hire', answeredBy: /Answered by/,
-  expand: 'Expand decision', exclude: 'Exclude', excluded: 'Removed from queue', emptyQueue: 'This queue is empty.', seedingOn: 'Auto-seeding is on', seedingOff: 'Auto-seeding is off', turnOff: 'Disable',
+  expand: 'Expand decision', exclude: 'Exclude', excluded: 'Removed from queue', emptyQueue: 'This queue is empty.', seedingOn: 'Auto-seeding is on', seedingOff: 'Auto-seeding is off', turnOff: 'Disable', turnOn: 'Enable',
 };
 const COVERS = { inbox: ['pages/WhatNeedsMe.tsx', 'components/coordinator/CoordinatorNeedsYou.tsx'], card: ['components/coordinator/CoordinatorNeedsYou.tsx', 'components/AttentionInteractionResolver.tsx', 'components/IssueThreadInteractionCard.tsx'] };
 
@@ -14,7 +14,7 @@ const QUEUE = ['pages/DecisionQueuePage.tsx'];
 // ---- the cards, asked by the administrator of the person in front of the screen; nobody can ask a viewer, who only sees them on a task
 const COLOUR = 'Which colour should the badges have?', SIZE = 'How big should they be?', PRINT = 'Print 200 leaflets?';
 const question = (id: string, prompt: string, options: string[]) => ({ id, prompt, selectionMode: 'single', required: true, options: options.map((label) => ({ id: label.toLowerCase(), label })) });
-const card = ({ admin, world }: Make, task: Task, kind: string, title: string, payload: object) =>
+const card = ({ admin, world }: Pick<Make, 'admin' | 'world'>, task: Task, kind: string, title: string, payload: object) =>
   admin.post(`/api/issues/${task.id}/interactions`, { kind, title, continuationPolicy: 'none', ...(world.role === 'viewer' ? {} : { addresseeUserId: world.me.id }), payload: { version: 1, ...payload } });
 const colour = (m: Make) => card(m, m.world.task, 'ask_user_questions', 'Badges', { questions: [question('colour', COLOUR, ['Blue', 'Green'])] });
 const print = (m: Make) => card(m, m.world.other, 'request_confirmation', 'Leaflets', { prompt: PRINT, acceptLabel: NAME.yes, rejectLabel: NAME.no });
@@ -137,22 +137,28 @@ const onTheTaskRefused: Steps = async (x) => {
 };
 
 const hire: Steps = async (x) => {
-  const state = async () => (await x.stored(`/api/companies/${x.company.id}/agents`)).find((a: any) => a.name === 'Gamma')?.status;
+  const { agent, approval } = x.extra;
+  const state = async () => {
+    const a = await x.stored(`/api/agents/${agent.id}`);
+    const listed = (await x.stored(`/api/companies/${x.company.id}/agents`)).find((row: any) => row.id === agent.id && row.name === 'Gamma');
+    return [(await x.stored(`/api/approvals/${approval.id}`)).status, a.status, listed?.status, a.lifecycleState];
+  };
   await x.go('/decisions');
-  await x.step('a new agent waits', async () => { await x.see('Gamma'); await x.see('1 decision'); expect(await state()).toBe('pending_approval'); });
-  await x.step('yes', async () => { await button(x.main, NAME.hire).click(); await x.see(NAME.nothing); await expect.poll(state).not.toBe('pending_approval'); });
-  await x.step('it is among the agents', async () => { await x.go('/agents/all'); await x.see('Gamma'); });
+  await x.step('a new agent waits', async () => { await x.see('Gamma'); await x.see('1 decision'); expect((await state()).slice(0, 3)).toEqual(['pending', 'pending_approval', 'pending_approval']); });
+  await x.step('yes', async () => { await button(x.main, NAME.hire).click(); await x.see(NAME.nothing); await expect.poll(state).toEqual(['approved', 'idle', 'idle', 'ready']); });
+  await x.step('it is among all agents', async () => { await x.go('/agents/all'); await x.see('Gamma'); });
+  await x.step('it is among the active agents', async () => { await x.go('/agents/active'); await x.see('Gamma'); });
+  await x.step('its own page', async () => { await x.main.getByRole('link', { name: /Gamma/ }).first().click(); await expect(x.main.getByRole('heading', { name: 'Gamma' }).first()).toBeVisible(); await expect(button(x.main, NAME.hire)).toHaveCount(0); });
 };
 const waitingHire = async ({ admin, me, world }: Make) => {
   await admin.patch(`/api/companies/${world.company.id}`, { requireBoardApprovalForNewAgents: true });
-  await me.post(`/api/companies/${world.company.id}/agent-hires`, { name: 'Gamma', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['-e', ''] } });
-  return {};
+  return me.post(`/api/companies/${world.company.id}/agent-hires`, { name: 'Gamma', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['-e', ''] } });
 };
 
 const asked = (does: Steps) => ({ owner: does, operator: does });
 // ---- a queue of its own for one kind of cards; no menu leads there
 const queue = async (x: X) => (await x.stored(`/api/companies/${x.company.id}/decision-queues`)).find((q: any) => q.key === 'questions');
-const queued = async (x: X) => (await x.stored(`/api/companies/${x.company.id}/decision-queues/questions/items`)).filter((i: any) => i.sourceId === x.extra.id).length;
+const queued = async (x: X): Promise<string[]> => (await x.stored(`/api/companies/${x.company.id}/decision-queues/questions/items`)).map((i: any) => i.sourceId);
 const answerInQueue: Steps = async (x) => {
   await x.go('/decisions/queues/questions');
   await x.step('one waits', () => x.see('Badges'));
@@ -163,12 +169,17 @@ const exclude: Steps = async (x) => {
   await x.go('/decisions/queues/questions');
   await x.step('one waits', () => x.see('Badges'));
   await x.step('taken out, with a reason', async () => { await button(x.main, NAME.exclude).click(); const ask = x.screen.getByRole('dialog', visible); await ask.getByRole('textbox').fill('We print in black'); await button(ask, NAME.exclude).click(); await expect(x.screen.getByText(NAME.excluded, visible).first()).toBeVisible(); await x.see(NAME.emptyQueue); });
-  expect(await queued(x)).toBe(0); expect(await status(x, x.extra)).toBe('pending');
+  expect(await queued(x)).toEqual([]); expect(await status(x, x.extra)).toBe('pending');
 };
 const seeding: Steps = async (x) => {
   await x.go('/decisions/queues/questions');
-  await x.step('on', () => x.see(NAME.seedingOn));
+  await x.step('on', async () => { await x.see(NAME.seedingOn); await x.see('Badges'); });
   await x.step('off', async () => { await button(x.main, NAME.turnOff).click(); await x.see(NAME.seedingOff); expect((await queue(x)).seedRulesEnabled).toBe(false); });
+  // only a card that comes now can show it
+  const later = await card({ admin: x.admin, world: x }, x.other, 'ask_user_questions', 'Paper', { questions: [question('paper', 'Which paper should we take?', ['Thin', 'Thick'])] });
+  await x.step('a new card is in the Inbox', async () => { await x.go('/decisions'); await x.browser.reload(); await x.see('Which paper should we take?'); });
+  await x.step('and not in the queue', async () => { await x.go('/decisions/queues/questions'); await x.browser.reload(); await x.see('Badges'); await gone(x, 'Paper'); expect(await queued(x)).toEqual([x.extra.id]); });
+  await x.step('on again, and it comes', async () => { await button(x.main, NAME.turnOn).click(); await x.see(NAME.seedingOn); await x.browser.reload(); await x.see('Paper'); await x.see('Badges'); await expect.poll(async () => (await queued(x)).sort()).toEqual([x.extra.id, later.id].sort()); });
 };
 // the first look at a queue makes it
 const openedQueue = async (m: Make) => { const c = await colour(m); await m.me.get(`/api/companies/${m.world.company.id}/attention?all=true&queue=questions`); return c; };

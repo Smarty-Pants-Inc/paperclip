@@ -29,7 +29,7 @@ export async function stopCrashStart(db: Db, stopped: { id: string; companyId: s
           ...(waiting ? { stoppedWaitingVersion: task.version } : {}) })}::jsonb` })
       .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
-        or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->'beginsAnew' = 'true'::jsonb`,
+        or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
           waiting ? and(eq(issueRecoveryActions.fingerprint, `native-continuation:${stopped.id}`),
             sql`${issueRecoveryActions.evidence}->>'originalFailureCode' = ${NATIVE_PROVIDER_CRASH_HOLD_CAUSE}`) : undefined),
         eq(issueRecoveryActions.ownerType, "system"), sql`${issueRecoveryActions.evidence}->>'runId' = ${stopped.id}`,
@@ -50,8 +50,12 @@ export async function stopCrashStart(db: Db, stopped: { id: string; companyId: s
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run!.agentId), isNull(agentWakeupRequests.runId),
         inArray(agentWakeupRequests.status, ["deferred_issue_execution"]), or(and(eq(agentWakeupRequests.reason, "task_retry"),
           eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, userId)),
-          // An agent's comment that was to come back: that start is what the person has stopped.
-          and(eq(agentWakeupRequests.requestedByActorType, "agent"), sql`${agentWakeupRequests.payload}#>>array['_paperclipWakeContext', ${COMMENT_AGAIN_KEY}] = ${stopped.id}`)),
+          // An agent's comment that was to come back: that start is what the person has stopped. Also one that went with this person's own, of
+          // which nothing else is left here.
+          and(sql`${agentWakeupRequests.payload}#>>array['_paperclipWakeContext', ${COMMENT_AGAIN_KEY}] = ${stopped.id}`,
+            or(eq(agentWakeupRequests.requestedByActorType, "agent"), and(eq(agentWakeupRequests.requestedByActorId, userId),
+              sql`not exists (select 1 from issue_comments own where own.company_id = ${agentWakeupRequests.companyId} and own.author_type = 'user'
+                and ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? own.id::text)`)))),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
     return true;
   });

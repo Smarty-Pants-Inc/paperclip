@@ -1,15 +1,15 @@
 // Pages that have no flow of their own yet: they open and show what they are for. And addresses that lead nowhere.
 import { expect } from 'e2e';
-import { opens, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { opens, visible, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
-const NAME = { noPage: 'Page not found', noCompany: 'Organization not found', home: 'Go home', noClaim: /Instance ownership claim not found/, claim: 'Claim ownership', permissions: 'Advanced permissions unavailable', members: /members/i, invites: /invites/i };
+const NAME = { noPage: 'Page not found', noCompany: 'Organization not found', home: 'Go home', onlyAtHome: 'Agents Enabled', noClaim: /Instance ownership claim not found/, claim: 'Claim ownership', permissions: 'Advanced permissions unavailable', members: /members/i, invites: /invites/i };
 const title = (x: X, name: string) => expect(x.screen.getByRole('heading', { name, exact: true })).toBeVisible();
 
 // ---- addresses that lead nowhere
 const wrongAddress: Steps = async (x) => {
   await x.go('/leaflets/2020');
   await x.step('no such page', async () => { await title(x, NAME.noPage); await x.see(`/${x.prefix}/leaflets/2020`); });
-  await x.step('home', async () => { await x.main.getByRole('link', { name: NAME.home }).click(); await x.browser.waitForURL(new RegExp(`/${x.prefix}/`)); await expect(x.screen.getByRole('heading', { name: NAME.noPage })).toHaveCount(0); });
+  await x.step('home', async () => { await x.main.getByRole('link', { name: NAME.home }).click(); await x.browser.waitForURL(new RegExp(`^https?://[^/]+/${x.prefix}/dashboard$`)); await x.see(NAME.onlyAtHome); await x.see(x.agent.name); await expect(x.screen.getByRole('heading', { name: NAME.noPage })).toHaveCount(0); });
 };
 const wrongCompany: Steps = async (x) => {
   await x.out('/ZZZZQ/issues');
@@ -25,10 +25,19 @@ const oldAccess: Steps = async (x) => {
   await x.step('says what is missing', () => title(x, NAME.permissions));
   await x.step('leads to the members', async () => { await x.main.getByRole('link', { name: NAME.members }).first().click(); await x.browser.waitForURL(/\/company\/settings\/members/); await expect(x.main).toContainText(x.me.name); });
 };
+// Everybody reads who made the two tasks, and the way from there to a task.
+const activity: Steps = async (x) => {
+  await x.go('/activity');
+  for (const task of [x.task, x.other]) await x.step(`${task === x.task ? 'the first' : 'the second'} task was made`, async () => {
+    const row = x.main.getByRole('listitem', visible).filter({ has: x.screen.getByRole('link', { name: `${task.identifier} · ${task.title}`, exact: true }) });
+    await expect(row).toHaveCount(1); await expect(row).toContainText(/Person\s*created/);
+  });
+  await x.step('not broken', () => expect(x.main).not.toContainText(/something went wrong|page not found/i));
+};
 
 export default [
   opens('page: skills', '/skills', /skill/i, ['pages/CompanySkills.tsx']),
-  opens('page: activity', '/activity', /./, ['pages/audit/CompanyActivity.tsx']),
+  { name: 'page: activity', covers: ['pages/audit/CompanyActivity.tsx', 'pages/audit/AuditFeed.tsx'], roles: { owner: activity, operator: activity, viewer: activity } },
   opens('page: costs', '/costs', /cost|budget/i, ['pages/audit/AuditHub.tsx']),
   opens('page: routines', '/routines', /routine/i, ['pages/Routines.tsx']),
   opens('page: approvals', '/approvals/pending', /approv/i, ['pages/Approvals.tsx']),

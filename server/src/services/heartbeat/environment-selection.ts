@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import { PROMPT_SECTIONS_BEYOND_TASK_KEY } from "../managed-ai-session-personal-use.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
+import { configuredOwnComputer, isOwnComputerBinding, type OwnComputerPlacement } from "../../modules/external-agents/index.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { heartbeatRuns, issues, type Db, type agents } from "@paperclipai/db";
@@ -111,6 +112,7 @@ export interface HeartbeatEnvironmentSelectionSnapshot {
   localEnvironmentId: string;
   executionMode: "any" | "kubernetes";
   managedSandboxOnly: boolean;
+  ownComputer?: OwnComputerPlacement;
   /** Omitted when a stronger selector made the instance default irrelevant. */
   instanceDefaultEnvironmentId?: string | null;
   /** Omitted outside the low-trust issue-selection branch. */
@@ -329,8 +331,15 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // (ManagedSandboxUnavailableError) — never local. Mirrors the forced
   // kubernetes execution mode below, which takes precedence when both
   // regimes are active.
-  const managedSandboxOnly =
-    managedSandboxRequired(resolvedInstanceSettings.experimental);
+  // An agent on a person's own computer runs no agent code here: this server holds only the
+  // connection, without a workspace, a shell or a model. There is nothing to place in a sandbox.
+  const managedFloor = managedSandboxRequired(resolvedInstanceSettings.experimental);
+  const candidate = persistedNativeExecutionInput
+    ? persistedNativeExecutionInput.provider.kind === "muse" ? persistedNativeExecutionInput.provider.binding : null
+    : configuredOwnComputer(agent);
+  const ownComputer = managedFloor && candidate && await isOwnComputerBinding(db,
+    { companyId: agent.companyId, agentId: agent.id }, candidate, resolvedInstanceSettings) ? candidate : null;
+  const managedSandboxOnly = managedFloor && !ownComputer;
   const startsNoHostProcess = adapterStartsNoHostProcess(agent.adapterType);
   if (admittedLeaseResult.status === "rejected") throw admittedLeaseResult.reason;
   const admittedLease = admittedLeaseResult.value;
@@ -345,6 +354,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // so it carries no fresh-selection snapshot.
   const environmentSelectionSnapshot: HeartbeatEnvironmentSelectionSnapshot | null =
     providerApiPlacement || persistedNativeExecutionInput || startsNoHostProcess ? null : {
+      ...(ownComputer ? { ownComputer } : {}),
       localEnvironmentId: localEnvironment.id,
       executionMode: resolvedInstanceSettings.general.executionMode ?? "any",
       managedSandboxOnly,

@@ -193,10 +193,6 @@ export async function runMayBeginAnew(db: Db, binding: RunBinding): Promise<bool
   return run !== undefined && await mayBeginAnew(db, binding, run.context);
 }
 
-/** The hold of such a run while the server still has to bring its comment back. */
-export const systemBeginsAnewCondition = () => and(eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.status, "active"),
-  sql`${issueRecoveryActions.evidence}->'beginsAnew' = 'true'::jsonb`)!;
-
 /** Takes the demand for the saved conversation off such a run. The selection that follows is an ordinary one. */
 export async function withdrawKeptPiCrash(db: Db, binding: RunBinding, context: Record<string, unknown>): Promise<boolean> {
   if (!await mayBeginAnew(db, binding, context)) return false;
@@ -309,14 +305,14 @@ export function systemHeldNativeTerminalHoldCondition() {
 /** Fork: a hold whose task only waits for another task has nothing to hand off. That can take longer than the bound.
  * A wait for a cancelled task never ends by itself: a person must say what comes in its place. */
 export function nativeTerminalHoldHandOffCondition() {
-  return and(systemHeldNativeTerminalHoldCondition(),
+  return and(systemHeldNativeTerminalHoldCondition(), sql`not ${waitsForPauseEnd()}`,
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' is distinct from 'dependency_wait' or exists (
       select 1 from issue_relations awaits inner join issues awaited on awaited.company_id = awaits.company_id and awaited.id = awaits.issue_id
       where awaits.company_id = ${issueRecoveryActions.companyId} and awaits.related_issue_id = ${issueRecoveryActions.sourceIssueId}
         and awaits.type = 'blocks' and awaited.status = 'cancelled'))`)!;
 }
 
-/** Fork: when the bound of a hold begins: with the hold, or, if its task waited for another task after that, with the end of that wait. */
+/** Fork: when the bound of a hold begins: with the hold, or, if its task waited after that for another task or for the end of a pause, with the end of that wait. */
 export function nativeTerminalHoldBoundFromSql() {
   return sql`greatest(date_trunc('milliseconds', ${issueRecoveryActions.createdAt}),
     to_timestamp((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,waitedUntil}')::bigint / 1000.0))`;
@@ -365,17 +361,28 @@ export function runOnlyCancellationCondition(db: Db) {
   )));
 }
 
+const crashInReview = () => sql`(${issueRecoveryActions.cause} = ${NATIVE_PROVIDER_CRASH_HOLD_CAUSE} and exists (select 1 from issues reviewed
+  where reviewed.company_id = ${issueRecoveryActions.companyId} and reviewed.id = ${issueRecoveryActions.sourceIssueId} and reviewed.status = 'in_review'))`;
+
+/** Fork: what the last check of a hold found when the agent or the company is paused (fresh-continuation-fallback.ts, personOwnedTaskWait). */
+export const PAUSE_WAIT_REASONS = ["agent_not_available", "company_paused"] as const;
+/** Fork: Pi crashed on a task in review while the agent or the company is paused. The comment is heard when the pause ends, however long it lasts
+ * (comment-after-crash.fork.ts), so nobody is asked before that. An agent that is gone does not come back: then a person is asked at the bound. */
+function waitsForPauseEnd() {
+  return sql`(${crashInReview()} and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'person_owned'
+    and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' in (${sql.join(PAUSE_WAIT_REASONS.map(reason => sql`${reason}`), sql`, `)})
+    and exists (select 1 from agents paused where paused.company_id = ${issueRecoveryActions.companyId} and paused.id = ${issueRecoveryActions.returnOwnerAgentId}
+      and paused.status not in ('terminated', 'pending_approval')))`;
+}
+
 /** Fork: when a timed hold goes to the board (epoch ms): at its bound, or, when the hourly back-off had already set the
  * system's own next check by then, just after that check is due. A check made after the bound earns no further wait.
- * On a task in review a crash goes there at its bound in any case, and so does a comment that comes back for a new conversation: from then on nobody
- * else waits for its comment (crash-start-owed.fork.ts). */
+ * On a task in review a crash goes there at its bound in any case: everybody else waits for that (crash-start-owed.fork.ts). */
 export function nativeTerminalHoldHandOffAtSql() {
-  const crashInReview = sql`((${issueRecoveryActions.cause} = ${NATIVE_PROVIDER_CRASH_HOLD_CAUSE} or coalesce(${issueRecoveryActions.evidence}->'beginsAnew' = 'true'::jsonb, false)) and exists (select 1 from issues reviewed
-    where reviewed.company_id = ${issueRecoveryActions.companyId} and reviewed.id = ${issueRecoveryActions.sourceIssueId} and reviewed.status = 'in_review'))`;
   const check = (key: "checkedAt" | "nextCheckAt") => sql`(${issueRecoveryActions.evidence}#>>${sql.raw(`'{freshContinuationCheck,${key}}'`)})::bigint`;
   const bound = sql`((extract(epoch from ${nativeTerminalHoldBoundFromSql()}) * 1000)::bigint
     + ${sql.raw(String(NATIVE_TERMINAL_HOLD_HANDOFF_MS))})`;
-  return sql<string>`(case when not (${awaitsReviewStop()}) and not ${crashInReview} and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'
+  return sql<string>`(case when not (${awaitsReviewStop()}) and not ${crashInReview()} and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'
     and ${check("checkedAt")} < ${bound}
     then greatest(${bound}, ${check("nextCheckAt")} + ${sql.raw(String(NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS))}) else ${bound} end)`;
 }
