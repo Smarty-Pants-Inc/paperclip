@@ -3,12 +3,13 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, budgetIncidents, budgetPolicies, budgetResumeClaims, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
 import { longTaskConversation } from "../__tests__/helpers/long-task-conversation.js";
 import { nativeRestartFixture } from "../__tests__/helpers/native-restart.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { getStorageService } from "../storage/index.js";
+import { deliverBudgetResumeContinuations } from "./budget-resume-continuation.js";
 import { documentService } from "./documents.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { issueService } from "./issues.js";
@@ -603,6 +604,39 @@ describe("a confirmation has one executing turn", () => {
     expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toEqual(which === "a newer Plan" ? ["Your yes was to an older version of the Plan. The new version needs a new yes."]
       : brings ? [] : ["Your yes didn't go along with another person's Retry. Write here what should still be done."]);
     expect(turns[0]?.text.includes(`no longer count: ${plan.id}`)).toBe(!brings);
+  }, 120_000);
+
+  it.each([["a raised budget", "nobody"], ["a raised budget", "another member"], ["a restart", "nobody"], ["a restart", "another member"]])("the server goes on by itself after %s, and %s has written since: her yes goes along only if nobody has", async (after, writer) => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    // The start ended before its turn began: the budget was used up at admission, or the server went down.
+    // Another member raises the budget. After a restart the server asks in the name of the turn's own person.
+    const own = await card.wake(), status = after === "a raised budget" ? "cancelled" : "failed", raiser = await t.member();
+    const [stopped] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status, errorCode: status === "cancelled" ? "cancelled" : "process_lost", invocationSource: "automation",
+      responsibleUserId: t.person, wakeupRequestId: own.id, contextSnapshot: own.payload?._paperclipWakeContext as Record<string, unknown>, finishedAt: new Date() }).returning();
+    await t.db.update(agentWakeupRequests).set({ status, runId: stopped!.id, finishedAt: new Date() }).where(eq(agentWakeupRequests.id, own.id));
+    if (writer === "another member") await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: "Leave the ledger alone.", authorType: "user", authorUserId: raiser });
+    const before = (await t.turns()).length;
+    if (after === "a raised budget") {
+      const scope = { companyId: t.companyId, scopeType: "agent", scopeId: randomUUID() };
+      const [policy] = await t.db.insert(budgetPolicies).values({ ...scope, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 500, isActive: false }).returning();
+      const [incident] = await t.db.insert(budgetIncidents).values({ ...scope, policyId: policy!.id, metric: "billed_cents", windowKind: "calendar_month_utc", windowStart: new Date(Date.now() - 86_400_000),
+        windowEnd: new Date(Date.now() + 86_400_000), thresholdType: "hard", amountLimit: 100, amountObserved: 100, status: "resolved" }).returning();
+      await t.db.insert(budgetResumeClaims).values({ runId: stopped!.id, companyId: t.companyId, incidentId: incident!.id, actorUserId: raiser, actorSource: "session" });
+      await deliverBudgetResumeContinuations(t.db);
+    } else await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.person, actorSource: "session", observedRunId: stopped!.id, idempotencyKey: `restart:${stopped!.id}`, initiatedBy: "restart_recovery" });
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await t.drain();
+    const turns = (await t.turns()).slice(before);
+    expect(turns).toHaveLength(1);
+    expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(writer === "nobody" ? 1 : 0);
+    expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toEqual(writer === "nobody" || after === "a restart" ? [] : ["Your yes waits: someone has written or pressed Stop since. Write here if it should still be done."]);
+    if (writer === "nobody") return;
+    expect(turns[0]?.text).toContain(waits);
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toHaveLength(1);
   }, 120_000);
 
   it.each([1, 2])("her yes and her message wait behind another member's long answered one, and %s starts get no computer: hers come once, in her name, and nothing old comes back", async count => {

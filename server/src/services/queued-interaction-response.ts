@@ -122,6 +122,7 @@ const OLDER_PLAN = "The Plan has a newer revision than the one that was approved
 // True as well when a turn had begun the work before a Stop.
 const OLDER_PLAN_LINE = "Your yes was to an older version of the Plan. The new version needs a new yes.";
 const OTHERS_RETRY_LINE = "Your yes didn't go along with another person's Retry. Write here what should still be done.";
+const OVERTAKEN_LINE = "Your yes waits: someone has written or pressed Stop since. Write here if it should still be done.";
 const STOPPED_BY_GIVER = "The person pressed Stop after this approval; it waits for that person's next step";
 const WRITTEN_OVER = "The person wrote after this approval, and a turn has answered; it waits for that person's next step";
 
@@ -166,11 +167,12 @@ export function confirmationHadItsTurn(companyId: string, issueId: string, excep
 const ownStart = (companyId: string, issueId: string) => sql`own_start.company_id = ${companyId} AND own_start.payload->>'issueId' = ${issueId}
   AND own_start.payload->>'mutation' = 'interaction' AND own_start.payload->>'interactionId' = issue_thread_interactions.id::text
   AND own_start.payload->>'interactionStatus' = 'accepted'`;
-/** The start failed, was called off by Done, a later word or a newer Plan, or fell away by itself in the agent's line when the task was Done. */
+/** The start failed, a budget stopped its turn, it was called off by Done, a later word or a newer Plan, or fell away by itself in the agent's line when the task was Done. */
 const startFell = sql`(own_start.status = 'failed' OR own_turn.status IN ('failed', 'timed_out', 'interrupted')
   OR own_start.status = 'cancelled' AND own_start.error IN (${CLOSED_BY_PERSON}, ${OLDER_PLAN}, ${STOPPED_BY_GIVER}, ${WRITTEN_OVER})
   OR own_start.status = 'skipped' AND (own_turn.error_code = 'issue_terminal_status' AND own_start.error LIKE '%terminal status (done)%'
-    OR own_turn.error_code = 'confirmation_start_ended'))`;
+    OR own_turn.error_code = 'confirmation_start_ended')
+  OR own_turn.status = 'cancelled' AND EXISTS (SELECT 1 FROM budget_resume_claims budget WHERE budget.run_id = own_turn.id AND budget.company_id = own_turn.company_id))`;
 /** A card's start fell. `heard`: with a turn after it that left no record of cards (an earlier version's, or another adapter's) and so has
  * heard of every one. Every other turn says on its context what it did about them (`confirmationTurns`). */
 export function confirmationStartFell(companyId: string, issueId: string, heard: boolean) {
@@ -305,39 +307,39 @@ export async function confirmationTurns(db: Db, input: { companyId: string; issu
   const word = personId && input.commentIds?.length ? sql<boolean>`EXISTS (SELECT 1 FROM issue_comments said
     WHERE said.company_id = ${companyId} AND said.issue_id = ${issueId} AND said.id IN ${input.commentIds} AND said.author_user_id = ${personId} AND ${fromPerson}
       AND said.created_at > issue_thread_interactions.resolved_at)` : sql<boolean>`false`;
-  const retried = sql<boolean>`EXISTS (SELECT 1 FROM heartbeat_runs run JOIN agent_wakeup_requests pressed ON pressed.id = run.wakeup_request_id AND pressed.company_id = run.company_id
-    WHERE run.id = ${runId} AND run.company_id = ${companyId} AND pressed.reason = 'task_retry' AND pressed.requested_by_actor_type = 'user'
-      AND pressed.requested_by_actor_id = issue_thread_interactions.resolved_by_user_id AND pressed.requested_at > issue_thread_interactions.resolved_at)`;
-  // Another person's Retry of a stopped turn puts its card back, too. The server's own Retries are repeats of that start.
-  const othersRetry = sql<boolean>`EXISTS (SELECT 1 FROM heartbeat_runs run JOIN agent_wakeup_requests pressed ON pressed.id = run.wakeup_request_id AND pressed.company_id = run.company_id
-    WHERE run.id = ${runId} AND run.company_id = ${companyId} AND pressed.reason = 'task_retry' AND pressed.requested_by_actor_type = 'user'
-      AND coalesce(pressed.payload#>>'{taskRetry,initiatedBy}', '') NOT IN ('restart_recovery', 'provider_limit_reset')
-      AND pressed.requested_by_actor_id IS DISTINCT FROM issue_thread_interactions.resolved_by_user_id)`;
+  const retry = await retryOf(db, companyId, issueId, runId);
+  const repeatsRunId = input.repeatsRunId ?? (retry?.byServer ? retry.sourceRunId : null);
   // A failed turn's own repeat can fail before it has its cards. So look at the turns before it, too. The server's sweeps name the turn that they
   // continue in different fields.
-  const repeated = personId && input.repeatsRunId ? sql<boolean>`EXISTS (WITH RECURSIVE tried AS (
-      SELECT run.id, run.retry_of_run_id, run.context_snapshot, 1 AS n FROM heartbeat_runs run WHERE run.id = ${input.repeatsRunId} AND run.company_id = ${companyId}
+  const repeated = personId && repeatsRunId ? sql<boolean>`EXISTS (WITH RECURSIVE tried AS (
+      SELECT run.id, run.retry_of_run_id, run.context_snapshot, 1 AS n FROM heartbeat_runs run WHERE run.id::text = ${repeatsRunId} AND run.company_id = ${companyId}
       UNION ALL SELECT run.id, run.retry_of_run_id, run.context_snapshot, tried.n + 1 FROM heartbeat_runs run JOIN tried ON run.company_id = ${companyId} AND tried.n < 8
         AND run.id::text = coalesce(tried.retry_of_run_id::text, tried.context_snapshot->>'retryOfRunId', tried.context_snapshot#>>'{nativeStatusRetry,sourceRunId}',
           CASE WHEN tried.context_snapshot->>'wakeReason' IN ${[...AUTOMATIC_CONTINUATION_WAKE_REASONS]} THEN tried.context_snapshot->>'previousRunId' END))
     SELECT 1 FROM tried WHERE ${namesCard(sql`tried`)}) AND NOT ${confirmationOvertaken(companyId, issueId, runId)}` : sql<boolean>`false`;
-  const cards = await db.select({ card: issueThreadInteractions, live, running: turnIs(sql`('running')`), word, retried, othersRetry, repeated, past: confirmationHadItsTurn(companyId, issueId),
+  const cards = await db.select({ card: issueThreadInteractions, live, running: turnIs(sql`('running')`), word, repeated, overtaken: confirmationOvertaken(companyId, issueId, runId), past: confirmationHadItsTurn(companyId, issueId),
     gone: sql<boolean>`(${confirmationOfOlderPlan} OR ${confirmationIsOld} AND NOT ${live})`, old: confirmationIsOld, older: confirmationOfOlderPlan,
     fell: confirmationStartFell(companyId, issueId, false), heard: confirmationStartFell(companyId, issueId, true), askedIn: confirmationAskedIn, worksFor: confirmationWorksFor,
   }).from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
     wakeBearingConfirmation)).orderBy(issueThreadInteractions.resolvedAt, issueThreadInteractions.id);
   const carried: Date[] = [];
   for (const { card, ...row } of cards) {
+    const retried = !!retry?.presses.some(press => press.by === card.resolvedByUserId && !!card.resolvedAt && press.at > card.resolvedAt);
+    const othersRetry = !!retry && !retry.byServer && !retried;
     const take = (list: "own" | "bring") => { turns[list].push(card.id); if (card.resolvedAt) carried.push(card.resolvedAt); };
     // A repeat or a Retry copies the card from the turn it repeats. Time has passed since, so it's asked again; only the yes's own start may be older.
-    if (input.ownIds.includes(card.id) && (row.older || row.othersRetry || row.old && card.id !== input.startedFor)) {
+    if (input.ownIds.includes(card.id) && (row.older || othersRetry || row.old && card.id !== input.startedFor)) {
       turns.past.push(card.id);
       (turns.ended ??= []).push(card.id);
-      if (row.older || row.othersRetry) await tellConfirmationEnded(db, { companyId, issueId, interactionId: card.id, line: row.older ? OLDER_PLAN_LINE : OTHERS_RETRY_LINE });
+      if (row.older || othersRetry) await tellConfirmationEnded(db, { companyId, issueId, interactionId: card.id, line: row.older ? OLDER_PLAN_LINE : OTHERS_RETRY_LINE });
+    } else if (input.ownIds.includes(card.id) && retry?.byServer && row.overtaken && !retried && !row.word) {
+      // The server's own Retry is a repeat like the others: it has the yes only while nobody has said anything since.
+      turns.held.push(card.id);
+      await tellConfirmationEnded(db, { companyId, issueId, interactionId: card.id, line: OVERTAKEN_LINE });
     } else if (input.ownIds.includes(card.id)) take("own");
     else if (row.past || row.gone || row.heard && !row.fell) turns.past.push(card.id);
     else if (!row.live && !row.fell) continue;
-    else if (!row.old && ((row.word || row.retried) && card.resolvedByUserId === personId && !row.running
+    else if (!row.old && ((row.word || retried) && card.resolvedByUserId === personId && !row.running
       || !row.live && row.repeated && [card.resolvedByUserId, row.worksFor].includes(personId))
       && confirmationIsReadable(card) && modeCarries(input.mode, row.askedIn, card)) take("bring");
     else turns[row.live ? "later" : "held"].push(card.id);
@@ -346,6 +348,26 @@ export async function confirmationTurns(db: Db, input: { companyId: string; issu
     AND said.issue_id = ${issueId} AND ${fromPerson} AND said.created_at > ${new Date(Math.min(...carried.map(Number))).toISOString()}::timestamptz`)
     .orderBy(sql`said.created_at DESC`).limit(12)).map(row => row.id).reverse();
   return turns;
+}
+
+/** The Retry that this run answers, if so. After a restart, a provider's limit or a raised budget the server orders it by itself, in a person's
+ * name: that's a repeat, no press. A person's press can join a Retry that waits already. */
+async function retryOf(db: Db, companyId: string, issueId: string, runId: string) {
+  const [started] = await db.select({ id: agentWakeupRequests.id, key: agentWakeupRequests.idempotencyKey }).from(heartbeatRuns)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), eq(agentWakeupRequests.companyId, heartbeatRuns.companyId)))
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user")));
+  if (!started) return null;
+  // The queue starts a Retry by a second request that names the first one. Only the first says who ordered it, and for which turn.
+  const orderedBy = started.key?.match(/^task-retry-dispatch:([0-9a-f-]{36})$/)?.[1] ?? started.id;
+  const retry = agentWakeupRequests, intent = (field: string) => sql<string | null>`${retry.payload}#>>ARRAY['taskRetry', ${field}]`;
+  const orders = await db.select({ id: retry.id, by: retry.requestedByActorId, at: retry.requestedAt, sourceRunId: intent("sourceRunId"),
+    byServer: sql<boolean>`(coalesce(${intent("initiatedBy")}, '') IN ('restart_recovery', 'provider_limit_reset')
+      OR EXISTS (SELECT 1 FROM budget_resume_claims budget WHERE budget.company_id = ${companyId} AND budget.run_id::text = ${intent("sourceRunId")}
+        AND ${retry.idempotencyKey} = 'task-retry:budget-resume:' || budget.run_id::text))`,
+  }).from(retry).where(and(eq(retry.companyId, companyId), eq(retry.reason, "task_retry"), eq(retry.requestedByActorType, "user"), sql`${retry.payload}->>'issueId' = ${issueId}`,
+    sql`(${retry.id} = ${orderedBy} OR ${retry.status} = 'coalesced' AND ${intent("canonicalIntentId")} = ${orderedBy})`));
+  const first = orders.find(order => order.id === orderedBy);
+  return { byServer: !!first?.byServer, sourceRunId: first?.sourceRunId ?? null, presses: orders.filter(order => !order.byServer) };
 }
 
 /** The turn that this one repeats by itself, if so. Another turn can name one before it, too, but it doesn't continue that one's order. */

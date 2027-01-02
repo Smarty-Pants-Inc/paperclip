@@ -195,13 +195,14 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         startedFor: interactionId, ownIds: interactionId ? [interactionId, ...cards] : cards });
       // An accepted confirmation that this run takes along comes as its own turn would have brought it: a kept
       // conversation is given only what is new, and that start never told it. Other adapters get every decision in each turn's text.
-      const kept = cards.filter(id => !turns.past.includes(id));
+      const dropped = (id: string) => turns.past.includes(id) || turns.held.includes(id);
+      const kept = cards.filter(id => !dropped(id));
       if (turns.bring.length || kept.length < cards.length) context.interactionIds = [...kept, ...turns.bring];
       // The same run can be prepared again, and then the card isn't on its context any more.
       const ended = parseObject(context.confirmationTurns).ended;
       if (!turns.ended && Array.isArray(ended)) turns.ended = ended.filter((id): id is string => turns.past.includes(id as string));
       // A Retry puts the card back as the one it was started for (buildAcceptedConfirmationWakeFields).
-      if (interactionId && turns.ended?.includes(interactionId)) for (const field of ACCEPTED_CONFIRMATION_WAKE_FIELDS) delete context[field];
+      if (interactionId && dropped(interactionId)) for (const field of ACCEPTED_CONFIRMATION_WAKE_FIELDS) delete context[field];
       if (agent.adapterType === "paperclip_runner") context.confirmationTurns = turns;
       else context.confirmationTurns = { later: turns.later };
     }
