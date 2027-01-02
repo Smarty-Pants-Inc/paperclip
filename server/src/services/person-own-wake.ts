@@ -30,9 +30,19 @@ export const personMessageWakeRequestSql = sql`(${isPersonOwnWakeSql({ id: sql`$
     and not (coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb, false))))`;
 
 /**
+ * A person's answer to the agent's card has a wake of its own, and its key tells it: their answer to a question, or their yes or no (or choice) on
+ * another card. A card that somebody withdrew is no answer. The wake can name no comment, so a pause and a paused agent's admission know it by this key.
+ */
+const DECISION_KEY = "^interaction:[0-9a-f-]{36}:(accepted|answered|rejected)$";
+export const isPersonDecisionKey = (key: string | null | undefined) => new RegExp(DECISION_KEY).test(key ?? "");
+export const isPersonAnswerKey = (key: string | null | undefined) => (key ?? "").startsWith("question-response:") || isPersonDecisionKey(key);
+export const personAnswerKeySql = sql`(coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%'
+  or coalesce(${agentWakeupRequests.idempotencyKey}, '') ~ ${DECISION_KEY})`;
+
+/**
  * A person's answer that no longer waits on the cancelled run: the pause's stop saved it
  * (pause-turn-before-cancel.ts), or another run took it since. The late half of that run's cancellation must not cancel the answer with it.
  */
 export function answerLeftItsRun(wake: { idempotencyKey: string | null; runId: string | null }, cancelledRunId: string) {
-  return (wake.idempotencyKey ?? "").startsWith("question-response:") && wake.runId !== cancelledRunId;
+  return isPersonAnswerKey(wake.idempotencyKey) && wake.runId !== cancelledRunId;
 }
