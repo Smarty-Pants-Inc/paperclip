@@ -460,6 +460,10 @@ function readPlanReviewForRetryWake(card: {
  * accepted confirmation (including typed/checkbox/plan responses) on both
  * ordinary tasks and Agent Chat, and preserves provenance across Stop -> Retry -> Stop.
  */
+/** What `buildAcceptedConfirmationWakeFields` puts on a run's context. */
+export const ACCEPTED_CONFIRMATION_WAKE_FIELDS = ["interactionId", "interactionKind", "interactionStatus", "continuationPolicy", "sourceCommentId", "sourceRunId",
+  "checkboxSelection", "planReviewInteraction"] as const;
+
 export function buildAcceptedConfirmationWakeFields(
   card: Pick<
     typeof issueThreadInteractions.$inferSelect,

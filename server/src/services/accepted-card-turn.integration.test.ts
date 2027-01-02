@@ -14,6 +14,7 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { issueService } from "./issues.js";
 import { ASSIGNED_WORK_CONTINUATION_SOURCE } from "./recovery/assigned-work-sweep.js";
 import { confirmationTurns, readQueuedInteractionResponse } from "./queued-interaction-response.js";
+import { requestTaskRetry } from "./task-retry.js";
 
 const leave = "Leave work that depends on those confirmations to their own turns.";
 const check = "First read what the previous turn did.";
@@ -113,11 +114,15 @@ describe("a confirmation has one executing turn", () => {
       await t.drain();
       t.hooks.beforeSelection = async () => {};
     }
-    /** Another member of the company writes on the same task. */
-    async function other(body: string, wakesAgent: string = agentId) {
+    async function member() {
       const id = randomUUID();
       await db.insert(authUsers).values({ id, name: "Blair", email: `blair-${id.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
       await db.insert(companyMemberships).values({ companyId, principalId: id, principalType: "user", status: "active", membershipRole: "owner" });
+      return id;
+    }
+    /** Another member of the company writes on the same task. */
+    async function other(body: string, wakesAgent: string = agentId) {
+      const id = await member();
       const [said] = await db.insert(issueComments).values({ companyId, issueId, body, authorType: "user", authorUserId: id }).returning();
       await t.heartbeat.wakeup(wakesAgent, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: id,
         payload: { issueId, commentId: said!.id, mutation: "comment" },
@@ -127,7 +132,7 @@ describe("a confirmation has one executing turn", () => {
     /** The yes is older than the sweep's two minutes. */
     const age = (id: string) => db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '4 minutes'`, resolvedAt: sql`now() - interval '3 minutes'` }).where(eq(issueThreadInteractions.id, id));
     const sweep = async () => { await t.heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId }); await t.drain(); };
-    return { ...t, fall, other, age, sweep, page, path, decide, list, settle, message, joins, notes, lines, status, live: busy!.id };
+    return { ...t, fall, member, other, age, sweep, page, path, decide, list, settle, message, joins, notes, lines, status, live: busy!.id };
   }
 
   for (const chat of [false, true]) {
@@ -576,6 +581,28 @@ describe("a confirmation has one executing turn", () => {
     expect(turns.length).toBeGreaterThan(0);
     expect(turns.filter(turn => turn.text.includes(check))).toEqual([]);
     expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toHaveLength(since === "the Plan has changed" ? 1 : 0);
+  }, 120_000);
+
+  it.each([["she", "a newer Plan"], ["she", "the same Plan"], ["another member", "the same Plan"]])("the yes's own turn is stopped, and %s presses Retry with %s: only her own Retry brings the yes, and only for the Plan she saw", async (who, which) => {
+    const t = await scenario(false, 1, true);
+    const plan = await approvedPlan(t);
+    await t.settle("listed");
+    await t.drain();
+    const stopped = (await t.runs()).find(run => run.contextSnapshot?.interactionId === plan.id)!;
+    await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ personStop: { userId: t.person, requestedAt: new Date().toISOString(), interrupt: { state: "acknowledged" } } })}::jsonb` }).where(eq(heartbeatRuns.id, stopped.id));
+    await t.db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, t.issueId));
+    if (which === "a newer Plan") await documentService(t.db).upsertIssueDocument({ issueId: t.issueId, key: "plan", format: "markdown", body: "File only March.", baseRevisionId: plan.revision, createdByUserId: t.person });
+    const before = (await t.turns()).length, actorId = who === "she" ? t.person : await t.member();
+    await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId, actorSource: "session", observedRunId: stopped.id, idempotencyKey: randomUUID() });
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await t.drain();
+    const turns = (await t.turns()).slice(before), brings = who === "she" && which === "the same Plan";
+    expect(turns).toHaveLength(1);
+    expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(brings ? 1 : 0);
+    expect((await t.runs()).at(-1)?.contextSnapshot?.interactionId).toBe(brings ? plan.id : undefined);
+    expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toEqual(which === "a newer Plan" ? ["Your yes was to an older version of the Plan. The new version needs a new yes."]
+      : brings ? [] : ["Your yes didn't go along with another person's Retry. Write here what should still be done."]);
+    expect(turns[0]?.text.includes(`no longer count: ${plan.id}`)).toBe(!brings);
   }, 120_000);
 
   it.each([1, 2])("her yes and her message wait behind another member's long answered one, and %s starts get no computer: hers come once, in her name, and nothing old comes back", async count => {
