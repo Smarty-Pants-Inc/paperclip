@@ -205,7 +205,7 @@ const signed = {
     ],
   },
   [release]: {
-    tests: 73,
+    tests: 73 + 2, // Original suite plus both required fork checks below.
     hash: '8792d0151898eb6a3a945dccf74b8951ca7125ec7b0fb3e96d1863cbe0d06aed',
     signature: signatures + encodeURIComponent('Known-failure rows, class C, for this pull request'),
     rows: [
@@ -279,6 +279,8 @@ if (import.meta.main) {
   const args = process.argv.slice(2);
   const file = posix.normalize(args[0]);
   if (!Object.hasOwn(signed, file)) throw new Error('Not a policy suite: ' + file);
+  // Run the assertions behind the two signed failures even when both fail.
+  if (file === release) args.push('./scripts/ci/release-workflows.fork.integration.test.mjs');
   // Keep the normal selection and profiling path. Profiling already selects spec.
   const reporter = process.env.PAPERCLIP_CI_PROFILE === 'true' ? [] : ['--test-reporter=spec'];
   const run = spawnSync(process.execPath, ['scripts/ci-profile/node-test.mjs', ...reporter, ...args], {
