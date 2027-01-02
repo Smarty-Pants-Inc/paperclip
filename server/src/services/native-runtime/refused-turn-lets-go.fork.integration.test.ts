@@ -102,23 +102,24 @@ describeEmbeddedPostgres("a warm conversation whose last turn the model's provid
   }, 300_000);
 
   // As above, but the server that holds the session never gets to its quick tries: another server, which holds nothing, gives the
-  // sandbox of the ended run back first. Then nothing in this deployment closes the session, until somebody asks for it.
+  // sandbox of the ended run back first, as its pass over ended runs does. Then nothing in this deployment closes the session, until
+  // somebody asks for it.
   boxIt("is closed once more when another server has given its sandbox back first", async () => {
     const other = await t.otherServer();
     await firstTurn(other);
     await t.refuseNextTurn("at once");
-    let released: unknown;
-    t.provider.refuse = async ({ direction, from }) => {
-      if (direction !== "out" || released || !from.includes("/paperclip-runner/sessions/")) return false;
-      released = [];
-      released = (await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager })
-        .releaseRunLeases((await t.runs())[1]!.id, "failed", (id, error) => process.stdout.write(`RELEASE ${id} ${String(error)}\n`), "stop_and_retain"))
-        .map(({ lease }) => lease.status);
-      process.stdout.write(`RELEASED ${JSON.stringify(released)}\n`);
-      return true;
-    };
-    await t.say(REFUSED, {}, other.wakeup);
-    await expect.poll(async () => (await t.runs())[1]!.status, { timeout: 60_000 }).toBe("failed");
+    let well = false, refused = 0;
+    t.provider.refuse = ({ direction, from }) => direction === "out" && !well && from.includes("/paperclip-runner/sessions/") && ++refused > 0;
+    const said = t.say(REFUSED, {}, other.wakeup);
+    // Not before the run has ended: until then its files are still being saved, and no server stops its sandbox.
+    await expect.poll(async () => (await t.runs())[1]?.status, { timeout: 60_000, interval: 20 }).toBe("failed");
+    const released = await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager })
+      .releaseRunLeases((await t.runs())[1]!.id, "failed", (id, error) => process.stdout.write(`RELEASE ${id} ${String(error)}\n`), "stop_and_retain");
+    process.stdout.write(`RELEASED after ${refused} refused saves\n`);
+    expect(released.map(({ lease }) => lease.status), await seen()).toEqual(["released"]);
+    expect(box().runners(), "the sandbox is stopped").toBe(0);
+    await said;
+    well = true;
     await new Promise(resolve => setTimeout(resolve, 8_000));
     process.stdout.write(`BEFORE ${await seen()}\n`);
     await t.say(WORDS);
