@@ -136,6 +136,9 @@ export async function requeueConfigurationSupersession(db: Db, original: Run): P
     await notifyQueuedRunDispatch(tx, { companyId: original.companyId, runId: original.id });
     await tx.update(heartbeatRuns).set({ status: "queued", errorCode: null, error: null, finishedAt: null,
       scheduledRetryReason: null, scheduledRetryAt: null,
+      // Fork: the refused launch gave this run 60 seconds to end. Back in line it may wait for longer. Until then the deadline stays:
+      // it is what ends a parked start that a person has stopped.
+      executionControlDeadlineAt: null,
       runtimeMode: "legacy", runtimeModeResolvedAt: null, runtimeModeResolverVersion: null, runtimeModeReason: null,
       runnerProfileJson: receipt.originalProfile as Run["runnerProfileJson"],
       runnerInstanceId: null, nativeSessionId: null, nativeIssueId: null, driverKind: null, driverVersion: null,
