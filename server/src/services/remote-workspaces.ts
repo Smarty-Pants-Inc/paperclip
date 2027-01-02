@@ -1,4 +1,4 @@
-import { chooseDeltaBase, deltaRule, findDeltaBase, hasBase, hasShrunk, keepBeforeShrink, layDeltaBeside, STORE_MARK, TRIAL_LIMIT_MS, TRIAL_OPEN, trialResult, type Trial } from "./remote-workspace-delta-save.fork.js";
+import { chooseDeltaBase, deltaRule, findDeltaBase, hasSave, hasShrunk, keepBeforeShrink, layDeltaBeside, STORE_MARK, TRIAL_LIMIT_MS, TRIAL_OPEN, trialResult, type Trial } from "./remote-workspace-delta-save.fork.js";
 import { recordLostBase } from "./remote-workspace-lost-base.fork.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
@@ -1571,9 +1571,10 @@ export async function saveRemoteWorkspace(input: {
     let unchanged: Awaited<ReturnType<typeof findUnchangedWorkspaceSnapshot>> = null, unchangedFor: string | null = null;
     const findUnchanged = async (receipt: { manifestDigest: string; sha256: string; byteSize: number }) => {
       unchangedFor = `${receipt.manifestDigest}:${receipt.sha256}:${receipt.byteSize}`;
+      if (offered?.lost) return unchanged = null; // Nothing may go on from a save that the store has lost, also when the folder is the same.
       return unchanged = await findUnchangedWorkspaceSnapshot({ db: input.db, storage, snapshot, manifestDigest: receipt.manifestDigest,
         archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming,
-        ...(mayLeaveOut?.mode === "on" && !offered?.lost ? { hasBase: (base: WorkspaceSnapshotRef) => hasBase(asking, base) } : {}) });
+        ...(mayLeaveOut?.mode === "on" ? { hasSave: (save: WorkspaceSnapshotRef) => hasSave(asking, save) } : {}) });
     };
     const reusable = readSaveWork(operation.metadata)?.unknown === false;
     // Only the server's own record of the parent save can spare this capture a part of its Git checks.
@@ -1583,7 +1584,7 @@ export async function saveRemoteWorkspace(input: {
     let base = "base" in reserved && reserved.base || null;
     if (snapshot.baseSnapshotId && !base && !existingUpload) {
       const named = mayLeaveOut?.mode === "on" ? (await getWorkspaceSnapshot(input.db, { ...folder, snapshotId: snapshot.baseSnapshotId })) : null;
-      if (named && await hasBase(asking, named)) base = named;
+      if (named && await hasSave(asking, named)) base = named;
       else await dropWorkspaceSnapshotBase(input.db, { ...folder, snapshotId: snapshot.id });
     }
     const capture = { remoteCwd: expected.location.remoteCwd,
@@ -1615,7 +1616,7 @@ export async function saveRemoteWorkspace(input: {
       }
       const list = await readRemoteWorkspaceArchiveList(publicationArchive, saved.manifestDigest);
       // The base is asked for once more right before the save counts: this server can hold a copy of one that the store has lost.
-      if (needed && !await hasBase(asking, needed)) throw new Error(BASE_INVALID);
+      if (needed && !await hasSave(asking, needed)) throw new Error(BASE_INVALID);
       return { saved, publishStarted, ...list };
     };
     const { saved, publishStarted, directories: capturedDirectories, folder: size } = await uploadAndRead().catch(async (error: unknown) => {
