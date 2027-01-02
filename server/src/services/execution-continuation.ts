@@ -22,7 +22,7 @@ import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts
 import { readTaskRetryIntent } from "./task-retry.js";
 import { messagesKeptForTheirOwnRun } from "./heartbeat/waiting-try-person.fork.js";
 import { isContextCompactionRun } from "./context-compaction.js";
-import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { HANDED_ON_FOR, NOT_ON_THEIR_ACCESS } from "../lib/queued-comment-context.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
@@ -403,7 +403,7 @@ export async function buildExecutionContinuation(input: {
   const producerRunId = triggerInteraction?.sourceRunId ?? null;
   const requestedSourceRunId = resumeSourceRunId ?? producerRunId;
   const loadRun = async (id: string) => (await db
-    .select({ context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson })
+    .select({ context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId })
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)))
   )[0];
@@ -450,10 +450,18 @@ export async function buildExecutionContinuation(input: {
       ))
     : [];
   const inheritedForeignIds = new Set(inheritedForeignComments.map(row => row.id));
+  const sourceOrigins = continuationOriginCommentIds(sourceRun?.context);
+  // The sweep names a predecessor even on a fresh request. Its source can change when a comment joins.
+  // Retain history and explicit origins; only retire inherited requests with delivery proof for this revision.
+  const answeredBySweepSource = input.context.assignedWorkViolation && sourceRun?.status === "succeeded"
+    && sourceRunId === input.context.previousRunId && !explicitUserSource && !input.context.retryOfRunId
+    ? await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: sourceRun.agentId,
+        commentIds: sourceOrigins.filter(id => rows.some(row => row.id === id)) })
+    : new Set<string>();
   const originCommentIds = [
     ...new Set([
       ...continuationOriginCommentIds(input.context),
-      ...continuationOriginCommentIds(sourceRun?.context),
+      ...sourceOrigins.filter(id => !answeredBySweepSource.has(id)),
       ...recordedOrigins.filter(id => !inheritedForeignIds.has(id)),
       ...(triggerInteraction?.sourceCommentId
         ? [triggerInteraction.sourceCommentId]
