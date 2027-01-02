@@ -142,6 +142,16 @@ function onlyParticipant(person: SQL) {
         -- A turn at work can also get the answer to its own card. That leaves nothing on the run.
         select false, card.* from ${issueThreadInteractions} card
         where card.company_id = r.company_id and card.issue_id = r.issue_id and card.source_run_id = r.id
+        union all
+        -- The start that an answer had asked for can fail. The next turn is then the first with that answer in its history, and names it nowhere.
+        select true, card.* from ${issueThreadInteractions} card
+        where card.company_id = r.company_id and card.issue_id = r.issue_id and card.status in ('answered', 'accepted', 'rejected')
+          and card.resolved_by_user_id is distinct from ${person} and exists (
+            select 1 from ${heartbeatRuns} fell where fell.company_id = r.company_id and fell.issue_id = r.issue_id and fell.agent_id = r.agent_id
+              and fell.created_at < r.created_at and fell.status in ('failed', 'timed_out', 'interrupted', 'cancelled')
+              and fell.context_snapshot->>'interactionId' = card.id::text
+              and not exists (select 1 from ${heartbeatRuns} worked where worked.company_id = r.company_id and worked.issue_id = r.issue_id
+                and worked.agent_id = r.agent_id and worked.created_at > fell.created_at and worked.created_at < r.created_at and worked.status = 'succeeded'))
       ) card
       -- A list of verdicts names a person for each item, also while other items are open.
       cross join lateral (select card.resolved_by_user_id, card.resolved_at union all select card.dismissed_by_user_id, card.dismissed_at

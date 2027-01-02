@@ -47,6 +47,10 @@ checks every run of that conversation, and the calling run as well:
   read those runs. A run with low trust may not.
 
 This includes earlier turns without a native session.
+An answer to a card can ask for a start that fails. Then the user who gave it
+also counts in the next turn on the task, which is the first that can have the
+answer in its history. No record of that turn names the card.
+
 If a check fails, the handoff says only that no previous session is available
 to this run, and it offers no reader. The reason for a new conversation is
 given only when the agent may be told of the earlier session. The task's files

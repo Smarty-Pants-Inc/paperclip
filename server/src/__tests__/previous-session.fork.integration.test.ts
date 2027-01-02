@@ -1707,22 +1707,35 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     await verifyRefused(c, await c.ended(c.issueId, 4), [first, answered, next]);
   }, CASE_MS);
 
-  it.each(histories)("another person's answer that a failed start did not bring takes part in the turn that brings it (%s history)", async history => {
-    const c = await company(), { first, card } = await turnWithCard(c, question), full = join(root, "boxes", "full");
+  // A question's answer starts once more by itself and is then kept for the person who gave it. A confirmed card has the one start. After
+  // that the next turn on the task is the first that can know of the answer, whoever it works for.
+  it.each(withHistories<[string, Card, Answer, number]>([
+    ["a question", question, north, 2],
+    ["a confirmation", asks("confirmation", {}), act("accept"), 1],
+  ]))("another person's answer whose own start failed takes part in the turn after it: $name ($history history)", async ({ history, row: [, raised, answer, starts] }) => {
+    const c = await company(), { first, card } = await turnWithCard(c, raised), full = join(root, "boxes", "full");
     await c.reset();
     await writeFile(full, "");
-    await north(c, card, secondUser);
-    await waitForCondition("the failed start", async () => (await c.runs(c.issueId))[1]?.status === "failed", STEP_MS);
+    await answer(c, card, secondUser);
+    await waitForCondition("the failed starts", async () => (await c.runs(c.issueId)).filter(run => run.status === "failed").length === starts, STEP_MS);
     await rm(full);
     await askInTurn(c, history, () => c.comment("Check the second span."));
-    await waitForCondition("the turn that brings the answer", async () => (await c.runs(c.issueId)).at(-1)!.status === "succeeded" && (await c.runs(c.issueId)).length > 2, STEP_MS);
-    const runs = await c.runs(c.issueId), next = await c.ended(c.issueId, runs.length);
-    // Its own record names the message that started it. Only its first input names the card.
+    const fell = (await c.runs(c.issueId)).slice(1, 1 + starts), next = await c.ended(c.issueId, 2 + starts);
+    for (const run of fell) expect(run.contextSnapshot).toMatchObject({ interactionId: card });
+    // Nothing on the turn's own record names the card, neither what started it nor the answers that it was told to act on.
     expect(next.contextSnapshot).not.toHaveProperty("interactionId");
-    expect(next.runnerProfileJson?.nativeExecutionInput).toMatchObject({ interactionResponses: [{ interactionId: card }] });
+    expect(next.runnerProfileJson?.nativeExecutionInput).toMatchObject({ interactionResponses: [] });
     expect(next.responsibleUserId).toBe(firstUser.id);
     await verifyDenied(c, next, [first], history);
-  }, CASE_MS);
+    // The same counts for that turn once it is the earlier one. The turn after it is the first person's alone again.
+    await c.reset();
+    await c.comment("CHOOSE-MARKERS for the third span.");
+    const third = await c.ended(c.issueId, 3 + starts);
+    await verifyRefused(c, third, [first, next]);
+    await c.reset();
+    await c.comment("Check the fourth span.");
+    await verifyPages(c, third.id, (await c.ended(c.issueId, 4 + starts)).id);
+  }, 2 * CASE_MS);
 
   /** What a run may see of the first turn: nothing if another person had a part in it, and all of it if nobody had. */
   async function verifySeen(c: Company, next: Run, earlier: Run[], history?: History) {
