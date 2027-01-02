@@ -366,21 +366,25 @@ if (process.argv[2] === "--report-server") {
     }, 120_000);
 
     it.each(["answer", "one answer for both, then a note"] as const)("a report turn whose reply is '%s', without the task, leaves only the report owed", async reply => {
-      const taskId = randomUUID(), delivery = randomUUID(), first = await ending(), next = hold(1);
+      const taskId = randomUUID(), delivery = randomUUID(), next = hold(0);
+      let opening: string | undefined;
+      // The message comes while the report's turn opens its session, so that this turn always begins with it.
+      const plain = backend;
+      backend = execution => { const session = plain(execution); return { ...session, openSession: async input => {
+        opening ??= await send(words[1]!); return session.openSession(input); } }; };
       await db.insert(issues).values({ id: taskId, companyId, identifier: reply === "answer" ? "GRD-8" : "GRD-9", title: "Garden task", status: "done", assigneeAgentId: agentId });
       await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
       await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
+      await start();
       await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(delivery);
-      const opening = await send(words[1]!);
-      first();
-      const report = await turn(1);
+      const report = await turn(0);
       await send(words[2]!); await look();
       expect(inputs(report)).toEqual([words[1], words[2]]);
       next(reply);
       // The opening is answered by this reply too: it isn't asked a second time.
-      expect((await settled()).slice(1)).toEqual([[words[1], words[2]]]);
+      expect(await settled()).toEqual([[words[1], words[2]]]);
       expect((await conversationOwedInputs(db, companyId, [issueId])).has(issueId)).toBe(false);
-      expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [opening] })).toEqual(new Set([opening]));
+      expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [opening!] })).toEqual(new Set([opening]));
       const [owed] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, delivery));
       expect(owed!.status).not.toBe("delivered");
     }, 120_000);
