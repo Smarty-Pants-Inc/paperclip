@@ -4278,6 +4278,13 @@
       "when": 1798675200008,
       "tag": "0638_own_computer_connection",
       "breakpoints": true
+    },
+    {
+      "idx": 715,
+      "version": "7",
+      "when": 1798675200085,
+      "tag": "0715_drop_secret_access_events_credential_owner_idx",
+      "breakpoints": true
     }
   ]
 }
