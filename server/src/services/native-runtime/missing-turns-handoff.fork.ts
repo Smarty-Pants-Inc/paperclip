@@ -80,6 +80,6 @@ export async function missingTurnsHandoff(db: Db, { companyId, runId }: { compan
     await tellPersonOfMissingTurns(db, { companyId: run.companyId, issueId: run.issueId, runId }, pin);
   }
   // A turn that was never accepted has no record. The others' is there, whatever became of the sandbox.
-  const record = pin.sandbox === "unconfirmed" ? null : await cutTurnRecord(db, { companyId, runId, cut: pin.lostRunId, remembered: pin.savedRunId });
+  const record = pin.sandbox === "unconfirmed" ? null : await cutTurnRecord(db, runId, async () => ({ companyId, runId, cut: pin.lostRunId, unknown: pin.missingRunIds.filter(id => !pin.rememberedRunIds?.includes(id)) }));
   return [[await lastSavedTurnNotice(db, from), record].filter(Boolean).join(" "), said].filter(Boolean).join("\n\n");
 }

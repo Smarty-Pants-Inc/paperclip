@@ -300,9 +300,11 @@ export async function buildNativeSessionHandoff(input: {
   const before = recipient && { ...input, recipient, values: mask.values, after: boundary?.createdAt, boundaryId: issue.boundaryId, generation: issue.conversationAgentId ? issue.generation : null };
   const conversation = before ? await earlierConversationNotice(db, before).catch(() => null) : null;
   // Fork: the record of a turn that was cut off is there also when its file isn't.
-  const cut = before ? await cutTurnBefore(db, before).catch(() => null) : null;
-  const record = before && cut ? await cutTurnRecord(db, { companyId, runId: before.recipient.runId, cut }) : null;
-  if (!entries.length && !conversation) return null;
+  const record = before ? await cutTurnRecord(db, before.recipient.runId, async () => {
+    const cut = await cutTurnBefore(db, before);
+    return cut ? { companyId, runId: before.recipient.runId, cut } : null;
+  }) : null;
+  if (!entries.length && !conversation && !record) return null;
   const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
   // Give each indispensable category an early slot before filling the budget
   // with older messages. A long recent exchange cannot crowd out every answer
