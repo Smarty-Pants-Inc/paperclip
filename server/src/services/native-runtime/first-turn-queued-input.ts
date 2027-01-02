@@ -5,6 +5,7 @@ import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, assets, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
+import { takeParkedAnswers } from "../fallen-card-answer.fork.js";
 import { answerCustody, type SealedAnswer } from "../question-response-delivery.js";
 import { usersWithStopHeldAnswers } from "../../lib/person-stop-answer-hold.js";
 import { HANDED_ON_FOR } from "../../lib/queued-comment-context.js";
@@ -456,6 +457,7 @@ async function readQueuedMessages(
 async function sealAnswers(tx: Pick<Db, "select" | "update" | "insert">, binding: {
   companyId: string; issueId: string; runId: string; agentId: string;
 }) {
+  await takeParkedAnswers(tx, binding); // Fork
   const answers = await answerCustody.seal(tx, binding);
   if (!answers.length) return {};
   // Ours: the same union as the queued messages (provider-input-redaction.ts), read strictly.

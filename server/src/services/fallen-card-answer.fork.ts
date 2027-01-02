@@ -21,6 +21,9 @@ type Tx = Pick<Db, "select" | "insert" | "update">;
 type Task = { companyId: string; issueId: string; agentId: string };
 const delivery = issueQuestionResponseDeliveries, wake = agentWakeupRequests, card = issueThreadInteractions, run = heartbeatRuns;
 
+/** In the wake of an answer that only the parking of its task holds: since when. It counts while the delivery is held since then. */
+const HELD_BY_PARKING = "heldByParking";
+
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
@@ -38,6 +41,9 @@ const mayHaveAsked = (name: "heartbeat_runs" | "later") => {
         or seen.event_type in ('provider.event', 'provider.rpc_result', 'run.result.proposed')))) is true`;
 };
 
+/** Runs that open the session for something else than the task's own input. */
+const SESSION_CONTROLS = ["contextCompactionRequestId", "goalControlRequestId", "resumeSessionGoalHeartbeat", "antigravitySwarmCommentId"];
+
 /** The task's answers that are still owed after such a run. The caller holds the task. An answer is not among them while a later run of the
  * task is on its way, or once one has opened: that run was given it. A session control and a swarm open without the task's own input.
  * `stoppedRunId`: a person stops this run, so it is no longer on its way. A Stop also holds what a connected chat's answer left behind. */
@@ -46,7 +52,7 @@ async function owedAnswers(tx: Tx, task: Task, stoppedRunId?: string) {
     and later.id <> ${run.id} and later.created_at >= ${run.createdAt}
     and (later.issue_id = ${delivery.issueId} or later.native_issue_id = ${delivery.issueId} or later.context_snapshot->>'issueId' = ${delivery.issueId}::text)
     and ((later.status in ('queued', 'running', 'scheduled_retry') ${stoppedRunId ? sql`and later.id <> ${stoppedRunId}::uuid` : sql``}) or ((later.status = 'succeeded' or ${mayHaveAsked("later")})
-      and not (later.context_snapshot ?| array['contextCompactionRequestId', 'goalControlRequestId', 'resumeSessionGoalHeartbeat', 'antigravitySwarmCommentId']))))`;
+      and not (later.context_snapshot ?| ${sql.param(SESSION_CONTROLS)}::text[]))))`;
   const waiting = and(isNull(wake.runId), eq(wake.status, "deferred_issue_execution"));
   return tx.select({ row: delivery, wake: { id: wake.id, payload: wake.payload }, answeredBy: card.resolvedByUserId, answeredAt: card.resolvedAt,
     fallen: { id: run.id, status: run.status, errorCode: run.errorCode, resultJson: run.resultJson, responsibleUserId: run.responsibleUserId } })
@@ -86,13 +92,13 @@ async function answerAlone(tx: Tx, task: Task, answer: OwedAnswer, keepMessages:
       .flatMap(other => queuedCommentIdsFromWakePayload(other.payload)));
     messages = messages.filter(id => !saved.has(id));
   }
-  const { wakeCommentId: _one, wakeCommentIds: _all, heldByPersonStop: _held, preDispatchInputOnly: _parked, executionWait: _wait, ...own } =
+  const { wakeCommentId: _one, wakeCommentIds: _all, heldByPersonStop: _held, [HELD_BY_PARKING]: _parking, preDispatchInputOnly: _parked, executionWait: _wait, ...own } =
     withQueuedCommentIdsInWakePayload(payload, messages);
   return own;
 }
 
-async function hold(tx: Tx, task: Task, answer: OwedAnswer, since = answer.answeredAt) {
-  await tx.update(wake).set({ payload: await answerAlone(tx, task, answer, false) }).where(and(eq(wake.companyId, task.companyId), eq(wake.id, answer.wake.id)));
+async function hold(tx: Tx, task: Task, answer: OwedAnswer, since = answer.answeredAt, parked = false) {
+  await tx.update(wake).set({ payload: { ...await answerAlone(tx, task, answer, false), ...(parked ? { [HELD_BY_PARKING]: since!.toISOString() } : {}) } }).where(and(eq(wake.companyId, task.companyId), eq(wake.id, answer.wake.id)));
   // Held since it was given: any message the person has written after it may bring it. After a Stop, only one written after that.
   const [held] = await tx.update(delivery).set({ status: "held", heldAt: since, answeringUserId: answer.answeredBy, targetRunId: null, targetTurnId: null,
     authorizingReceiptId: null, acknowledgedAt: null, attemptCount: custodyParts.nextGeneration, updatedAt: new Date() })
@@ -104,22 +110,29 @@ async function hold(tx: Tx, task: Task, answer: OwedAnswer, since = answer.answe
  * own way back, so the server need not also repeat the run. */
 export async function returnFallenAnswers(tx: Tx, ended: Task & { runId: string }): Promise<boolean> {
   let returned = false;
-  for (const answer of await owedAnswers(tx, ended)) {
+  const answers = await owedAnswers(tx, ended);
+  const [last] = answers.length ? await tx.select({ code: run.errorCode, cardId: sql<string | null>`${run.contextSnapshot}->>'interactionId'` }).from(run)
+    .where(and(eq(run.companyId, ended.companyId), eq(run.id, ended.runId))) : [];
+  // Two ends that are no failed start: somebody parked the task, or gave it to somebody else.
+  const parked = last?.code === "issue_not_in_progress", handedOver = last?.code === "issue_reassigned";
+  for (const answer of answers) {
     if (!answer.fallen) continue;
     const ownRun = answer.fallen.id === ended.runId;
     // The server's own repeat of that run took the answer along, under a request of its own.
-    if (!ownRun && !(await tx.select({ id: run.id }).from(run).where(and(eq(run.companyId, ended.companyId), eq(run.id, ended.runId),
-      sql`${run.contextSnapshot}->>'interactionId' = ${answer.row.interactionId}::text`))).length) continue;
+    if (!ownRun && (handedOver || last?.cardId !== answer.row.interactionId)) continue;
     const result = record(answer.fallen.resultJson);
     // A pause puts the work off. Its Resume starts it again.
     if (isRunCutByPause(answer.fallen) || answer.fallen.errorCode === "issue_paused" || result.treeHoldSuppression || result.treeHoldTurnStop || result.pauseTurnStop) continue;
     returned = true;
     const payload = record(answer.wake.payload);
     const stopped = result.personStop || result.personStopHeld || result.cancelledByUserId || ["user", "board"].includes(String(result.cancelledByActorType));
-    if (!ownRun || stopped || payload.answerRetryOfRunId) { await hold(tx, ended, answer); continue; }
+    // The next turn for its person takes it along (takeParkedAnswers).
+    if (parked && !stopped) { await hold(tx, ended, answer, undefined, true); continue; }
+    // One that is handed over waits in the line, and goes along from there (handOverWaitingStarts).
+    if (!ownRun || stopped || (payload.answerRetryOfRunId && !handedOver)) { await hold(tx, ended, answer); continue; }
     const own = await answerAlone(tx, ended, answer, true);
     const { interactionId, sourceRunId, sourceCommentId, carriedQuestionCommentIds } = own;
-    // Without the card's message nothing else says whose start this is: a colleague's turn may come first, and the line would take their access.
+    // Whom the fallen start worked for. The real start sets it anew: whoever's turn had asked the card.
     const { responsibleUserId } = answer.fallen;
     await notifyDeferredExecutionWork(tx, { companyId: ended.companyId, requestId: answer.wake.id, immediate: true });
     await tx.update(wake).set({ status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null, updatedAt: new Date(),
@@ -137,6 +150,9 @@ export async function returnFallenAnswers(tx: Tx, ended: Task & { runId: string 
  * the line (answerCustody.hold). */
 export async function holdFallenAnswersAtStop(tx: Tx, stopped: Task & { runId: string }, pressedAt: string) {
   const at = new Date(pressedAt);
+  // What only the parking of the task held, a Stop holds from now on: for its person's next message or Retry.
+  await tx.update(wake).set({ payload: sql`${wake.payload} - ${HELD_BY_PARKING}::text` }).where(and(eq(wake.companyId, stopped.companyId), eq(wake.agentId, stopped.agentId),
+    sql`${wake.payload}->>'issueId' = ${stopped.issueId}`, eq(wake.status, "deferred_issue_execution"), isNull(wake.runId), sql`${wake.payload} ? ${HELD_BY_PARKING}::text`));
   for (const answer of await owedAnswers(tx, stopped, stopped.runId)) if (answer.answeredAt! <= at) await hold(tx, stopped, answer, at);
 }
 
@@ -179,6 +195,21 @@ export async function holdFallenAnswers(tx: Tx, next: Task & { userId: string | 
     }
     await hold(tx, next, answer);
   }
+}
+
+/** The run's first turn is about to go out, and the caller holds the task, its requests and the run. What only the parking of the task holds for the person
+ * that the turn works for goes along with it, without a message of theirs. Not before: until then the run's person can still change, when another person's
+ * message joins it or the turns go on for somebody else. A session control opens without the task's own input. */
+export async function takeParkedAnswers(tx: Tx, turn: Task & { runId: string }) {
+  const [of] = await tx.select({ personId: run.responsibleUserId, requestId: run.wakeupRequestId }).from(run).where(and(eq(run.companyId, turn.companyId), eq(run.id, turn.runId),
+    sql`not coalesce(${run.contextSnapshot}, '{}'::jsonb) ?| ${sql.param(SESSION_CONTROLS)}::text[]`));
+  if (!of?.personId || !of.requestId) return;
+  const rows = await tx.select({ id: delivery.id }).from(delivery).innerJoin(wake, and(eq(wake.companyId, delivery.companyId), eq(wake.agentId, turn.agentId),
+    eq(wake.idempotencyKey, delivery.correlationId), eq(wake.status, "deferred_issue_execution"), isNull(wake.runId)))
+    .where(and(eq(delivery.companyId, turn.companyId), eq(delivery.issueId, turn.issueId), eq(delivery.status, "held"), eq(delivery.answeringUserId, of.personId),
+      custodyParts.inCurrentConversationGeneration, sql`(${wake.payload}->>${HELD_BY_PARKING}::text)::timestamptz = ${delivery.heldAt}`)).for("update", { of: delivery });
+  if (rows.length) await tx.update(delivery).set({ status: "reserved", targetRunId: turn.runId, targetTurnId: null, authorizingReceiptId: of.requestId, deliveryMode: "coalesced",
+    attemptCount: custodyParts.nextGeneration, updatedAt: new Date() }).where(and(eq(delivery.companyId, turn.companyId), inArray(delivery.id, rows.map(row => row.id))));
 }
 
 /** The cards whose answer starts once more after this run, and was given by somebody else than the person the run works for. */
