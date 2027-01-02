@@ -325,3 +325,32 @@ test("a plain message file reference in prose keeps its file chip and opens the 
     await page.screenshot({ path: testInfo.outputPath("plain-prose-file-open.png"), fullPage: true });
   } finally { await f.restore(); }
 });
+
+test("a web link in a plain message ends before a closing bracket that is not part of the address", async ({ page, request }) => {
+  const f = await setup(request);
+  const cases = [
+    ["[see https://example.com/list[1]]", "https://example.com/list[1]"],
+    ["see https://example.com/list[1]", "https://example.com/list[1]"],
+    ["[https://example.com/a]", "https://example.com/a"],
+    ["(https://example.com/a_(b))", "https://example.com/a_(b)"],
+  ] as const;
+  const check = async () => {
+    for (const [index, [typed, address]] of cases.entries()) {
+      const message = page.getByTestId("task-chat-human-bubble").nth(index).locator('[data-body-format="plain"]');
+      await expect(message).toHaveText(typed, { timeout: 30_000 });
+      await expect(message.locator("a")).toHaveCount(1);
+      await expect.soft(message.locator("a")).toHaveAttribute("href", address);
+    }
+  };
+  try {
+    await page.goto(f.route);
+    for (const [index, [typed]] of cases.entries()) {
+      await send(page, typed);
+      await idle(request, f.chatPath, index + 1);
+    }
+    await check();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await check();
+  } finally { await f.restore(); }
+});

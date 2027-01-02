@@ -11,6 +11,8 @@ export function heartbeatExternalProvider(input: {
   const provider = persisted !== undefined
     ? parseNativeExecutionInput(persisted).provider.kind
     : input.agent.adapterType === "paperclip_runner" ? parseObject(input.agent.adapterConfig).provider : null;
+  // On the wire a person's own computer is a Muse worker, so its runs carry that kind.
+  if (provider === "own_computer") return "muse";
   return provider === "openai_dot" || provider === "grok_bot" || provider === "muse" ? provider : null;
 }
 
