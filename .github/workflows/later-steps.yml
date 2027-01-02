@@ -1,0 +1,335 @@
+# Throwaway: every later step of two jobs on two commits, each also after a red one. Never for landing.
+name: later steps
+'on':
+  push:
+    branches:
+    - ci/later-steps
+permissions:
+  contents: read
+jobs:
+  policy:
+    name: policy on ${{ matrix.at }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - at: group and two commits
+          sha: c87473b04d21b5fab04bd42b9d075f0c5edea873
+        - at: group
+          sha: c38f1648cafeea0c7608bdae529213116789c4e7
+        - at: join
+          sha: 0672715ccc44eb52e3c17f7656d6e2c71dc6160a
+    env:
+      PAPERCLIP_CI_PROFILE: ''
+      PAPERCLIP_CI_PROFILE_JOB: policy
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+        ref: ${{ matrix.sha }}
+    - name: Select compatible Node test command
+      run: |
+        # A rerun can use this trusted workflow with a pre-feature checkout.
+        if [[ -f scripts/ci-profile/node-test.mjs ]]; then
+          echo 'CI_NODE_TEST=scripts/ci-profile/node-test.mjs' >> "$GITHUB_ENV"
+        else
+          echo 'CI_NODE_TEST=--test' >> "$GITHUB_ENV"
+        fi
+      if: ${{ !cancelled() }}
+    - name: Setup Node.js for pnpm bootstrap
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version-file: .nvmrc
+        package-manager-cache: false
+      if: ${{ !cancelled() }}
+    - name: Check preinstalled pnpm
+      id: pnpm_preinstalled
+      run: |
+        expected="$(node -e 'const m = /^pnpm@([^+\s]+)(?:\+.*)?$/.exec(JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).packageManager || ""); process.stdout.write(m ? m[1] : "");')"
+        if [ -x "$HOME/setup-pnpm/node_modules/.bin/pnpm" ] && [ -n "$expected" ] && [ "$("$HOME/setup-pnpm/node_modules/.bin/pnpm" --version 2>/dev/null || true)" = "$expected" ]; then
+          echo "PNPM_HOME=$HOME/setup-pnpm/node_modules/.bin" >> "$GITHUB_ENV"
+          echo "$HOME/setup-pnpm/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "hit=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+        fi
+      if: ${{ !cancelled() }}
+    - name: Setup pnpm
+      if: ${{ !cancelled() && (steps.pnpm_preinstalled.outputs.hit != 'true') }}
+      uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+      env:
+        NPM_CONFIG_AUDIT: 'false'
+        NPM_CONFIG_FUND: 'false'
+        NPM_CONFIG_UPDATE_NOTIFIER: 'false'
+      with:
+        version: 9.15.4
+        run_install: false
+    - name: Validate migration ordering against target branch
+      if: ${{ !cancelled() }}
+      run: |
+        base_sha="53a62dd7a29b070b03506a4f9de4bef13b72733e"
+        if [[ "pull_request" == 'merge_group' ]]; then
+          base_sha="$(git rev-parse origin/master)"
+        fi
+        node .github/scripts/check-pr-migration-order.mjs \
+          "$base_sha" \
+          "${{ matrix.sha }}"
+    - name: Validate Dockerfile deps stage
+      run: |
+        node ./scripts/check-docker-deps-stage.mjs
+        node "$CI_NODE_TEST" ./scripts/docker-deps-postinstall.test.mjs
+      if: ${{ !cancelled() }}
+    - name: Validate Node version policy
+      run: pnpm check:node-version
+      if: ${{ !cancelled() }}
+    - name: Reject git push in adapter/runtime code
+      run: node ./scripts/check-no-git-push.mjs
+      if: ${{ !cancelled() }}
+    - name: Test no-git-push check
+      run: node "$CI_NODE_TEST" ./scripts/check-no-git-push.test.mjs
+      if: ${{ !cancelled() }}
+    - name: Validate feature module boundaries
+      run: pnpm check:module-boundaries
+      if: ${{ !cancelled() }}
+    - name: Test feature module boundary check
+      run: node "$CI_NODE_TEST" ./scripts/check-module-boundaries.test.mjs
+      if: ${{ !cancelled() }}
+    - name: Reject raw query-error rendering
+      run: node scripts/check-query-error-rendering.mjs --enforce --summary
+      if: ${{ !cancelled() }}
+    - name: Test query-error rendering check
+      run: node "$CI_NODE_TEST" ./scripts/check-query-error-rendering.test.mjs
+      if: ${{ !cancelled() }}
+    - name: Test PR quality-gate scripts
+      run: node "$CI_NODE_TEST" '.github/scripts/tests/*.test.mjs'
+      if: ${{ !cancelled() }}
+    - name: Test general-server shard partition
+      run: |
+        tests=(./scripts/__tests__/run-vitest-stable-shard.test.mjs)
+        if [[ -f ./scripts/__tests__/run-vitest-stable-pr-mode.test.mjs ]]; then tests+=(./scripts/__tests__/run-vitest-stable-pr-mode.test.mjs); fi
+        if [[ -f ./scripts/__tests__/run-vitest-stable-fork-native-suites.test.mjs ]]; then tests+=(./scripts/__tests__/run-vitest-stable-fork-native-suites.test.mjs); fi
+        node "$CI_NODE_TEST" "${tests[@]}"
+      if: ${{ !cancelled() }}
+    - name: Test e2e shard partition
+      run: node "$CI_NODE_TEST" ./scripts/__tests__/e2e-shard.test.mjs
+      if: ${{ !cancelled() }}
+    - name: Check CI test budget policy
+      run: |
+        if [[ -f ./scripts/check-test-budget.mjs ]]; then
+          base_sha="53a62dd7a29b070b03506a4f9de4bef13b72733e"
+          if [[ -n "$base_sha" ]]; then
+            node ./scripts/check-test-budget.mjs --base "$base_sha"
+          else
+            node ./scripts/check-test-budget.mjs
+          fi
+        fi
+        if [[ -f ./scripts/check-test-budget.test.mjs ]]; then
+          node "$CI_NODE_TEST" ./scripts/check-test-budget.test.mjs
+        fi
+      if: ${{ !cancelled() }}
+    - name: Test release verify workflow wiring
+      run: |
+        tests=(./scripts/__tests__/release-verify-workflow.test.mjs ./scripts/__tests__/eval-schedule-monitor.test.mjs ./scripts/__tests__/prepare-runner-release-image.test.mjs ./scripts/cloud-source-verification.test.mjs ./scripts/cloud-readiness-runner-loss.test.mjs ./scripts/standard-image-contract.test.mjs ./scripts/reuse-canary-image.test.mjs)
+        for test in ./scripts/github-actions-rate-limit.test.mjs ./scripts/docker-image-metadata.test.mjs; do
+          if [[ -f "$test" ]]; then tests+=("$test"); fi
+        done
+        if [[ -f ./scripts/verify-canary-provenance.test.mjs ]]; then tests+=(./scripts/verify-canary-provenance.test.mjs); fi
+        node "$CI_NODE_TEST" "${tests[@]}"
+      if: ${{ !cancelled() }}
+    - name: Test merge-queue workflow wiring
+      run: |
+        tests=()
+        for test in ./scripts/merge-group-image.test.mjs ./scripts/__tests__/merge-queue-checks-workflow.test.mjs ./scripts/application-node-policy.test.mjs ./scripts/ci/merge-queue-health.test.mjs ./scripts/ci/vitest-retry.test.mjs; do
+          if [[ -f "$test" ]]; then tests+=("$test"); fi
+        done
+        if (( ${#tests[@]} > 0 )); then node "$CI_NODE_TEST" "${tests[@]}"; fi
+      if: ${{ !cancelled() }}
+    - name: Test the count of own reds
+      run: node "$CI_NODE_TEST" ./scripts/ci/ci-count.integration.test.mjs
+      if: ${{ !cancelled() }}
+    - name: Test the search for the landing behind a red
+      run: node "$CI_NODE_TEST" ./scripts/ci/line-reds.integration.test.mjs
+      if: ${{ !cancelled() }}
+    - name: Test standalone package build concurrency
+      run: node "$CI_NODE_TEST" ./scripts/__tests__/build-standalone-concurrency.test.mjs
+      if: ${{ !cancelled() }}
+    - name: Validate release package manifest
+      run: node ./scripts/release-package-map.mjs check
+      if: ${{ !cancelled() }}
+    - name: Verify release package bootstrap for changed manifests
+      if: ${{ !cancelled() }}
+      env:
+        BOOTSTRAP_BASE_SHA: 53a62dd7a29b070b03506a4f9de4bef13b72733e
+        BOOTSTRAP_HEAD_SHA: ${{ matrix.sha }}
+      run: |
+        mapfile -t changed_paths < <(git diff --name-only "${BOOTSTRAP_BASE_SHA}...${BOOTSTRAP_HEAD_SHA}")
+        PAPERCLIP_RELEASE_BOOTSTRAP_BASE_SHA="${BOOTSTRAP_BASE_SHA}" \
+          node ./scripts/check-release-package-bootstrap.mjs "${changed_paths[@]}"
+    - name: Validate dependency resolution
+      run: pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+      if: ${{ !cancelled() }}
+  typecheck_release_registry:
+    name: typecheck_release_registry on ${{ matrix.at }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - at: group and two commits
+          sha: c87473b04d21b5fab04bd42b9d075f0c5edea873
+        - at: group
+          sha: c38f1648cafeea0c7608bdae529213116789c4e7
+        - at: join
+          sha: 0672715ccc44eb52e3c17f7656d6e2c71dc6160a
+    env:
+      CI_PLAN: ''
+      PAPERCLIP_CI_BASE_SHA: 53a62dd7a29b070b03506a4f9de4bef13b72733e
+      PAPERCLIP_CI_FULL: '1'
+      PAPERCLIP_CI_PROFILE: ''
+      PAPERCLIP_CI_PROFILE_JOB: Typecheck + Release Registry
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+        ref: ${{ matrix.sha }}
+    - name: Setup Node.js for pnpm bootstrap
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version-file: .nvmrc
+        package-manager-cache: false
+      if: ${{ !cancelled() }}
+    - name: Check preinstalled pnpm
+      id: pnpm_preinstalled
+      run: |
+        expected="$(node -e 'const m = /^pnpm@([^+\s]+)(?:\+.*)?$/.exec(JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).packageManager || ""); process.stdout.write(m ? m[1] : "");')"
+        if [ -x "$HOME/setup-pnpm/node_modules/.bin/pnpm" ] && [ -n "$expected" ] && [ "$("$HOME/setup-pnpm/node_modules/.bin/pnpm" --version 2>/dev/null || true)" = "$expected" ]; then
+          echo "PNPM_HOME=$HOME/setup-pnpm/node_modules/.bin" >> "$GITHUB_ENV"
+          echo "$HOME/setup-pnpm/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "hit=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+        fi
+      if: ${{ !cancelled() }}
+    - name: Setup pnpm
+      if: ${{ !cancelled() && (steps.pnpm_preinstalled.outputs.hit != 'true') }}
+      uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+      env:
+        NPM_CONFIG_AUDIT: 'false'
+        NPM_CONFIG_FUND: 'false'
+        NPM_CONFIG_UPDATE_NOTIFIER: 'false'
+      with:
+        version: 9.15.4
+    - name: Restore materialized dependencies and shared builds
+      if: ${{ !cancelled() && (hashFiles('.github/actions/setup-ci-dependencies/action.yml') != '') }}
+      uses: ./.github/actions/setup-ci-dependencies
+    - name: Pin the Runner Rust workspace path
+      id: runner_rust_workspace
+      run: |
+        set -euo pipefail
+        pinned="$HOME/paperclip-runner-rust"
+        # A symlink here is removed as a link, never followed into the checkout.
+        rm -rf "$pinned"
+        ln -s "$GITHUB_WORKSPACE/packages/paperclip-runner/runner" "$pinned"
+        echo "path=$pinned" >> "$GITHUB_OUTPUT"
+      if: ${{ !cancelled() }}
+    - name: Select the pinned Runner Rust toolchain
+      working-directory: packages/paperclip-runner
+      run: |
+        set -uo pipefail
+
+        # release-verify.yml runs on a single post-merge fleet image; the
+        # gate here can route to ubuntu-latest or the public PR fleet, so
+        # this tolerates an image without rustup instead of failing every
+        # pull request. Without the pin the cache key simply will not match.
+        if ! command -v rustup >/dev/null 2>&1; then
+          echo '::notice title=Runner Rust cache::rustup is unavailable; building with the image default toolchain'
+          exit 0
+        fi
+
+        rustup show
+        toolchain="$(rustup show active-toolchain | awk '{print $1}')"
+        echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+
+        # rust-cache hashes every installed toolchain into the cache key, not
+        # only the active one. Each runner image also ships its own stable
+        # Rust, and those disagree across images: 1.98.0 on the RunsOn fleets
+        # against 1.98.1 on ubuntu-latest. Two runners that agreed on the pin
+        # therefore still computed different keys, and every GitHub-hosted
+        # pull request missed this cache while the fleet hit it. Remove every
+        # toolchain except the pin, so the key depends on the pinned compiler
+        # and the lockfile alone rather than on what the image happens to
+        # carry. Keep this block identical in both workflows: the reader and
+        # the writer must agree or the key matches nothing.
+        extra_toolchains="$(rustup toolchain list | awk '{print $1}' | grep -vx "$toolchain" || true)"
+        if [ -n "$extra_toolchains" ]; then
+          echo "$extra_toolchains" | xargs -n1 rustup toolchain uninstall \
+            || echo '::notice title=Runner Rust cache::could not remove an extra toolchain; the cache key may not match'
+        fi
+        rustup toolchain list
+      if: ${{ !cancelled() }}
+    - name: Restore Runner Rust dependencies (read only)
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      with:
+        workspaces: ${{ steps.runner_rust_workspace.outputs.path }} -> target
+        shared-key: release-runner-v2-${{ hashFiles('packages/paperclip-runner/runner/Cargo.toml', '.cargo/config', '.cargo/config.toml', 'packages/.cargo/config', 'packages/.cargo/config.toml', 'packages/paperclip-runner/.cargo/config', 'packages/paperclip-runner/.cargo/config.toml', 'packages/paperclip-runner/runner/.cargo/config', 'packages/paperclip-runner/runner/.cargo/config.toml') }}
+        cache-workspace-crates: false
+        cache-bin: false
+        save-if: false
+      if: ${{ !cancelled() }}
+    - name: Compute the Runner release crate cache key
+      id: runner_release_crate_key
+      run: echo "scope=$(node scripts/runner-release-crate-cache.mjs scope)" >> "$GITHUB_OUTPUT"
+      if: ${{ !cancelled() }}
+    - name: Restore the Runner release crate (read only)
+      id: runner_release_crate
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          packages/paperclip-runner/runner/target/release/.fingerprint/paperclip-runner-core-*
+          packages/paperclip-runner/runner/target/release/deps/libpaperclip_runner_core-*
+          packages/paperclip-runner/runner/target/release/deps/paperclip_runner_core-*.d
+          packages/paperclip-runner/runner/target/release/deps/paperclip_runnerd-*
+          packages/paperclip-runner/runner/target/release/paperclip-runnerd
+          packages/paperclip-runner/runner/target/release/paperclip-runnerd.d
+          packages/paperclip-runner/runner/target/release/.fingerprint/paperclip-process-table-*
+          packages/paperclip-runner/runner/target/release/deps/libpaperclip_process_table-*
+          packages/paperclip-runner/runner/target/release/deps/paperclip_process_table-*.d
+        key: runner-release-crate-v1-${{ steps.runner_release_crate_key.outputs.scope }}-${{ hashFiles('packages/paperclip-runner/rust-toolchain.toml', 'packages/paperclip-runner/acpx-profiles.json', 'packages/paperclip-runner/antigravity-distributions.json', 'packages/paperclip-runner/runner/Cargo.toml', 'packages/paperclip-runner/runner/Cargo.lock', 'packages/paperclip-runner/runner/crates/**', 'packages/paperclip-runner/protocol/**', 'packages/paperclip-runner/test-fixtures/**', 'packages/paperclip-runner/test/fixtures/**', 'tests/runner-e2e/fixtures/**') }}
+      if: ${{ !cancelled() }}
+    - name: Mark the restored Runner release crate current
+      if: ${{ !cancelled() && (steps.runner_release_crate.outputs.cache-hit == 'true') }}
+      run: node scripts/runner-release-crate-cache.mjs mark-current
+    - name: Restore prebuilt Runner dist (read only)
+      id: runner_dist
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          packages/paperclip-runner/dist
+          packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
+          packages/paperclip-eval-kernel/dist
+        key: runner-dist-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.base.json', 'patches/**', 'packages/shared/src/**', 'packages/adapter-utils/src/**', 'packages/plugins/sdk/src/**', 'packages/paperclip-runner/package.json', 'packages/paperclip-runner/tsconfig*.json', 'packages/paperclip-runner/rust-toolchain.toml', 'packages/paperclip-runner/acpx-profiles.json', 'packages/paperclip-runner/antigravity-distributions.json', 'packages/paperclip-runner/cursor-*.json', 'packages/paperclip-runner/src/**', 'packages/paperclip-runner/scripts/**', 'packages/paperclip-runner/protocol/**', 'packages/paperclip-runner/spec/**', 'packages/paperclip-runner/runner/Cargo.toml', 'packages/paperclip-runner/runner/Cargo.lock', 'packages/paperclip-runner/runner/crates/**', 'packages/paperclip-runner/test-fixtures/**', 'packages/paperclip-runner/test/fixtures/**', 'packages/paperclip-eval-kernel/package.json', 'packages/paperclip-eval-kernel/tsconfig*.json',
+          'packages/paperclip-eval-kernel/src/**') }}
+      if: ${{ !cancelled() }}
+    - name: Restore incremental typecheck cache (read only)
+      id: typecheck_incremental
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          server/node_modules/.cache/paperclip-typecheck
+          ui/node_modules/.cache/paperclip-ui.tsbuildinfo
+        key: typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-53a62dd7a29b070b03506a4f9de4bef13b72733e
+        restore-keys: |
+          typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-
+      if: ${{ !cancelled() }}
+    - name: Typecheck, CLI guidance safety and release registry tests
+      if: ${{ !cancelled() && (hashFiles('scripts/ci-typecheck-lane.mjs') != '') }}
+      env:
+        PAPERCLIP_RUNNER_CRATE_RESTORED: ${{ steps.runner_release_crate.outputs.cache-hit }}
+      run: node scripts/ci-typecheck-lane.mjs
