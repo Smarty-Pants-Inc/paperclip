@@ -185,7 +185,7 @@ import {
 } from "../peer-ipc.js";
 import { runningProcesses } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
-import { resumePreservedResultFinalization } from "../preserved-result-finalization.js";
+import { ownResultCommitted, resumePreservedResultFinalization } from "../preserved-result-finalization.js";
 import { isNativeRunnerOwnershipHeld, nativeManualAdmissionOwnerColumns, nativeRunnerOwnershipNotHeldCondition,
   NativeRunnerOwnershipUnverifiedError, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "../native-runtime/native-runner-ownership.js";
 import { NATIVE_STOP_ACK_WAIT_MS, waitForRecordedNativeCancellation } from "../native-runtime/native-cancellation-delivery.js";
@@ -1584,6 +1584,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           // Fork: a message that came back when somebody else's Stop ended the server's start waits for no recovery, only for the turns before it.
           // It keeps the wait that says so: with the general one it would stay for good once the task is done.
           if (!waitNamed && waitsAfterStoppedStart(wake)) continue;
+          // Fork: this run's own result is booked by now, so its end brings the message along, and after a restart the pass over what was left
+          // behind does. The general wait would be written over a wait that still names the run's hold. The release leaves such a message to that
+          // hold, and on a task that the result has finished nobody starts it any more. So the message keeps the wait it has.
+          if (!waitNamed && !wait && payload.executionWait && await ownResultCommitted(db, run.companyId, run.id)) continue;
           wait ??= unnamedExecutionWait((await getExecutionBlocker(db, run.companyId, issueId))?.recoveryActionId);
           await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, wait);
           // R53: a person's message saved while recovery ran asks for the Retry that

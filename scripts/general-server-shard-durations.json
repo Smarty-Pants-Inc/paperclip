@@ -2875,6 +2875,7 @@
     "server/src/services/native-runtime/message-after-lost-files.fork.integration.test.ts": 249906,
     "server/src/services/native-runtime/message-during-rescue.fork.integration.test.ts": 429072,
     "server/src/services/native-runtime/message-during-rescue.part-2.fork.integration.test.ts": 251298,
+    "server/src/services/native-runtime/message-while-rescue-settles.fork.integration.test.ts": 285000,
     "server/src/services/native-runtime/message-while-files-are-saved.fork.integration.test.ts": 355897,
     "server/src/services/native-runtime/missing-saved-folder.fork.integration.test.ts": 873737,
     "server/src/services/native-runtime/missing-saved-folder.part-2.fork.integration.test.ts": 779419,

@@ -115,6 +115,15 @@ export async function canResumePreservedResultFinalization(db: Db, companyId: st
     : await readApplicableResult(db, companyId, runId, false)) !== null;
 }
 
+/** Fork: whether this run's own accepted, succeeded result is committed. The run's row can still say `failed` then: it follows a moment later. */
+export async function ownResultCommitted(db: Db, companyId: string, runId: string): Promise<boolean> {
+  const [committed] = await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).innerJoin(nativeRunResults, and(
+    eq(nativeRunResults.id, nativeRunFinalizations.resultId), eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId),
+    eq(nativeRunResults.schemaStatus, "accepted"), sql`${nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson)} = 'succeeded'`,
+  )).where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.phase, "committed")));
+  return Boolean(committed);
+}
+
 /** Re-enter the existing finalizer only after preservation. This does not
  * recreate a result, grant an executor budget, or apply it over newer work. */
 export async function resumePreservedResultFinalization(db: Db, companyId: string, runId: string) {
