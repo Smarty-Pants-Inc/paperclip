@@ -485,7 +485,7 @@ suite("a write without a clear answer, and the agent's later runs", () => {
         await service.createStdioCommandTemplate(companyId, { templateId: "admin.posts", name: "Posts", command: "node", args: [program], envKeys: [],
           tools: [{ name: "list_posts", description: "List", annotations: { readOnlyHint: true } }, { name: "create_post", description: "Post", annotations: { readOnlyHint: false } }] }, admin);
         const [application] = await db.insert(toolApplications).values({ companyId, applicationKey: `app-${randomUUID().slice(0, 8)}`, name: "Posts", type: "mcp_stdio", status: "active" }).returning();
-        const connection = await service.createConnection(companyId, { applicationId: application!.id, name: "Posts", transport: "local_stdio", config: { templateId: "admin.posts" }, enabled: true, status: "active" } as Parameters<typeof service.createConnection>[1]);
+        const connection = await service.createConnection(companyId, { applicationId: application!.id, name: "Posts", transport: "local_stdio", config: { templateId: "admin.posts" }, enabled: true, status: "active" } as unknown as Parameters<typeof service.createConnection>[1]);
         await service.refreshCatalog(connection.id);
         await db.update(toolCatalogEntries).set({ status: "active" }).where(eq(toolCatalogEntries.connectionId, connection.id));
         const worker = await agentOf(start(), companyId, connection.id);
@@ -522,7 +522,7 @@ suite("a write without a clear answer, and the agent's later runs", () => {
       const manifest = pluginManifestV1Schema.parse({ id: "example.posts", apiVersion: 1, version: "1.0.0", displayName: "Posts", description: "Posts", author: "Tests", categories: ["connector"],
         capabilities: ["connectors.provide"], entrypoints: { worker: "worker.js" }, apps: [{ schemaVersion: 1, slug: "posts", name: "Posts", description: "Posts", categories: ["developer"],
           branding: { logoUrl: "/brands/apps/api-key-generic.svg" }, urlPatterns: [], methods: [method] }] });
-      await db.insert(plugins).values({ pluginKey: manifest.id, packageName: "@test/posts", version: "1.0.0", manifestJson: manifest, status: "ready" });
+      await db.insert(plugins).values({ pluginKey: manifest.id, packageName: "@test/posts", version: "1.0.0", manifestJson: manifest as unknown as typeof plugins.$inferInsert.manifestJson, status: "ready" });
       let posted = 0, dies = false;
       setPluginConnectorWorkers({ isRunning: () => true, getWorker: () => ({ status: "running" }), call: async (_id: string, _method: string, params: { toolName: string }) => {
         if (params.toolName === "list_posts") return { content: `${posted} posts` };
