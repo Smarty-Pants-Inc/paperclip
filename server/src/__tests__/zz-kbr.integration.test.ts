@@ -195,6 +195,7 @@ describe("a run started again before its provider conversation opened", () => {
       void exited.then(() => reject(new Error(`The server exited before it was ready ${child.exitCode} ${child.signalCode}`)));
       for (const stream of [child.stdout!, child.stderr!]) createInterface({ input: stream }).on("line", line => {
         output.push(line.slice(0, 300));
+        if (process.env.DIAG_OUT && /not_accepted|fresh.session|session reset|resume refused|authority_indeterminate|sandbox lease|Sandbox|replacement|stop_unproven|restore/i.test(line)) void import("node:fs").then(fs => fs.appendFileSync(process.env.DIAG_OUT!, JSON.stringify({ log: line.replace(/\u001b\[[0-9;]*m/g, "").slice(0, 900) }) + "\n"));
         if (output.length > 200) output.shift();
         if (line.includes("Server startup recovery complete")) { started.ready = true; resolve(); }
       });
