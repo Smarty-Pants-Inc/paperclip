@@ -2,10 +2,10 @@
 // same conversation, whoever begins it. Real queue, PostgreSQL, executor, Runner and archive scripts. The provider is a
 // stand-in at its plug-in's RPC edge, and the model does not answer the resume.
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { chmod, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
@@ -31,6 +31,17 @@ import { liveWarmConversationOwner } from "./native-restart-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { LOST_SAVE } from "./unread-saved-conversation.fork.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
+
+// A disk that doesn't keep what is written to it: what a case does to a copy that was just fetched from the store.
+const disk = vi.hoisted(() => ({ afterFetch: undefined as undefined | (() => Promise<void>) }));
+vi.mock("./native-harness-backup-publication.js", async original => {
+  const actual = await original<typeof import("./native-harness-backup-publication.js")>();
+  return { ...actual, placeRestoredNativeHarnessBackup: async (input: Parameters<typeof actual.placeRestoredNativeHarnessBackup>[0]) => {
+    const placed = await actual.placeRestoredNativeHarnessBackup(input);
+    await disk.afterFetch?.();
+    return placed;
+  } };
+});
 
 const WORDS = "Check April too.";
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -59,7 +70,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await signals.ready();
   });
   let stopSignals: undefined | (() => Promise<void>);
-  afterEach(async () => { await stopSignals?.(); stopSignals = undefined; delete store.refuse; await t?.close(); });
+  afterEach(async () => { await stopSignals?.(); stopSignals = undefined; delete store.refuse; delete disk.afterFetch; await t?.close(); });
 
   /** One finished turn. Its session then closes as idle and its box stops, as before a message on the next morning. */
   async function sleepingConversation() {
@@ -568,24 +579,93 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(new Set((await t.opens()).map(open => open.thread)).size).toBe(1);
   }, 400_000);
 
-  boxIt("an older version in the sandbox isn't gone on with either when the server's own copy has lost its entries and the store calls every save gone: a new conversation answers and says so", async () => {
-    const { second, one } = await twoTurnsAsleep(), copy = await ownCopy();
-    let live: string | undefined, file = "";
-    t.provider.beforeArchive = async path => {
-      if (live) return;
-      await writeFile(file = join(dirname(live = path), "pi-sessions", "model", "session.jsonl"), one);
-    };
-    await fall(() => t.say(WORDS), false, () => live);
-    expect(await savedRuns()).toEqual([second.id]);
-    // As after a crash of the computer: the file is as long as before, and no line of it can be read.
+  /** What can become of that file on this server's disk. Null: it is gone. */
+  const lines = (text: string) => text.trim().split("\n");
+  const DAMAGE = {
+    "one line break gone": whole => lines(whole).slice(0, -2).map(line => `${line}\n`).join("") + lines(whole).slice(-2).join("") + "\n",
+    "the last two lines gone": whole => lines(whole).slice(0, -2).map(line => `${line}\n`).join(""),
+    "the last two lines gone and letters changed": whole => lines(whole).slice(0, -2).map(line => `${line}\n`).join("").replaceAll("Checked", "Chexked"),
+    "the whole file gone": () => null,
+    // As after a crash of the computer: as long as before, and no line of it can be read.
+    "every byte zero": whole => "\0".repeat(Buffer.byteLength(whole)),
+  } satisfies Record<string, (whole: string) => string | null>;
+  async function damage(what: keyof typeof DAMAGE) {
+    const copy = await ownCopy(), whole = await readFile(copy, "utf8"), left = DAMAGE[what](whole);
+    expect(left).not.toBe(whole);
     await chmod(copy, 0o600);
-    await writeFile(copy, Buffer.alloc((await readFile(copy)).length));
-    await callEverySaveGone();
+    await (left === null ? rm(copy) : writeFile(copy, left));
+    return whole;
+  }
+
+  /** The next start that reaches the sandbox finds an older version of the conversation in it. */
+  function showOlder(one: string) {
+    const shown = { live: undefined as string | undefined, file: "" };
+    t.provider.beforeArchive = async path => {
+      if (shown.live) return;
+      await writeFile(shown.file = join(dirname(shown.live = path), "pi-sessions", "model", "session.jsonl"), one);
+    };
+    return shown;
+  }
+
+  /** The message is answered. Never without the last turn and without a word: with it, or in a new conversation that says so. */
+  async function answered(how: "with the last turn" | "in a new conversation that says so") {
     await expect.poll(async () => { await pass(20); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded" });
-    expect((await t.turns()).map(turn => turn.before), "never on without the last turn").toEqual([0, 1, 0]);
-    expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.startsWith("New session ·"))).toHaveLength(1);
-    expect(await readFile(file, "utf8"), "nothing was added to it").toBe(one);
+    const told = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.startsWith("New session ·"));
+    expect([(await t.turns()).map(turn => turn.before), told.length]).toEqual(how === "with the last turn" ? [[0, 1, 2], 0] : [[0, 1, 0], 1]);
+  }
+
+  boxIt.each([["one line break gone", "shows it whole again"], ["one line break gone", "still shows it"], ["the last two lines gone", "shows it whole again"],
+    ["the last two lines gone", "still shows it"], ["the last two lines gone and letters changed", "still shows it"], ["the whole file gone", "shows it whole again"],
+    ["the whole file gone", "still shows it"], ["every byte zero", "shows it whole again"], ["every byte zero", "still shows it"]] as const)(
+    "the save stays when the sandbox shows an older version and the store calls it gone, whatever became of the server's own file: %s, and the sandbox then %s", async (what, then) => {
+    const { second, one } = await twoTurnsAsleep(), whole = await damage(what);
+    await callEverySaveGone();
+    const shown = showOlder(one), fallen = await fall(() => t.say(WORDS), false, () => shown.live);
+    expect(await savedRuns()).toEqual([second.id]);
+    expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id)), "never, not even for a while").toEqual([]);
+    if (then === "shows it whole again") await writeFile(shown.file, whole);
+    await answered(then === "shows it whole again" ? "with the last turn" : "in a new conversation that says so");
+    if (then === "still shows it") expect(await readFile(shown.file, "utf8"), "nothing was added to it").toBe(one);
+  }, 400_000);
+
+  boxIt("the save stays when the store gives it out, but this server's disk doesn't keep it whole, while the sandbox shows an older version", async () => {
+    const { second, one } = await twoTurnsAsleep();
+    await damage("the last two lines gone");
+    let fetched = 0;
+    disk.afterFetch = async () => { fetched++; await damage("the last two lines gone"); };
+    const shown = showOlder(one), fallen = await fall(() => t.say(WORDS), false, () => shown.live);
+    expect(fetched).toBeGreaterThan(0);
+    expect(await savedRuns()).toEqual([second.id]);
+    expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id))).toEqual([]);
+    await answered("in a new conversation that says so");
+  }, 400_000);
+
+  boxIt.each(["every byte zero", "the last two lines gone and letters changed", "the whole file gone"] as const)(
+    "an older version in the sandbox isn't gone on with either when the server's own file is damaged only after the start fell, and the store calls every save gone: %s", async what => {
+    const { second, one } = await twoTurnsAsleep(), shown = showOlder(one);
+    await fall(() => t.say(WORDS), false, () => shown.live);
+    expect(await savedRuns()).toEqual([second.id]);
+    await damage(what);
+    await callEverySaveGone();
+    await answered("in a new conversation that says so");
+    expect(await readFile(shown.file, "utf8"), "nothing was added to it").toBe(one);
+  }, 400_000);
+
+  boxIt("a save from before the record of its conversation files stays beside an older version in the sandbox, too, when every byte of the server's own file is zero", async () => {
+    const { second, one } = await twoTurnsAsleep(), manifest = join(dirname(await ownCopy()), "../../../manifest.json");
+    const before = JSON.parse(await readFile(manifest, "utf8")) as Record<string, unknown>;
+    delete before.conversationFiles;
+    await writeFile(manifest, JSON.stringify(before));
+    const manifestSha256 = `sha256:${createHash("sha256").update(JSON.stringify(before)).digest("hex")}`;
+    await t.db.update(nativeHarnessBackups).set({ manifestSha256, reference: sql`${nativeHarnessBackups.reference} || ${JSON.stringify({ manifestSha256 })}::jsonb` })
+      .where(eq(nativeHarnessBackups.runId, second.id));
+    await damage("every byte zero");
+    await callEverySaveGone();
+    const shown = showOlder(one);
+    await fall(() => t.say(WORDS), false, () => shown.live);
+    expect(await savedRuns()).toEqual([second.id]);
+    await answered("in a new conversation that says so");
   }, 400_000);
 
   boxIt.each(["gives it out", "says once that it is gone"])("an older version of the conversation never becomes the save when the server's own copy is damaged: the store is asked, and %s", async says => {
