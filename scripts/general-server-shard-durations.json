@@ -197,7 +197,7 @@
     "server/src/__tests__/aggregator-app-discovery.test.ts": 796,
     "server/src/__tests__/aggregator-app-sync.test.ts": 13787,
     "server/src/__tests__/agy-account-audience.fork.integration.test.ts": 26122,
-    "server/src/__tests__/agy-launch-record.fork.integration.test.ts": 64317,
+    "server/src/__tests__/agy-launch-record.fork.integration.test.ts": 125883,
     "server/src/__tests__/agy-login.fork.integration.test.ts": 55617,
     "server/src/__tests__/agy-sign-in.fork.integration.test.ts": 11023,
     "server/src/__tests__/ai-auth-failure.test.ts": 8311,

@@ -6,6 +6,10 @@
 // (helpers/agy-operator-run.fork.ts). The harness uses the machine's own account, so this runs only on a
 // disposable hosted CI machine.
 //
+// The same harness shows that an agy agent with instruction files stays in one conversation from message to message.
+// That case is in this file, not in one of its own: each run needs the account's ~/.gemini for itself, and test files
+// run side by side.
+//
 // On the base, report the launch count and leak checks before asserting the missing record.
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -198,4 +202,24 @@ describe.skipIf(!onDisposableCiMachine)("operator-managed agy launch record, rea
       }
     } finally { await run.close(); }
   }, 300_000);
+});
+
+// Each run has its own copy of the agent's instruction files, and the agent's instructions name that copy, so the text
+// differs with every run. The Runner must still go on in the conversation that the first message began.
+describe.skipIf(!onDisposableCiMachine)("the conversation of an operator-managed agy agent with instruction files", () => {
+  it("goes on at the second message, with the second run's own copy of the files", async () => {
+    const instructions = "# Writer\nReply with one word.\n";
+    const run = await startAgyOperatorRun({ instructions, comments: ["Once more, please."], timeoutMs: 400_000 });
+    try {
+      expect(run.runs.map(({ status, errorCode }) => ({ status, errorCode }))).toEqual(Array(2).fill({ status: "succeeded", errorCode: null }));
+      const opened = (await readFile(join(run.home, ".gemini", "conversations"), "utf8")).trim().split("\n")
+        .map(line => JSON.parse(line) as { method: string; sessionId: string; files: string | null; entry: string | null });
+      expect(opened.map(({ method }) => method)).toEqual(["session/new", "session/resume"]);
+      expect(opened[1]!.sessionId).toBe(opened[0]!.sessionId);
+      for (const [index, { runId }] of run.runs.entries()) {
+        expect(opened[index]!.files).toContain(runId);
+        expect(opened[index]!.entry).toBe(instructions);
+      }
+    } finally { await run.close(); }
+  }, 500_000);
 });

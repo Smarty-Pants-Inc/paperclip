@@ -39,9 +39,25 @@ export const STAND_IN_AGY_REPLY = "Done. PCCONTROL-agy-stand-in-reply";
 /**
  * A stand-in for an installed agy (1.6.0). It answers --version and login --status, then speaks ACP: initialize,
  * session/new, and session/prompt with one reply (STAND_IN_AGY_REPLY) and end_turn. Every launch appends its argv
- * and update switch to <home>/.gemini/launches.
+ * and update switch to <home>/.gemini/launches, and every conversation it opens or resumes a line to
+ * <home>/.gemini/conversations: which one, and the agent's files that its instructions name, as it finds them there.
+ * With `handsIn` it also hands each message's work in, through the tool server that Paperclip named for the conversation.
  */
-export function standInAgy(nodePath = process.execPath): string {
+export function standInAgy(nodePath = process.execPath, handsIn = false): string {
+  const handIn = !handsIn ? "" : `
+let paperclip;
+async function handIn(prompt) {
+  const { completionContract, completion } = JSON.parse(prompt[0].text);
+  const ids = completionContract?.criteria.map(({ id }) => id) ?? completion.criterionIds;
+  const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+    ...Object.fromEntries((paperclip.headers ?? []).map(({ name, value }) => [name, value])) };
+  const call = (id, method, params) => fetch(paperclip.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) });
+  await call(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'stand-in', version: '1' } });
+  await call(2, 'tools/call', { name: 'paperclip_finish', arguments: { reportedWorkDisposition: 'done', summary: 'Done.',
+    completionClaim: { contractRevision: String((completionContract ?? completion).revision), objectiveSatisfied: true, remainingWork: [],
+      criteria: ids.map(criterionId => ({ criterionId, status: 'satisfied', evidenceRefs: [] })) },
+    evidence: [], verification: [], artifacts: [], attentionRequests: [] } });
+}`;
   return `#!${nodePath}
 const fs = require('node:fs');
 const store = process.env.HOME + '/.gemini';
@@ -49,8 +65,8 @@ fs.appendFileSync(store + '/launches', JSON.stringify([process.env.AGY_CLI_DISAB
 if (process.argv[2] === '--version') { console.log('1.6.0'); process.exit(0); }
 if (process.argv[2] === 'login' && process.argv[3] === '--status') process.exit(0);
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
-const model = ${JSON.stringify(ANTIGRAVITY_API_KEY_DEFAULT_MODEL)};
-require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+const model = ${JSON.stringify(ANTIGRAVITY_API_KEY_DEFAULT_MODEL)};${handIn}
+require('node:readline').createInterface({ input: process.stdin }).on('line', ${handsIn ? "async " : ""}line => {
   const { id, method, params } = JSON.parse(line);
   if (id === undefined) return;
   if (method === 'initialize') return send({ id, result: { protocolVersion: 1,
@@ -59,10 +75,17 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     authMethods: [{ id: 'oauth-personal', name: 'Google' }] } });
   if (method === 'session/new' || method === 'session/resume') {
     const sessionId = (params && params.sessionId) || require('node:crypto').randomUUID();
+    const text = params?._meta?.antigravity?.systemPrompt?.append ?? '';
+    const files = /persistent agent directory \\(AGENT_HOME\\) is (.+?)\\. This is the current/.exec(text)?.[1] ?? null;
+    let entry = null;
+    try { entry = files && fs.readFileSync(files + '/AGENTS.md', 'utf8'); } catch (error) { entry = error.code; }
+    ${handsIn ? "paperclip = params.mcpServers.find(server => server.name === 'paperclip');" : ""}
+    fs.appendFileSync(store + '/conversations', JSON.stringify({ method, sessionId, files, entry }) + '\\n');
     return send({ id, result: { sessionId, models: { currentModelId: model,
       availableModels: [{ modelId: model, name: 'Stand-in model' }] } } });
   }
   if (method === 'session/prompt') {
+    ${handsIn ? "await handIn(params.prompt);" : ""}
     send({ method: 'session/update', params: { sessionId: params.sessionId,
       update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ${JSON.stringify(STAND_IN_AGY_REPLY)} } } } });
     return send({ id, result: { stopReason: 'end_turn' } });
@@ -79,6 +102,8 @@ export interface AgyOperatorRun {
   runId: string;
   status: string;
   errorCode: string | null;
+  /** Every run of the task, in the order of its messages; the one above is the first. */
+  runs: Array<{ runId: string; status: string; errorCode: string | null }>;
   /** The account home the operator assigned: this machine's own. */
   home: string;
   /** The harness's own temporary directory (on a hosted machine it is inside the home). */
@@ -143,8 +168,11 @@ async function prepareLaunchArtifacts(root: string) {
   return { node, launchArtifacts: modes };
 }
 
-/** Starts one operator-managed agy run with the given stand-in, and resolves once the run has finished. */
-export async function startAgyOperatorRun(options: { executableName?: string; timeoutMs?: number } = {}): Promise<AgyOperatorRun> {
+/**
+ * Starts one operator-managed agy run with the given stand-in, and resolves once the run has finished. With
+ * `instructions` the agent has that AGENTS.md; each of `comments` is a further message, sent when the one before it is done.
+ */
+export async function startAgyOperatorRun(options: { executableName?: string; timeoutMs?: number; instructions?: string; comments?: string[] } = {}): Promise<AgyOperatorRun> {
   if (!onDisposableCiMachine) throw new Error("The agy operator run harness uses the machine's own account; it runs only on a disposable hosted CI machine.");
   const runnerd = defaultCapabilityRunnerdBinary();
   if (!existsSync(runnerd)) throw new Error(`The native Runner is not built: ${runnerd}`);
@@ -185,13 +213,13 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
     const stackHome = join(root, "stack-home");
     await mkdir(stackHome, { mode: 0o700 });
     const agyPath = join(bin, options.executableName ?? "agy");
-    await writeFile(agyPath, standInAgy(), { mode: 0o500 });
+    await writeFile(agyPath, standInAgy(process.execPath, Boolean(options.comments)), { mode: 0o500 });
     const { node, launchArtifacts } = await prepareLaunchArtifacts(root);
 
     database = await startEmbeddedPostgresTestDatabase("agy-operator-run-");
     const operatorKey = randomBytes(32);
     const input: AgyOperatorRunWorkerInput = { root, osUser: username, home, agyPath, connectionString: database.connectionString,
-      operatorKey: operatorKey.toString("hex") };
+      operatorKey: operatorKey.toString("hex"), instructions: options.instructions, comments: options.comments };
     const started = spawn(node, ["--import", createRequire(import.meta.url).resolve("tsx"),
       resolve(import.meta.dirname, "agy-operator-run.fork.test-worker.ts")],
     { cwd: resolve(import.meta.dirname, "../../.."), env: { ...stackEnvironment(), HOME: stackHome, PAPERCLIP_AGY_OPERATOR_RUN: JSON.stringify(input) },
@@ -215,7 +243,7 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
     const baseUrl = result.baseUrl as string;
     return {
       baseUrl, companyId: result.companyId as string, agentId: result.agentId as string, runId: result.runId as string,
-      status: result.status as string, errorCode: result.errorCode as string | null, home, root, agyPath, launchArtifacts,
+      status: result.status as string, errorCode: result.errorCode as string | null, runs: result.runs as AgyOperatorRun["runs"], home, root, agyPath, launchArtifacts,
       credentialFile: AGY_CREDENTIAL_FILE, credentialMarker,
       stderr: () => stderr,
       stdout: () => stdout,
