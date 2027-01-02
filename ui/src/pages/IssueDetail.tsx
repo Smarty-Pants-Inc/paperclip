@@ -1952,6 +1952,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const {
     data: linkedRunHistory,
     isPending: linkedRunsPending,
+    isFetching: linkedRunsFetching,
     isPlaceholderData: linkedRunsPlaceholder,
     isError: linkedRunsError,
     refetch: refetchLinkedRuns,
@@ -1972,9 +1973,20 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   // read the record once: its ending and any Stop mark decide what the page offers.
   const endedRunStatus = interruption?.observedRunStatus && isTerminalRunStatus(interruption.observedRunStatus) ? interruption.observedRunStatus : null;
   const endedRunRead = (Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs)?.find(run => run.runId === interruption?.observedRunId)?.status;
+  // Let a pending read (or its replacement on a reply event) settle first. If it
+  // still missed the ending, ask once, even when this window omits the run.
+  const missingEnding = endedRunStatus && endedRunRead !== endedRunStatus
+    ? `${interruption?.observedRunId}:${endedRunStatus}:${historyExpanded}` : null;
+  const requestedEnding = useRef<string | null>(null);
   useEffect(() => {
-    if (endedRunStatus && !linkedRunsPending && endedRunRead !== endedRunStatus) void refetchLinkedRuns();
-  }, [endedRunStatus, endedRunRead, linkedRunsPending, refetchLinkedRuns]);
+    if (!missingEnding) {
+      requestedEnding.current = null;
+      return;
+    }
+    if (linkedRunsPending || linkedRunsFetching || requestedEnding.current === missingEnding) return;
+    requestedEnding.current = missingEnding;
+    void refetchLinkedRuns({ cancelRefetch: false });
+  }, [missingEnding, linkedRunsPending, linkedRunsFetching, refetchLinkedRuns]);
   const observedRunIds = useMemo(() => [...new Set([
     ...comments.flatMap(comment => [comment.createdByRunId, comment.derivedCreatedByRunId]),
     ...(inputFacts.data ?? []).flatMap(event =>

@@ -2875,6 +2875,15 @@ function invalidateActivityQueries(
         // Continuous replies update run receipts without ending the run.
         // Hidden tabs have no foreground poll to hand the live answer over.
         if (action === "issue.comment_added" && actorType === "agent") {
+          // A full history request can share an older GET. An active recent window with data
+          // restarts on invalidation and uses a fresh GET; only its first or inactive read can join.
+          const cache = queryClient.getQueryCache();
+          const [full] = cache.findAll({ queryKey: queryKeys.issues.runs(ref), exact: true });
+          const [recent] = cache.findAll({ queryKey: recentIssueRunWindowQueryKey(ref), exact: true });
+          if (full) readAgainAfterInFlightRead(queryClient, full);
+          if (recent && (recent.state.data === undefined || !recent.isActive())) {
+            readAgainAfterInFlightRead(queryClient, recent);
+          }
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) });
         }
         // A server hold on a message (or its release) reaches the open page now, not on a reload.
