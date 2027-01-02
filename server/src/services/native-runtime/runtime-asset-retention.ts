@@ -101,9 +101,9 @@ export async function removeRuntimeAssetTree(directory: string) {
   if (!stat) return;
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Unsafe runtime asset directory");
   await fs.chmod(directory, 0o700);
+  // Fork: a link inside goes with the directory and is never followed. Refusing it kept a damaged directory in place for good.
   for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
     if (entry.isDirectory()) await removeRuntimeAssetTree(path.join(directory, entry.name));
-    else if (!entry.isFile()) throw new Error("Unsafe runtime asset entry");
   }
   await fs.rm(directory, { recursive: true });
 }

@@ -20,7 +20,8 @@ async function setup(request: APIRequestContext, home: string) {
   if (!settings.enableAgentChat) await json(await request.patch("/api/instance/settings/experimental", { data: { enableAgentChat: true } }));
   const skill = await json(await request.post(`/api/companies/${company.id}/skills`, { data: {
     name: "House rules", slug: "house-rules", description: "House rules",
-    markdown: "---\nname: house-rules\ndescription: House rules\n---\n\nRead references/deep/limits.md\n",
+    // Skills with the same text share one folder, so each test's skill has a text of its own.
+    markdown: `---\nname: house-rules\ndescription: House rules\n---\n\nRead references/deep/limits.md (${randomUUID()})\n`,
   } }));
   await json(await request.patch(`/api/companies/${company.id}/skills/${skill.id}/files`, { data: { path: "references/deep/limits.md", content: "100\n" } }));
   const notes = path.join(home, "notes"), skills = path.join(home, ".cursor/skills");
@@ -37,7 +38,7 @@ async function setup(request: APIRequestContext, home: string) {
   await expect.poll(async () => (await json(await request.get(`/api/agents/${agent.id}`))).lifecycleState, { timeout: 60_000 }).toMatch(/^(ready|active)$/);
   const chat = await json(await request.post(`/api/companies/${company.id}/chats/${agent.id}`, { data: {} }));
   return {
-    company, agent, link, pages: `/${company.issuePrefix}`,
+    company, agent, skill, link, pages: `/${company.issuePrefix}`,
     /** Put the link back the way a server from before the upgrade left it: to a folder of this skill's own old version. */
     linkFromBeforeTheUpgrade() {
       const old = path.join(path.dirname(process.env.PAPERCLIP_E2E_SERVER_CONFIG!), "skills", company.id, "__versions__", skill.id, randomUUID());
@@ -70,6 +71,20 @@ test("a damaged file in an agent's skill is whole again at its next run", async 
   fs.chmodSync(file, 0o644);
   fs.writeFileSync(file, "");
   await f.ask(page, "And now?", "The limit is 100. Your notes say: buy milk.");
+});
+
+test("a file in an agent's skill that became a link is whole again at its next run", async ({ page, request }, info) => {
+  const f = await setup(request, info.outputPath("home"));
+  await f.ask(page, "What is the limit?", "The limit is 100. Your notes say: buy milk.");
+  const folder = path.join(f.link, "references/deep"), file = path.join(folder, "limits.md"), other = info.outputPath("other.md");
+  fs.writeFileSync(other, "999\n");
+  fs.chmodSync(folder, 0o755);
+  fs.unlinkSync(file);
+  fs.symlinkSync(other, file);
+  // The person names the skill, so a run without it would fail.
+  await f.ask(page, `What does [house-rules](skill://${f.skill.id}) say now?`, "The limit is 100. Your notes say: buy milk.");
+  expect(fs.lstatSync(file).isFile(), "a file again, no link").toBe(true);
+  expect(fs.readFileSync(other, "utf8"), "the file it pointed to is untouched").toBe("999\n");
 });
 
 test("after an upgrade an agent reads the skill's present version", async ({ page, request }, info) => {
