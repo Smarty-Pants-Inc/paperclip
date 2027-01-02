@@ -724,7 +724,7 @@ function ProjectDetailContent() {
   }
 
   // Redirect bare /projects/:id to cached tab or default /issues
-  if (routeProjectRef && activeTab === null) {
+  if (routeProjectRef && activeTab === null && project) {
     let cachedTab: string | null = null;
     if (project?.id) {
       try { cachedTab = localStorage.getItem(`paperclip:project-tab:${project.id}`); } catch {}
