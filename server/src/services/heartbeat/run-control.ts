@@ -5,7 +5,7 @@ import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
 import { preTurnRetrySession } from "../native-runtime/pre-turn-session.js";
-import { answerCameBack, returnedMessageKeepsConversation, returnedMessageMayStart, returnInputOfFallenCrashStart, startItCameBackFrom, waitsAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
+import { answerCameBack, returnedMessageKeepsConversation, returnedMessageMayStart, returnInputOfFallenCrashStart, waitsAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
@@ -1474,13 +1474,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // person's goes on in it. The fallen start is named, so the page says that the conversation could not be continued, and not that somebody
       // asked for a new one.
       // So does the message after a start that somebody else stopped before it had a Runner: that start has a hold of its own then.
-      // After two falls, both runs look for what waits once their files are saved, at the same time. Whichever comes first, the later start decides.
-      const fallen = returned ? run : await startItCameBackFrom(db, run, issueId, wake);
-      if (fallen && (fallen.status !== "cancelled" || (await getExecutionBlocker(db, run.companyId, issueId))?.runId === fallen.id)) context = await returnedMessageKeepsConversation(db, fallen, issueId,
+      if (returned && (run.status !== "cancelled" || (await getExecutionBlocker(db, run.companyId, issueId))?.runId === run.id)) context = await returnedMessageKeepsConversation(db, run, issueId,
         { personId: requestedByActorId, byPerson: wake.requestedByActorType === "user", commentId: commentId ?? null })
-        ? { ...context, crashStartKept: fallen.id, previousRunId: fallen.id }
+        ? { ...context, crashStartKept: run.id, previousRunId: run.id }
         // A start that fell before its turn in another way can still name the save: then admission goes on from it.
-        : { ...context, previousRunId: fallen.id, ...(await preTurnRetrySession(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: fallen.id }) ? {} : { forceFreshSession: true }) };
+        : { ...context, previousRunId: run.id, ...(await preTurnRetrySession(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id }) ? {} : { forceFreshSession: true }) };
       // Fork: a Stop holds back only the words of the person who pressed it.
       const ownStop = (legacyContinuation || stoppedNativeContinuation) && !returned && commentId && requestedByActorId && isUserCommentContinuationReason(reason)
         ? await ownStopOnMessage(db, run, issueId, requestedByActorId, commentId, queuedCommentIdsFromWakePayload(payload)) : null;
