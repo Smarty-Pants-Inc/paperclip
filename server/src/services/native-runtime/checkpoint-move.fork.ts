@@ -4,7 +4,7 @@ import { sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { getStorageService } from "../../storage/index.js";
-import { controllerInstanceEffectiveExpirySql } from "../controller-instance-lease.js";
+import { runningServers, type MasterKeyServer } from "../../secrets/master-key-servers.fork.js";
 import { postgresErrorCode } from "../transient-lock-contention.js";
 import { readNativeControllerRecovery } from "./controller-recovery-metadata.fork.js";
 import { loadNativeRunnerCheckpoint, nativeRunnerCheckpointRevisionSql } from "./native-runner-checkpoint.js";
@@ -35,19 +35,18 @@ export function checkpointTimeout(error: unknown) {
 
 const refuse = (reason: string): never => { throw new Refused(reason); };
 
-// A live lease contradicts the operator's statement for the whole batch.
-// Absence of one never establishes that a server has exited. The registry
-// covers every company. A boot may first register long after it started;
-// any earlier run stamp for that boot also contradicts the cutoff.
-export async function assertServerCutoff(tx: Tx, time: string) {
+// Reuse the writer proof at preflight. Under the locks, take a fresh
+// inventory: even an idle boot with no registration can still be connected.
+// Keep timestamps as database text until comparison (including microseconds).
+export async function assertServerCutoff(tx: Tx, time: string, checked?: MasterKeyServer[]) {
+  const servers = checked ?? await runningServers(tx);
   const [state] = await tx.execute<{ future: boolean; live: number }>(sql`
     select ${time}::timestamptz > statement_timestamp() as future, count(*)::int as live
-    from controller_instances
-    where stopped_at is null and fenced_at is null
-      and ${controllerInstanceEffectiveExpirySql()} > statement_timestamp()
-      and (started_at < ${time}::timestamptz or exists (
-        select from native_run_finalizations f where f.controller_boot_id=controller_instances.boot_id
-          and f.controller_process_started_at < ${time}::timestamptz))`);
+    from jsonb_to_recordset(${JSON.stringify(servers)}::jsonb) as s("bootId" text, "startedAt" timestamptz)
+    left join controller_instances b on b.boot_id=s."bootId"
+    where least(s."startedAt", b.started_at) < ${time}::timestamptz or exists (
+      select from native_run_finalizations f where f.controller_boot_id=s."bootId"
+        and f.controller_process_started_at < ${time}::timestamptz)`);
   if (!state || state.future) throw new InvalidServerCutoff("--servers-ended-before cannot be in the future");
   if (state.live) {
     throw new InvalidServerCutoff(`--servers-ended-before refused: ${state.live} live server${state.live === 1 ? "" : "s"} started before ${time}`);
@@ -183,7 +182,7 @@ async function local<T>(tx: Tx, run: SavedRun, header: string, seed: Buffer, use
   finally { key.fill(0); }
 }
 
-async function commit(tx: Tx, run: Candidate, days: number, versions: Map<string, string>, index: Listing, seed: Buffer) {
+async function commit(tx: Tx, run: Candidate, days: number, versions: Map<string, string>, index: Listing, seed: Buffer, writer?: Cipher) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"runner-checkpoints:" + run.session},0))`);
   await tx.execute(sql`select 1 from issues where id=${run.issueId}::uuid and company_id=${run.companyId}::uuid for update`);
   await tx.execute(sql`select 1 from native_run_finalizations where run_id=${run.runId}::uuid for update`);
@@ -197,7 +196,7 @@ async function commit(tx: Tx, run: Candidate, days: number, versions: Map<string
   prove(current);
   if (JSON.stringify(current) !== JSON.stringify(run)) refuse("recovery changed");
   if (run.serversEndedBefore) await assertServerCutoff(tx, run.serversEndedBefore);
-  const wrapped = await local(tx, run, versions.get("header")!, seed, key => wrapCheckpointKey(run, index, key));
+  const wrapped = await local(tx, run, versions.get("header")!, seed, key => wrapCheckpointKey(run, index, key, writer));
   const deleted = await tx.execute(sql`delete from native_runner_checkpoints c where ${owner(run)} and c.part<>'header' returning part`);
   if (deleted.length !== versions.size - 1) refuse("delete count changed");
   const marker = { ...index, key: wrapped, removed: [] };
@@ -238,15 +237,14 @@ function opened<T>(reader: Cipher, row: SavedRecord, use: (bytes: Buffer) => T) 
   try { return use(bytes); } finally { bytes.fill(0); }
 }
 
-function reseal(rows: SavedRecord[], reader: Cipher) {
-  const writer = createLocalEncryptedCipher("read");
+function reseal(rows: SavedRecord[], reader: Cipher, writer = createLocalEncryptedCipher("read")) {
   return rows.map(row => ({
     part: row.part, at: row.at,
     material: opened(reader, row, bytes => JSON.stringify(writer.encryptBytes(bytes))),
   }));
 }
 
-export async function moveCheckpoint(db: Db, run: Candidate, days: number, expected?: string, apply = false) {
+export async function moveCheckpoint(db: Db, run: Candidate, days: number, expected?: string, apply = false, writer?: Cipher) {
   if (apply && !expected) refuse("independent comparison required");
   const { versions, rows } = await inspect(db, run, expected);
   if (!apply) return rows.length;
@@ -256,7 +254,7 @@ export async function moveCheckpoint(db: Db, run: Candidate, days: number, expec
   try {
     for (const group of pieceGroups(rows)) {
       const file = await bounded(db, tx => local(tx, run, header, seed, key =>
-        sealPiece(run, id, pieces.length, key, reseal(group, source))));
+        sealPiece(run, id, pieces.length, key, reseal(group, source, writer))));
       await getStorageService().putFile({ companyId: run.companyId, namespace: "runner-checkpoints", objectKey: file.piece.name,
         originalFilename: null, contentType: "application/octet-stream", body: file.bytes, signal: AbortSignal.timeout(30_000) })
         .catch(() => refuse("upload failed"));
@@ -265,7 +263,7 @@ export async function moveCheckpoint(db: Db, run: Candidate, days: number, expec
       const index = checkpointListing(run, id, pieces);
       const fresh = await bounded(db, tx => records(tx, run, sql`c.part in ${group.map(row => row.part)}`));
       await bounded(db, tx => local(tx, run, header, seed, key => {
-        const copy = openCheckpointPiece(run, index, file.piece, wrapCheckpointKey(run, index, key), sealed);
+        const copy = openCheckpointPiece(run, index, file.piece, wrapCheckpointKey(run, index, key, writer), sealed);
         const archived = createLocalEncryptedCipher("read");
         if (fresh.length !== copy.length || fresh.some((row, n) => row.revision !== versions.get(row.part)
           || row.part !== copy[n]!.part || row.at !== copy[n]!.at
@@ -274,7 +272,7 @@ export async function moveCheckpoint(db: Db, run: Candidate, days: number, expec
         }
       }));
     }
-    await bounded(db, tx => commit(tx, run, days, versions, checkpointListing(run, id, pieces), seed));
+    await bounded(db, tx => commit(tx, run, days, versions, checkpointListing(run, id, pieces), seed, writer));
     return rows.length;
   } finally { seed.fill(0); }
 }

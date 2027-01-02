@@ -3,6 +3,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { loadConfig } from "../src/config.js";
+import { fileCommandWriter } from "../src/secrets/file-command-writer.fork.js";
 import { getStorageService } from "../src/storage/index.js";
 import { createStorageProviderFromConfig } from "../src/storage/provider-registry.js";
 import { bounded } from "../src/services/native-runtime/checkpoint-restore.fork.js";
@@ -46,13 +47,12 @@ export async function readArchiveCheck(company: string, file: string, report: (i
   return accepted;
 }
 
-async function confirmCutoff(db: Db, value: string | undefined) {
+function parseCutoff(value: string | undefined) {
   // Use an explicit UTC instant and compare at database precision. Never
   // assume the operator's local time zone or normalize an impossible date.
   if (!value || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?Z$/.test(value)) {
     throw new Refused("--servers-ended-before requires a UTC time like 2026-01-01T00:00:00Z");
   }
-  await bounded(db, tx => assertServerCutoff(tx, value));
   return value;
 }
 
@@ -70,14 +70,13 @@ export async function checkpointMove(db: Db, command: "dry" | "move", args: stri
       days = Number(options.shift());
       if (!Number.isSafeInteger(days) || days < 2 || days > 36500) throw new Refused("invalid age");
     } else if (command === "move" && flag === "--archive-check") manifest = options.shift();
-    else if (command === "move" && flag === "--servers-ended-before") serversEndedBefore = await confirmCutoff(db, options.shift());
+    else if (command === "move" && flag === "--servers-ended-before") serversEndedBefore = parseCutoff(options.shift());
     else if (command === "move" && flag === "--apply") apply = true;
     else throw new Refused("unknown option");
   }
   const confirmation = serversEndedBefore
     ? { serversEndedBefore, operatorConfirmation: `Operator confirms no server process started before ${serversEndedBefore} is still running.` }
     : undefined;
-  if (confirmation) console.error(confirmation.operatorConfirmation);
   let eligible = 0, refused = 0, moved = 0, records = 0;
   const report = (id: string, error: unknown) => {
     console.error(id, command === "dry" ? checkpointTimeout(error) ?? reason(error) : reason(error));
@@ -93,13 +92,32 @@ export async function checkpointMove(db: Db, command: "dry" | "move", args: stri
     }
   } else {
     if (!manifest) throw new Refused("--archive-check is required");
+    const keyFile = loadConfig().secretsMasterKeyFilePath;
+    // A timed-out query can also reject the transaction at commit, even
+    // after the proof itself has returned a refusal.
+    const writer = await bounded(db, tx => fileCommandWriter(tx, keyFile)).catch(error => {
+      const timeout = checkpointTimeout(error);
+      if (timeout) console.error(timeout);
+      return { reason: "master_key_unverified" } as const;
+    });
+    if (writer.reason) {
+      console.error(writer.reason);
+      process.exitCode = 1;
+    }
+    if (confirmation && (!writer.reason || writer.reason === "server_key_mismatch")) {
+      // A refused proof returns no list. Still report contradicting boots
+      // when an older server with no key registration is the reason.
+      await bounded(db, tx => assertServerCutoff(tx, confirmation.serversEndedBefore, writer.reason ? undefined : writer.servers));
+    }
+    if (writer.reason) return;
+    if (confirmation) console.error(confirmation.operatorConfirmation);
     const entries = await readArchiveCheck(company, manifest, report);
     if (apply) await verifyStore(db, company);
     for (const entry of entries) {
       const id = entry.runId;
       try {
         const run = await bounded(db, tx => candidate(tx, company, id, days, serversEndedBefore));
-        const rows = await moveCheckpoint(db, run, days, entry.contentSha256, apply);
+        const rows = await moveCheckpoint(db, run, days, entry.contentSha256, apply, writer.cipher);
         console.log(id, apply ? "moved" : "would move", rows);
         eligible++; records += rows;
         if (apply) moved++;

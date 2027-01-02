@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isUuidLike } from "@paperclipai/shared";
-import { newFileKey, sealedHeaderBytes, startOpen, startSeal, unwrapFileKey, wrapFileKey } from "../sealed-file.fork.js";
+import { type FileCipher, newFileKey, sealedHeaderBytes, startOpen, startSeal, unwrapFileKey, wrapFileKey } from "../sealed-file.fork.js";
 
 export type SavedRun = { companyId: string; issueId: string; runId: string };
 export type SavedRecord = { part: string; at: string; material: string };
@@ -53,8 +53,8 @@ export function checkpointListing(run: SavedRun, id: string, pieces: Piece[]) {
   return listing(run, { schema, id, pieces });
 }
 
-export function wrapCheckpointKey(run: SavedRun, index: Listing, key: Buffer) {
-  return wrapFileKey(key, binding(run, index), "read");
+export function wrapCheckpointKey(run: SavedRun, index: Listing, key: Buffer, writer: FileCipher | "read" = "read") {
+  return wrapFileKey(key, binding(run, index), writer);
 }
 
 export function sealPiece(run: SavedRun, id: string, n: number, key: Buffer, rows: SavedRecord[]) {

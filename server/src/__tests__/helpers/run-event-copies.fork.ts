@@ -29,7 +29,7 @@ const FOUR_DAYS_MS = 4 * 24 * 60 * 60_000;
 export type EventRow = Omit<typeof heartbeatRunEvents.$inferInsert, "companyId" | "runId" | "agentId">;
 export const reset = sql`update heartbeat_run_event_copies set state='waiting', reason=null where kind='event_copy'`;
 
-export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: string, fixtureKey = randomBytes(32)) {
+export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: string, fixtureKey = randomBytes(32), registered = true) {
   const objects = await startLoopbackObjectStore("run-event-copies", { versioned });
   const database = borrowedUrl ? { connectionString: borrowedUrl, async cleanup() {} }
     : await startEmbeddedPostgresTestDatabase("event-copies-");
@@ -163,21 +163,14 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     return { companyId, agentId };
   }
 
-  // A live checkpoint independent of all event copies. Completed turns
-  // in the restart fixture need not retain their own live headers.
-  async function seedHeader(key = master, at = new Date()) {
-    const owner = await company(), runId = randomUUID(), issueId = randomUUID();
-    await db.insert(heartbeatRuns).values({ ...owner, id: runId, nativeIssueId: issueId, status: "succeeded" });
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    const data = JSON.stringify({ companyId: owner.companyId, issueId, runId, part: "header", contents: "{}" });
-    const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
-    const material = { scheme: "local_encrypted_v1", iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"),
-      ciphertext: encrypted.toString("base64") };
-    await db.execute(sql`insert into native_runner_checkpoints (company_id,issue_id,run_id,part,material,updated_at)
-      values (${owner.companyId},${issueId},${runId},'header',${JSON.stringify(material)}::jsonb,${at.toISOString()})`);
+  // Most command tests have no running server. Reproduce its registration
+  // rather than creating a checkpoint for the command to try to open.
+  async function registerWriter() {
+    const id = createHash("sha256").update(master).digest("hex").slice(0, 12);
+    await db.execute(sql`insert into secrets_master_keys(key_id) values (${id})
+      on conflict (key_id) do update set writing_since=clock_timestamp()`);
   }
-  await seedHeader();
+  if (registered) await registerWriter();
 
   /** A run that ended four days ago, with these rows. */
   async function finishedRun(owner: { companyId: string; agentId: string }, rows: EventRow[], run: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
@@ -229,7 +222,8 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     });
     master.fill(0);
     master = next;
-    await seedHeader();
+    await db.execute(sql`delete from secrets_master_keys`);
+    await registerWriter();
   }
 
   async function file(runId: string) {
@@ -289,7 +283,7 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     return path;
   }
 
-  return { db, objects, startServer, command, seedHeader, logBase, omitSecond, archiveCheck, rotate, databaseUrl: database.connectionString, start, copy, age, putBack, company, finishedRun, note, rowTexts, file,
+  return { db, objects, startServer, command, logBase, omitSecond, archiveCheck, rotate, databaseUrl: database.connectionString, start, copy, age, putBack, company, finishedRun, note, rowTexts, file,
     async close() {
       master.fill(0);
       for (const server of servers) await server.kill();

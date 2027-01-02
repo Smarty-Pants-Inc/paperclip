@@ -2,8 +2,6 @@ import { GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } fr
 import { pipeline } from "node:stream/promises";
 import type { Readable } from "node:stream";
 import type { Db } from "@paperclipai/db";
-import { sql } from "drizzle-orm";
-import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import type { FileCipher } from "../sealed-file.fork.js";
 import { loadConfig } from "../../config.js";
 import { createStorageServiceFromConfig } from "../../storage/index.js";
@@ -16,26 +14,12 @@ import { RunEventCopyError } from "./lines.js";
 export type Download = Awaited<ReturnType<CopyStore["download"]>>;
 export type CopyStore = ReturnType<typeof openCopyStore>;
 
-// An event copy cannot vouch for the key that made it. Check the newest
-// server-sealed checkpoint header, never an older value that happens to
-// open. Keep the verified cipher for the whole command, even if the key
-// file is replaced in the meantime. Neither error messages nor plaintext
-// from the local provider should reach the command output.
 export async function openCommandStore(db: Db) {
   const config = loadConfig();
-  process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE ??= config.secretsMasterKeyFilePath;
-  let master: FileCipher;
-  try { master = createLocalEncryptedCipher("read", { readOnly: true }); }
-  catch { throw new RunEventCopyError("master_key_unavailable"); }
-  const [proof] = await db.execute<{ material: Record<string, unknown> }>(sql`
-    select material from (
-      select material from native_runner_checkpoints where part='header'
-      order by updated_at desc, run_id desc offset 0
-    ) headers where material->>'scheme'='local_encrypted_v1' limit 1`);
-  if (!proof) throw new RunEventCopyError("master_key_proof_missing");
-  try { master.decryptBytes(proof.material).fill(0); }
-  catch { throw new RunEventCopyError("master_key_unverified"); }
-  return openCopyStore(master, config);
+  const { fileCommandWriter } = await import("../../secrets/file-command-writer.fork.js");
+  const writer = await fileCommandWriter(db, config.secretsMasterKeyFilePath);
+  if (writer.reason) throw new RunEventCopyError(writer.reason);
+  return openCopyStore(writer.cipher, config);
 }
 
 /** One request per operation. In particular, neither a multipart helper nor putFile's failure cleanup

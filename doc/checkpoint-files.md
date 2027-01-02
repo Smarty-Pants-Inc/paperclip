@@ -40,16 +40,17 @@ node_modules/.bin/tsx scripts/checkpoint-files.ts move "$company" --archive-chec
 ```
 
 Use the **start of the first new server**, not the time the last old
-server exited. An idle server can have no database row, so the check
-cannot see it. Confirm on the hosts themselves that every older process
+server exited. A server without a registration, lease or identifiable
+database connection can still be invisible. Confirm on the hosts themselves that every older process
 has exited before supplying this time. Use UTC, e.g. `2026-01-01T00:00:00Z`
 (up to six fractional digits).
 
 The command refuses a future time. Before contacting storage and again
-before each swap it counts servers started strictly before the cutoff
-with a live work or dispatch lease and neither a stop nor a fence.
-Registration can be late: an earlier process start on any run of that
-boot also counts. There is no grace period for this check. A nonzero
+before each swap it counts servers started strictly before the cutoff.
+It uses the writing-key check's inventory: server registrations, open
+server connections (even idle ones) and live work or dispatch leases
+for unregistered boots. Registration can be late: an earlier controller
+or run start on the same boot also counts. There is no grace period for this check. A nonzero
 count stops the batch without undoing completed swaps. An expired lease
 does not establish that a process exited.
 
@@ -84,7 +85,13 @@ All six entries are strings. Use lowercase UUIDs, UTC time in
 A later save invalidates the old comparison. The digest describes the
 **source** ciphertext, not a stable identifier for a restored journal.
 
-Never run `move` while the master key is being changed.
+Never run `move` while the master key is being changed. Both preview and
+apply check the configured writing key against the newest registered key
+and every live server before accessing the store. Missing, unverified or
+disagreeing writers stop the batch with exit 1 and the same reason codes
+as [the event commands](run-event-copies.md). A key retained for reading
+cannot authorize a move. An instance that has never begun a key change
+has no registry entry; this version refuses to move there.
 After a key change, enable reads of the previous key and writes with the
 new key before moving anything. Keep the write key stable throughout the
 batch. `move` reseals each non-header record and wraps the file key with

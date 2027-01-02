@@ -10,6 +10,7 @@ import { candidate, moveCheckpoint } from "./checkpoint-move.fork.js";
 import { bounded } from "./checkpoint-restore.fork.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
+import { startRunEventCopyFixture } from "../../__tests__/helpers/run-event-copies.fork.js";
 import { objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
 type Entry = { companyId: string; runId: string; contentSha256: string };
@@ -95,7 +96,13 @@ describe("manual checkpoint movement", () => {
     expect(first.status).toBe("succeeded");
     expect(await server.pause()).toMatchObject({ failed: 0 });
     await close(first.id, task);
+    await registerWriter();
     return comparison(first.id);
+  }
+  async function registerWriter() {
+    // The lightweight controller does not run server startup.
+    const name = createHash("sha256").update(Buffer.from(process.env.PAPERCLIP_SECRETS_MASTER_KEY!, "hex")).digest("hex").slice(0, 12);
+    await t.db.execute(sql`insert into secrets_master_keys(key_id) values (${name}) on conflict do nothing`);
   }
   const parts = async (id: string) => (await t.db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
     .where(eq(nativeRunnerCheckpoints.runId, id))).map(r => r.part).sort();
@@ -118,6 +125,72 @@ describe("manual checkpoint movement", () => {
     expect(result.output).not.toContain("check arguments");
   }, 60_000);
 
+  it("bounds the writer proof when the registry is locked, without contacting the store", async () => {
+    t = await sandboxConversation(fixture);
+    const count = store.snapshot().requests.length;
+    const manifest = await archiveCheck([{ companyId: t.companyId, runId: randomUUID(), contentSha256: "0".repeat(64) }]);
+    const result = await t.db.transaction(async tx => {
+      await tx.execute(sql`lock table secrets_master_keys in access exclusive mode`);
+      return launch("move", t.companyId, "--archive-check", manifest, "--apply").done;
+    });
+    expect(result.code).toBe(1);
+    expect(result.output).toContain("master_key_unverified");
+    expect(store.snapshot().requests).toHaveLength(count);
+  }, 60_000);
+
+  const checkpointRequests = () => store.snapshot().requests.filter(r => r.path.includes("runner-checkpoints/")).length;
+
+  it("refuses a stale mover before upload, even when it can open the entire journal", async () => {
+    t = await sandboxConversation(fixture);
+    const controller = await t.startController();
+    const entry = await saved(controller, t.issueId);
+    await controller.kill();
+    const before = await contents(entry.runId, false);
+    const old = process.env.PAPERCLIP_SECRETS_MASTER_KEY!;
+    const next = randomBytes(32).toString("hex");
+    const servers = await startRunEventCopyFixture(true, fixture.current.temporary.connectionString, Buffer.from(old, "hex"), false);
+    const use = (writing: string, reading = "") => {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", writing);
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY", reading);
+    };
+    const refuse = async (reason: string) => {
+      const count = checkpointRequests();
+      const result = await (await move([entry])).done;
+      expect(result.code).toBe(1);
+      expect(result.output).toContain(reason);
+      expect(checkpointRequests()).toBe(count);
+      expect(await comparison(entry.runId)).toEqual(entry);
+    };
+    try {
+      await t.db.execute(sql`delete from secrets_master_keys`);
+      await refuse("master_key_unverified");
+      const first = await servers.startServer({ PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY: next });
+      const second = await servers.startServer({ PAPERCLIP_SECRETS_MASTER_KEY: next, PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY: old });
+      use(next, old);
+      await refuse("server_key_mismatch");
+      await first.stop();
+      use(old);
+      await refuse("master_key_unverified");
+      use(next, old);
+      const idle = await t.db.$client.reserve();
+      try {
+        await idle`select set_config('application_name', ${"paperclip:" + randomUUID()}, false)`;
+        await refuse("server_key_mismatch");
+      } finally { await idle`reset application_name`; idle.release(); }
+      expect((await (await move([entry])).done).code).toBe(0);
+      expect(await parts(entry.runId)).toEqual(["header", "moved"]);
+      use(next);
+      expect((await launch("restore", t.companyId).done).code).toBe(0);
+      await expectResealed(entry.runId, before);
+      await second.stop();
+    } finally {
+      use(old);
+      await servers.close();
+      await t.db.execute(sql`delete from secrets_master_key_servers`);
+      await t.db.execute(sql`delete from secrets_master_keys`);
+    }
+  }, 240_000);
+
   it("previews without writes, refuses a different digest, and resumes ten independently checked conversations", async () => {
     t = await sandboxConversation(fixture);
     const server = await t.startController(), entries: Entry[] = [], tasks: string[] = [];
@@ -128,10 +201,11 @@ describe("manual checkpoint movement", () => {
     }
     const original = await t.turns();
     const journals = await Promise.all(entries.map(e => contents(e.runId)));
+    const requests = checkpointRequests();
     const dry = await launch("dry", t.companyId).done;
     expect(dry.output).toContain('"eligible":10');
     expect((await (await move(entries, false)).done).code).toBe(0);
-    expect(store.snapshot().requests.some(r => r.path.includes("runner-checkpoints/"))).toBe(false);
+    expect(checkpointRequests()).toBe(requests);
     const bad = { ...entries[0]!, contentSha256: "0".repeat(64) };
     const rejected = await (await move([bad, ...entries.slice(1)])).done;
     expect(rejected.code).toBe(1);
@@ -157,6 +231,7 @@ describe("manual checkpoint movement", () => {
     expect(await server.pause()).toMatchObject({ closed: 1, failed: 0 });
     await server.kill();
     await close(first.id, t.issueId);
+    await registerWriter();
     // Model the older rows that never recorded the warm close.
     await t.db.execute(sql`update native_run_finalizations set failure_detail=failure_detail-'warmSessionClosed',
       controller_process_started_at=now()-interval '5 days'
@@ -199,6 +274,41 @@ describe("manual checkpoint movement", () => {
     expect(await parts(id)).not.toContain("moved");
   }, 240_000);
 
+  it("counts an idle boot without a registration before storage and again before the swap", async () => {
+    const id = await endedWarmTurn(), entry = await comparison(id);
+    const idle = await t.db.$client.reserve();
+    const name = "paperclip:" + randomUUID();
+    const identify = () => idle`select set_config('application_name', ${name}, false)`;
+    try {
+      await identify();
+      const [stamp] = await idle`select to_char(clock_timestamp() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cutoff`;
+      const boundary = String(stamp!.cutoff);
+      const attempt = async () => (await move([entry], true, "--servers-ended-before", boundary)).done;
+      const count = store.snapshot().requests.length;
+      const early = await attempt();
+      expect.soft(early.code, early.output).toBe(1);
+      expect.soft(early.output).toContain("1 live server");
+      expect(store.snapshot().requests).toHaveLength(count);
+      expect(await comparison(id)).toEqual(entry);
+
+      await idle`reset application_name`;
+      let appeared = false;
+      intercept = async point => {
+        if (point !== "upload" || appeared) return;
+        await identify();
+        appeared = true;
+      };
+      const late = await attempt();
+      expect(appeared).toBe(true);
+      expect(late.code, late.output).toBe(1);
+      expect(late.output).toContain("1 live server");
+      expect(await comparison(id)).toEqual(entry);
+    } finally {
+      await idle`reset application_name`;
+      idle.release();
+    }
+  }, 240_000);
+
   it("refuses two live older servers before storage and stops a batch on renewal during upload", async () => {
     t = await sandboxConversation(fixture);
     const first = await t.startController(), second = await t.startController();
@@ -230,6 +340,10 @@ describe("manual checkpoint movement", () => {
       await t.db.execute(sql`insert into controller_instances(boot_id, process_space, pid, started_at, lease_expires_at)
         values (${expired}, 'test', 1, ${boundary}::timestamptz-interval '1 microsecond', now()-interval '1 day'),
                (${current}, 'test', 2, ${boundary}::timestamptz, now()+interval '1 hour')`);
+      // This current boot writes with the command's key. It starts
+      // exactly at the boundary; an unregistered writer would fail preflight.
+      await t.db.execute(sql`insert into secrets_master_key_servers (boot_id, key_id, started_at)
+        select ${current}, key_id, ${boundary}::timestamptz from secrets_master_keys`);
       const uploads = new Set<string>();
       intercept = async (point, key) => {
         if (point !== "upload") return;
@@ -243,6 +357,7 @@ describe("manual checkpoint movement", () => {
       expect(await comparison(a.runId)).toEqual(a);
       expect(await comparison(b.runId)).toEqual(b);
     } finally {
+      await t.db.execute(sql`delete from secrets_master_key_servers where boot_id=${current}`);
       await t.db.execute(sql`delete from controller_instances where boot_id in ${[...boots.map(row => row.id), expired, current]}`);
     }
   }, 240_000);

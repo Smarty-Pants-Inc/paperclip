@@ -46,7 +46,7 @@ it("reads complete, masked pages after a reset, never copies the short form and 
     expect(await f.note(run)).toMatchObject({ state: "verified", eventCount: rows.length });
     const sealed = f.objects.versions(run)[0]!;
     const firstWrap = (await f.note(run))!.wrappedKey;
-    await server.kill();
+    await server.stop();
     await f.rotate(run);
     expect(JSON.stringify((await f.note(run))!.wrappedKey) === JSON.stringify(firstWrap)).toBe(false);
     expect(f.objects.versions(run)).toEqual([sealed]);
