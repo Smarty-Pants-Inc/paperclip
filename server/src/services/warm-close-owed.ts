@@ -18,6 +18,7 @@ export type WarmCloseOwed = {
   borrowedCloseBootId?: string;
   /** Older holds know only the boot. They cannot accept an empty-registry answer. */
   borrowedCloseRunId?: string;
+  /** The owner's answer, in this very mark and by his own clock: that it is there counts, never when. */
   ownerAbsentAt?: string;
 };
 
@@ -30,8 +31,7 @@ export function readWarmCloseOwed(lease: { id: string; metadata: Record<string, 
   return { leaseId: lease.id, since: record.since,
     ...(typeof record.borrowedCloseBootId === "string" && record.borrowedCloseBootId ? { borrowedCloseBootId: record.borrowedCloseBootId } : {}),
     ...(typeof record.borrowedCloseRunId === "string" ? { borrowedCloseRunId: record.borrowedCloseRunId } : {}),
-    ...(typeof record.ownerAbsentAt === "string" && Number.isFinite(Date.parse(record.ownerAbsentAt))
-      && Date.parse(record.ownerAbsentAt) >= Date.parse(record.since) ? { ownerAbsentAt: record.ownerAbsentAt } : {}),
+    ...(typeof record.ownerAbsentAt === "string" && record.ownerAbsentAt ? { ownerAbsentAt: record.ownerAbsentAt } : {}),
     failedCloses: typeof record.failedCloses === "number" ? record.failedCloses : 0 };
 }
 
