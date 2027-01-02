@@ -392,6 +392,23 @@ describe("only an owner changes what every agent of a company gets", () => {
       done(await cam.call("DELETE", `/tool-profiles/${profile!.id}`), "and may take it back");
       expect(await rules()).toEqual([]);
     });
+    it("a tool profile that switches on for single agents what the owner has left off", async () => {
+      const shared = await connect(), own = await connect(cam), profiles = `/companies/${co}/tools/profiles`, request = { catalogEntryId: shared.action, toolName: "read_notes" };
+      done(await ana.call("POST", `/companies/${co}/tools/apps/${shared.id}/finish`, { enabledCatalogEntryIds: [], askFirstCatalogEntryIds: [], access: "all_agents" }), "the owner leaves it off");
+      expect(await decided(shared.id, anasAgent, request)).toBe("deny");
+      const on = (selector: object) => ({ profileKey: `own-${short()}`, name: `Own ${short()}`, entries: [{ effect: "include", ...selector }] });
+      const bind = (who: Person, id: string, targetId: string) => who.call("POST", `${profiles}/${id}/bind`, { targetType: "agent", targetId });
+      for (const selector of [{ selectorType: "catalog_entry", catalogEntryId: shared.action }, { selectorType: "connection", connectionId: shared.id }, { selectorType: "tool_name", toolName: "read_notes" }]) {
+        const made = done(await cam.call("POST", profiles, on(selector)), "for nobody");
+        for (const agent of [anasAgent, camsAgent]) refused(await bind(cam, made.id, agent), JSON.stringify(selector));
+      }
+      const empty = done(await cam.call("POST", profiles, { ...on({}), entries: [] }));
+      done(await bind(cam, empty.id, camsAgent));
+      refused(await cam.call("POST", `/tool-profiles/${empty.id}/entries`, { selectorType: "connection", connectionId: shared.id, effect: "include" }), "filled later");
+      expect(await decided(shared.id, anasAgent, request), "it stays off").toBe("deny");
+      done(await bind(cam, done(await cam.call("POST", profiles, on({ selectorType: "connection", connectionId: own.id }))).id, camsAgent), "the member's own connection");
+      done(await bind(ana, done(await ana.call("POST", profiles, on({ selectorType: "connection", connectionId: shared.id }))).id, anasSecond), "the owner may");
+    });
     it("a tool profile for the whole company: its list, its name, who has it", async () => {
       const shared = await connect(), profile = await profileOf(shared), path = `/tool-profiles/${profile.id}`;
       const bind = `/companies/${co}/tools/profiles/${profile.id}`;
@@ -698,15 +715,16 @@ describe("only an owner changes what every agent of a company gets", () => {
       expect(await nobodys()).toHaveLength(1);
       await server.db.execute(sql`delete from company_skills where company_id = ${co} and markdown = 'NOBODY'`);
     });
-    it("a request counts until its answer, or until its client has left; what it leaves behind has no caller", async () => {
-      for (const end of ["finish", "close"]) {
+    it("a request counts until its answer, also when its client has left before; what it leaves behind has no caller", async () => {
+      for (const left of [false, true]) {
         const skill = await newSkill(), answer = new EventEmitter();
         const change = (text: string) => guarded.update(companySkills).set({ description: text }).where(eq(companySkills.id, skill.id));
         const request = { actor: { type: "board", source: "session", userId: ana.id } };
         await new Promise<void>((resolve, reject) => sharedContentRequestCaller(request as never, answer as never, () => { (async () => {
           await change("in the request");
-          answer.emit(end);
-          await refusedWrite(change("after it"), `after ${end}`);
+          if (left) { answer.emit("close"); await change("in the request"); }
+          answer.emit("finish");
+          await refusedWrite(change("after it"), "after the answer");
         })().then(resolve, reject); }));
         expect((await rows(sql`select description from company_skills where id = ${skill.id}`))[0]!.description).toBe("in the request");
       }
@@ -981,6 +999,9 @@ describe("only an owner changes what every agent of a company gets", () => {
         payload: { version: 1, prompt: "Good?", items: [{ id: "a", label: "A" }, { id: "b", label: "B" }] } } });
       done(await cam.call("POST", `/issues/${judged.task}/interactions/${judged.asked}/verdicts`, { verdicts: [{ id: "a", verdict: "reject", reason: words }] }), "a reason");
       await refusedIn("a reason, while the card is still open", () => say(ana.call, judged.task!, "Go on"));
+      const paused = await turnTask(), hold = done(await ana.call("POST", `/issues/${paused}/tree-holds`, { mode: "pause" }), "the owner pauses it");
+      done(await cam.call("POST", `/issues/${paused}/tree-holds/${(hold.hold ?? hold).id}/release`, { reason: words }), "a member ends the pause, with a reason");
+      await refusedIn("a reason for ending a pause", () => say(ana.call, paused, "Go on"));
       const approved = await turnTask();
       await turn(() => say(ana.call, approved, "Ask for a yes"), { calls: [["POST", `/companies/${co}/approvals`, { type: "request_board_approval", payload: { title: "May I?", summary: "x" }, issueIds: [approved] }]] });
       const [approval] = await rows(sql`select approval_id id from issue_approvals where issue_id = ${approved}`);

@@ -88,8 +88,8 @@ export function rememberSharedContentCaller(): <T>(work: () => T | PromiseLike<T
 export const sharedContentRequestCaller: RequestHandler = (req, res, next) => {
   if (!ownerOnlySharedContentEnabled()) return next();
   const caller: SharedContentCaller = { kind: "request", actor: () => req.actor, active: true, owns: new Map() };
-  // After the answer, or once the client has left, what still runs is nobody's request any more.
-  for (const end of ["finish", "close"]) res.once(end, () => { caller.active = false; });
+  // A client that leaves early does not end its request: the handler still runs, and has to finish what it began.
+  res.once("finish", () => { caller.active = false; });
   callers.run(caller, next);
 };
 

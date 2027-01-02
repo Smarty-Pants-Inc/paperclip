@@ -103,9 +103,9 @@ async function somebodyElsePutSomethingOn(db: ReadDb, { companyId, agentId, user
       sql`not (${activityLog.actorType} = 'agent' and ${activityLog.actorId} = ${agentId})`,
       // The server writes the message of somebody outside, whose account it doesn't know, in its own name.
       sql`(${activityLog.actorType} <> 'system' or ${activityLog.action} = 'issue.comment_added' and ${activityLog.details}->>'source' like 'chat:%')`,
-      // Two of them can carry a reason in somebody's own words.
+      // Three of them can carry a reason in somebody's own words.
       sql`(${activityLog.action} !~ ${PUTS_NOTHING_THERE} or ${activityLog.details}->>'resolutionNote' <> ''
-        or ${activityLog.action} = 'issue.tree_hold_created' and ${activityLog.details}->>'reason' <> '')`,
+        or ${activityLog.action} in ('issue.tree_hold_created', 'issue.tree_hold_released') and ${activityLog.details}->>'reason' <> '')`,
       sql`(${activityLog.action} <> 'issue.updated' or coalesce(${activityLog.details}, '{"unknown": true}') - ${sql.param(WORDLESS_CHANGES)}::text[] <> '{}')`)).limit(1),
     db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
       or(elses(issueComments.authorUserId, issueComments.authorAgentId), outsiders))).limit(1),
