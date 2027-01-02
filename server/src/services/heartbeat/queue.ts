@@ -24,7 +24,8 @@ import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
-import { pendingHeldReview } from "../held-github-review.js";
+import { pendingHeldReview, selectWaitingReview, withHeldReviewHead } from "../held-github-review.js";
+import { isAutomaticReviewWake } from "../chat-channels/github/waiting-review.js";
 import { laterStatusHoldsReviewRequests } from "../superseded-review-stop.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import {
@@ -225,6 +226,7 @@ import {
   queuedCommentIdsFromRunContext,
   withQueuedCommentIdsInWakePayload,
   withQueuedCommentIdsInRunContext,
+  readWakeChatConversationId,
 } from "../../lib/queued-comment-context.js";
 import { mapWithConcurrency } from "../../lib/map-with-concurrency.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -1054,6 +1056,13 @@ export function shouldQueueFollowupForRunningIssueWake(input: {
   return Boolean(
     wakeReason && RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP.has(wakeReason),
   );
+}
+
+/** Fork: whether the task answers a chat outside Paperclip, such as a pull request on GitHub or a Slack thread. */
+async function answersOutsideChat(tx: Pick<Db, "select">, issue: { id: string; companyId: string }) {
+  const [chat] = await tx.select({ id: chatConversations.id }).from(chatConversations)
+    .where(and(eq(chatConversations.companyId, issue.companyId), eq(chatConversations.issueId, issue.id))).limit(1);
+  return Boolean(chat);
 }
 
 /** Agent Chat outbox receipts. The outbox, not a skipped receipt, owns a capped message. */
@@ -1905,7 +1914,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     run: typeof heartbeatRuns.$inferSelect,
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
-    deferredCancellations?: Array<() => Promise<void>>,
+    afterDispatch?: Array<() => Promise<void>>,
     slots?: { refused: "agent" | "server" | null; atWork?: number /* Fork: assertStillItsTurn. */ },
     prefetched?: {
       agent?: typeof agents.$inferSelect;
@@ -2487,7 +2496,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             await resumeIfPauseAlreadyReleased(db, { companyId: run.companyId, issueId,
               holdId: activePauseHold.holdId, wakeup: (agentId, opts) => trackWakeup(agentId, opts) });
           };
-          if (deferredCancellations) deferredCancellations.push(refuse);
+          if (afterDispatch) afterDispatch.push(refuse);
           else await refuse();
           return null;
         }
@@ -2793,7 +2802,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     class StaleClaimRollback extends Error {}
     const queuedCommentClaim =
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
-        ? await db
+        ? await withHeldReviewHead(db, run.companyId, observed => db
             .transaction(async (tx) => {
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
               if (issueClaim.blocked) return { kind: "stale" as const, run: null };
@@ -3023,8 +3032,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 const comment = commentRows.find((row) => row.id === commentId);
                 return Boolean(comment && !comment.deletedAt && (!closed || (closed.at && comment.createdAt > closed.at)));
               });
-              if (liveIds.length === 0) {
-                const reason = closed ? `The task was ${closed.status} after the agent was paused` : "Queued messages were discarded before dispatch";
+              // The task, wake and unstarted run are locked. A head read releases all three
+              // and repeats admission before the result can change a receipt.
+              const original = wake.payload?.wakeCommentId;
+              const choice = issueClaim.ownsIssue && !closed && !lockedRun.startedAt && !lockedRun.retryOfRunId &&
+                wake.status === "queued" && wake.idempotencyKey?.startsWith("chat-inbound:") &&
+                typeof original === "string" && liveIds.includes(original)
+                ? await selectWaitingReview(tx as unknown as Db, {
+                    companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id, wakeId: wake.id,
+                  }, claimedAt, observed)
+                : null;
+              if (choice === "pending") return { kind: "stale" as const, run: null };
+              if (choice?.separate) liveIds.splice(0, liveIds.length, String(original));
+              const replacement = choice?.replacement;
+              if (liveIds.length === 0 || replacement) {
+                if (replacement) await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: replacement, immediate: true });
+                const reason = replacement ? "Another automatic review is queued for the current pull request head."
+                  : closed ? `The task was ${closed.status} after the agent was paused` : "Queued messages were discarded before dispatch";
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
                 await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
@@ -3037,7 +3061,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     status: "cancelled",
                     finishedAt: claimedAt,
                     error: reason,
-                    errorCode: closed ? "issue_terminal_status" : "queued_comment_discarded",
+                    errorCode: replacement ? "github_review_superseded" : closed ? "issue_terminal_status" : "queued_comment_discarded",
+                    ...(replacement ? { resultJson: { ...lockedRun.resultJson, supersedingReviewWakeId: replacement } } : {}),
                     updatedAt: claimedAt,
                   })
                   .where(
@@ -3050,9 +3075,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 await tx
                   .update(agentWakeupRequests)
                   .set({
-                    status: "cancelled",
+                    status: replacement ? "skipped" : "cancelled",
                     finishedAt: claimedAt,
-                    error: reason,
+                    error: replacement ? "github_review_superseded" : reason,
                     updatedAt: claimedAt,
                   })
                   .where(eq(agentWakeupRequests.id, wake.id));
@@ -3074,6 +3099,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 return {
                   kind: "cancelled" as const,
                   run: cancelled ?? lockedRun,
+                  replacement,
                 };
               }
 
@@ -3144,7 +3170,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (localDispatch) await confirmSharedAdmission(tx);
               confirmRunAdmissionStillOpen(claimedRun, run.agentId);
               return { kind: "claimed" as const, run: claimedRun };
-            })
+            }))
             .catch((error) => {
               if (error instanceof StaleClaimRollback || isExternalChatWaitAuthorizationContention(error) || error instanceof RunAdmissionClosedDuringClaim)
                 return { kind: "stale" as const, run: null };
@@ -3156,6 +3182,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             })
         : null;
     if (queuedCommentClaim?.kind === "cancelled") {
+      // Inbound authorization can request another dispatch pass. Do not re-enter
+      // this agent's dispatcher until it releases its slot. The notice covers a crash.
+      const requestId = "replacement" in queuedCommentClaim && queuedCommentClaim.replacement;
+      if (requestId) {
+        const promote = () => resumeDeferredExecutionReceipts({ companyId: run.companyId, requestId });
+        if (afterDispatch) afterDispatch.push(promote);
+        else await promote();
+      }
       await appendRunEvent(queuedCommentClaim.run, {
         eventType: "lifecycle",
         stream: "system",
@@ -4756,7 +4790,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // next queued run, which asks for another pass of this agent.
     const rejectedClaims: Array<{ run: typeof heartbeatRuns.$inferSelect; err: HttpError }> = [];
     const deferredPostCommitEffects: WakeQueuePostCommitEffect[] = [];
-    const deferredCancellations: Array<() => Promise<void>> = [];
+    const afterDispatch: Array<() => Promise<void>> = [];
     let cancellationReason: string | undefined;
     const settle = async () => {
       // Dispatch promoted inputs after the pass has ended.
@@ -4765,9 +4799,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       } finally {
         if (cancellationReason) await cancelActiveForAgentInternal(agentId, cancellationReason);
         await cancelRejectedQueuedRuns(rejectedClaims);
-        for (const cancel of deferredCancellations) {
-          await cancel().catch((err) => logger.warn({ err, agentId },
-            "queued heartbeat run refused by a pause hold could not be cancelled; the next claim retries it"));
+        for (const action of afterDispatch) {
+          await action().catch((err) => logger.warn({ err, agentId }, "Queued heartbeat post-dispatch action failed"));
         }
       }
     };
@@ -4986,14 +5019,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         let claimed: typeof heartbeatRuns.$inferSelect | null;
         try {
           if (!localDispatch) {
-            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots, { agent });
+            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, afterDispatch, slots, { agent });
           } else {
             if (await localDispatch.deferToWarmOwner(queuedRun, agent.adapterType)) {
               await start.release();
               continue;
             }
             const admission = await localDispatch.claim(queuedRun, () => !isRunAdmissionClosed(agentId) && !signal.aborted,
-              () => claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots, { agent }));
+              () => claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, afterDispatch, slots, { agent }));
             if (admission.full) {
               await start.release();
               // This process is full; a reserved run still passes, so keep looking for one (as for the server limit).
@@ -8011,6 +8044,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               (wakeCommentId || opts.manualUserWake) && payload?.mutation !== "interaction"
               ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
                 .where(stopHeldAnswersFor(issue.companyId, issue.id, opts.requestedByActorId)).limit(1) : [];
+            // Fork: on a task that answers an outside chat (a GitHub review, for one) a turn works with the rights of whoever it
+            // answers. A person's comment there joins no run that waits for another person, and no other person's saved comment,
+            // whether the review still waits, runs or is over. A message from the chat itself is already kept to its sender.
+            const keepsAuthorsApart = Boolean(replyUser && !receiptRequest && await answersOutsideChat(tx, issue));
+            const answersAnotherPerson = Boolean(keepsAuthorsApart && holder.responsibleUserId && holder.responsibleUserId !== replyUser &&
+              ["queued", "scheduled_retry"].includes(holder.status));
+            // A review can disappear before the first turn. Never fold a push, mention,
+            // decision or child report into it (or into a second saved request).
+            // Local comments leave their own recoverable receipt even when they join.
+            const automaticReview = holder.wakeupRequestId && readWakeChatConversationId(holder.contextSnapshot) &&
+              await isAutomaticReviewWake(tx as unknown as Db, issue.companyId, holder.wakeupRequestId);
+            // A board comment behind a running review has an independent receipt
+            // even when it joins the next review. Native Stop returns it under the task lock.
+            const reviewComment = Boolean(automaticReview && holder.status === "running" && replyUser &&
+              !receiptRequest && reason === "issue_commented");
+            const separate = automaticReview && !reviewComment && (holder.status !== "queued" || receiptRequest ||
+              !wakeCommentId || !["issue_commented", "issue_comment_mentioned", "issue_reopened_via_comment"].includes(reason ?? ""));
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -8025,7 +8075,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: isConversation(issue) || pendingResumeHold || needsAdoption || holder.otherQuotaAuthor ||
+              allowRunCoalescing: separate || isConversation(issue) || pendingResumeHold || needsAdoption || holder.otherQuotaAuthor ||
                 (exactResume && (opts.failedRunId || maintenance || enrichedContextSnapshot.forceFreshSession === true)) ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
@@ -8039,9 +8089,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               liveRunExecutions: pendingResumeHold ? { has: () => true }
                 : await liveHereOrElsewhere(tx, activeExecutionRun, liveRunExecutions),
               wakeCommentId,
+              answersAnotherPerson,
+              reviewComment,
               // A run holding one person's input, or leaving messages for their own turns after a crash:
               // keep the same author boundary here as when fresh-issue-run takes the waiting messages.
-              onePersonAuthorId: replyUser && (keepsInputToOnePerson(agent) || holder.contextSnapshot?.leavesWaitingMessages === true
+              onePersonAuthorId: replyUser && (keepsAuthorsApart || keepsInputToOnePerson(agent) || holder.contextSnapshot?.leavesWaitingMessages === true
                 || (holder.resultJson as { quotaInputHeld?: unknown } | null)?.quotaInputHeld === true) ? replyUser : null,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
@@ -8542,7 +8594,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
             heldInputAuthorId,
-            oneAuthorInput: keepsInputToOnePerson(agent),
+            // Fork: on a task that answers an outside chat, a new run takes one person's saved comments, too; the others keep their
+            // own turns. A new assignee still takes over everything that waited for the former one.
+            oneAuthorInput: keepsInputToOnePerson(agent) || (reason !== "issue_assigned" && await answersOutsideChat(tx, issue)),
             interruptedFollowupCommentId,
             leavesWaitingMessages,
             failedChatRetryReceiptId: failedChatRetry ? opts.taskRetryRequestId : undefined,

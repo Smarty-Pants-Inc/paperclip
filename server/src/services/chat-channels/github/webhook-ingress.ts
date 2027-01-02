@@ -38,6 +38,7 @@ import {
   sql,
 } from "drizzle-orm";
 
+import { acceptedPull, notifyWaitingReviewClaims } from "./waiting-review.js";
 import type { Db } from "@paperclipai/db";
 
 import {
@@ -96,11 +97,12 @@ export type GitHubWebhookIngressPayload = {
   eventType: string;
   runtimeGeneration: number;
   credentialFingerprint: string;
+  pull?: { repositoryId: string; pullNumber: number };
 };
 
 export type RedactedGitHubWebhookIngressPayload = Omit<
   GitHubWebhookIngressPayload,
-  "body" | "contentType"
+  "body" | "contentType" | "pull"
 > & {
   redacted: true;
 };
@@ -571,6 +573,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           eventType,
           runtimeGeneration: context.generation,
           credentialFingerprint: context.credentialFingerprint,
+          ...acceptedPull(eventType, parsedPayload, providerDeliveryId),
         };
         await notifyChatActionWork(tx, "github_webhook_ingress");
         const inserted = await tx
@@ -685,7 +688,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
     );
     await db.transaction(async (tx) => {
       await notifyChatActionWork(tx, "github_webhook_ingress");
-      return tx
+      const [settled] = await tx
         .update(chatActions)
         .set({
           status: cancelled ? "cancelled" : processed ? "processed" : "failed",
@@ -710,7 +713,8 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
             eq(chatActions.status, "processing"),
             sql`(${chatActions.result}->>'attempts')::int = ${input.attempts}`,
           ),
-        );
+        ).returning({ companyId: chatActions.companyId, endpointId: chatActions.endpointId });
+      if (settled && terminal && input.payload.pull) await notifyWaitingReviewClaims(tx, settled);
     });
   }
 

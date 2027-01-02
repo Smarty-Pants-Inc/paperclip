@@ -514,6 +514,9 @@ async function promoteDeferredWake(
           })));
   }
 
+  if (currentIssue.status === "done" && workingCandidate.waitedForReview &&
+      workingCandidate.agentId === currentIssue.assigneeAgentId) shouldReopen = true;
+
   // A person's answer saved while the task was still open is owed input. The
   // worker may have finished its turn without reading it; closing the task
   // must not silently drop it. It reopens the task straight to in_progress,
@@ -972,6 +975,9 @@ export type AdmitWakeBehindIssueExecutionInput = {
   wakeCommentId: string | null;
   /** The agent keeps each turn's input to one person: a deferred comment joins only this person's own saved wake. */
   onePersonAuthorId?: string | null;
+  /** The task answers an outside chat and its active run still waits for another person: this wake must not join it. */
+  answersAnotherPerson?: boolean;
+  reviewComment?: boolean;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;
   source: string;
@@ -1054,7 +1060,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     // A resolved card never merges with comments or another card.
     const interactionReceipt = Boolean(input.contextSnapshot.interactionId || input.payload?.interactionId);
     const decision = decideWakeAdmission({
-      allowRunCoalescing: wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
+      allowRunCoalescing: input.answersAnotherPerson || wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
         ? false : input.allowRunCoalescing,
       sameDurableActor: sameWakeActor,
       isSameExecutionAgent,
@@ -1109,6 +1115,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
             ...(input.onePersonAuthorId ? { onePersonAuthorId: input.onePersonAuthorId } : {}),
+            ...(input.reviewComment ? { reviewComment: true } : {}),
             ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
                   durableActor: {
