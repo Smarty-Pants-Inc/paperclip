@@ -1872,7 +1872,7 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     await picture(page, info, `${device}-tab-back`);
 
     // The tasks the tab leaves out still stand on the Tasks page under Blocked, and its count is grey.
-    await page.goto(`/${prefix}/projects/${project.urlKey}/issues`);
+    await openLive(page, `/${prefix}/projects/${project.urlKey}/issues`);
     await page.getByRole("button", { name: "Board view" }).first().click();
     // A column shows ten cards first: open the whole Blocked column.
     await expect(boardCount(page).first()).toBeAttached({ timeout: 60_000 });
