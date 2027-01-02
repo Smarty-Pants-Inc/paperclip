@@ -1,5 +1,5 @@
 import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
-import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, companies, heartbeatRuns, UNPREPARED_SELECT_HINT, type Db } from "@paperclipai/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
 import type { QueuedRunAgentScope } from "./run-dispatch-notifications.js";
@@ -33,7 +33,8 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
       agentId ? eq(heartbeatRuns.agentId, agentId) : undefined))
     .groupBy(heartbeatRuns.companyId, heartbeatRuns.agentId).as("agent_live_runs");
   return db.select({
-    runId: heartbeatRuns.id,
+    // Keep the hint first. The plan depends on the bound run states.
+    runId: sql<string>`${sql.raw(UNPREPARED_SELECT_HINT)} ${heartbeatRuns.id}`,
     companyId: heartbeatRuns.companyId,
     agentId: heartbeatRuns.agentId,
     issueId: sql<string | null>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
