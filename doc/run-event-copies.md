@@ -34,16 +34,17 @@ does not make a note good.
   comes from `PAPERCLIP_SECRETS_MASTER_KEY_FILE`, then
   `secrets.localEncrypted.keyFilePath` in the instance config, then the
   instance default. Use an owner-only key file.
-* Before any store request, note or event change, all commands (including
-  the scratch comparison) authenticate the newest locally encrypted saved
-  checkpoint header in the database, by `updated_at` then `run_id`. They
-  use that same key throughout the command. A missing or unreadable key
-  (`master_key_unavailable`), no such header (`master_key_proof_missing`)
-  or failed authentication (`master_key_unverified`) means exit 1 without
-  changing anything. Never use a copy note as proof of the server's key.
-* Do not run any event command during master key rotation. Until the first
-  checkpoint is saved under the new key, the newest header still proves
-  the old key. While old servers finish their turns, it can prove either key.
+* Before any store request, note or event change, the commands (including
+  the scratch comparison) check their **writing** key against the newest
+  entry in `secrets_master_keys` and every live server. Opening an older
+  checkpoint is not proof: a read-only key could do that. The command uses
+  the verified writer for the whole batch. A missing key
+  (`master_key_unavailable`), empty or mismatched registry
+  (`master_key_unverified`), or a live server with a different or unknown
+  writer (`server_key_mismatch`) causes exit 1 without any changes.
+* Do not run commands during a key change. An idle server can still be
+  detected through its database connections. Let all old servers finish
+  and use the new key for writing, with the previous one for reading.
 * Allow scratch space for the prior object, proposed
   copy and read-back. These private, unnamed files contain only sealed
   bytes; decoded rows and gzip bytes are never spooled to local files. Check

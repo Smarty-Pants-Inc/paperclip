@@ -124,7 +124,7 @@ async function local<T>(tx: Tx, run: SavedRun, header: string, seed: Buffer, use
   finally { key.fill(0); }
 }
 
-async function commit(tx: Tx, run: Candidate, days: number, versions: Map<string, string>, index: Listing, seed: Buffer) {
+async function commit(tx: Tx, run: Candidate, days: number, versions: Map<string, string>, index: Listing, seed: Buffer, writer?: Cipher) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"runner-checkpoints:" + run.session},0))`);
   await tx.execute(sql`select 1 from issues where id=${run.issueId}::uuid and company_id=${run.companyId}::uuid for update`);
   await tx.execute(sql`select 1 from native_run_finalizations where run_id=${run.runId}::uuid for update`);
@@ -136,7 +136,7 @@ async function commit(tx: Tx, run: Candidate, days: number, versions: Map<string
   const locked = await tx.execute<Version>(sql`select part, ${revision} as revision from native_runner_checkpoints c
     where ${owner(run)} for update`);
   match(versions, locked);
-  const wrapped = await local(tx, run, versions.get("header")!, seed, key => wrapCheckpointKey(run, index, key));
+  const wrapped = await local(tx, run, versions.get("header")!, seed, key => wrapCheckpointKey(run, index, key, writer));
   const deleted = await tx.execute(sql`delete from native_runner_checkpoints c where ${owner(run)} and c.part<>'header' returning part`);
   if (deleted.length !== versions.size - 1) refuse("delete count changed");
   const marker = { ...index, key: wrapped, removed: [] };
@@ -174,15 +174,14 @@ function opened<T>(reader: Cipher, row: SavedRecord, use: (bytes: Buffer) => T) 
   try { return use(bytes); } finally { bytes.fill(0); }
 }
 
-function reseal(rows: SavedRecord[], reader: Cipher) {
-  const writer = createLocalEncryptedCipher("read");
+function reseal(rows: SavedRecord[], reader: Cipher, writer = createLocalEncryptedCipher("read")) {
   return rows.map(row => ({
     part: row.part, at: row.at,
     material: opened(reader, row, bytes => JSON.stringify(writer.encryptBytes(bytes))),
   }));
 }
 
-export async function moveCheckpoint(db: Db, run: Candidate, days: number, expected?: string, apply = false) {
+export async function moveCheckpoint(db: Db, run: Candidate, days: number, expected?: string, apply = false, writer?: Cipher) {
   if (apply && !expected) refuse("independent comparison required");
   const { versions, rows } = await inspect(db, run, expected);
   if (!apply) return rows.length;
@@ -192,7 +191,7 @@ export async function moveCheckpoint(db: Db, run: Candidate, days: number, expec
   try {
     for (const group of pieceGroups(rows)) {
       const file = await bounded(db, tx => local(tx, run, header, seed, key =>
-        sealPiece(run, id, pieces.length, key, reseal(group, source))));
+        sealPiece(run, id, pieces.length, key, reseal(group, source, writer))));
       await getStorageService().putFile({ companyId: run.companyId, namespace: "runner-checkpoints", objectKey: file.piece.name,
         originalFilename: null, contentType: "application/octet-stream", body: file.bytes, signal: AbortSignal.timeout(30_000) })
         .catch(() => refuse("upload failed"));
@@ -201,7 +200,7 @@ export async function moveCheckpoint(db: Db, run: Candidate, days: number, expec
       const index = checkpointListing(run, id, pieces);
       const fresh = await bounded(db, tx => records(tx, run, sql`c.part in ${group.map(row => row.part)}`));
       await bounded(db, tx => local(tx, run, header, seed, key => {
-        const copy = openCheckpointPiece(run, index, file.piece, wrapCheckpointKey(run, index, key), sealed);
+        const copy = openCheckpointPiece(run, index, file.piece, wrapCheckpointKey(run, index, key, writer), sealed);
         const archived = createLocalEncryptedCipher("read");
         if (fresh.length !== copy.length || fresh.some((row, n) => row.revision !== versions.get(row.part)
           || row.part !== copy[n]!.part || row.at !== copy[n]!.at
@@ -210,7 +209,7 @@ export async function moveCheckpoint(db: Db, run: Candidate, days: number, expec
         }
       }));
     }
-    await bounded(db, tx => commit(tx, run, days, versions, checkpointListing(run, id, pieces), seed));
+    await bounded(db, tx => commit(tx, run, days, versions, checkpointListing(run, id, pieces), seed, writer));
     return rows.length;
   } finally { seed.fill(0); }
 }

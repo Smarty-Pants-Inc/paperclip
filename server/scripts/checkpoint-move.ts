@@ -3,6 +3,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { loadConfig } from "../src/config.js";
+import { fileCommandWriter } from "../src/secrets/file-command-writer.fork.js";
 import { getStorageService } from "../src/storage/index.js";
 import { createStorageProviderFromConfig } from "../src/storage/provider-registry.js";
 import { bounded } from "../src/services/native-runtime/checkpoint-restore.fork.js";
@@ -59,6 +60,12 @@ export async function checkpointMove(db: Db, command: "dry" | "move", args: stri
     }
   } else {
     if (!manifest) throw new Refused("--archive-check is required");
+    const writer = await fileCommandWriter(db, loadConfig().secretsMasterKeyFilePath);
+    if (writer.reason) {
+      console.error(writer.reason);
+      process.exitCode = 1;
+      return;
+    }
     const entries: unknown = JSON.parse(await readFile(manifest, "utf8"));
     if (!Array.isArray(entries) || !entries.length || entries.length > 10_000) throw new Refused("expected 1 to 10000 comparisons");
     const ids = new Set<string>();
@@ -71,7 +78,7 @@ export async function checkpointMove(db: Db, command: "dry" | "move", args: stri
           || ids.has(id)) throw new Refused("wrong company, digest or duplicate");
         ids.add(id);
         const run = await bounded(db, tx => candidate(tx, company, id, days));
-        const rows = await moveCheckpoint(db, run, days, entry.contentSha256, apply);
+        const rows = await moveCheckpoint(db, run, days, entry.contentSha256, apply, writer.cipher);
         console.log(id, apply ? "moved" : "would move", rows);
         eligible++; records += rows;
         if (apply) moved++;

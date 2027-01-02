@@ -10,6 +10,7 @@ import { candidate, moveCheckpoint } from "./checkpoint-move.fork.js";
 import { bounded } from "./checkpoint-restore.fork.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
+import { startRunEventCopyFixture } from "../../__tests__/helpers/run-event-copies.fork.js";
 import { objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
 type Entry = { companyId: string; runId: string; contentSha256: string };
@@ -92,10 +93,65 @@ describe("manual checkpoint movement", () => {
     expect(first.status).toBe("succeeded");
     expect(await server.pause()).toMatchObject({ failed: 0 });
     await close(first.id, task);
+    // The lightweight controller does not run server startup.
+    const name = createHash("sha256").update(Buffer.from(process.env.PAPERCLIP_SECRETS_MASTER_KEY!, "hex")).digest("hex").slice(0, 12);
+    await t.db.execute(sql`insert into secrets_master_keys(key_id) values (${name}) on conflict do nothing`);
     return comparison(first.id);
   }
   const parts = async (id: string) => (await t.db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
     .where(eq(nativeRunnerCheckpoints.runId, id))).map(r => r.part).sort();
+
+  it("refuses a stale mover before upload, even when it can open the entire journal", async () => {
+    t = await sandboxConversation(fixture);
+    const controller = await t.startController();
+    const entry = await saved(controller, t.issueId);
+    await controller.kill();
+    const before = await contents(entry.runId, false);
+    const old = process.env.PAPERCLIP_SECRETS_MASTER_KEY!;
+    const next = randomBytes(32).toString("hex");
+    const servers = await startRunEventCopyFixture(true, fixture.current.temporary.connectionString, Buffer.from(old, "hex"), false);
+    const use = (writing: string, reading = "") => {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", writing);
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY", reading);
+    };
+    const uploads = () => store.snapshot().requests.filter(r => r.path.includes("/runner-checkpoints/")).length;
+    const refuse = async (reason: string) => {
+      const count = uploads();
+      const result = await (await move([entry])).done;
+      expect(result.code).toBe(1);
+      expect(result.output).toContain(reason);
+      expect(uploads()).toBe(count);
+      expect(await comparison(entry.runId)).toEqual(entry);
+    };
+    try {
+      await t.db.execute(sql`delete from secrets_master_keys`);
+      await refuse("master_key_unverified");
+      const first = await servers.startServer();
+      const second = await servers.startServer({ PAPERCLIP_SECRETS_MASTER_KEY: next, PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY: old });
+      use(next, old);
+      await refuse("server_key_mismatch");
+      await first.stop();
+      use(old);
+      await refuse("master_key_unverified");
+      use(next, old);
+      const idle = await t.db.$client.reserve();
+      try {
+        await idle`select set_config('application_name', ${"paperclip:" + randomUUID()}, false)`;
+        await refuse("server_key_mismatch");
+      } finally { await idle`reset application_name`; idle.release(); }
+      expect((await (await move([entry])).done).code).toBe(0);
+      expect(await parts(entry.runId)).toEqual(["header", "moved"]);
+      use(next);
+      expect((await launch("restore", t.companyId).done).code).toBe(0);
+      await expectResealed(entry.runId, before);
+      await second.stop();
+    } finally {
+      use(old);
+      await servers.close();
+      await t.db.execute(sql`delete from secrets_master_key_servers`);
+      await t.db.execute(sql`delete from secrets_master_keys`);
+    }
+  }, 240_000);
 
   it("previews without writes, refuses a different digest, and resumes ten independently checked conversations", async () => {
     t = await sandboxConversation(fixture);

@@ -97,7 +97,7 @@ export class MasterKeyChangeTakenOver extends Error {
 }
 
 /** The key that encrypts, once the servers' own record agrees that it is this one. */
-async function writingKey(db: Db | Tx) {
+export async function writingKey(db: Db | Tx) {
   const ids = localEncryptedMasterKeyIds();
   const [newest] = await db.select().from(secretsMasterKeys).orderBy(desc(secretsMasterKeys.writingSince)).limit(1);
   if (!newest) throw new MasterKeyChangeRefused("No server has recorded its secrets master key yet. Start the servers with this version first.");
@@ -127,7 +127,7 @@ async function runningServers(db: Db | Tx): Promise<Server[]> {
 }
 
 /** Every running server has to encrypt with the same key as this program. Otherwise older values keep coming. */
-async function assertServersWriteWith(db: Db | Tx, writing: string): Promise<Server[]> {
+export async function assertServersWriteWith(db: Db | Tx, writing: string): Promise<Server[]> {
   const servers = await runningServers(db), others = servers.filter((server) => server.keyId !== writing);
   if (others.length > 0) {
     throw new MasterKeyChangeRefused(`${others.length} running servers do not encrypt with ${writing} yet (${others.map((server) => server.keyId ?? "an older release").join(", ")}). `

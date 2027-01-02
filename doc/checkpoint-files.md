@@ -48,7 +48,12 @@ All six entries are strings. Use lowercase UUIDs, UTC time in
 A later save invalidates the old comparison. The digest describes the
 **source** ciphertext, not a stable identifier for a restored journal.
 
-Never run `move` while the master key is being changed.
+Never run `move` while the master key is being changed. Both preview and
+apply check the configured writing key against the newest registered key
+and every live server before accessing the store. Missing, unverified or
+disagreeing writers stop the batch with exit 1 and the same reason codes
+as [the event commands](run-event-copies.md). A key retained for reading
+cannot authorize a move.
 After a key change, enable reads of the previous key and writes with the
 new key before moving anything. Keep the write key stable throughout the
 batch. `move` reseals each non-header record and wraps the file key with
