@@ -1,23 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
-import { describe, expect, it, vi } from "vitest";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { describe, it } from "vitest";
 import { withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
-import { callbacks, runControlPostgresSupport, setupRunControlDatabase } from "./__tests__/run-control-fixtures.js";
-import { createHeartbeatRunControl } from "./run-control.js";
-
-vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
-vi.mock("../local-service-supervisor.js", async original => ({ ...await original<typeof import("../local-service-supervisor.js")>(), terminateLocalService: vi.fn() }));
-
+import { stoppedMessagePostgres } from "./__tests__/stopped-message.js";
 // A person stops a run, writes, and stops it again before it has ended. The message was written before the last Stop: it is not sent by itself.
 // The run's mark keeps the first press, and the server's pass over waiting messages reads the run as a shortened row without any mark.
-describe.skipIf(!runControlPostgresSupport.supported)("a message between two presses of Stop", () => {
-  let db: Db;
-  const { fixture } = setupRunControlDatabase("last-stop-bounds-message-", value => { db = value; });
+describe("a message between two presses of Stop", () => {
+  const fixture = stoppedMessagePostgres("last-stop-bounds-message");
 
   /** Seconds before the run's end: the presses, and the message. */
   async function stopped(presses: number[], message: number, missed: number[] = []) {
-    const { company, agent } = await fixture();
+    const { db, company, agent, check } = await fixture();
     const end = Date.now(), at = (seconds: number) => new Date(end - seconds * 1_000);
     const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Check March", status: "in_progress", assigneeAgentId: agent.id }).returning();
     const runId = randomUUID(), attemptId = randomUUID();
@@ -36,26 +29,21 @@ describe.skipIf(!runControlPostgresSupport.supported)("a message between two pre
       status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "operator",
       payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, commentId: comment.id, _paperclipWakeContext: { issueId: issue.id,
         wakeReason: "issue_commented", wakeCommentId: comment.id, wakeCommentIds: [comment.id] } }, [comment.id]) });
-    const deps = callbacks(db), control = createHeartbeatRunControl(db, deps);
-    const [whole] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    return { deps, look: async (row: "whole" | "shortened") => control.resumeRemoteStopComments(row === "whole" ? whole! : (await deps.getRunExecutionWait(company.id, runId))!) };
+    return (row: "whole" | "shortened", starts: boolean) => check(runId, row, starts);
   }
 
   it.each(["whole", "shortened"] as const)("stays saved, looked at with the %s row", async row => {
-    const t = await stopped([20, 5], 10);
-    await t.look(row);
-    expect(t.deps.enqueueWakeup).not.toHaveBeenCalled();
+    const look = await stopped([20, 5], 10);
+    await look(row, false);
   });
 
   it.each(["whole", "shortened"] as const)("starts when it came after the last press, although the run ended later (%s row)", async row => {
-    const t = await stopped([20, 5], 3);
-    await t.look(row);
-    expect(t.deps.enqueueWakeup).toHaveBeenCalledTimes(1);
+    const look = await stopped([20, 5], 3);
+    await look(row, true);
   });
 
   it.each(["whole", "shortened"] as const)("starts when only a press that missed came after it (%s row)", async row => {
-    const t = await stopped([20], 10, [5]);
-    await t.look(row);
-    expect(t.deps.enqueueWakeup).toHaveBeenCalledTimes(1);
+    const look = await stopped([20], 10, [5]);
+    await look(row, true);
   });
 });

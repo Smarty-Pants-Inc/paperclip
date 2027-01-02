@@ -2,7 +2,7 @@ import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notificatio
 import { sessionUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { and, asc, desc, eq, getTableColumns, gte, isNotNull, isNull, lte, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gte, isNotNull, isNull, lte, ne, or, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -50,6 +50,7 @@ import {
 } from "./feedback-redaction.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { withoutHeldOutput } from "../redaction.js";
+import { withoutVariableValues } from "../run-variable-values.fork.js";
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { isObjectJournalBusyError } from "./object-byte-journal.js";
 import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-recovery.js";
@@ -1622,8 +1623,8 @@ async function buildFeedbackTraceBundleFromRow(
       }));
 
       const sanitizedEvents = sanitizeFeedbackValue(
-        // A stored native event's held output is the control plane's recovery state, never bundled.
-        redactRun(withoutHeldOutput(events)),
+        // A stored native event's held output is the control plane's recovery state, never bundled, and its start keeps the names of its variables only.
+        redactRun(withoutHeldOutput(events).map(withoutVariableValues)),
         state,
         "bundle.paperclipRun.events",
         MAX_TRACE_FILE_CHARS,
@@ -1801,8 +1802,10 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
       to?: Date;
       sharedOnly?: boolean;
       includePayload?: boolean;
+      readCondition?: SQL<boolean>; // Fork: the tasks the reader may open.
     }) => {
-      const filters = [eq(feedbackExports.companyId, input.companyId)];
+      const filters: SQL[] = [eq(feedbackExports.companyId, input.companyId)];
+      if (input.readCondition) filters.push(input.readCondition);
       if (input.issueId) filters.push(eq(feedbackExports.issueId, input.issueId));
       if (input.projectId) filters.push(eq(feedbackExports.projectId, input.projectId));
       if (input.targetType) filters.push(eq(feedbackExports.targetType, input.targetType));

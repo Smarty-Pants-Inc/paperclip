@@ -13,6 +13,7 @@ runWorker(definePlugin({
     const providerLeaseId = randomUUID();
     const remoteCwd = join(config.root, providerLeaseId);
     await mkdir(remoteCwd);
+    await writeFile(join(remoteCwd, "window"), String(config.warmRunnerIdleTimeoutMs));
     await writeFile(join(remoteCwd, "owner"), runId);
     return { providerLeaseId, metadata: { remoteCwd } };
   },
@@ -33,11 +34,16 @@ runWorker(definePlugin({
     const dir = leaseMetadata.remoteCwd;
     await rename(join(dir, "owner"), join(dir, "released"));
   },
-  async onEnvironmentResumeLease({ config, providerLeaseId, lastRun, runId }) {
+  async onEnvironmentResumeLease({ config, providerLeaseId, lastRun, runId, leaseStatus, driverKey }) {
     const remoteCwd = join(config.root, providerLeaseId);
-    const previous = await readFile(join(remoteCwd, "released"), "utf8");
+    if (driverKey === "tasks") {
+      await readFile(join(remoteCwd, "owner"), "utf8");
+      return { providerLeaseId, metadata: { remoteCwd } };
+    }
+    const previous = await readFile(join(remoteCwd, leaseStatus === "retained" ? "owner" : "released"), "utf8");
     if (previous !== lastRun?.id || lastRun.status !== "succeeded") throw new Error("Wrong predecessor");
-    await writeFile(join(remoteCwd, "owner"), runId, { flag: "wx" });
+    await writeFile(join(remoteCwd, "window"), String(config.warmRunnerIdleTimeoutMs));
+    await writeFile(join(remoteCwd, "owner"), runId, { flag: leaseStatus === "retained" ? "w" : "wx" });
     return { providerLeaseId, metadata: { remoteCwd } };
   },
   async onEnvironmentDestroyLease({ leaseMetadata }) {

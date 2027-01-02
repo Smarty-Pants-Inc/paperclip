@@ -366,9 +366,11 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
     const write = async () => {
       const now = new Date();
       await db.update(issueComments).set({ createdAt: now }).where(eq(issueComments.id, t.commentId));
-      await db.update(agentWakeupRequests).set({ requestedAt: now }).where(eq(agentWakeupRequests.id, t.requestId));
+      await db.update(agentWakeupRequests).set({ requestedAt: now, status: "deferred_issue_execution" }).where(eq(agentWakeupRequests.id, t.requestId));
     };
     try {
+      // Not written yet when the presses come: a press gives its author's own waiting words back.
+      if (order === "after") await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.id, t.requestId));
       await press();
       if (order !== "after") await write();
       if (order === "missed") {

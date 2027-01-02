@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, vi } from "vitest";
 import { companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { startRunnerApiTestServer } from "./runner-api-server.js";
-import { configureAgentLifecycle } from "../../services/agent-lifecycle.js";
+import { processAgentLifecycle } from "../../modules/agent-lifecycle/index.js";
 import { agentService } from "../../services/agents.js";
 import { accessService } from "../../services/access.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
@@ -20,9 +21,13 @@ export type ConnectionManagementServer = Awaited<
   ReturnType<typeof startRunnerApiTestServer>
 >;
 
-export type ConnectionManagementLifecycle = ReturnType<
-  typeof configureAgentLifecycle
->;
+export type ConnectionManagementLifecycle = { process(id: string): Promise<void> };
+
+export async function writeProbeCommand(server: ConnectionManagementServer, binary: string) {
+  const command = join(server.root, "codex");
+  await writeFile(command, `#!/bin/sh\nexec "${binary}" --state-file-in-codex-home "$@"\n`, { mode: 0o700 });
+  return command;
+}
 
 export function createConnectionManagementHarness(
   getProvider: () => ConnectionManagementProviderHandler | null,
@@ -48,11 +53,7 @@ export function createConnectionManagementHarness(
       humanSessions: true,
       databaseUrl: process.env.PAPERCLIP_CONNECTION_MANAGEMENT_TEST_DATABASE_URL,
     });
-    lifecycle = configureAgentLifecycle(server.db, {
-      requiredPluginIds: async () => [],
-      runPlugin: async () => "complete",
-      runHost: async () => "complete",
-    });
+    lifecycle = { process: id => processAgentLifecycle(server.db, id) };
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(server.root, "master.key"));
     await instanceSettingsService(server.db).updateExperimental({
       enableChatConnectors: true,
@@ -61,7 +62,6 @@ export function createConnectionManagementHarness(
   }, 90_000);
 
   afterAll(async () => {
-    await lifecycle?.stop();
     await server?.close();
     providerFetch?.mockRestore();
     vi.unstubAllEnvs();

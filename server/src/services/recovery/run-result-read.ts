@@ -17,7 +17,8 @@ const pauseStopEvidence = sql`case when jsonb_typeof(${heartbeatRuns.resultJson}
       'reason', ${heartbeatRuns.resultJson}->'cancellation'->'reason',
       'expected', ${heartbeatRuns.resultJson}->'cancellation'->'expected',
       'initiator', jsonb_build_object('type', ${heartbeatRuns.resultJson}->'cancellation'->'initiator'->'type')),
-    'pauseStop', jsonb_build_object('holds', ${heartbeatRuns.resultJson}->'pauseStop'->'holds')))
+    'pauseStop', jsonb_build_object('holds', ${heartbeatRuns.resultJson}->'pauseStop'->'holds',
+      'companyPauseReason', ${heartbeatRuns.resultJson}->'pauseStop'->'companyPauseReason')))
   else '{}'::jsonb end`;
 
 export const recoveryRunResultColumn = sql<Record<string, unknown> | null>`

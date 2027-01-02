@@ -2368,6 +2368,9 @@ describe("PaperclipRunnerToolAuthority", () => {
   });
 
   it("creates ordinary children, preserves blockers, and deduplicates across runs", async () => {
+    // The case before has left an approval that was given a moment ago. Here every answer has been heard.
+    await db.update(issueThreadInteractions).set({ resolvedAt: new Date(Date.now() - 24 * 60 * 60_000) })
+      .where(and(eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.status, "accepted")));
     const wakes: Array<{ agentId: string; options: Record<string, unknown> }> =
       [];
     const authority = new PaperclipRunnerToolAuthority(db, {

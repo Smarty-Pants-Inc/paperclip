@@ -1,7 +1,7 @@
 import { createServer, type Server } from "node:http";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, agentWakeupRequests, connectionGrants, heartbeatRuns, issueThreadInteractions, toolActionRequests, toolCallEvents, toolCatalogEntries, toolConnections,
   toolInvocations, toolPolicies,
@@ -15,13 +15,14 @@ import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assi
 import { MCP_MODERN_PROTOCOL_VERSION, MCP_TASKS_EXTENSION_ID } from "../services/mcp-http.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 
-// As in every test on this harness: a new agent's activation would verify a Paperclip Runner binary, which this test does
-// not build. Activation is not on the path under test; the agents' grants are the production defaults all the same.
-vi.mock("../services/agent-lifecycle-driver.js", () => ({
-  createLifecycleDriver: () => ({ requiredPluginIds: async () => [], runPlugin: async () => "complete", runHost: async () => "complete" }),
-}));
+import { writeProbeCommand, createConnectionManagementHarness } from "./helpers/connection-management-harness.js";
+import { fakeCodexAppServer } from "./helpers/native-restart-fixture.js";
 
-import { createConnectionManagementHarness } from "./helpers/connection-management-harness.js";
+let providerCommand: string;
+vi.mock("../../../packages/paperclip-runner/src/drivers/codex/codex-command.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../../packages/paperclip-runner/src/drivers/codex/codex-command.js")>();
+  return { ...original, resolveCodexCommand: () => providerCommand };
+});
 
 // The connection log keeps each call's arguments and result as text (cut at 4,000 characters). Every request
 // here goes through the assembled server, its production bearer middleware and real PostgreSQL; the tools answer from a
@@ -110,6 +111,7 @@ async function startTaskMcpServer(path: string, text: string) {
 
 describe("a connection's call text is read only by the agents that hold it", () => {
   const harness = createConnectionManagementHarness(() => null);
+  beforeAll(async () => { providerCommand = await writeProbeCommand(harness.server, fakeCodexAppServer); });
 
   /** The holder (the fixture's agent), a second agent of the same person that holds nothing, and the holder's gateway. */
   async function setUp() {

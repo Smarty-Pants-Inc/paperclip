@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import postgresJs from "postgres";
+import { openTransactions, runAfterCommitCallback, type OpenTransaction } from "./after-transaction-commit.js";
 import { connectPostgres as postgres } from "./postgres-connection.js";
 import { resolveProcessDatabasePoolBudget, resolveProcessDatabasePoolMax } from "./pool-budget.js";
 import { installDatabaseWorkSignals } from "./work-signals.js";
@@ -10,6 +11,8 @@ import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
 import { drizzleWithLazyTransactionQueries } from "./lazy-transaction-queries.js";
 import * as schema from "./schema/index.js";
+
+export { afterTransactionCommit } from "./after-transaction-commit.js";
 
 const MIGRATIONS_FOLDER = fileURLToPath(new URL("./migrations", import.meta.url));
 const DRIZZLE_MIGRATIONS_TABLE = "__drizzle_migrations";
@@ -198,6 +201,13 @@ export interface DatabaseClientOptions {
    */
   maxLifetimeSeconds?: number;
   /**
+   * Take the pooled connection that was used last instead of the next in turn
+   * (patched postgres.js). The connections a process does not need then rest
+   * and close after `idleTimeoutSeconds`; in turn, a steady trickle of short
+   * queries keeps every connection the pool ever opened.
+   */
+  reuseLastConnection?: boolean;
+  /**
    * postgres.js `connection.application_name`, shown in
    * `pg_stat_activity.application_name`. Lets an operator tell Paperclip's
    * pool apart from other clients of the same database (driver default:
@@ -297,6 +307,8 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   if (connectAttemptTimeoutMs !== undefined) options.connectAttemptTimeoutMs = connectAttemptTimeoutMs;
   const maxLifetimeSeconds = envPositiveInteger(env, "DATABASE_MAX_LIFETIME_SECONDS");
   if (maxLifetimeSeconds !== undefined) options.maxLifetimeSeconds = maxLifetimeSeconds;
+  const reuseLastConnection = envBoolean(env, "DATABASE_POOL_REUSE_LAST");
+  if (reuseLastConnection !== undefined) options.reuseLastConnection = reuseLastConnection;
   const applicationName = envNonEmptyString(env, "DATABASE_APPLICATION_NAME");
   if (applicationName !== undefined) options.applicationName = applicationName;
   const dedicatedConnectionMax = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_MAX");
@@ -345,6 +357,7 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
     driverOptions.auto_select_family_attempt_timeout = options.connectAttemptTimeoutMs;
   }
   if (options.maxLifetimeSeconds !== undefined) driverOptions.max_lifetime = options.maxLifetimeSeconds;
+  if (options.reuseLastConnection !== undefined) driverOptions.reuse_last = options.reuseLastConnection;
   const connection: Record<string, string> = {};
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
   if (options.statementTimeoutMs !== undefined) connection.statement_timeout = String(options.statementTimeoutMs);
@@ -378,8 +391,6 @@ export type DedicatedDbConnectionStats = { limit: number; inUse: number; peakInU
 const dedicatedConnectionSets = new WeakMap<object, DedicatedConnectionSet>();
 type DedicatedConnectionHold = { set: DedicatedConnectionSet; active: boolean };
 const heldDedicatedConnections = new AsyncLocalStorage<readonly DedicatedConnectionHold[]>();
-type OpenTransaction = { active: boolean; afterCommit: Array<() => void> };
-const openTransactions = new AsyncLocalStorage<OpenTransaction>();
 
 function dedicatedConnectionSet(create: DedicatedConnectionSet["create"], resolved: DatabaseClientOptions): DedicatedConnectionSet {
   const limit = resolved.dedicatedConnectionMax ?? DEFAULT_DEDICATED_CONNECTION_MAX;
@@ -429,16 +440,6 @@ async function admitDedicatedConnection(set: DedicatedConnectionSet, nested: boo
     set.waiters.push(waiter);
     set.stats.waiting = set.waiters.length;
   });
-}
-
-export function afterTransactionCommit(callback: () => void): void {
-  const open = openTransactions.getStore();
-  if (open?.active) open.afterCommit.push(callback);
-  else runAfterCommitCallback(callback);
-}
-
-function runAfterCommitCallback(callback: () => void) {
-  try { callback(); } catch (error) { void error; }
 }
 
 type TransactionRunner = { transaction: (...args: unknown[]) => Promise<unknown> };
@@ -1135,6 +1136,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0633_busy_stephen_strange.sql",
   "0634_tan_loners.sql",
   "0635_messy_celestials.sql",
+  "0646_response_reservation_transactions.sql",
 ]);
 
 async function applyPendingMigrationsManually(

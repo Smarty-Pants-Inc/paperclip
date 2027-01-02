@@ -45,7 +45,7 @@ export const visible = { visible: true };
 export const button = (on: { getByRole: Locator['getByRole'] }, name: string | RegExp) => on.getByRole('button', { name, exact: typeof name === 'string', ...visible });
 export const dialog = (x: X) => x.screen.getByRole('dialog', visible).first();
 // Where a role may not do something, the person reads why.
-export const readsWhy = (x: X) => expect(x.screen.getByText(x.role === 'viewer' ? /Viewer access is read-only/ : /Only its owner or an instance admin can/, visible).first()).toBeVisible();
+export const readsWhy = (x: X) => expect(x.screen.getByText(x.role === 'viewer' ? /Viewer access is read-only/ : /main agent\. You cannot/, visible).first()).toBeVisible();
 
 // What was copied, pasted into another field. The search page writes the words into the address a moment later; the flow leaves after that.
 export const pasted = async (x: X) => { await x.go('/search'); const field = x.main.getByRole('textbox', visible).first(); await field.fill(''); await field.press('Control+v'); await expect(field).not.toHaveValue(''); const words = await field.inputValue(); await x.browser.waitForURL(/[?&]q=/); return words; };

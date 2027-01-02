@@ -37,10 +37,6 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 
-vi.mock("../services/subscription-refresh.js", () => ({
-  refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined),
-}));
-
 const GOOGLE_GMAIL_READ_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
 
 type Db = ReturnType<typeof createDb>;

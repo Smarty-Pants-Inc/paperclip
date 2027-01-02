@@ -88,7 +88,7 @@ describeEmbeddedPostgres("the last copy of a lost conversation", () => {
   async function filesOf(sandbox: string, session: string) {
     const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex"), folder = `/sessions/${sha256(session)}/`;
     const files = (await readdir(t.boxes.get(sandbox)!.outside("/box"), { recursive: true, withFileTypes: true })).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name));
-    return Object.fromEntries(files.filter(path => path.includes(folder)).sort().map(path => [path.slice(path.indexOf(folder) + folder.length), sha256(readFileSync(path))]));
+    return Object.fromEntries(files.filter(path => path.includes(folder) && !path.includes("/process-lineage")).sort().map(path => [path.slice(path.indexOf(folder) + folder.length), sha256(readFileSync(path))]));
   }
 
   async function closeTask() {

@@ -1,14 +1,18 @@
 import { chatEndpointResources } from "@paperclipai/db";
-import { describe, expect, it, vi } from "vitest";
-import { createConnectionManagementHarness } from "./helpers/connection-management-harness.js";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { writeProbeCommand, createConnectionManagementHarness } from "./helpers/connection-management-harness.js";
+import { fakeCodexAppServer } from "./helpers/native-restart-fixture.js";
 
-vi.mock("../services/agent-lifecycle-driver.js", () => ({
-  createLifecycleDriver: () => ({ requiredPluginIds: async () => [], runPlugin: async () => "complete", runHost: async () => "complete" }),
-}));
+let providerCommand: string;
+vi.mock("../../../packages/paperclip-runner/src/drivers/codex/codex-command.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../../packages/paperclip-runner/src/drivers/codex/codex-command.js")>();
+  return { ...original, resolveCodexCommand: () => providerCommand };
+});
 
 // Through the assembled server and its bearer middleware, as the settings page saves a policy.
 describe("GitHub review policy compatibility", () => {
   const harness = createConnectionManagementHarness(() => null);
+  beforeAll(async () => { providerCommand = await writeProbeCommand(harness.server, fakeCodexAppServer); });
 
   it.each([
     { scope: "defaults", release: { mode: "off", policyFile: ".github/release-policy.json", paths: [] } },

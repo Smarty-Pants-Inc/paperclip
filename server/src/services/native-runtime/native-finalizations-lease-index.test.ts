@@ -216,7 +216,7 @@ describe("native_run_finalizations and live-recovery partial index plans", () =>
     expect(nextAt!.getTime()).toBe(past.getTime());
 
     const leaseQueries = deadlineQueries.filter((entry) => entry.query.includes('"native_run_finalizations"'));
-    expect(leaseQueries).toHaveLength(3);
+    expect(leaseQueries).toHaveLength(4);
     for (const entry of leaseQueries) {
       const plan = await explainGenericPlan(db.$client, entry.query, entry.params);
       expect(plan).toContain("native_run_finalizations_observed_lease_idx");
@@ -237,6 +237,13 @@ describe("native_run_finalizations and live-recovery partial index plans", () =>
     const pagePlan = await explainGenericPlan(db.$client, pageQuery!.query, pageQuery!.params);
     expect(pagePlan).toContain("native_run_finalizations_observed_lease_idx");
     expect(pagePlan).not.toContain("Seq Scan on native_run_finalizations");
+
+    // The claims of retries that a Stop ended while they were prepared.
+    const stoppedQuery = releaseQueries.find((entry) => entry.query.includes(':resume:'));
+    expect(stoppedQuery).toBeDefined();
+    const stoppedPlan = await explainGenericPlan(db.$client, stoppedQuery!.query, stoppedQuery!.params);
+    expect(stoppedPlan).toContain("native_run_finalizations_observed_lease_idx");
+    expect(stoppedPlan).not.toContain("Seq Scan on native_run_finalizations");
   });
 
   it("explains production live-recovery queries using partial indexes without historical scans", async () => {

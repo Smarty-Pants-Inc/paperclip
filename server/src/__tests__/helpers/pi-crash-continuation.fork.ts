@@ -48,7 +48,7 @@ export function piConversationFixture(externalRunner?: ExternalRunner, beforeFir
 const { spawn } = require('node:child_process');
 const { appendFileSync, existsSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
-const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
+const fault = readFileSync(${JSON.stringify(mode)}, 'utf8'), policy = fault === 'policy';
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
   ...(policy || readFileSync(${JSON.stringify(mode)}, 'utf8') === 'accepted-then-failed' ? ['--fail-turn-immediately']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'hold' ? ['--hold-turn', '--held-final-message']
@@ -58,6 +58,18 @@ const requests = new Map();
 let threadId;
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
+  if (frame.method === 'item/tool/call' && frame.params.tool === 'paperclip_finish' &&
+      (fault === 'environment blocker' || fault === 'agent blocker')) {
+    const result = frame.params.arguments;
+    frame.params.tool = 'paperclip_block';
+    result.reportedWorkDisposition = 'blocked';
+    result.summary = 'March still needs checking.';
+    result.completionClaim.objectiveSatisfied = false;
+    for (const criterion of result.completionClaim.criteria) criterion.status = 'not_satisfied';
+    result.completionClaim.remainingWork = [{ description: 'Check March', blocksCompletion: true }];
+    result.blocker = { scope: 'task_wide', owner: { kind: 'agent', name: ${JSON.stringify(agentId)} },
+      reasonCode: fault === 'environment blocker' ? 'tool_unavailable' : 'work_incomplete', unblockAction: 'Check the ledger again.' };
+  }
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
     const code = 'provider_policy_refusal', message = 'Provider declined this request.';
@@ -91,6 +103,7 @@ createInterface({input:child.stdout}).on('line', line => {
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
   if (id !== undefined) requests.set(id, {method, params});
+  if (method === 'turn/interrupt') appendFileSync(${JSON.stringify(join(root, "interrupts"))}, params.turnId + '\\n');
   if (method === 'turn/start') {
     appendFileSync(${JSON.stringify(turns)}, 'turn\\n');
     appendFileSync(${JSON.stringify(inputs)}, JSON.stringify(params.input ?? []) + '\\n');
@@ -118,6 +131,17 @@ createInterface({input:process.stdin}).on('line', line => {
         return;
       }
     }
+  }
+  const gate = ${JSON.stringify(join(root, "hold-start"))};
+  if (method === 'turn/start' && existsSync(gate)) {
+    const watcher = require('node:fs').watch(${JSON.stringify(root)}, release);
+    function release() {
+      if (existsSync(gate)) return;
+      watcher.close();
+      child.stdin.write(line+'\\n');
+    }
+    release();
+    return;
   }
   child.stdin.write(line+'\\n');
 });

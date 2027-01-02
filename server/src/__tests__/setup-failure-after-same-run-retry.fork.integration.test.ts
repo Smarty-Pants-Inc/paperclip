@@ -1,7 +1,11 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { authUsers, companyMemberships, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { createToolGatewayService } from "../services/tool-gateway.js";
+import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
@@ -12,28 +16,12 @@ import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { advanceStoredTime } from "./helpers/advance-stored-time.js";
-import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, remotePreparedWorkspace } from "./helpers/native-restart.js";
 
-const preparationFault = vi.hoisted(() => ({
-  current: null as null | { runId: string; phase: string; act: () => Promise<void> },
-  always: null as null | (() => Promise<void>),
-}));
-vi.mock("../services/heartbeat/preparation-timing.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/heartbeat/preparation-timing.js")>();
-  return {
-    createHeartbeatPreparationTiming: (runId: string) => {
-      const timing = actual.createHeartbeatPreparationTiming(runId);
-      return (async (phase, work) => {
-        const fault = preparationFault.current;
-        if (fault?.runId === runId && fault.phase === phase) {
-          preparationFault.current = null;
-          await fault.act();
-        }
-        if (phase === "workspace_selection") await preparationFault.always?.();
-        return timing(phase, work);
-      }) as typeof timing;
-    },
-  };
+let providerCommand: string;
+vi.mock("../../../packages/paperclip-runner/src/drivers/codex/codex-command.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../../packages/paperclip-runner/src/drivers/codex/codex-command.js")>();
+  return { ...original, resolveCodexCommand: () => providerCommand };
 });
 
 // Fork: the twin of heartbeat-same-run-retry-release.test.ts "does not hold the run for the rest of its lease". That case asks for the words
@@ -42,7 +30,7 @@ vi.mock("../services/heartbeat/preparation-timing.js", async (importOriginal) =>
 describeEmbeddedPostgres("a task whose resumed run and its successor could not be set up", () => {
   const fixture = nativeRestartFixture();
 
-  async function interruptedRetry(label: string) {
+  async function interruptedRetry(label: string, phase: string) {
     const f = await fixture.seedRun(label);
     const { companyId, agentId } = fixture.current;
     await instanceSettingsService(f.db).updateExperimental({ enableNativeRunner: true });
@@ -53,7 +41,7 @@ describeEmbeddedPostgres("a task whose resumed run and its successor could not b
     const execution = buildNativeExecutionInput({ companyId, agentId, runId: f.runId,
       issue: { id: f.issueId, identifier: label, title: "Continue after an interrupted start", description: null, workMode: "standard" },
       taskPrompt: "Continue the original task.", provider: "codex",
-      workspace: { id: f.runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      workspace: { id: phase === "workspace_selection" ? randomUUID() : f.runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
       normalizedSessionId: f.native.normalizedSessionId, runtimeContext: nativeRuntimeContextFixture(),
       completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
         contract: { revision: "1", objective: "Resume", criteria: [{ id: "objective", requirement: "Resume the session" }] } } });
@@ -72,55 +60,71 @@ describeEmbeddedPostgres("a task whose resumed run and its successor could not b
     { phase: "workspace_selection", next: "the server by itself" }, { phase: "run_output", next: "the server by itself" },
     { phase: "workspace_selection", next: "a person's Retry" }, { phase: "run_output", next: "a person's Retry" },
   ])("lets go of the run, asks nobody, and is started once more by $next ($phase)", async ({ phase, next }) => {
-    const f = await interruptedRetry(`SAME-RUN-AGAIN-${phase.replace("_", "-").toUpperCase()}-${next.startsWith("the") ? "SERVER" : "PERSON"}`);
+    const f = await interruptedRetry(`SAME-RUN-AGAIN-${phase.replace("_", "-").toUpperCase()}-${next.startsWith("the") ? "SERVER" : "PERSON"}`, phase);
     const { companyId } = fixture.current;
-    let faulted = false;
-    preparationFault.current = { runId: f.runId, phase, act: async () => {
-      faulted = true;
-      await f.db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb)
-        || jsonb_build_object('nativeWorkspaceSync', jsonb_build_object('schema', 'paperclip.native-workspace-sync/v3',
-          'state', 'prepared', 'descriptorSha256', ${"d".repeat(64)}::text, 'baselineSha256', ${"b".repeat(64)}::text,
-          'finalHostSha256', null, 'workspaceId', ${randomUUID()}::text, 'leaseId', ${randomUUID()}::text,
-          'providerLeaseId', ${randomUUID()}::text, 'remoteCwd', '/work', 'resourceDisposition', 'destroy'))` })
-        .where(eq(heartbeatRuns.id, f.runId));
-      throw new Error("The sandbox did not answer");
-    } };
-    const backendFactory = vi.fn(() => { throw new Error("Provider session requested"); });
-    const heartbeat = heartbeatService(f.db, { nativeSessionBackendFactory: backendFactory });
-    try {
-      await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-      await heartbeat.drainActiveRunExecutions();
-    } finally {
-      preparationFault.current = null;
-      await heartbeat.drainActiveRunExecutions();
+    providerCommand = join(fixture.current.runtimeRoot, `codex-${f.runId}`);
+    const calls = providerCommand + ".calls";
+    await writeFile(calls, "");
+    await writeFile(providerCommand, `#!/bin/sh\necho start >> "$0.calls"\nexit 1\n`, { mode: 0o700 });
+    const sync = remotePreparedWorkspace();
+    if (phase === "run_output") {
+      await f.db.execute(sql`create or replace function publish_prepared_workspace() returns trigger language plpgsql as $$
+        begin
+          new.runner_profile_json := (new.runner_profile_json - 'preparing') || jsonb_build_object('nativeWorkspaceSync', new.runner_profile_json->'preparing');
+          return new;
+        end $$`);
+      await f.db.execute(sql`create or replace trigger publish_prepared_workspace before update of session_id_before
+        on heartbeat_runs for each row when (new.runner_profile_json ? 'preparing') execute function publish_prepared_workspace()`);
     }
-    expect(faulted).toBe(true);
-    expect(backendFactory).not.toHaveBeenCalled();
+    const followUpStarts: string[] = [];
+    let outage = true;
+    registerAssignedMcpGateway(f.db, createToolGatewayService(f.db, { toolActionSigningSecret: randomUUID() }));
+    const heartbeat = heartbeatService(f.db, {
+      beforeRunAttempt: async runId => {
+        if (!outage) return;
+        const [current] = await f.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        if (runId !== f.runId && current?.context?.issueId !== f.issueId) return;
+        if (runId !== f.runId) {
+          followUpStarts.push(runId);
+          await f.db.update(issues).set({ workspacePendingSelection: { version: 1, requestKey: randomUUID(), expectedBindingRevision: 99,
+            intent: { version: 1, source: "explicit", selection: { kind: "task_directory" } } } }).where(eq(issues.id, f.issueId));
+          return;
+        }
+        await f.db.update(heartbeatRuns).set({
+          runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb)
+            || jsonb_build_object(${phase === "run_output" ? "preparing" : "nativeWorkspaceSync"}::text, ${JSON.stringify(sync)}::jsonb)`,
+          ...(phase === "run_output" ? { logStore: "s3_archive" } : {}),
+        }).where(eq(heartbeatRuns.id, runId));
+      },
+    });
+    await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await heartbeat.drainActiveRunExecutions();
+    expect(await readFile(calls, "utf8")).toBe("");
     const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     const [owner] = await f.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
     expect({ status: run.status, phase: owner.phase, leaseOwner: owner.leaseOwner, leaseExpiresAt: owner.leaseExpiresAt })
       .toEqual({ status: "failed", phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null });
-    expect(run.error).toContain("The sandbox did not answer");
+    expect(run.runnerProfileJson?.nativeWorkspaceSync).toMatchObject({ state: "prepared" });
+    expect(run.error).toContain(phase === "workspace_selection" ? "native_execution_workspace_admission_missing" : "Historical run log archives are read-only");
 
-    const followUpStarts = vi.fn(async () => { throw new Error("The sandbox still did not answer"); });
-    preparationFault.always = followUpStarts;
-    try {
-      for (let pass = 0; pass < 4; pass += 1) {
-        await settleUnrecoverableExecutions(f.db);
-        await deliverReconciledExecutions(f.db, heartbeat.wakeup);
-        await heartbeat.reconcileStrandedAssignedIssues();
-        await heartbeat.checkAssignedWorkInvariant({ companyId, issueId: f.issueId });
-        await heartbeat.resumeQueuedRuns();
-        await heartbeat.drainActiveRunExecutions();
-      }
-    } finally {
-      preparationFault.always = null;
+    for (let pass = 0; pass < 4; pass += 1) {
+      await settleUnrecoverableExecutions(f.db);
+      await deliverReconciledExecutions(f.db, heartbeat.wakeup);
+      await heartbeat.reconcileStrandedAssignedIssues();
+      await heartbeat.checkAssignedWorkInvariant({ companyId, issueId: f.issueId });
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
     }
-    expect(followUpStarts).toHaveBeenCalledTimes(1);
+    outage = false;
+    await f.db.update(issues).set({ workspacePendingSelection: null }).where(eq(issues.id, f.issueId));
+    expect(followUpStarts).toHaveLength(1);
     const successors = await f.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, f.runId),
       sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${f.runId}`));
-    expect(successors).toHaveLength(1);
+    expect(successors).toEqual([{ id: followUpStarts[0] }]);
+    expect(await readFile(calls, "utf8")).toBe("");
+    const [successor] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, successors[0]!.id));
+    expect(successor.error).toContain("Pending workspace selection is stale");
     const [task] = await f.db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId));
     expect(task!.status).toBe("blocked");
     const holds = await f.db.select({ status: issueRecoveryActions.status, nextAction: issueRecoveryActions.nextAction }).from(issueRecoveryActions)
@@ -149,7 +153,7 @@ describeEmbeddedPostgres("a task whose resumed run and its successor could not b
     if (byPerson) expect((await sweep())?.outcome).not.toBe("repaired");
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
-    expect(backendFactory).toHaveBeenCalledTimes(1);
+    expect(await readFile(calls, "utf8")).toBe("start\n");
     const started = await f.db.select({ id: heartbeatRuns.id, by: heartbeatRuns.invocationSource, wake: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeReason'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`,
         ne(heartbeatRuns.id, f.runId), ne(heartbeatRuns.id, successors[0]!.id)));

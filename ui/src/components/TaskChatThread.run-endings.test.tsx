@@ -253,3 +253,29 @@ describe("TaskChatThread legacy pre-start holds", () => {
     expect(container.textContent).not.toContain("Stopped");
   });
 });
+
+// Fork: a Stop gives a person's message back to their input box. Where no box took it, it still stands in the thread.
+describe("TaskChatThread message that no input box took back", () => {
+  const line = "Not read before you stopped. Send it again if you still want it.";
+  const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+  const message = (id: string, second: number) => ({ id, companyId: "company", issueId: "issue", authorType: "user", authorUserId: "her", authorAgentId: null,
+    body: `Check ${id}.`, createdAt: at(second), updatedAt: at(second) }) as unknown as ChatProps["comments"][number];
+  const run = (runId: string, second: number, more: object = {}) => nativeRun(runId, "cancelled", { status: "cancelled", createdAt: at(second), startedAt: at(second), finishedAt: at(second + 1), ...more });
+  const stopped = run("stopped", 1, { wakeCommentIds: ["April"], resultJson: { personStop: { requestedAt: at(2), userId: "her", returned: ["April"] } } });
+  const page = (runs: LinkedRun[], props: Partial<ChatProps> = {}) => {
+    renderThread(runs, { issueId: "issue", companyId: "company", currentUserId: "her", comments: [message("April", 0), message("May", 4)], ...props });
+    return container.textContent!;
+  };
+
+  it("says that it wasn't read, on that message only and to its author only", () => {
+    expect(page([stopped]).split(line)).toHaveLength(2);
+    expect(container.querySelector('[data-testid="task-chat-not-read"]')!.closest("[data-conversation-message]")!.textContent).toContain("Check April.");
+    expect(page([stopped, run("repeat", 3, { retryOfRunId: "stopped", wakeCommentIds: ["April"] })])).toContain(line);
+    expect(page([stopped], { currentUserId: "colleague" })).not.toContain(line);
+  });
+
+  it.each([["the box took it", [], { onRestoreStoppedMessages: async () => true }], ["a later start carries it", [run("next", 5, { wakeCommentIds: ["April"] })], {}],
+    ["she pressed Retry", [run("next", 5, { retriedBy: { kind: "person" } })], {}]] as const)("says nothing when %s", (_name, later, props) => {
+    expect(page([stopped, ...later], props)).not.toContain(line);
+  });
+});

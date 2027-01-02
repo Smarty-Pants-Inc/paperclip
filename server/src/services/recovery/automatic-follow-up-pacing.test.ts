@@ -12,6 +12,8 @@ import { EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON 
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
 import { heartbeatService } from "../heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
+import { completingBackend } from "../../__tests__/helpers/completing-native-backend.js";
 import { sameRunResumeClaimEntry } from "../native-runtime/scheduled-resume-continuation.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, automaticFollowUpPacing, createAutomaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { automaticRunBrake } from "./automatic-run-brake.js";
@@ -111,7 +113,8 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
           sql`${heartbeatRuns.contextSnapshot}->>'recoveryActionId' = ${String(options.contextSnapshot.recoveryActionId)}`));
         if (existing) return existing;
         const [run] = await tx.insert(heartbeatRuns).values({ companyId, agentId, issueId: options.contextSnapshot.issueId, status: "running",
-          startedAt: new Date(), createdAt: new Date(), contextSnapshot: options.contextSnapshot }).returning();
+          // Like real admission, name the person whose access this follow-up uses.
+          responsibleUserId: "operator", startedAt: new Date(), createdAt: new Date(), contextSnapshot: options.contextSnapshot }).returning();
         starts.push({ server, at: Date.now(), issueId: options.contextSnapshot.issueId });
         return run!;
       })) as unknown as Wakeup;
@@ -386,6 +389,36 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
       expect(pacing.reserve(new Date()).heldUntil).toBeNull();
       expect(pacing.reserve(new Date()).heldUntil).not.toBeNull();
     }, 60_000);
+
+  it.each([true, false])("another person's message gets its own turn (follow-up queued first: %s)", async first => {
+    const [task] = await seed(1), owner = randomUUID();
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "admin" });
+    await db.update(issues).set({ responsibleUserId: owner }).where(eq(issues.id, task!.issueId));
+    await db.update(heartbeatRuns).set({ responsibleUserId: owner }).where(eq(heartbeatRuns.id, task!.runId));
+    await db.update(agents).set({ adapterConfig: { provider: "codex" } }).where(eq(agents.id, task!.agentId));
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: completingBackend(db, { finishesTask: true }) });
+    closeProcessRunAdmission();
+    try {
+      await holdTask(task!);
+      if (!first) await saved(task!, "web");
+      await ensureFreshContinuation(db, { companyId, runId: task!.runId, trigger: "recovery_refused" });
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      if (first) await send(task!, "web");
+      resetProcessRunAdmissionForTests();
+      await expect.poll(async () => {
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+        const turns = await db.select({ user: heartbeatRuns.responsibleUserId,
+          goal: sql<string>`${heartbeatRuns.contextSnapshot}#>>'{executionContinuation,objective}'` }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.issueId, task!.issueId), eq(heartbeatRuns.status, "succeeded"))).orderBy(heartbeatRuns.startedAt);
+        return turns;
+      }, { timeout: 30_000 }).toEqual([{ user: owner, goal: "Continue the work" }, { user: "operator", goal: "Please also check the totals." }]);
+    } finally {
+      resetProcessRunAdmissionForTests();
+      await db.update(agents).set({ adapterConfig: {} }).where(eq(agents.id, task!.agentId));
+    }
+  }, 60_000);
 
   it("does not slow a follow-up whose run had no failed same-run retry", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: new Date() });

@@ -106,7 +106,7 @@ describeEmbeddedPostgres("a turn that never ends after the provider confirmed a 
     expect((await runs())[1], await seen()).toMatchObject({ id: stoppedRun, status: "cancelled", resultJson: { cancelledByActorType: "user" } });
     // As of the press, not of its confirmation: what was written in between came after the Stop.
     const { personStop, turnStoppedAt } = (await runs())[1]!.resultJson as { personStop: { requestedAt: string }; turnStoppedAt: string };
-    expect(turnStoppedAt).toBe(personStop.requestedAt);
+    expect(Date.parse(turnStoppedAt)).toBe(Date.parse(personStop.requestedAt));
     if (says === "later") {
       // Nobody writes: nothing goes on by itself. A next try would come 30 seconds later.
       for (const endedAt = Date.now(); Date.now() - endedAt < 45_000;) await pass();

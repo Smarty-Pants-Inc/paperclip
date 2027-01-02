@@ -29,9 +29,11 @@ const pageIssueColumns = { id: issues.id, companyId: issues.companyId, parentId:
   executionRunId: issues.executionRunId, unblockDescriptor: issues.unblockDescriptor, blockedTransitionAt: issues.blockedTransitionAt };
 const contextSnapshot = heartbeatRuns.contextSnapshot;
 const runProbeColumns = { id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, createdAt: heartbeatRuns.createdAt,
-  issueId: sql<string | null>`case when jsonb_typeof(${contextSnapshot}->'issueId') is not null and jsonb_typeof(${contextSnapshot}->'issueId') <> 'null'
-    then case when jsonb_typeof(${contextSnapshot}->'issueId') = 'string' then nullif(${contextSnapshot}->>'issueId', '') end
-    else case when jsonb_typeof(${contextSnapshot}->'taskId') = 'string' then nullif(${contextSnapshot}->>'taskId', '') end end` };
+  // Fork: extract the selected JSON value once before checking its type and reading its text.
+  // Only a missing or JSON-null issueId falls back to taskId, not an empty or malformed one.
+  issueId: sql<string | null>`(select case when jsonb_typeof(binding.value) = 'string'
+      then nullif(binding.value #>> '{}', '') end
+    from (select coalesce(nullif(${contextSnapshot}->'issueId', 'null'::jsonb), ${contextSnapshot}->'taskId') as value offset 0) binding)` };
 type VisibleIssue = { [K in keyof typeof pageIssueColumns]: (typeof issues.$inferSelect)[K] };
 type PageIssue = VisibleIssue & { activityAt: string; deadlineAt: number;
   blockedActivityAt: string | null; blockedDeadlineAt: number | null };
@@ -103,12 +105,27 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
     && (!cursor || kind >= cursor.sourceKind));
   if (!selected.length) return null;
   if (sourceId !== undefined && !CANONICAL_UUID.test(sourceId)) return null;
+  // Fork: a page of earlier kinds can crowd out every failed run. When no task filter needs
+  // the binding, unpack it only for runs that survive the final sort and limit.
+  const deferRunBinding = !issueIds.length && selected.length > 1 && selected.includes("failed_run");
+  const issueId = deferRunBinding ? sql`case when s.source_kind = 'failed_run' then (
+    select ${sources.failed_run.issueId} from heartbeat_runs r where r.company_id = s.company_id and r.id = s.source_id::uuid
+  ) else s.issue_id end` : sql`s.issue_id`;
   const branches = selected.map(kind => {
     const source = sources[kind];
     const conditions: SQL[] = [source.where, sql`company.status = 'active'`];
-    if (scope.companyId != null) conditions.push(sql`${source.companyId} = ${scope.companyId}::uuid`);
-    if (sourceId !== undefined) conditions.push(sql`${source.id} = ${sourceId}::uuid`);
-    if (issueIds.length) conditions.push(sql`${source.issueId} in (${sql.join(issueIds.map(id => sql`${id}`), sql`, `)})`);
+    const company = scope.companyId != null ? sql`${source.companyId} = ${scope.companyId}::uuid` : undefined;
+    const tasks = issueIds.length ? sql`${source.issueId} in (${sql.join(issueIds.map(id => sql`${id}`), sql`, `)})` : undefined;
+    let from = source.from;
+    // Fork: a pair of tasks can make the planner start at every retry receipt and unpack unrelated
+    // run contexts. Look up the pair in the company/context index before joining those receipts.
+    if (kind === "failed_run" && company && tasks && issueIds.length === 2 && sourceId === undefined) {
+      from = sql`(select * from ${source.from} where ${company} and ${tasks} offset 0) r`;
+    } else {
+      if (company) conditions.push(company);
+      if (sourceId !== undefined) conditions.push(sql`${source.id} = ${sourceId}::uuid`);
+      if (tasks) conditions.push(tasks);
+    }
     // Blocker attention re-reads retention for its terminal source in eligible().
     if (kind !== "blocker_attention") {
       const retentionCompany = scope.companyId != null ? sql`${scope.companyId}::uuid` : source.companyId;
@@ -120,14 +137,14 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
     }
     if (cursor?.sourceKind === kind) conditions.push(sql`${source.id}::text > ${cursor.sourceId}`);
     return sql`(select ${sql.raw(`'${kind}'`)}::text as source_kind, ${source.id}::text as source_id, ${source.companyId} as company_id,
-        ${source.activityAt} as activity_at, ${source.issueId} as issue_id
-      from ${source.from} inner join companies company on company.id = ${source.companyId}
+        ${source.activityAt} as activity_at, ${deferRunBinding && kind === "failed_run" ? sql`null::text` : source.issueId} as issue_id
+      from ${from} inner join companies company on company.id = ${source.companyId}
       where ${sql.join(conditions, sql` and `)}
       order by ${source.id}::text limit ${CANDIDATE_PAGE_SIZE})`;
   });
   return sql`with source_candidates(source_kind, source_id, company_id, activity_at, issue_id) as (${sql.join(branches, sql` union all `)})
     select s.source_kind as "sourceKind", s.source_id as "sourceId", s.company_id as "companyId",
-      s.issue_id as "issueId", s.activity_at::text as "activityAt", ceil(extract(epoch from s.activity_at) * 1000 + ${archiveDelay}) as "deadlineAt"
+      ${issueId} as "issueId", s.activity_at::text as "activityAt", ceil(extract(epoch from s.activity_at) * 1000 + ${archiveDelay}) as "deadlineAt"
     from source_candidates s order by s.source_kind, s.source_id limit ${CANDIDATE_PAGE_SIZE}`;
 }
 
