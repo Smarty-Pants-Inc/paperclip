@@ -14,7 +14,7 @@ describeEmbeddedPostgres("Pi response models and refusals with the real Runner",
   // No scheduler runs here, so the finished run itself starts what follows it (heartbeat/runtime-execution.ts).
   beforeEach(() => { vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", "false"); });
   realProcessIt("saves the last model Pi named with usage, never the requested model", async () => {
-    const t = await open();
+    const t = await open("default-handover");
     expect(t.first.usageJson).toMatchObject({ inputTokens: 12, outputTokens: 3 });
     expect(t.first.runnerProfileJson).not.toHaveProperty("providerResponseModel");
 
@@ -25,15 +25,21 @@ describeEmbeddedPostgres("Pi response models and refusals with the real Runner",
     const [, run] = await t.wake();
     expect(await t.askedModels()).toEqual(["example/model", "example/model"]);
     expect(run).toMatchObject({ status: "succeeded", usageJson: { inputTokens: 30, outputTokens: 3, costUsd: 0.03 } });
-    const usage = await t.db.select({ seq: heartbeatRunEvents.seq, sourceSeq: heartbeatRunEvents.sourceSeq })
-      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run!.id),
-        eq(heartbeatRunEvents.eventType, "item.completed"),
-        sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'usage'`)).orderBy(asc(heartbeatRunEvents.seq));
+    const usage = await t.db.select({
+      seq: heartbeatRunEvents.seq,
+      sourceSeq: heartbeatRunEvents.sourceSeq,
+      model: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,model}'`,
+    }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, run!.id),
+      eq(heartbeatRunEvents.eventType, "item.completed"),
+      sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'usage'`,
+    )).orderBy(asc(heartbeatRunEvents.seq));
     expect(usage).toHaveLength(3);
     expect(run!.runnerProfileJson).toMatchObject({
       providerReasoningEffort: { served: "high", eventSeq: usage[2]!.seq },
       providerResponseModel: { name: "last-answer", sourceSeq: usage[1]!.sourceSeq, eventSeq: usage[1]!.seq },
     });
+    expect(usage.map(item => item.model)).toEqual(["first-answer", "last-answer", null]);
   }, 180_000);
 
   /** One answered turn, then an agent whose model refuses every text. */
