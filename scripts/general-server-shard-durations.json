@@ -2618,7 +2618,6 @@
     "server/src/services/heartbeat/controller-start-ramp.fork.integration.test.ts": 128287,
     "server/src/services/heartbeat/environment-selection.test.ts": 7179,
     "server/src/services/heartbeat/external-provider.test.ts": 4098,
-    "server/src/services/heartbeat/held-start-spacing.fork.integration.test.ts": 51748,
     "server/src/services/heartbeat/instruction-working-copy-perf.test.ts": 9239,
     "server/src/services/heartbeat/issue-monitor-deferral.test.ts": 1625,
     "server/src/services/heartbeat/last-stop-bounds-message.fork.integration.test.ts": 16767,
