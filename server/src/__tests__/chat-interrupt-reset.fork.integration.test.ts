@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { and, eq, ne } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
+  agents, agentWakeupRequests, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
+  issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { conversationReplay, prepareConversationTurn } from "../services/agent-conversations.js";
 import { recordNativeLocalProcessStop } from "../services/native-local-process-stop.js";
@@ -66,6 +67,23 @@ describeEmbeddedPostgres("Interrupt with a queued chat reset", () => {
     return { companyId, issueId, queueId, runId, ids, successors, receipts };
   }
 
+  async function openCard(f: { companyId: string; issueId: string; runId: string }, kind: "ask_user_questions" | "request_confirmation") {
+    await ctx.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind, status: "pending",
+      continuationPolicy: "wake_assignee", sourceRunId: f.runId, payload: kind === "request_confirmation" ? { version: 1, prompt: "Go on?" }
+        : { version: 1, questions: [{ id: "which", prompt: "Which one?", selectionMode: "single",
+            options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }] } });
+  }
+
+  it("keeps a plain Interrupt waiting for the open question", async () => {
+    const f = await interrupted(["first after"]);
+    await openCard(f, "ask_user_questions");
+    await ctx.db.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
+      failureCode: "native_retry_cancelled" }).where(eq(nativeRunFinalizations.runId, f.runId));
+    await heartbeatService(ctx.db).resumeQueuedCommentInterrupt(f.companyId, f.queueId);
+    expect(await f.successors()).toHaveLength(0);
+    expect((await f.receipts())[0]?.payload?.executionWait).toMatchObject({ reason: "decision_pending" });
+  }, 60_000);
+
   it("does not spend the reset over an unresolved file restore hold", async () => {
     const f = await interrupted(["/new", "first after"]);
     const restore = { workspaceRestoreFailure: "restore_failed",
@@ -90,8 +108,11 @@ describeEmbeddedPostgres("Interrupt with a queued chat reset", () => {
     { name: "one message", messages: ["/new", "first after"], restart: false },
     { name: "two messages across a worker restart", messages: ["/new", "first after", "second after"], restart: true },
     { name: "plain Interrupt", messages: ["first after"], restart: false },
-  ])("$name: wait for save, then consume the head once", async ({ messages, restart }) => {
+    { name: "an open question", messages: ["/new", "first after"], restart: false, card: "ask_user_questions" as const },
+    { name: "an open confirmation", messages: ["/new", "first after"], restart: false, card: "request_confirmation" as const },
+  ])("$name: wait for save, then consume the head once", async ({ messages, restart, card }) => {
     const f = await interrupted(messages);
+    if (card) await openCard(f, card);
     const worker = heartbeatService(ctx.db);
     await worker.resumeQueuedCommentInterrupt(f.companyId, f.queueId);
     const pending = await f.receipts();
@@ -123,6 +144,9 @@ describeEmbeddedPostgres("Interrupt with a queued chat reset", () => {
       expect(waiting.map(r => r.payload?.commentId)).toEqual(f.ids.slice(1));
       if (messages[0] !== "/new") return;
       expect((await prepareConversationTurn(db, runs[0]!)).reset).toBe(true);
+      const cards = await db.select({ status: issueThreadInteractions.status }).from(issueThreadInteractions)
+        .where(eq(issueThreadInteractions.issueId, f.issueId));
+      expect(cards).toEqual(card ? [{ status: card === "ask_user_questions" ? "expired" : "pending" }] : []);
       const [chat] = await db.select().from(issues).where(eq(issues.id, f.issueId));
       expect(chat).toMatchObject({ conversationBoundaryCommentId: f.ids[0], conversationSessionGeneration: 1 });
       const replay = await conversationReplay(db, f.companyId, f.issueId, null, f.ids.at(-1));

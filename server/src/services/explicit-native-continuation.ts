@@ -47,6 +47,7 @@ import { buildExecutionContinuation } from "./execution-continuation.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { persistActivity } from "./activity-log.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { isConversationReset } from "./agent-conversations.js";
 
 import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
 import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
@@ -477,7 +478,9 @@ export async function admitExplicitNativeContinuation(input: {
   }
   if (!sourceChecks.length && !nativeQueuedSend) return null;
   if (blocker && blocker.recoveryActionId === null) return null;
-  if (await hasPendingContinuationDecision(db, { companyId, issueId, actorId,
+  // Fork: /new leaves the old conversation and its open cards behind, so an Interrupt that carries it waits for the stopped run only.
+  const leavesConversation = queuedInterrupt && Boolean(task.conversationAgentId) && comment?.authorUserId === actorId && isConversationReset(comment.body);
+  if (!leavesConversation && await hasPendingContinuationDecision(db, { companyId, issueId, actorId,
     taskRetrySourceRunId: taskRetry?.sourceRunId ?? null }))
     return blocked("decision_pending", "A pending approval or question must be resolved before this message can start.");
   if (!sourceChecks.length) return null;
