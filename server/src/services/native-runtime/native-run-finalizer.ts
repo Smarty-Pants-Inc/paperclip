@@ -150,7 +150,7 @@ import {
   selectHeartbeatRunFinalAgentMessage,
 } from "../heartbeat-run-summary.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
-import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
+import { announceRunReply, settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
 import { chatCommentaryBeforeCardEnabled, chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD, runHasOwnWaitingCard } from "../chat-prose-beside-card.js";
 import { finalFollowsOwnCard } from "../answer-first-cards.fork.js";
@@ -1428,6 +1428,7 @@ async function recoverCommittedNativeChatResponseInScope(
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id }, { authorizationReason, completionReply: true }, tx);
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
+        await announceRunReply(tx, run, issue, comment, authorizationReason, resolved.decision.chosenSource, replyActivity);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
             presentationDecision: { ...resolved.decision, commentId: comment.id,
@@ -1615,12 +1616,7 @@ async function recoverCommittedNativeChatResponseInScope(
                 }
                 commentId = comment.id;
                 await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, commentId, reply.text);
-                await logActivity(tx, {
-                  companyId: run.companyId, actorType: "agent", actorId: run.agentId, agentId: run.agentId,
-                  runId: run.id, issueId: issue.id, action: "issue.comment_added", entityType: "issue", entityId: issue.id,
-                  details: { commentId, authorizationReason: replyAuthorization, source: "run_presentation_resolver",
-                    presentationSource: resolved.decision.chosenSource },
-                }, replyActivity);
+                await announceRunReply(tx, run, issue, comment, replyAuthorization, resolved.decision.chosenSource, replyActivity);
               }
               // The source event lets a reader find this reply's native completion exactly.
               continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds, sourceEventId: reply.sourceEventId };
@@ -1686,6 +1682,7 @@ async function recoverCommittedNativeChatResponseInScope(
             ? { authorizationReason: replyAuthorization, clientRequestId: finalAgentMessage.replyKey }
             : { authorizationReason: replyAuthorization, completionReply: true }, tx);
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
+        await announceRunReply(tx, run, issue, comment, replyAuthorization, resolved.decision.chosenSource, replyActivity);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
             presentationDecision: { ...(displayOnly ? displayOnlyDecision(resolved.decision) : { ...resolved.decision, commentId: comment.id }),
@@ -1739,6 +1736,8 @@ async function recoverCommittedNativeChatResponseInScope(
         tx,
       );
       await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
+      await announceRunReply(tx, run, issue, comment, CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
+        resolved.decision.chosenSource, replyActivity);
       const presentationDecision = {
         ...resolved.decision,
         commentId: comment.id,

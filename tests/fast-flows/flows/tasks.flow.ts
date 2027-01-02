@@ -1,12 +1,13 @@
 // Tasks: the list, one task, a new one.
 import { expect } from 'e2e';
-import { button, dialog, readsWhy, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { button, dialog, readsWhy, visible, type Make, type PaperclipFlow, type Steps, type Task, type X } from '../product.ts';
 
 const NAME = {
   newTask: 'New Task', create: /^Create task$/i, send: 'Send', message: 'editable markdown', search: /Search tasks/,
-  status: /^Change status/, done: /Done$/, cancelled: /Cancelled$/, board: 'Board view', list: 'List view', nothingOfMine: 'Inbox zero.', noMatch: 'No tasks match this view',
+  status: /^Change status/, done: /Done$/, cancelled: /Cancelled$/, board: 'Board view', column: 'In Review', list: 'List view', nothingOfMine: 'Inbox zero.', noMatch: 'No tasks match this view',
   view: /^Change view/, filter: 'Filter', archive: 'Archive', assignee: 'Select assignee', nobody: 'No assignee', add: 'Add to composer', plan: /^Plan mode/,
-  more: 'More task actions', pause: 'Pause work', paused: 'Task is paused.', resume: 'Resume task', resumeWork: 'Resume work', edit: 'Edit task brief', subject: 'Edit subject', body: /^(Edit|Add) body$/, subtask: 'Add subtask', createSubtask: 'Create sub-task',
+  textPage: 'Task title and text', title: 'Task title', text: 'Task text', back: 'Back to task',
+  more: 'More task actions', pause: 'Pause work', paused: 'Task is paused.', resume: 'Resume task', resumeWork: 'Resume work', subtask: 'Add subtask', createSubtask: 'Create sub-task',
 };
 const COVERS = { list: ['pages/Issues.tsx', 'pages/CoordinatorTasks.tsx', 'components/TaskList.tsx', 'components/TaskListToolbar.tsx'], one: ['pages/IssueDetail.tsx', 'components/TaskChatThread.tsx'] };
 const field = (x: X) => x.screen.getByRole('textbox', { name: NAME.message, ...visible }).last();
@@ -44,7 +45,7 @@ const write: Steps = async (x) => {
 };
 const comment: Steps = async (x) => {
   await write(x);
-  await x.step('stands', async () => { await send(x).click(); await expect(x.screen.getByText(WORDS, visible).first()).toBeVisible(); await expect.poll(async () => (await comments(x)).length).toBe(1); });
+  await x.step('stands', async () => { await send(x).click(); await expect(x.screen.getByText(WORDS, visible).first()).toBeVisible(); await expect.poll(async () => (await comments(x)).map((c) => [c.body, c.authorUserId])).toEqual([[WORDS, x.me.id]]); await expect(field(x)).toHaveText(''); });
 };
 const commentRefused: Steps = async (x) => {
   await write(x);
@@ -149,11 +150,31 @@ const agentRefused: Steps = async (x) => {
 };
 const NEW_NAME = 'Review the letter to new members', NEW_TEXT = 'Two pages, friendly, with the opening hours.';
 const rename: Steps = async (x) => {
-  const editor = (group: string) => x.main.getByRole('group', { name: group }).getByRole('textbox', visible).first();
+  const page = x.screen.getByRole('dialog', { name: NAME.textPage });
+  const title = page.getByRole('textbox', { name: NAME.title, exact: true });
+  const text = page.getByRole('textbox', { name: NAME.text, exact: true });
   await open(x);
-  await x.step('a new name', async () => { await button(x.main, NAME.edit).click(); await x.screen.getByRole('menuitem', { name: NAME.subject }).click(); await editor('Task subject').fill(NEW_NAME); await editor('Task subject').press('Enter'); await expect.poll(async () => (await one(x)).title).toBe(NEW_NAME); await x.see(NEW_NAME); });
-  await x.step('a text', async () => { await button(x.main, NAME.body).first().click(); await x.main.getByRole('textbox', { name: 'Task body' }).fill(NEW_TEXT); await expect.poll(async () => (await one(x)).description).toBe(NEW_TEXT); });
-  await x.step('both after a reload', async () => { await x.browser.reload(); await x.see(NEW_NAME); await x.see(NEW_TEXT); });
+  await x.step('open title and text', async () => {
+    await button(x.main, x.task.title).click();
+    await expect(title).toHaveValue(x.task.title);
+  });
+  await x.step('change both', async () => {
+    await title.fill(NEW_NAME);
+    await text.fill(NEW_TEXT);
+    await expect(text).toHaveText(NEW_TEXT);
+  });
+  await x.step('back to the task saves both', async () => {
+    await button(page, NAME.back).click();
+    await expect(page).toHaveCount(0);
+    await expect(button(x.main, NEW_NAME)).toBeVisible();
+    await expect.poll(async () => { const t = await one(x); return [t.title, t.description]; }).toEqual([NEW_NAME, NEW_TEXT]);
+  });
+  await x.step('both after a reload', async () => {
+    await x.browser.reload();
+    await button(x.main, NEW_NAME).click();
+    await expect(title).toHaveValue(NEW_NAME);
+    await expect(text).toHaveText(NEW_TEXT);
+  });
 };
 const rest = (x: X) => x.stored(`/api/issues/${x.task.id}/tree-control/state`);
 const pauseAndGoOn: Steps = async (x) => {
@@ -197,28 +218,42 @@ const planFirst: Steps = async (x) => {
 const set = (status: string) => async ({ maker, world }: Make) => { await maker.patch(`/api/issues/${world.other.id}`, { status }); return {}; };
 const withPlan = async ({ maker, world }: Make) => { await maker.put(`/api/issues/${world.task.id}/documents/plan`, { title: 'Plan', format: 'markdown', body: 'Read it twice.' }); return {}; };
 
-// A long walk through the list: views, order and search.
+// A long walk through the list: views, order and search. By title, by number and by time the three tasks stand in three different
+// orders, none of them another one backwards; so a column that does nothing, or not what it says, shows.
+const threeOrders = async ({ maker, world }: Make) => {
+  const third = await maker.post(`/api/companies/${world.company.id}/issues`, { title: `Paint the sign ${world.company.issuePrefix}`, status: 'todo' });
+  for (const t of [world.task, third]) await maker.post(`/api/issues/${t.id}/comments`, { body: 'Looked at it.' });
+  return { third };
+};
 const walk: Steps = async (x) => {
-  const first = x.main.getByText(x.task.title, visible).first(), second = x.main.getByText(x.other.title, visible).first();
-  await x.go('/issues?view=all');
-  await x.step('list', async () => { await expect(first).toBeVisible(); await expect(second).toBeVisible(); });
-  await x.step('board', async () => { await x.main.getByRole('button', { name: NAME.board }).click(); await expect(first).toBeVisible(); });
-  await x.step('list again', async () => { await x.main.getByRole('button', { name: NAME.list }).click(); await expect(first).toBeVisible(); });
-  const order = () => x.browser.evaluate((t: string[]) => [...document.querySelectorAll('main [role=row]')].map((r) => t.findIndex((w) => (r.textContent ?? '').includes(w))).filter((i) => i >= 0).join(''), [x.task.title, x.other.title]);
-  const sorted = (column: string) => x.browser.evaluate((c: string) => [...document.querySelectorAll('main [role=columnheader]')].find((h) => (h.textContent ?? '').trim().startsWith(c) && h.getAttribute('aria-sort') && h.getAttribute('aria-sort') !== 'none')?.getAttribute('aria-sort') ?? 'none', column);
-  // the two tasks are made in one moment, so by "Last updated" either order is right; by title "Call" stands before "Review"
-  const right = async (column: string) => {
-    const how = await sorted(column), now = await order();
-    if (how === 'none') return 'no order shown';
-    const wanted = column === 'Last updated' ? /^(01|10)$/ : (how === 'ascending') === (column === 'Task') ? /^10$/ : /^01$/;
-    return wanted.test(now) ? 'right' : `${how} ${now}`;
+  const { third } = x.extra, all: Task[] = [x.task, x.other, third], name = (id: string) => all.find((t) => t.id === id)!.identifier;
+  const rows = () => x.browser.evaluate((ids: string[]) => [...document.querySelectorAll('main [role=row]')].flatMap((r) => ids.filter((id) => new RegExp(`${id}(?!\\d)`).test(r.textContent ?? ''))), all.map((t) => t.identifier));
+  // The number alone doesn't say what the person sees beside it. Match each title in its own row.
+  const titles = async (shown: Task[] = all) => {
+    for (const task of all) {
+      if (shown.includes(task)) {
+        const row = x.main.getByRole('row', visible).filter({ has: x.screen.getByText(task.identifier, { exact: true, ...visible }) });
+        await expect(row.getByText(task.title, { exact: true, ...visible })).toBeVisible();
+      } else await expect(x.main.getByText(task.title, visible)).toHaveCount(0);
+    }
   };
-  for (const column of ['Task', 'Task ID', 'Last updated']) for (const times of ['once', 'twice'])
-    await x.step(`order by ${column}, ${times}`, async () => { await x.main.getByRole('button', { name: new RegExp(`^${column}: `) }).first().click(); await expect.poll(() => right(column)).toBe('right'); });
-  for (const [word, here, gone] of [['printer', second, x.task.title], ['welcome', first, x.other.title]] as const)
-    await x.step(`search ${word}`, async () => { await search(x).fill(word); await expect(here).toBeVisible(); await expect(x.main.getByText(gone, visible)).toHaveCount(0); });
-  await x.step('search nothing', async () => { await search(x).fill('zzz'); await expect(x.main.getByText(x.task.title, visible)).toHaveCount(0); });
-  await x.step('search empty', async () => { await search(x).fill(''); await expect(first).toBeVisible(); });
+  const sorted = (column: string) => x.browser.evaluate((c: string) => [...document.querySelectorAll('main [role=columnheader]')].find((h) => (h.textContent ?? '').trim() === c)?.getAttribute('aria-sort') ?? 'no such column', column);
+  const active = (await x.stored(`/api/companies/${x.company.id}/issues`)).map((t: any) => [Date.parse(t.lastActivityAt ?? t.lastExternalCommentAt ?? t.updatedAt), t.id]).sort((a: any, b: any) => a[0] - b[0]);
+  const ascending: Record<string, string[]> = { Task: [x.other, third, x.task].map((t) => t.identifier), 'Task ID': all.map((t) => t.identifier), 'Last updated': [x.other, x.task, third].map((t) => t.identifier) };
+  expect(new Set(active.map((a: any) => a[0])).size).toBe(3); expect(active.map((a: any) => name(a[1]))).toEqual(ascending['Last updated']);
+  await x.go('/issues?view=all');
+  await x.step('list', async () => { await expect.poll(async () => (await rows()).sort()).toEqual(ascending['Task ID']); await titles(); });
+  await x.step('board', async () => { await button(x.main, NAME.board).click(); await x.see(NAME.column); for (const t of all) await x.see(t.title); await expect(x.main.getByRole('columnheader')).toHaveCount(0); });
+  await x.step('list again', async () => { await button(x.main, NAME.list).click(); await expect.poll(async () => (await rows()).length).toBe(3); await expect(x.main.getByText(NAME.column, visible)).toHaveCount(0); await titles(); });
+  for (const [column, order] of Object.entries(ascending)) {
+    expect(await sorted(column)).toBe('none');
+    for (const [way, ids] of [['ascending', order], ['descending', [...order].reverse()]] as const)
+      await x.step(`by ${column}, ${way}`, async () => { await x.main.getByRole('button', { name: `${column}: sort ${way}`, exact: true }).click(); await expect.poll(async () => [await sorted(column), ...await rows()]).toEqual([way, ...ids]); await titles(); });
+  }
+  for (const [word, found] of [['printer', x.other], ['welcome', x.task]] as const)
+    await x.step(`search ${word}`, async () => { await search(x).fill(word); await expect.poll(rows).toEqual([found.identifier]); await titles([found]); });
+  await x.step('search nothing', async () => { await search(x).fill('zzz'); await x.see(NAME.noMatch); expect(await rows()).toEqual([]); await titles([]); });
+  await x.step('search empty', async () => { await search(x).fill(''); await expect.poll(rows).toEqual([...ascending['Last updated']].reverse()); await titles(); });
 };
 
 export default [
@@ -234,11 +269,11 @@ export default [
   // on a phone one swipes, and this browser sends no real touches
   { name: 'task list: archive one of mine', covers: ['pages/Issues.tsx', 'pages/Inbox.tsx'], sizes: ['computer'], roles: { owner: archive } },
   { name: 'task: hand it to the agent', covers: [...COVERS.one, 'components/task-chat/TaskChatComposer.tsx'], roles: { owner: agentDoes, operator: agentRefused, viewer: agentRefused }, prepare: withPlan },
-  { name: 'task: a new name and text', covers: COVERS.one, roles: { owner: rename, operator: rename } },
+  { name: 'task: a new name and text', covers: [...COVERS.one, 'components/task-detail/TaskTitleCard.tsx', 'components/task-detail/TaskTextPage.tsx'], roles: { owner: rename, operator: rename } },
   { name: 'task: pause and go on', covers: [...COVERS.one, 'components/task-chat/TaskChatPausedTakeover.tsx'], roles: { owner: pauseAndGoOn, operator: pauseAndGoOn, viewer: pauseRefused } },
   { name: 'task: cancel', covers: [...COVERS.one, 'components/StatusIcon.tsx', 'hooks/useTaskCancellation.ts'], roles: { owner: cancel, operator: cancel, viewer: cancelRefused } },
   { name: 'task: add a subtask', covers: [...COVERS.one, 'components/NewIssueDialog.tsx'], roles: { owner: subtask, operator: subtask, viewer: subtaskRefused } },
   { name: 'task: plan first', covers: [...COVERS.one, 'components/task-chat/TaskChatComposer.tsx', 'components/task-chat/ComposerAddMenu.tsx'], roles: { owner: planFirst, operator: planFirst } },
   { name: 'inbox: open Mine', covers: ['pages/Issues.tsx', 'pages/Inbox.tsx'], roles: { owner: mine, operator: nothingOfMine, viewer: nothingOfMine } },
-  { name: 'walk: tasks, views, order and search', covers: [...COVERS.list, 'components/KanbanBoard.tsx'], sizes: ['computer'], warms: true, roles: { administrator: walk } },
+  { name: 'walk: tasks, views, order and search', covers: [...COVERS.list, 'components/KanbanBoard.tsx'], sizes: ['computer'], warms: true, roles: { administrator: walk }, prepare: threeOrders },
 ] satisfies PaperclipFlow[];

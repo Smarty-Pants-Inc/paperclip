@@ -20,6 +20,7 @@ import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@papercl
 import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors.js";
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
 import { configAfterReconnect, reconnectKeepsAccess } from "../profiles/taken-away-access.fork.js";
+import { withAccessTokenHeader, withOwnRefs } from "../connections/own-credential-paths.js";
 import { secretService } from "../../secrets.js";
 
 import { type OAuthStateStore } from "./state.js";
@@ -255,23 +256,20 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         const txSecrets = secretService(tx);
         const txSecretContext = { dbClient: tx, secretClient: txSecrets };
 
-        const [existingUserGrant] = await tx
-          .select()
-          .from(connectionGrants)
-          .where(
-            and(
-              eq(connectionGrants.companyId, connection.companyId),
-              eq(connectionGrants.connectionId, connection.id),
-              eq(connectionGrants.kind, "user"),
-              eq(connectionGrants.subjectUserId, stateRow.subjectUserId!),
-            ),
-          )
-          .limit(1)
-          .for("update");
+        const userGrant = and(
+          eq(connectionGrants.companyId, connection.companyId),
+          eq(connectionGrants.connectionId, connection.id),
+          eq(connectionGrants.kind, "user"),
+          eq(connectionGrants.subjectUserId, stateRow.subjectUserId!),
+        );
+        await tx.select({ id: connectionGrants.id }).from(connectionGrants).where(userGrant).for("update");
         await tx.select({ id: toolApplications.id }).from(toolApplications)
           .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
           .for("update");
-        await lockConnectionForSignIn(tx, connection);
+        const current = await lockConnectionForSignIn(tx, connection);
+        // With no grant to lock before, one may have been added since. None can
+        // be now. A held one is not waited for: the whole step runs again.
+        const [existingUserGrant] = await tx.select().from(connectionGrants).where(userGrant).limit(1).for("update", { noWait: true });
         await assertSignInServerUnchanged(tx, connection, endpoints.tokenUrl);
         const subjectCredentialSecretRefs =
           existingUserGrant?.credentialSecretRefs ?? [];
@@ -288,17 +286,8 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           },
           txSecretContext,
         );
-        const nextCredentialSecretRefs = [
-          ...subjectCredentialSecretRefs.filter(
-            (ref) =>
-              ref.configPath !== "oauth.access_token" &&
-              ref.configPath !== "oauth.refresh_token",
-          ),
-          accessRef,
-        ];
-        if (token.refreshToken) {
-          nextCredentialSecretRefs.push(
-            await createOrRotateOAuthSecret(
+        const refreshRef = token.refreshToken
+          ? await createOrRotateOAuthSecret(
               {
                 companyId: connection.companyId,
                 connection,
@@ -310,15 +299,11 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
                 ownerUserId: stateRow.subjectUserId!,
               },
               txSecretContext,
-            ),
-          );
-        } else {
-          const existingRefreshRef = subjectCredentialSecretRefs.find(
-            (ref) => ref.configPath === "oauth.refresh_token",
-          );
-          if (existingRefreshRef)
-            nextCredentialSecretRefs.push(existingRefreshRef);
-        }
+            )
+          : null;
+        const nextCredentialSecretRefs = withOwnRefs(subjectCredentialSecretRefs, {
+          "oauth.access_token": accessRef, ...(refreshRef ? { "oauth.refresh_token": refreshRef } : {}),
+        });
 
         const grantedScopes = resolveGrantedOauthScopes({
           tokenScope: token.scope,
@@ -354,7 +339,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           await tx
             .update(connectionGrants)
             .set(grantValues)
-            .where(eq(connectionGrants.id, existingUserGrant.id));
+            .where(and(eq(connectionGrants.id, existingUserGrant.id), eq(connectionGrants.companyId, connection.companyId)));
         } else {
           await tx.insert(connectionGrants).values({
             companyId: connection.companyId,
@@ -416,21 +401,15 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             // connection must not erase that connection's organization token.
             credentialRefs:
               connection.credentialPolicy === "per_user"
-                ? connection.credentialRefs.filter(
-                    (ref) => ref.name !== "oauth.access_token",
-                  )
-                : connection.credentialRefs,
+                ? withAccessTokenHeader(current.credentialRefs, null)
+                : current.credentialRefs,
             credentialSecretRefs:
               connection.credentialPolicy === "per_user"
-                ? connection.credentialSecretRefs.filter(
-                    (ref) =>
-                      ref.configPath !== "oauth.access_token" &&
-                      ref.configPath !== "oauth.refresh_token",
-                  )
-                : connection.credentialSecretRefs,
+                ? withOwnRefs(current.credentialSecretRefs, { "oauth.access_token": null, "oauth.refresh_token": null })
+                : current.credentialSecretRefs,
             updatedAt: new Date(),
           })
-          .where(eq(toolConnections.id, connection.id))
+          .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
           .returning();
         if (!updatedConnection)
           throw new Error("OAuth connection was not found");
@@ -489,11 +468,12 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       // left the connection draft/paused and its catalog empty, so the person
       // who had just consented landed on a false "Nothing to test" state.
       // Activate and discover with the just-issued token before returning.
-      const refresh = await refreshCatalog(connection.id, input.actor, {
+      const refresh = await refreshCatalog(connection, input.actor, {
         enableAllByDefault: shouldFinalizeDefaults,
         skipDefaultProfileSync: shouldFinalizeDefaults,
         restoreDraftDefaults: shouldFinalizeDefaults, // Fork: this sign-in adds the app; the connection is already active here.
         credentialHeaders: { Authorization: `Bearer ${token.accessToken}` },
+        credentialHeadersFor: connection,
       });
       const [application] = await db
         .select()
@@ -598,16 +578,15 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       await tx.select({ id: toolApplications.id }).from(toolApplications)
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
         .for("update");
-      await lockConnectionForSignIn(tx, connection);
+      const current = await lockConnectionForSignIn(tx, connection);
       await assertSignInServerUnchanged(tx, connection, endpoints.tokenUrl);
       const txSecrets = secretService(tx);
       const txSecretContext = { dbClient: tx, secretClient: txSecrets };
 
-      const subjectCredentialSecretRefs = connection.credentialSecretRefs;
       const accessRef = await createOrRotateOAuthSecret(
         {
           companyId: connection.companyId,
-          connection,
+          connection: current,
           configPath: "oauth.access_token",
           label: "OAuth access token",
           value: token.accessToken,
@@ -615,35 +594,19 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         },
         txSecretContext,
       );
-      const nextCredentialSecretRefs = [
-        ...subjectCredentialSecretRefs.filter(
-          (ref) =>
-            ref.configPath !== "oauth.access_token" &&
-            ref.configPath !== "oauth.refresh_token",
-        ),
-        accessRef,
-      ];
-      if (token.refreshToken) {
-        nextCredentialSecretRefs.push(
-          await createOrRotateOAuthSecret(
+      const refreshRef = token.refreshToken
+        ? await createOrRotateOAuthSecret(
             {
               companyId: connection.companyId,
-              connection,
+              connection: current,
               configPath: "oauth.refresh_token",
               label: "OAuth refresh token",
               value: token.refreshToken,
               actor: input.actor,
             },
             txSecretContext,
-          ),
-        );
-      } else {
-        const existingRefreshRef = subjectCredentialSecretRefs.find(
-          (ref) => ref.configPath === "oauth.refresh_token",
-        );
-        if (existingRefreshRef)
-          nextCredentialSecretRefs.push(existingRefreshRef);
-      }
+          )
+        : null;
       const organizationGrantedScopes = resolveGrantedOauthScopes({
         tokenScope: token.scope,
         requestedScopes: authorizedScopes,
@@ -692,23 +655,13 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           config: nextConfig,
           transportConfig: nextConfig,
           credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
-          credentialSecretRefs: nextCredentialSecretRefs,
-          credentialRefs: [
-            ...connection.credentialRefs.filter(
-              (ref) => ref.name !== "oauth.access_token",
-            ),
-            {
-              name: "oauth.access_token",
-              secretId: accessRef.secretId,
-              version: "latest" as const,
-              placement: "header" as const,
-              key: "Authorization",
-              prefix: "Bearer ",
-            },
-          ],
+          credentialSecretRefs: withOwnRefs(current.credentialSecretRefs, {
+            "oauth.access_token": accessRef, ...(refreshRef ? { "oauth.refresh_token": refreshRef } : {}),
+          }),
+          credentialRefs: withAccessTokenHeader(current.credentialRefs, accessRef),
           updatedAt: new Date(),
         })
-        .where(eq(toolConnections.id, connection.id))
+        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
         .returning();
       if (!updatedConnection)
         throw new Error("OAuth connection was not found");
@@ -735,8 +688,8 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       "oauth_callback",
     );
 
-    await checkConnectionHealth(connection.id, input.actor);
-    const refresh = await refreshCatalog(connection.id, input.actor, {
+    await checkConnectionHealth(connection, input.actor);
+    const refresh = await refreshCatalog(connection, input.actor, {
       enableAllByDefault: shouldFinalizeDefaults,
       skipDefaultProfileSync: shouldFinalizeDefaults,
       restoreDraftDefaults: shouldFinalizeDefaults, // Fork: this sign-in adds the app; the connection is already active here.

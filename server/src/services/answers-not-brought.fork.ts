@@ -52,6 +52,17 @@ export async function answersNotBrought(db: Db, input: { companyId: string; issu
   return { cardIds: cards.map(card => card.id), messageIds: messages.size ? await unansweredHandedInputs(db, input.companyId, input.issueId, [...messages]) : [] };
 }
 
+/** Ours: the cards that other people than this run's person answered, and whose answer no turn has brought yet. The task's history leaves them out of
+ * this run, or it would act on them with its own person's access. They come with their giver's next turn. */
+export async function answersOwedToOthers(db: Db, run: { companyId: string; issueId: string; agentId: string; runId: string }, givers: Iterable<string>): Promise<Set<string>> {
+  const owed = new Set<string>(), others = new Set(givers);
+  if (!others.size) return owed;
+  const [own] = await db.select({ person: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId)));
+  for (const personId of others) if (own && personId !== own.person) for (const id of (await answersNotBrought(db, { ...run, personId })).cardIds) owed.add(id);
+  return owed;
+}
+
 /** Ours: in a turn's text, this leaves the answer to the turn after it. Such a turn has read the answer, but doesn't act on it. */
 export const ANSWER_COMES_NEXT = "The answer comes to you by itself in the next turn.";
 

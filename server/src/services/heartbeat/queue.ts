@@ -193,6 +193,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { countRepeatedRefusal, FROM_OUTSIDE, isFromOutside, isMuseWireProvider, isOwnComputerAgent, ownerStartsTask, refuseOwnComputerStart, refuseOwnComputerWake } from "../../modules/external-agents/index.js";
 import {
   afterTransactionCommit,
   agents,
@@ -299,7 +300,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, takeNextForSlot, usedModelSlot, type RunSlotAsks } from "./run-slot-priority.js";
+import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, guaranteedStarts, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, takeNextForSlot, usedModelSlot, type RunSlotAsks } from "./run-slot-priority.js";
 import { chooseCodingProvider, readCoders } from "./coding-provider-choice.js";
 import type { ModelSlots } from "./run-slot-settings.js";
 import { AgentRunSlotsFull, ModelRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedPlaceFreeSql, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit, memberWithOwnAgentSql } from "./run-slot-admission.js";
@@ -1970,12 +1971,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
   }
 
+  const takesPlace = (slots: { guaranteed?: boolean } | undefined, place: { guaranteed: boolean }) => { if (slots) slots.guaranteed = place.guaranteed; };
+
   async function claimQueuedRun(
     run: typeof heartbeatRuns.$inferSelect,
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
-  slots?: { refused: "agent" | "server" | "model" | null; atWork?: number /* Fork: assertStillItsTurn. */ },
+  slots?: { refused: "agent" | "server" | "model" | null; guaranteed?: boolean; atWork?: number /* Fork: assertStillItsTurn. */ },
     prefetched?: {
       agent?: typeof agents.$inferSelect;
     },
@@ -2251,6 +2254,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         run.id,
         `Cancelled because the agent is not invokable: ${invokability?.reason ?? "unknown"}`,
       );
+      return null;
+    }
+    // Under the agent start lock, like the mention check above: nothing was launched yet.
+    const ownComputerRefusal = isOwnComputerAgent(agent) ? await refuseOwnComputerStart(db, run) : null;
+    if (ownComputerRefusal) {
+      const now = new Date(), errorCode = `own_computer.${ownComputerRefusal}`;
+      const reason = "Only work that the owner of this computer started can run on it.";
+      const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: now, error: reason, errorCode });
+      if (cancelled) {
+        await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: now, error: errorCode });
+        await appendRunEvent(cancelled, { eventType: "lifecycle", stream: "system", level: "warn", message: reason, payload: { code: errorCode } });
+        await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
       return null;
     }
     if (!run.startedAt && !externalBotAllowed) return null;
@@ -3079,7 +3095,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               });
               if (authoritativeIds.length === 0 && !closed) {
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
-                  await assertNoExternalOverlapAndRunSlotFree(tx, run, slots?.atWork);
+                  takesPlace(slots, await assertNoExternalOverlapAndRunSlotFree(tx, run, slots?.atWork));
                 });
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 const [claimedRun] = await tx
@@ -3167,7 +3183,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               }
 
               await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
-                await assertNoExternalOverlapAndRunSlotFree(tx, run, slots?.atWork);
+                takesPlace(slots, await assertNoExternalOverlapAndRunSlotFree(tx, run, slots?.atWork));
               });
               // For a configuration supersession, leave the wake to the dispatch fence.
               const claimsWakeupInTx = parseObject(lockedRun.resultJson?.configurationSupersession).state !== "ready";
@@ -3305,6 +3321,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 const reviewClaim = await claimQueuedNativeReviewRun(reviewTx, {
                   run, claimedAt, claimValues,
                   agentNameKey: normalizeAgentNameKey(agent.name),
+                  takesPlace: place => takesPlace(slots, place),
                 });
                 if (localDispatch && reviewClaim) await confirmSharedAdmission(reviewTx);
                 confirmRunAdmissionStillOpen(reviewClaim, run.agentId);
@@ -3355,7 +3372,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   )[1][0] ?? null;
               if (!lockedRun || lockedRun.status !== "queued") return null;
               await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
-                await assertNoExternalOverlapAndRunSlotFree(claimTx, run, slots?.atWork);
+                takesPlace(slots, await assertNoExternalOverlapAndRunSlotFree(claimTx, run, slots?.atWork));
               });
               const claimWakeId = parseObject(lockedRun.resultJson?.configurationSupersession).state === "ready"
                 ? null : run.wakeupRequestId;
@@ -4678,7 +4695,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const claimed = await requestQueuedDispatch(agentId, { attachSetupRequest, retryRefused, continuesChain: false, triedRunIds: new Set(), reservedOnly: false, inLine: false,
           onlyRunIds: new Set(direct.keys()) });
         // Her place is one of those between two for the longest wait.
-        for (const { id } of claimed) if (direct.get(id)?.reserved === false) memory.given.add(id);
+        for (const start of claimed) if (direct.get(start.id)?.reserved === false && !guaranteedStarts.has(start)) memory.given.add(start.id);
         if (claimed !== NOT_ASKED || direct.size === 0) return;
         // Another server looks at this agent, perhaps for another run.
         if (Date.now() >= until) return comeBackToRunSlots();
@@ -4792,6 +4809,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       full = true;
       for (const runs of [line, spare]) for (let at = runs.length - 1; at >= 0; at--) if (!runs[at]!.placeFree) runs.splice(at, 1);
     };
+    // A look can begin on a full server: then a guaranteed start is none of the line's places either.
+    if ([...line, ...spare].some(run => run.placeFree) && await serverRunAtCapacity(db)) onlyGuaranteed();
     while ((line.length || spare.length) && !isRunAdmissionClosed() && memory.open.size < RUN_SLOT_OPEN_STARTS) {
       if (!line.length) line.push(...lineUpForSlots(spare.splice(0), asks.agentIds));
       // After a refusal the next one is first asked whether its budget lets it start, a small part of a whole try; the more
@@ -4819,9 +4838,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // A start that answers late has its place, too.
       const isRun = ({ id }: { id: string }) => id === run.id;
       const claimed = await offer(run.agentId, new Set([run.id]), answer => {
-        if (!answer.some(isRun)) return;
+        const start = answer.find(isRun);
+        if (!start) return;
         // A guaranteed place is none of those that the line gives.
-        if (full) memory.resting.delete(run.id);
+        if (guaranteedStarts.has(start)) memory.resting.delete(run.id);
         else gaveSlot(memory, run);
       });
       if (claimed === NO_PLACE) {
@@ -5313,6 +5333,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         let claimed: typeof heartbeatRuns.$inferSelect | null;
+        slots.guaranteed = false;
         try {
           if (!localDispatch) {
             claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots, { agent });
@@ -5381,6 +5402,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         claimedRuns.push(claimed);
+        if (slots.guaranteed) guaranteedStarts.add(claimed);
         reservedPlaces--; // Fork
         dispatcher.claimed(candidate);
         declinedAgedClaimAt.delete(candidate.id);
@@ -5602,7 +5624,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const directClaimHeartbeatPolicy = parseHeartbeatPolicy(agent);
     const isInteractiveDirectClaimCandidate = Boolean(
       // Shared ownership, warm affinity and reserved slots require the ordinary dispatch gate.
-      !localDispatch && serverRunLimit() === null &&
+      // So does a person's own computer: that gate checks once more whose work it is.
+      !localDispatch && serverRunLimit() === null && !isOwnComputerAgent(agent) &&
       prefetchedIssueIdForPauseHold &&
       opts.requestedByActorType === "user" &&
       Boolean(opts.requestedByActorId) &&
@@ -5827,7 +5850,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         museRequest.companyId !== agent.companyId || museRequest.issueId !== issueId ||
         museRequest.requestId !== payload?.museRequestId || source !== "assignment" ||
         opts.requestedByActorType !== "agent" || opts.requestedByActorId !== agentId ||
-        agent.adapterType !== "paperclip_runner" || parseObject(agent.adapterConfig).provider !== "muse" ||
+        agent.adapterType !== "paperclip_runner" || !isMuseWireProvider(parseObject(agent.adapterConfig).provider) ||
         parseObject(agent.adapterConfig).museBindingId !== museRequest.bindingId ||
         !Number.isSafeInteger(museRequest.bindingGeneration) || museRequest.bindingGeneration < 1 ||
         payload?.museBindingId !== museRequest.bindingId || payload?.museBindingGeneration !== museRequest.bindingGeneration ||
@@ -6288,6 +6311,32 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return queuedResponsibleUserId;
     };
+
+    // This agent's work is done by one person's own computer: only that person's work may be queued
+    // for it. The offer itself is checked again, for the paths that do not come through here.
+    if (isOwnComputerAgent(agent)) {
+      const [task] = issueId && isUuidLike(issueId)
+        ? await db.select({ id: issues.id, parentId: issues.parentId, responsibleUserId: issues.responsibleUserId }).from(issues)
+          .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))) : [];
+      const start = { payload, contextSnapshot: enrichedContextSnapshot };
+      operatorResponsibleUserId ??= await ownerStartsTask(db, { agent, issueId: task?.id ?? null, ...start,
+        actorType: opts.requestedByActorType ?? null, actorId: opts.requestedByActorId ?? null });
+      const refusal = await refuseOwnComputerWake(db, { agent, issueId: task?.id ?? null,
+        responsibleUserId: await resolveQueuedResponsibleUserId((task ?? null) as IssueAttributionSnapshot | null),
+        identityCause: readNonEmptyString(enrichedContextSnapshot.executionIdentityCause),
+        actorType: opts.requestedByActorType ?? null, actorId: opts.requestedByActorId ?? null, ...start });
+      if (refusal) {
+        const refusedAs = `own_computer.${refusal}`;
+        // A message from outside is a request of its own each time, so it is saved and never counted on an earlier one.
+        const fromOutside = await isFromOutside(db, agent.companyId, { ...start, actorId: opts.requestedByActorId });
+        if (!executionWaitRequestId && !fromOutside && await countRepeatedRefusal(db, { companyId: agent.companyId, agentId, issueId: task?.id ?? null,
+          reason: refusedAs, refusedReason: reason, actorType: opts.requestedByActorType ?? null, actorId: opts.requestedByActorId ?? null,
+          interactionId: readNonEmptyString(payload?.interactionId) })) { opts.onSkip?.(refusedAs); return null; }
+        await writeSkippedRequest(refusedAs, { payload: { ...(payload ?? {}), ...(issueId ? { issueId } : {}), refusedReason: reason,
+          ...(fromOutside ? { [FROM_OUTSIDE]: true } : {}) } });
+        return null;
+      }
+    }
 
     const budgetBlock =
       prefetchedBudgetBlock !== undefined &&
@@ -8319,12 +8368,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // until it reads the comment. A finish racing the event tick must
             // leave unread input available for the next assignment.
             const followUpProvider = parseObject(agent.adapterConfig).provider;
-            const museFollowUp = followUpProvider === "muse";
+            const museFollowUp = isMuseWireProvider(followUpProvider);
             const bindingId = readNonEmptyString(parseObject(agent.adapterConfig)[museFollowUp ? "museBindingId" : followUpProvider === "grok_bot" ? "externalBindingId" : "dotBindingId"]);
             const followUpPayloadKey = museFollowUp ? "museAssignmentFollowUp" : "dotAssignmentFollowUp";
             let followUp: false | { assignmentId: string; consumed: boolean } = false;
             let pendingFollowUps: typeof agentWakeupRequests.$inferSelect[] = [];
-            if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "muse"].includes(String(followUpProvider))
+            if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "muse", "own_computer"].includes(String(followUpProvider))
                 && bindingId && activeExecutionRun.agentId === agentId && issue.assigneeAgentId === agentId
                 && reason === "issue_commented" && wakeCommentId && opts.allowRunCoalescing !== false
                 && enrichedContextSnapshot.forceFreshSession !== true && !explicitResumeSession && !opts.manualUserWake

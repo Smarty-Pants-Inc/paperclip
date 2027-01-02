@@ -137,7 +137,7 @@ import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runne
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_INLINE_BYTES, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { bodyIdentity, pieceDigests, RunnerApiSavedAnswers, SAVED_FILE_TIMEOUT_MS, storedFileIsWhole, type SavedAnswerFile } from "./runner-api-saved-answers.fork.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes, releaseStaleRunnerApiCaptureReservations } from "./runner-api-capture-retention.js";
-import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_READ_CAPTURE_LIMITS, RUNNER_API_RESPONSE_DEADLINE_MS, RUNNER_COMPLETED_RESULT_UPLOAD_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { type CaptureAttempt, acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_READ_CAPTURE_LIMITS, RUNNER_API_RESPONSE_DEADLINE_MS, RUNNER_COMPLETED_RESULT_UPLOAD_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { remeasureRunnerApiCaptures, runnerApiCaptureCertainlyFits } from "./runner-api-capture-room.fork.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import { pinnedColumn } from "../prepared-pins.js";
@@ -2805,7 +2805,7 @@ export class PaperclipRunnerToolAuthority {
   async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, completedBytes?: number) {
     const { companyId, runId } = this.binding;
     const canWait = wait !== undefined || completedBytes !== undefined;
-    const run = { startedAt: performance.now(), ready: () => !fullRuns.has(runId) };
+    const run: CaptureAttempt = { runId, startedAt: performance.now(), ready: () => !fullRuns.has(runId) };
     const capture = { runId, refundable: RUNNER_API_RESPONSE_MAX_BYTES - (completedBytes ?? wait?.bufferedBytes ?? 0) };
     let releaseSlot: (() => void) | undefined;
     const release = () => {
@@ -2815,19 +2815,20 @@ export class PaperclipRunnerToolAuthority {
     let id: string | undefined;
     let cleanupFailing = false;
     let attempt = 0;
+    const takeSlot = async () => {
+      let waited = false;
+      releaseSlot = canWait ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(
+        companyId, AbortSignal.any([this.#scriptAbortController.signal, signal, ...(wait ? [wait.signal] : [])]),
+        () => { waited = true; }, completedBytes,
+        wait && { limits: RUNNER_READ_CAPTURE_LIMITS, bytes: wait.responseBytes, minimumBytes: wait.minimumBytes }, run, releaseSlot,
+      )) : acquireRunnerApiResponseSlot(companyId);
+      wait?.signal.throwIfAborted();
+      if (waited) await wait?.checkAuthority?.();
+      wait?.signal.throwIfAborted();
+    };
     try {
+      await takeSlot();
       while (id === undefined) {
-        if (!releaseSlot) {
-          let waited = false;
-          releaseSlot = canWait ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(
-            companyId, AbortSignal.any([this.#scriptAbortController.signal, signal, ...(wait ? [wait.signal] : [])]),
-            () => { waited = true; }, completedBytes,
-            wait && { limits: RUNNER_READ_CAPTURE_LIMITS, bytes: wait.responseBytes, minimumBytes: wait.minimumBytes }, run,
-          )) : acquireRunnerApiResponseSlot(companyId);
-          wait?.signal.throwIfAborted();
-          if (waited) await wait?.checkAuthority?.();
-          wait?.signal.throwIfAborted();
-        }
         const result = await this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
           const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
@@ -2879,9 +2880,8 @@ export class PaperclipRunnerToolAuthority {
           return reserve();
         });
         if (result === null) {
-          // Rejoin the same bounded queue without holding a connection or a company slot.
-          releaseSlot();
-          releaseSlot = undefined;
+          // Hand the slot back only in exchange for a bounded place to wait.
+          await takeSlot();
           continue;
         }
         id = result;
@@ -2892,6 +2892,7 @@ export class PaperclipRunnerToolAuthority {
         }
       }
     } catch (error) { release(); throw error; }
+    finally { run.releaseAdmission?.(); }
     remeasureRunnerApiCaptures(this.db, this.binding.companyId);
     const reservationId = id;
     let settled = false;

@@ -5,7 +5,7 @@ import { sql } from "drizzle-orm";
 import { assets, issueComments } from "@paperclipai/db";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
-import { RUNNER_API_COMPANY_CAPTURE_SLOTS as SLOTS, RUNNER_API_COMPANY_CAPTURE_WAITERS as WAITERS } from "./runner-api-response-limits.js";
+import { RUNNER_API_COMPANY_CAPTURE_SLOTS as SLOTS, RUNNER_API_RUN_CAPTURE_WAITERS as RUN_WAITERS } from "./runner-api-response-limits.js";
 
 // test-budget:allow-standalone-db: Exercise the real tool dispatcher, script worker and concurrent saves in one process.
 let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -144,14 +144,14 @@ it("bounds the bytes waiting for storage and returns retry advice when the queue
   ]);
 }, 60_000);
 
-it("drops cancelled reads from a full queue without making reservations for them", async () => {
+it("drops cancelled reads from a run at its wait limit without making reservations for them", async () => {
   const { authority, companyId, request } = await reader();
   const cancel = new AbortController();
   const calls = await server.db.transaction(async tx => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${companyId}`}, 0))`);
-    const pending = Array.from({ length: SLOTS + WAITERS + 1 }, () =>
+    const pending = Array.from({ length: SLOTS + RUN_WAITERS + 1 }, () =>
       authority.execute({ tool: "call_api", callId: randomUUID(), arguments: request }, cancel.signal));
-    // The active captures cannot finish yet. The next sixteen must be queued before the last is refused.
+    // The active captures cannot finish yet. This run fills its allowance before the last read is refused.
     await Promise.race(pending);
     cancel.abort();
     return pending;
@@ -159,7 +159,7 @@ it("drops cancelled reads from a full queue without making reservations for them
   const answers = await Promise.all(calls) as { ok: boolean; error?: string }[];
   expect(answers.filter(answer => answer.error === "api_response_capture_busy")).toHaveLength(1);
   expect(answers.filter(answer => answer.ok)).toHaveLength(SLOTS);
-  expect(answers.filter(answer => answer.error === "api_transport_failure")).toHaveLength(WAITERS);
+  expect(answers.filter(answer => answer.error === "api_transport_failure")).toHaveLength(RUN_WAITERS);
 }, 60_000);
 
 it("reports the active allowed types and only suggests usable alternatives through register_deliverable", async () => {

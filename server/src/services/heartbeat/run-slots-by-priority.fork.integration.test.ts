@@ -2,8 +2,8 @@ import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
-import { agents, agentWakeupRequests, authUsers, chatActions, chatDeliveries, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueComments, issueRelations, issues, issueThreadInteractions, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, chatActions, chatDeliveries, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  heartbeatRuns, issueComments, issueRelations, issues, issueThreadInteractions, nativeRunResults, statusDecisions, userCompanyPreferences, workAssessments, type Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { logger } from "../../middleware/logger.js";
@@ -1119,6 +1119,82 @@ describe("a free place goes to the most important waiting task", () => {
     await s.ends(older.runId);
     await s.drain();
     expect(s.started).toEqual([better.runId, older.runId, other.runId]);
+  });
+
+  it.each([["that began by itself", undefined], ["that a person asked for", "issue_commented"]])("takes no turn from the longest wait for a guaranteed start %s on a full server", async (_who, asked) => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
+    const s = server(1), [busy] = await works(1);
+    const agentId = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 3, reservedRuns: 1 } } });
+    const own = await waits("medium", { agentId, asked });
+    if (asked) await s.queue.startNextQueuedRunForAgent(agentId).then(s.settle);
+    else await s.drain();
+    expect(s.started).toEqual([own.runId]);
+    const oldest = await waits("low"), first = await waits("critical"), second = await waits("critical");
+    await s.ends(own.runId);
+    await s.ends(busy!.id);
+    await s.drain();
+    await s.ends(first.runId);
+    await s.drain();
+    expect(s.started, "every second ordinary place goes to the longest wait").toEqual([own.runId, first.runId, oldest.runId]);
+    expect(s.started).not.toContain(second.runId);
+  });
+
+  it.each(["at once", "one after the other"])("counts only the ordinary place when a person's two starts take that one and a guaranteed one %s", async how => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "3");
+    const s = server(1);
+    const agentId = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 3, reservedRuns: 2 } } });
+    const look = async () => { await s.queue.startNextQueuedRunForAgent(agentId); await s.settle(); };
+    const one = await waits("medium", { agentId, asked: "issue_commented" });
+    if (how !== "at once") await look();
+    const two = await waits("medium", { agentId, asked: "issue_commented" });
+    await look();
+    expect([...s.started].sort()).toEqual([one.runId, two.runId].sort());
+    const oldest = await waits("low"), first = await waits("critical"), second = await waits("critical");
+    await s.ends(one.runId);
+    await s.ends(two.runId);
+    await s.drain();
+    expect(s.started.slice(2), "the second of three ordinary places goes by priority").toEqual([first.runId]);
+    await s.ends(first.runId);
+    await s.drain();
+    expect(s.started.slice(2), "the third one to the longest wait").toEqual([first.runId, oldest.runId]);
+    expect(s.started).not.toContain(second.runId);
+  });
+
+  it.each(["a finished task's review", "any other start"])("takes no turn from the longest wait for %s in a guaranteed place", async what => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
+    const s = server(1), [busy] = await works(1);
+    const reviewer = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 3, reservedRuns: 1 } } });
+    const own = await waits("medium", { agentId: reviewer });
+    if (what !== "any other start") {
+      // Another agent's turn ended in review, and its card for the reviewer waits.
+      const worker = await agent(), sourceRunId = randomUUID(), contractId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID();
+      const decisionId = randomUUID(), interactionId = randomUUID(), on = { companyId: company, issueId: own.issueId };
+      const [task] = await db.update(issues).set({ assigneeAgentId: worker, status: "in_review" }).where(eq(issues.id, own.issueId)).returning();
+      await db.insert(completionContracts).values({ ...on, id: contractId, revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "fixture", risk: "low",
+        completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {}, canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "fixture" });
+      await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId: company, agentId: worker, nativeIssueId: own.issueId, runtimeMode: "native", status: "succeeded",
+        finishedAt: new Date(), completionContractId: contractId, completionContractSha256: contractId });
+      await db.insert(nativeRunResults).values({ ...on, id: resultId, runId: sourceRunId, completionContractId: contractId, serverFingerprint: resultId, schemaStatus: "accepted",
+        resultJson: {}, canonicalSha256: resultId });
+      await db.insert(workAssessments).values({ ...on, id: assessmentId, runId: sourceRunId, contractId, resultId, triggerKind: "native_result", triggerActorCompanyId: company,
+        priorIssueStatus: "in_progress", priorStatusVersion: task!.statusVersion - 1, policyVersion: "fixture", assessmentJson: {}, inputDigest: assessmentId });
+      await db.insert(statusDecisions).values({ ...on, id: decisionId, runId: sourceRunId, assessmentId, decisionVersion: 1, policyVersion: "fixture", fromStatus: "in_progress",
+        toStatus: "in_review", reasonCode: "explicit_review", decisionJson: { projectedStatusVersion: task!.statusVersion }, decisionDigest: decisionId, applicationState: "applied" });
+      await db.update(issues).set({ lastStatusDecisionId: decisionId }).where(eq(issues.id, own.issueId));
+      await db.insert(issueThreadInteractions).values({ ...on, id: interactionId, kind: "request_confirmation", sourceRunId, addresseeAgentId: reviewer, createdByAgentId: worker,
+        effectiveResolverPolicy: "anyone", resolverPolicyProvenance: "explicit",
+        payload: { version: 1, prompt: "Review the completed work.", target: { type: "custom", key: "native_completion_review", revisionId: decisionId } } });
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: own.issueId, taskId: own.issueId, wakeReason: "native_completion_review", nativeReviewInteractionId: interactionId,
+        nativeReviewDecisionId: decisionId } }).where(eq(heartbeatRuns.id, own.runId));
+    }
+    await s.drain();
+    expect(s.started, "it starts on the full server").toEqual([own.runId]);
+    const oldest = await waits("low"), critical = await waits("critical");
+    await s.ends(own.runId);
+    await s.ends(busy!.id);
+    await s.drain();
+    expect(s.started, "the first ordinary place goes by priority").toEqual([own.runId, critical.runId]);
+    expect(s.started).not.toContain(oldest.runId);
   });
 
   it("gives the last ordinary place to the line and the guaranteed one beside it", async () => {

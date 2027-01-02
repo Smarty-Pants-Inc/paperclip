@@ -101,6 +101,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  ne,
   not,
   notExists,
   notInArray,
@@ -169,7 +170,7 @@ import { logger } from "../../middleware/logger.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
+import { nativePreparationHeldByPeerUntil, nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -4360,6 +4361,7 @@ export function recoveryService(
           outcome: "restored",
           resolutionNote: SOURCE_TERMINAL_RESOLUTION,
           sourceTerminal: true,
+          unlessRescued: true,
         });
         if (resolved) {
           result.resolved += 1;
@@ -4437,6 +4439,7 @@ export function recoveryService(
             : healthyChildren.length > 0
               ? "durable_path_restored:healthy_child"
               : "new_source_execution_path",
+          unlessRescued: true,
         });
         if (resolved) {
           result.resolved += 1;
@@ -7864,7 +7867,8 @@ export function recoveryService(
     }
 
     const protectPreparation = crossProcessWorkEnabled() && run.runtimeMode === "native";
-    const preparationDeadline = protectPreparation ? await nativePreparationRetryAt(db, run) : null;
+    const preparationDeadline = protectPreparation ? await nativePreparationRetryAt(db, run)
+      : issueTerminalStatus ? null : await nativePreparationHeldByPeerUntil(db, run);
     if (preparationDeadline) {
       options?.onDeferredDeadline?.(preparationDeadline.getTime());
       return { terminalized: false, status: run.status };
@@ -7917,6 +7921,12 @@ export function recoveryService(
                       eq(nativeRunFinalizations.phase, "retryable_failure"),
                       and(eq(nativeRunFinalizations.phase, "observed"), gt(nativeRunFinalizations.attempt, 0)),
                     ),
+                  ),
+                  // Fork: another server has claimed the run, and its process is not recorded yet.
+                  and(
+                    ne(nativeRunFinalizations.controllerBootId, legacyControllerBootId),
+                    isNotNull(nativeRunFinalizations.leaseOwner),
+                    sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`,
                   ),
                 ),
               )))

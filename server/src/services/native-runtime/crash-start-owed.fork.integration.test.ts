@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { heartbeatRunEvents, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions } from "@paperclipai/db";
 import { shortenProviderWait } from "../../__tests__/helpers/short-provider-wait.fork.js";
 import { describeEmbeddedPostgres, realProcessIt as nativeTest } from "../../__tests__/helpers/native-restart.js";
@@ -26,6 +26,14 @@ import { requestTaskRetry } from "../task-retry.js";
 // run are saved. A person who wrote before that lost the conversation, and a Retry fell. Both wait for that start now, and go with it.
 // The server tries once. When that start falls too, takes longer than twenty minutes or the conversation is gone, the message is
 // answered by itself in a new conversation; nobody has to write again.
+// The Stop route's own server part: the same stand-in model as the fixture's, because in the product both are one server.
+vi.mock("../heartbeat.js", async original => {
+  const real = await original<typeof import("../heartbeat.js")>(), stand = globalThis as { standIn?: unknown };
+  return { ...real, heartbeatService: (db: never, options: { nativeSessionBackendFactory?: unknown } = {}) => {
+    stand.standIn = options.nativeSessionBackendFactory ?? stand.standIn;
+    return real.heartbeatService(db, { ...options, nativeSessionBackendFactory: stand.standIn } as never);
+  } };
+});
 const VIOLET = "Check the violet ledger", ORANGE = "Check the orange ledger";
 /** A conversation is told once what a Stop gave back, with the note that it isn't to be done, and a new one is told again. No turn gets it
  * without the note or as a requirement. */

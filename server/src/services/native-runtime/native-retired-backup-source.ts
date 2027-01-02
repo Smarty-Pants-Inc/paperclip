@@ -149,6 +149,13 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
         gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
       )).limit(1);
     if ((await later).length) return false;
+    // Fork: for a given-up sandbox that the provider has only stopped, nothing else asks whether this run has already begun in the new one. What
+    // that start wrote there is newer than this backup.
+    if (obsoleteStopped && reusableSandboxRetired(lease)) {
+      const [target] = await db.execute<{ free: boolean }>(sql`select ${unstartedReplacementTarget(db, lease.companyId, input,
+        readReplaceBeforeReuseMarker(lease.metadata)?.predecessorRunId ?? null, true)} as free`);
+      if (target?.free !== true) return false;
+    }
     if (!idleSource || claimedByAnother) return true;
     // A late event or a new target holder need not change the source lease. Check both in the replacement claim itself.
     const replacement = lease.status === "pending_cleanup" && readReplaceBeforeReuseMarker(lease.metadata);

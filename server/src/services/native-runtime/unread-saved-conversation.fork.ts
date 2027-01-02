@@ -94,7 +94,7 @@ async function secondLook(db: Db, run: { companyId: string; runId: string }): Pr
 
 /** A storage at a wrong address, or with a wrong key, says "gone" about everything. So another task's save must open now, and few may be gone.
  * Only a save of the same company: nobody's conversation is opened for the sake of somebody else's. */
-async function storageIsSound(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }): Promise<boolean> {
+export async function storageIsSound(db: Db, storage: StorageService, run: { companyId: string; runId: string; issueId: string }): Promise<boolean> {
   const [gone] = await db.select({ others: sql<number>`count(distinct ${heartbeatRuns.nativeSessionId})::int` }).from(nativeRunFinalizations)
     .innerJoin(heartbeatRuns, runOf).where(and(inArray(mark, ["gone", "lost"]), ne(heartbeatRuns.nativeIssueId, run.issueId),
       gte(nativeRunFinalizations.updatedAt, new Date(Date.now() - LOST_SAVE.withinMs))));

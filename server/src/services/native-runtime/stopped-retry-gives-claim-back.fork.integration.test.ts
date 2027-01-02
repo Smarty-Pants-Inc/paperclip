@@ -63,7 +63,7 @@ describeEmbeddedPostgres("the claim of a retry that a Stop ends while it is prep
       req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false } as never;
       next();
     });
-    app.use("/api", agentRoutes(t.db));
+    app.use("/api", agentRoutes(t.db, { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
     return request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({}).then(response => response.status);
   }

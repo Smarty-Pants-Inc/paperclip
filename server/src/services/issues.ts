@@ -14636,6 +14636,8 @@ export function issueService(db: Db) {
           delete patch.executionLockedAt;
         }
         if (assigneeChanged) {
+          const { holdStoppedAnswersAtHandOver } = await import("./fallen-card-answer.fork.js");
+          await holdStoppedAnswersAtHandOver(tx as unknown as Db, { companyId: receiptExisting.companyId, issueId: id, agentId: receiptExisting.assigneeAgentId });
           await answerCustody.reproject(tx, { companyId: receiptExisting.companyId, issueId: id },
             patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : receiptExisting.assigneeAgentId);
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;

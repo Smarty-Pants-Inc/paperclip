@@ -171,7 +171,7 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
       expect(stamp.normalizedSessionId).toBe(first.nativeSessionId);
       // Vary just one fact in the waiting start. Roll back each probe, including any claim it might make. This box is given up: no
       // start gets it any more, so this line doesn't ask for the receipt of its stop.
-      for (const danger of onlyStopped ? ["later work"] : ["later work", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED]) {
+      for (const danger of ["later work", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED]) {
         const undo = new Error(danger);
         await db.transaction(async tx => {
           await appendHeartbeatRunEvent(tx as unknown as Db, { companyId, agentId, runId: danger === "later work" ? first.id : next!.id,

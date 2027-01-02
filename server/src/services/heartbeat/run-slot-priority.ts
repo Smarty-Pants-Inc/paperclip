@@ -37,6 +37,11 @@ export function runSlotMemory(db: Db): RunSlotMemory {
   return memory;
 }
 
+/** The starts that took a guaranteed place, because no ordinary one was left: they are none of the line's places. The claim knows it, under the lock
+ * of the server's limit. One pass can start several of an agent's runs, in places of both kinds, and two queues of one process can share a pass: so
+ * this stands beside the counts that they share, too. */
+export const guaranteedStarts = new WeakSet<object>();
+
 /** How many starts may be without an answer while the line goes on: each holds a connection that the pages need, too. */
 export const RUN_SLOT_OPEN_STARTS = 4;
 

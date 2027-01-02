@@ -1,6 +1,6 @@
 // Goals.
 import { expect } from 'e2e';
-import { button, dialog, opens, visible, type PaperclipFlow, type Steps, type X } from '../product.ts';
+import { button, dialog, opens, readsWhy, visible, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
 const NAME = { add: /Add Goal|New Goal/, title: /title/i, create: /Create goal/i };
 const GOAL = 'Answer within a day';
@@ -16,17 +16,18 @@ const add: Steps = async (x) => {
   await fillIn(x);
   await x.step('made', async () => {
     await submit(x);
-    await expect.poll(() => titles(x)).toContain(GOAL);
+    await expect.poll(() => titles(x)).toEqual([GOAL]);
     await expect(x.screen.getByRole('dialog')).toHaveCount(0);
-    await expect(x.screen.getByText(GOAL, visible).first()).toBeVisible();
+    await expect(x.main.getByText(GOAL, visible)).toHaveCount(1);
   });
 };
-// this form does not say why yet: it stays open, and nothing is stored
 const addRefused: Steps = async (x) => {
   await fillIn(x);
-  await x.step('refused', async () => {
+  await x.step('refused, and says why', async () => {
     const [answer] = await Promise.all([x.browser.waitForResponse({ method: 'POST', url: '**/goals' }), submit(x)]);
-    expect(answer.status).toBe(403); await expect(button(dialog(x), NAME.create)).toBeEnabled(); expect(await titles(x)).not.toContain(GOAL);
+    expect(answer.status).toBe(403); await readsWhy(x);
+    // what was typed is still there, to be sent once one may
+    await expect(dialog(x).getByPlaceholder(NAME.title)).toHaveValue(GOAL); await expect(button(dialog(x), NAME.create)).toBeEnabled(); expect(await titles(x)).toEqual([]);
   });
 };
 

@@ -52,6 +52,7 @@ import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, no
 import { approvedPlanNeedsNewConversation } from "../services/native-runtime/approved-plan-conversation.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
+import { cancelledAtDispatch } from "../services/fresh-continuation-eligibility.js";
 import { hasNewerIssueRun } from "../services/native-runtime/native-run-ownership.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -5235,10 +5236,14 @@ export function issueRoutes(
     const decidesTask = input.statusChanged || input.assigneeChanged || input.changes?.blockedByIssueIds
       || (policy && policiesDifferBesidesMonitor(policy.from, policy.to))
       || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
-    // Once a newer run exists there is nothing left to resume, and the hold would only turn away what wakes the agent next.
-    const crashedRunId = activeRecoveryAction.evidence.runId;
-    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction) && !(typeof crashedRunId === "string" && await hasNewerIssueRun(dbOrTx as Db,
-      { companyId: input.issue.companyId, issueId: input.issue.id, runId: crashedRunId }))) return activeRecoveryAction;
+    // A newer run owns the next wake, except when the execution gate refused it before it started.
+    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction)) {
+      const runId = activeRecoveryAction.evidence.runId;
+      if (typeof runId !== "string" || !await hasNewerIssueRun(dbOrTx as Db,
+        { companyId: input.issue.companyId, issueId: input.issue.id, runId }, sql`not ${cancelledAtDispatch("heartbeat_runs")}`)) {
+        return activeRecoveryAction;
+      }
+    }
 
     if (await hasUnverifiedNativeWorkspaceFinalizationOwner(dbOrTx as Db, activeRecoveryAction)) {
       return activeRecoveryAction;
@@ -5255,6 +5260,9 @@ export function issueRoutes(
       status: "cancelled",
       outcome: "cancelled",
       resolutionNote,
+      // Fork: the change of the task stands, and its next start waits until the files are saved, another agent's as well. Not when a person
+      // has the task now: nobody would close the hold for them once the rescue is over.
+      unlessRescued: !input.issue.assigneeUserId,
     }, dbOrTx);
     if (!resolved) return activeRecoveryAction;
 
@@ -10030,7 +10038,7 @@ export function issueRoutes(
         : timePhase("interactions", () =>
             issueThreadInteractionService(db)
               // An agent's read withholds an answer the person's Stop held, as its prompt does.
-              .listForIssue(issue.id, issue, ...(req.actor.type === "agent" ? [{ withholdHeldAnswers: true }] : []))
+              .listForIssue(issue.id, { ...issue, skipUnreadable: true }, ...(req.actor.type === "agent" ? [{ withholdHeldAnswers: true }] : []))
               .then((rows) => withoutGoogleReviewsForSupportSession(req, issue.companyId, rows)),
           ),
       preloaded?.attachments !== undefined
@@ -21726,8 +21734,8 @@ export function issueRoutes(
       ? new Map<string, string>() : undefined;
     // An agent's read withholds an answer the person's Stop held, as its prompt does; a person reads their answer.
     const stored = req.actor.type === "agent"
-      ? await issueThreadInteractionsSvc.listForIssue(issue.id, issue, { withholdHeldAnswers: true }, resultRevisions)
-      : await issueThreadInteractionsSvc.listForIssue(issue.id, issue);
+      ? await issueThreadInteractionsSvc.listForIssue(issue.id, { ...issue, skipUnreadable: true }, { withholdHeldAnswers: true }, resultRevisions)
+      : await issueThreadInteractionsSvc.listForIssue(issue.id, { ...issue, skipUnreadable: true });
     // Ours: projected once. A run's read receipts name only the cards it is given, each in its stored revision (the
     // consumption check compares that): a card left out stays owed, so a later run withholds it and tells the person.
     const visible = await interactionsVisibleToActor(req, issue, stored);
