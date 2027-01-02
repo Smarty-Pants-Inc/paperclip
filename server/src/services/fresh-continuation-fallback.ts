@@ -1398,6 +1398,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       (run.errorCode === "native_session_interrupted" && run.contextSnapshot?.preTurnRetrySession != null)) && !unverified.length &&
     await tx.transaction(async savepoint => (await import("./remote-workspace-unchanged-release.js")).releaseUnchangedRemoteWorkspaceWriterById(
       savepoint, { companyId, runId: run.id, workspaceId: remoteReference.data.workspaceId, retiredAttachmentOnly: true }));
+  logger.info({ runId: run.id, errorCode: run.errorCode, state: remoteReference.success ? remoteReference.data.state : null, unverified, stopPending, review: !!review, workspaceBindingInvalidated, candidate: candidate && Object.keys(candidate), retired: !!retired, spent, stage, handover, lostRetry }, "PLAYDBG retired");
   const canKeepWriter = retired || (writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated);
   const fenced = retired ? null : remoteSource ? await fenceSourceWorkspace(tx, run)
     : canKeepWriter ? null : await fenceUnpublishedReplacement(tx, run, issue);

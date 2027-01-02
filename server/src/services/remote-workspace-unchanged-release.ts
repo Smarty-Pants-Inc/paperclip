@@ -106,6 +106,7 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
+  process.stdout.write(`PLAYDBG release ${JSON.stringify({ runId, dirty: authority.dirty, snap: !!authority.snapshotId, base: readUnchangedBaseline(workspace.metadata), only: input.retiredAttachmentOnly })}\n`);
   if (!runId || !authority.dirty || !authority.snapshotId || !readUnchangedBaseline(workspace.metadata)) return null;
   // Never wait on a writer run another transaction holds; that owner settles it.
   const [writer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(

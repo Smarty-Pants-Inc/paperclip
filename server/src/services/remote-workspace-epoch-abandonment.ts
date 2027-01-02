@@ -50,6 +50,7 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
     || (["environmentId", "leaseId", "providerLeaseId", "remoteCwd"] as const).some(key => location[key] !== input.location[key])) {
     throw new Error("remote_workspace_authority_changed");
   }
+  process.stdout.write(`PLAYDBG abandon ${new Error("x").stack?.split("\n").slice(2, 9).map(l => l.trim().replace(/^at /, "").replace(/\(.*\/src\//, "(")).join(" < ")}\n`);
   const next: RemoteWorkspaceAuthority = { ...current, epoch: current.epoch + 1, writerRunId: null, dirty: false, location: null };
   const prior = Array.isArray(workspace.metadata?.remoteWorkspaceAbandonedEpochs)
     ? workspace.metadata.remoteWorkspaceAbandonedEpochs as unknown[] : [];
