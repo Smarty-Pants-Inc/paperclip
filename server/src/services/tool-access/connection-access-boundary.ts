@@ -7,6 +7,7 @@ import {
   toolProfiles,
 } from "@paperclipai/db";
 import { isConnectionAccessProfile } from "../tool-profile-binding-precedence.js";
+import { savedAccessOfConnections } from "./profiles/taken-away-access.fork.js";
 
 type ReadDb = Pick<Db, "select">;
 
@@ -21,6 +22,11 @@ export type ConnectionAccessBoundary = {
   hasManagedProfile: boolean;
   hasUnboundManagedProfile: boolean;
   requiresInstall: boolean;
+  /**
+   * The connection's own access rules decide, so a permission for all tools does not open it. Fork: rules that a person
+   * archived or deleted still count as rules: the connection is off, not one that never had any.
+   */
+  governedByAccessRules: boolean;
 };
 
 export type KnownConnectionAccessMeta = {
@@ -93,15 +99,15 @@ export async function readConnectionAccessBoundaries(
       .select({
         id: toolProfiles.id,
         profileKey: toolProfiles.profileKey,
+        status: toolProfiles.status,
         metadata: toolProfiles.metadata,
       })
       .from(toolProfiles)
       .where(and(
         eq(toolProfiles.companyId, input.companyId),
-        eq(toolProfiles.status, "active"),
         or(
           inArray(toolProfiles.profileKey, uniqueIds.map((id) => `app:${id}`)),
-          sql`${toolProfiles.metadata}->>'source' = 'connection_intent' and (${toolProfiles.metadata}->>'connectionId') = any(${sql.param(uniqueIds)}::text[])`,
+          sql`${toolProfiles.status} = 'active' and ${toolProfiles.metadata}->>'source' = 'connection_intent' and (${toolProfiles.metadata}->>'connectionId') = any(${sql.param(uniqueIds)}::text[])`,
         ),
       )),
   ]);
@@ -126,7 +132,9 @@ export async function readConnectionAccessBoundaries(
     installsByConnectionId.set(row.connectionId, list);
   }
 
+  const accessProfileStatusByKey = new Map(managedProfileRows.map((row) => [row.profileKey, row.status]));
   const managedCandidates = managedProfileRows.flatMap((row) => {
+    if (row.status !== "active") return [];
     const metadata = row.metadata && typeof row.metadata === "object" && !Array.isArray(row.metadata)
       ? row.metadata as Record<string, unknown>
       : null;
@@ -136,9 +144,23 @@ export async function readConnectionAccessBoundaries(
       : [];
   });
 
-  const boundManagedProfileIds = managedCandidates.length > 0
-    ? new Set(
-        (await db
+  // Fork: only an app that nothing else governs can look like one that never had rules. Ask for those alone whether a
+  // person took the rules away, at the same time as the bindings of the others, so no call waits for one more read.
+  const managedConnectionIds = new Set(managedCandidates.map((profile) => profile.connectionId));
+  const ungoverned = uniqueIds.map((id) => ({
+    id,
+    profileStatus: accessProfileStatusByKey.get(`app:${id}`),
+    agentAccessConfigured: Boolean(metaByConnectionId.get(id)?.agentAccessConfigured),
+    hasInstalls: installsByConnectionId.has(id),
+  })).filter((connection) => !managedConnectionIds.has(connection.id) && !connectionRequiresInstall({
+    transport: metaByConnectionId.get(connection.id)?.transport ?? null,
+    hasAnyInstalls: connection.hasInstalls,
+    agentAccessConfigured: connection.agentAccessConfigured,
+    hasUnboundManagedProfile: false,
+  }));
+  const [boundProfileRows, savedAccess] = await Promise.all([
+    managedCandidates.length > 0
+      ? db
           .select({ profileId: toolProfileBindings.profileId })
           .from(toolProfileBindings)
           .where(and(
@@ -146,9 +168,10 @@ export async function readConnectionAccessBoundaries(
             inArray(toolProfileBindings.profileId, managedCandidates.map((profile) => profile.id)),
           ))
           .groupBy(toolProfileBindings.profileId)
-        ).map((row) => row.profileId),
-      )
-    : new Set<string>();
+      : Promise.resolve([]),
+    savedAccessOfConnections(db, input.companyId, ungoverned),
+  ]);
+  const boundManagedProfileIds = new Set(boundProfileRows.map((row) => row.profileId));
 
   const managedByConnectionId = new Map<string, Array<{ hasBinding: boolean }>>();
   for (const profile of managedCandidates) {
@@ -189,6 +212,7 @@ export async function readConnectionAccessBoundaries(
       hasManagedProfile,
       hasUnboundManagedProfile,
       requiresInstall,
+      governedByAccessRules: requiresInstall || hasManagedProfile || savedAccess.get(connectionId) === "taken_away",
     });
   }
 

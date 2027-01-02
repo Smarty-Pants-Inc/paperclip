@@ -539,6 +539,8 @@ function sha256(value: unknown): string {
 
 const EMPTY_OBJECT_SHA256 = sha256({});
 
+/** What the other principal of the same call was told, so that one call counts once. */
+type SharedRateDecision = Pick<ToolAccessDecision, "policyExplanation"> & Partial<Pick<ToolAccessDecision, "reasonCode" | "matchedPolicyIds">>;
 type ConsumedRateAdmission = { policyId: string; versionHash: string; bucketKey?: string };
 function ratePolicyVersionHash(policy: typeof toolPolicies.$inferSelect): string {
   return sha256({ ...policy, createdAt: policy.createdAt.toISOString(), updatedAt: policy.updatedAt.toISOString() });
@@ -2875,11 +2877,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const gatewayIssuer = invocation?.gatewayId ? invocation.policyExplanation?.delegatedGatewayIssuer : undefined;
     const isDelegatedCaller = invocation?.actorType === "agent" && invocation.actorId === ctx.agentId
       && (delegated?.agentId === ctx.agentId || gatewayIssuer === ctx.agentId) && invocation.agentId !== ctx.agentId;
+    // Fork: a person's test call also follows the rules of the agent it is made as.
+    const isTestedAgent = invocation?.actorType === "user" && ctx.actorType === "agent" && ctx.actorId === ctx.agentId
+      && invocation.agentId === ctx.agentId && !invocation.runId && !invocation.gatewayId;
     const authorized = invocation && (
       (invocation.status === "executing" && (invocation.policyDecision === "allow" || (invocation.policyDecision === "require_approval" && invocation.approvalState === "approved")))
       || (invocation.status === "awaiting_approval" && invocation.policyDecision === "require_approval" && ["pending", "approved"].includes(invocation.approvalState))
     )
-      && invocation.actorType === ctx.actorType && invocation.actorId === ctx.actorId && (invocation.agentId === ctx.agentId || isDelegatedCaller)
+      && (isTestedAgent || (invocation.actorType === ctx.actorType && invocation.actorId === ctx.actorId && (invocation.agentId === ctx.agentId || isDelegatedCaller)))
       && invocation.runId === ctx.heartbeatRunId && invocation.issueId === ctx.issueId && invocation.gatewayId === ctx.gatewayId
       && invocation.applicationId === ctx.applicationId && invocation.connectionId === ctx.connectionId
       && invocation.catalogEntryId === ctx.catalogEntryId && invocation.toolName === ctx.toolName
@@ -2887,7 +2892,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       && invocation.upstreamToolName === ctx.upstreamToolName
       && (invocation.argumentsHash === ctx.argumentsHash || invocation.argumentsHash === previewHash);
     if (!authorized) return null;
-    const stored = invocation.policyExplanation?.[isDelegatedCaller ? "delegatedCallerConsumedRateAdmissions" : "consumedRateAdmissions"];
+    const stored = invocation.policyExplanation?.[isTestedAgent ? "testedAgentConsumedRateAdmissions"
+      : isDelegatedCaller ? "delegatedCallerConsumedRateAdmissions" : "consumedRateAdmissions"];
     return Array.isArray(stored) ? stored.filter((item): item is ConsumedRateAdmission => isRecord(item)
       && typeof item.policyId === "string" && CANONICAL_UUID_RE.test(item.policyId)
       && typeof item.versionHash === "string" && /^[a-f0-9]{64}$/.test(item.versionHash)) : [];
@@ -2943,12 +2949,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         }
         const admissions = result.policyExplanation?.consumedRateAdmissions;
         const delegatedAdmissions = result.policyExplanation?.delegatedCallerConsumedRateAdmissions;
-        if (Array.isArray(admissions) || Array.isArray(delegatedAdmissions)) {
+        const testedAgentAdmissions = result.policyExplanation?.testedAgentConsumedRateAdmissions;
+        if (Array.isArray(admissions) || Array.isArray(delegatedAdmissions) || Array.isArray(testedAgentAdmissions)) {
           await tx.update(toolInvocations).set({
             policyExplanation: {
               ...invocation.policyExplanation,
               ...(Array.isArray(admissions) ? { consumedRateAdmissions: admissions } : {}),
               ...(Array.isArray(delegatedAdmissions) ? { delegatedCallerConsumedRateAdmissions: delegatedAdmissions } : {}),
+              ...(Array.isArray(testedAgentAdmissions) ? { testedAgentConsumedRateAdmissions: testedAgentAdmissions } : {}),
             },
           }).where(and(eq(toolInvocations.companyId, input.companyId), eq(toolInvocations.id, invocationId)));
         }
@@ -2967,7 +2975,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">; serverRead?: boolean;
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: SharedRateDecision; serverRead?: boolean;
       /** Receives the context of each uncached decision this call makes. */
       captureContext?: (context: DecidedToolAccessContext) => void } = {},
   ): Promise<ToolAccessDecision> {
@@ -2980,7 +2988,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   async function decideInternal(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">; serverRead?: boolean;
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: SharedRateDecision; serverRead?: boolean;
       captureContext?: (context: DecidedToolAccessContext) => void },
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
@@ -3196,7 +3204,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           }
           const pendingTrustApproval = lowTrustCompanyWide ? approvalBeforeNamedAllow() : null;
           if (pendingTrustApproval) return pendingTrustApproval;
-          if (input.consumeRateLimit === true && !options.admittedInvocationId) {
+          // The other principal of the same call already counted this rule's use.
+          const counted = options.sharedRateDecision?.reasonCode === "allow_trust_rule" && options.sharedRateDecision.matchedPolicyIds?.includes(policy.id);
+          if (input.consumeRateLimit === true && !options.admittedInvocationId && !counted) {
             await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
           }
           return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
@@ -3266,7 +3276,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       );
     }
     const governedByConnectionProfile = ctx.actorType === "agent" && !!ctx.connectionId && (
-      Boolean(connectionBoundary?.requiresInstall || connectionBoundary?.hasManagedProfile)
+      Boolean(connectionBoundary?.governedByAccessRules)
       || profileState.hasConnectionAccessProfile
       || profileState.entryConnectionIds.has(ctx.connectionId)
       || anyProfileEntriesMatch(profileState.profiles, profileState.entriesByProfile, ctx)

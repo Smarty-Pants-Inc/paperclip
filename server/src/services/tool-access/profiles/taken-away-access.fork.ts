@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { connectionGrants, toolAccessAuditEvents, toolConnectionInstalls, toolConnections, toolProfiles } from "@paperclipai/db";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import { hasAgentAccessConfiguredMarker } from "../connection-access-boundary.js";
@@ -37,23 +37,41 @@ export async function recordAccessProfileDeleted(
   });
 }
 
-/** What the connection's own access profile says. "never_saved" also covers a deletion that left no trace at all. */
-export async function savedConnectionAccess(client: Reader, connection: Connection): Promise<"in_force" | "taken_away" | "never_saved"> {
+/** What a connection's own access profile says. "never_saved" also covers a deletion that left no trace at all. */
+type SavedAccess = "in_force" | "taken_away" | "never_saved";
+
+/**
+ * The same answer for many connections, from what the caller has already read of each: the status of its access profile
+ * (none: it has no such profile), whether its access was ever configured, and whether anyone has it installed. Only a
+ * connection without a profile needs one more read, and all of them share it.
+ */
+export async function savedAccessOfConnections(client: Reader, companyId: string, connections: ReadonlyArray<{
+  id: string; profileStatus: string | undefined; agentAccessConfigured: boolean; hasInstalls: boolean;
+}>): Promise<Map<string, SavedAccess>> {
+  // A server without the audit event may have deleted the profile. Whoever saves agents for an app saves its profile with
+  // them, and removing the app clears both, so saved agents without a profile mean that the profile was deleted.
+  const deletedEarlier = (connection: (typeof connections)[number]) => connection.agentAccessConfigured && connection.hasInstalls;
+  const unknown = connections.filter((connection) => connection.profileStatus === undefined && !deletedEarlier(connection)).map(({ id }) => id);
+  const deletions = unknown.length === 0 ? [] : await client.select({ connectionId: toolAccessAuditEvents.connectionId }).from(toolAccessAuditEvents)
+    .where(and(inArray(toolAccessAuditEvents.connectionId, unknown), eq(toolAccessAuditEvents.companyId, companyId), eq(toolAccessAuditEvents.action, ACTION)))
+    .groupBy(toolAccessAuditEvents.connectionId);
+  const deleted = new Set(deletions.map((deletion) => deletion.connectionId));
+  return new Map(connections.map((connection) => [connection.id,
+    connection.profileStatus !== undefined ? (connection.profileStatus === "active" ? "in_force" : "taken_away")
+      : deletedEarlier(connection) || deleted.has(connection.id) ? "taken_away" : "never_saved"]));
+}
+
+export async function savedConnectionAccess(client: Reader, connection: Connection): Promise<SavedAccess> {
   const [profile] = await client.select({ status: toolProfiles.status }).from(toolProfiles)
     .where(and(eq(toolProfiles.companyId, connection.companyId), eq(toolProfiles.profileKey, `app:${connection.id}`)))
     .limit(1);
-  if (profile) return profile.status === "active" ? "in_force" : "taken_away";
-  const [deletion] = await client.select({ id: toolAccessAuditEvents.id }).from(toolAccessAuditEvents)
-    .where(and(eq(toolAccessAuditEvents.connectionId, connection.id), eq(toolAccessAuditEvents.companyId, connection.companyId), eq(toolAccessAuditEvents.action, ACTION)))
-    .limit(1);
-  if (deletion) return "taken_away";
-  // A server without that event may have deleted it. Whoever saves agents for an app saves its profile with them, and
-  // removing the app clears both, so saved agents without a profile mean that the profile was deleted.
-  if (!hasAgentAccessConfiguredMarker(connection.config)) return "never_saved";
-  const [install] = await client.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls)
+  const agentAccessConfigured = hasAgentAccessConfiguredMarker(connection.config);
+  const [install] = profile || !agentAccessConfigured ? [] : await client.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls)
     .where(and(eq(toolConnectionInstalls.companyId, connection.companyId), eq(toolConnectionInstalls.connectionId, connection.id)))
     .limit(1);
-  return install ? "taken_away" : "never_saved";
+  const saved = await savedAccessOfConnections(client, connection.companyId,
+    [{ id: connection.id, profileStatus: profile?.status, agentAccessConfigured, hasInstalls: Boolean(install) }]);
+  return saved.get(connection.id)!;
 }
 
 /**

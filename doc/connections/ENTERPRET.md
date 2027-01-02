@@ -432,13 +432,15 @@ from this record.
 | Provider-side revocation | After the Enterpret dashboard said the QA token was revoked, the same token immediately connected again and completed the same bounded organization read. Immediate provider-side invalidation **failed**. Vivek later explained invalidated tokens remain cached for 24 hours and committed to reducing the window. The new delay and deployment are unverified. Both QA connections were removed. |
 | Actual agent execution | Not exercised on this token path. An earlier OAuth QA run proved agent-session denies through the real gateway, but it does not substitute for a token-path agent process. |
 
-The board's `POST /tool-connections/:id/test-calls` is **not** an agent-policy
-denial probe. With the agent's action Off, that endpoint still returned
-`allowed` and invoked the safe provider read because it evaluates the board
-user's policy. The agent access summary and Test panel correctly showed Off.
-This mismatch is a shared Test endpoint issue, already noted in the OAuth QA
-below; do not cite the test call as proof of an agent deny. The QA profile was
-restored to Allowed. No customer-feedback content was requested.
+At the time of this run, the board's `POST /tool-connections/:id/test-calls` was
+**not** an agent-policy denial probe. With the agent's action Off, that endpoint
+still returned `allowed` and invoked the safe provider read, because it evaluated
+only the board user's policy. The agent access summary and Test panel correctly
+showed Off. This has changed: a test call now follows the person's own permission
+and the chosen agent's rules, and either one can refuse it or make it ask first.
+An action that is Off for the agent returns `off` and does not reach the
+provider. The QA profile was restored to Allowed. No customer-feedback content
+was requested.
 
 This run did not exercise a real agent process, a self-hosted VPS, or Cloud.
 Those remain separate verification steps before claiming those deployment
@@ -493,14 +495,15 @@ curl -s https://oauth.enterpret.com/introspect \
 # -> {"active": false, "rejection_reason": "invalid_token"}   (no `scope` field)
 ```
 
-**Method note for the next connector.** Do not use
-`POST /tool-connections/:id/test-calls` to show that an ungranted agent is
-denied. It accepts an `agentId` and returns a `decision`, so it reads like an
-agent-authorization probe, but it evaluates policy as the **board user**, which
-is full-control by design. During this run it returned `decision: "allowed"` and
-executed a real provider call for an agent that was denied on all 8 tools. Every
-denial row below was instead produced through the real agent path: mint an agent
-API key, open a gateway session, and call with the session token.
+**Method note for the next connector.** During this run,
+`POST /tool-connections/:id/test-calls` evaluated policy only as the **board
+user**: it returned `decision: "allowed"` and executed a real provider call for
+an agent that was denied on all 8 tools. It now applies the chosen agent's rules
+too. Its `off` means that at least one of the two policies, the person's or the
+agent's, denied the call, so it does not prove by itself that the agent is
+denied. It also does not exercise the agent's own session. Every denial row below
+was produced through that real agent path: mint an agent API key, open a gateway
+session, and call with the session token.
 
 ### Nine production-validation scenarios
 
@@ -618,7 +621,7 @@ revision release-ready:
   Record requested and reported scopes without
   treating scope names as proof of access to the beta Agent MCP.
 - Exercise a safe allowed read and a denied call through a real agent session;
-  the board Test endpoint does not prove agent authorization.
+  the board Test endpoint applies the agent's rules but not its session.
 - Document the current revocation behavior: invalidated tokens can remain
   active in Enterpret’s cache for up to 24 hours. Local disconnect removes
   Paperclip’s stored credential and access, but does not immediately invalidate

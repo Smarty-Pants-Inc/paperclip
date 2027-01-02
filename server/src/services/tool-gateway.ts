@@ -12287,6 +12287,53 @@ export function createToolGatewayService(
     return callerId && callerId !== session.agentId ? { ...session, agentId: callerId } : null;
   }
 
+  /**
+   * The second principal of a test call, whose rules count beside those of the one it is recorded for. A person's test
+   * call follows the person's own permission and the rules of the agent it is made as; an agent that tests as another
+   * agent follows its own rules and that agent's. An agent that tests as itself has no second one.
+   */
+  function otherTestCallPrincipal(session: ToolGatewaySession, tool: ToolGatewayDescriptor, parameters: unknown) {
+    const caller = delegatedTestCallerSession(session);
+    if (caller) return { kind: "caller" as const, input: policyInputForTool({ session: caller, tool, parameters, consumeRateLimit: true }) };
+    if (session.actorType !== "user" || !session.agentId) return null;
+    const testedAgent: ToolGatewaySession = { ...session, actorType: "agent", actorId: session.agentId };
+    return { kind: "tested_agent" as const, input: policyInputForTool({ session: testedAgent, tool, parameters, consumeRateLimit: true }) };
+  }
+
+  /**
+   * Decides a test call, when it is made and again when an approved one runs. Both principals' action controls apply:
+   * either denial wins, and either Ask first creates the ordinary human approval request. Who makes the call is decided
+   * first, and one call spends one slot of a rate limit that both match.
+   */
+  async function decideTestCall(
+    policy: Pick<typeof basePolicyService, "decide" | "writeAudit">,
+    input: ToolAccessDecisionInput,
+    other: ReturnType<typeof otherTestCallPrincipal>,
+    decisionOptions: { admittedInvocationId?: string } = {},
+  ): Promise<ToolAccessDecision> {
+    if (!other) return policy.decide(input, decisionOptions);
+    const [makerInput, agentInput] = other.kind === "caller" ? [other.input, input] : [input, other.input];
+    const maker = await policy.decide(makerInput, decisionOptions);
+    const agent = await policy.decide(agentInput, { ...decisionOptions, sharedRateDecision: maker });
+    const chosen = !maker.allowed && maker.decision !== "require_approval" ? maker
+      : !agent.allowed ? agent : maker.decision === "require_approval" ? maker : agent;
+    if (other.kind === "caller") {
+      await policy.writeAudit(other.input, maker);
+      return { ...chosen, policyExplanation: {
+        ...chosen.policyExplanation,
+        consumedRateAdmissions: agent.policyExplanation?.consumedRateAdmissions,
+        delegatedCallerConsumedRateAdmissions: maker.policyExplanation?.consumedRateAdmissions,
+      } };
+    }
+    // The agent made no call, so no audit event of its own says it did: the person's event names what its rules said.
+    return { ...chosen, policyExplanation: {
+      ...chosen.policyExplanation,
+      testedAgentDecision: { decision: agent.decision, reasonCode: agent.reasonCode },
+      consumedRateAdmissions: maker.policyExplanation?.consumedRateAdmissions,
+      testedAgentConsumedRateAdmissions: agent.policyExplanation?.consumedRateAdmissions,
+    } };
+  }
+
   async function assertDelegatedTestCredentialAccess(session: ToolGatewaySession, tool: ToolGatewayDescriptor) {
     const caller = delegatedTestCallerSession(session);
     if (!caller || !tool.connectionId) return;
@@ -12756,22 +12803,8 @@ export function createToolGatewayService(
         policyInputForTool({ session, tool, parameters: signedPayload.arguments, consumeRateLimit: false }),
         invocation.id,
         claim,
-        async (policy, admissionInput) => {
-          const callerSession = delegatedTestCallerSession(session);
-          const callerInput = callerSession ? policyInputForTool({ session: callerSession, tool,
-            parameters: signedPayload.arguments, consumeRateLimit: true }) : null;
-          const options = { admittedInvocationId: invocation.id };
-          const caller = callerInput ? await policy.decide(callerInput, options) : null;
-          const target = await policy.decide(admissionInput, { ...options, sharedRateDecision: caller ?? undefined });
-          const chosen = caller && !caller.allowed && caller.decision !== "require_approval" ? caller
-            : !target.allowed ? target : caller?.decision === "require_approval" ? caller : target;
-          if (callerInput && caller) await policy.writeAudit(callerInput, caller);
-          return { ...chosen, policyExplanation: {
-            ...chosen.policyExplanation,
-            consumedRateAdmissions: target.policyExplanation?.consumedRateAdmissions,
-            delegatedCallerConsumedRateAdmissions: caller?.policyExplanation?.consumedRateAdmissions,
-          } };
-        },
+        (policy, admissionInput) => decideTestCall(policy, admissionInput,
+          otherTestCallPrincipal(session, tool, signedPayload.arguments), { admittedInvocationId: invocation.id }),
       );
       if (!access.allowed && access.decision !== "require_approval") {
         throw new ToolGatewayHttpError(403, access.explanation, access.reasonCode);
@@ -15367,21 +15400,7 @@ export function createToolGatewayService(
         consumeRateLimit: true,
       });
       await assertDelegatedTestCredentialAccess(session, tool);
-      const callerSession = delegatedTestCallerSession(session);
-      const callerDecisionInput = callerSession ? policyInputForTool({ session: callerSession, tool, parameters: requestedParameters, consumeRateLimit: true }) : null;
-      const callerDecision = callerDecisionInput ? await policyService.decide(callerDecisionInput) : null;
-      const targetDecision = await policyService.decide(decisionInput, { sharedRateDecision: callerDecision ?? undefined });
-      // Both principals' action controls apply. Either denial wins; either
-      // Ask first decision creates the ordinary human approval request.
-      const chosenDecision = callerDecision && !callerDecision.allowed && callerDecision.decision !== "require_approval" ? callerDecision
-        : !targetDecision.allowed ? targetDecision
-          : callerDecision?.decision === "require_approval" ? callerDecision : targetDecision;
-      const accessDecision = { ...chosenDecision, policyExplanation: {
-        ...chosenDecision.policyExplanation,
-        consumedRateAdmissions: targetDecision.policyExplanation?.consumedRateAdmissions,
-        delegatedCallerConsumedRateAdmissions: callerDecision?.policyExplanation?.consumedRateAdmissions,
-      } };
-      if (callerDecisionInput && callerDecision) await policyService.writeAudit(callerDecisionInput, callerDecision);
+      const accessDecision = await decideTestCall(policyService, decisionInput, otherTestCallPrincipal(session, tool, requestedParameters));
       if (accessDecision.allowed || accessDecision.decision === "require_approval") await assertDelegatedTestCredentialAccess(session, tool);
       if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, requestedParameters);
       const recorded = await recordToolInvocation(
