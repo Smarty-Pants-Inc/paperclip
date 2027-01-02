@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
 import { authUsers, connectionGrants, principalPermissionGrants, toolApplications, toolConnections } from "@paperclipai/db";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 import { accessService } from "../services/access.js";
@@ -13,7 +14,7 @@ describe("activity of a draft connection, read by a member who cannot see it", (
   beforeAll(async () => {
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID());
     vi.stubEnv("PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", "false");
-    server = await startRunnerApiTestServer({ authPublicBaseUrl: "https://paperclip.fixture.invalid", humanSessions: true });
+    server = await startRunnerApiTestServer({ authPublicBaseUrl: "https://paperclip.fixture.invalid", humanSessions: true, liveEvents: true });
   }, 90_000);
   afterAll(async () => { await server?.close(); vi.unstubAllEnvs(); });
 
@@ -27,6 +28,29 @@ describe("activity of a draft connection, read by a member who cannot see it", (
     return { id, cookie: await server.humanSession(id) };
   }
 
+  async function draftConnection(companyId: string, createdByUserId: string) {
+    const applicationId = randomUUID(), connectionId = randomUUID(), grantId = randomUUID();
+    await server.db.insert(toolApplications).values({ id: applicationId, companyId, name: `Drive ${applicationId}`, type: "mcp_http" });
+    await server.db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "Board drive (draft)", uid: randomUUID(),
+      transport: "mcp_remote", status: "draft", createdByUserId, config: { url: "https://93.184.216.34/mcp" } });
+    await server.db.insert(connectionGrants).values({ id: grantId, companyId, connectionId, kind: "organization", status: "active" });
+    return { connectionId, grantId };
+  }
+
+  // An open page: the live stream of a signed-in person, with each message as the server sent it.
+  async function openPage(cookie: string, companyId: string) {
+    const socket = new WebSocket(`${server.apiUrl.replace("http", "ws")}/api/companies/${companyId}/events/ws`, { headers: { cookie, origin: server.apiUrl } });
+    const messages: string[] = [];
+    socket.on("message", (bytes) => { messages.push(bytes.toString()); });
+    await new Promise<void>((resolve, reject) => { socket.once("open", () => resolve()); socket.once("error", reject); });
+    return {
+      messages,
+      payloads: () => messages.map((text) => JSON.parse(text) as { type: string; payload?: Record<string, unknown> })
+        .filter((event) => event.type === "activity.logged").map((event) => event.payload!),
+      close: () => socket.terminate(),
+    };
+  }
+
   async function read(cookie: string, path: string) {
     const response = await fetch(`${server.apiUrl}/api${path}`, { headers: { cookie } });
     return { status: response.status, text: await response.text() };
@@ -36,13 +60,7 @@ describe("activity of a draft connection, read by a member who cannot see it", (
     const { companyId } = await server.fixture();
     const owner = await member(companyId, "owner");
     const viewer = await member(companyId, "viewer");
-    const applicationId = randomUUID();
-    await server.db.insert(toolApplications).values({ id: applicationId, companyId, name: `Drive ${applicationId}`, type: "mcp_http" });
-    const connectionId = randomUUID();
-    await server.db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "Board drive (draft)", uid: randomUUID(),
-      transport: "mcp_remote", status: "draft", createdByUserId: owner.id, config: {} });
-    const grantId = randomUUID();
-    await server.db.insert(connectionGrants).values({ id: grantId, companyId, connectionId, kind: "organization", status: "active" });
+    const { connectionId, grantId } = await draftConnection(companyId, owner.id);
 
     const revoked = await fetch(`${server.apiUrl}/api/tool-connections/${connectionId}/grants/${grantId}`, {
       method: "DELETE", headers: { cookie: owner.cookie, origin: server.apiUrl },
@@ -97,5 +115,36 @@ describe("activity of a draft connection, read by a member who cannot see it", (
     const auditorCsv = await read(auditor.cookie, allCsv);
     expect(auditorCsv.status, auditorCsv.text).toBe(200);
     expect(auditorCsv.text).not.toContain(connectionId);
+  }, 90_000);
+
+  it("tells an open page that a draft connection changed, without the connection's id", async () => {
+    const { companyId } = await server.fixture();
+    const owner = await member(companyId, "owner");
+    const viewer = await member(companyId, "viewer");
+    const { connectionId, grantId } = await draftConnection(companyId, owner.id);
+    const pages = { owner: await openPage(owner.cookie, companyId), viewer: await openPage(viewer.cookie, companyId) };
+    try {
+      const headers = { cookie: owner.cookie, origin: server.apiUrl, "content-type": "application/json" };
+      // The grant's row names the connection in its details; the renamed connection's own row names it as its entity.
+      const revoked = await fetch(`${server.apiUrl}/api/tool-connections/${connectionId}/grants/${grantId}`, { method: "DELETE", headers });
+      expect(revoked.status, await revoked.text()).toBe(200);
+      const renamed = await fetch(`${server.apiUrl}/api/tool-connections/${connectionId}`, {
+        method: "PATCH", headers, body: JSON.stringify({ name: "Board drive (renamed draft)" }),
+      });
+      expect(renamed.status, await renamed.text()).toBe(200);
+
+      // Both pages hear of both changes: on each such message a page reads its activity again.
+      for (const page of Object.values(pages)) {
+        await vi.waitFor(() => expect(page.payloads().map((payload) => payload.action))
+          .toEqual(expect.arrayContaining(["tool_connection.grant_revoked", "tool_connection.updated"])), { timeout: 15_000 });
+      }
+      expect(pages.viewer.messages.filter((text) => text.includes(connectionId))).toEqual([]);
+
+      // What the manager's page then reads holds both rows, and the viewer's holds neither.
+      const ownerFeed = await read(owner.cookie, `/companies/${companyId}/activity`);
+      expect((JSON.parse(ownerFeed.text) as Array<{ action: string }>).map((row) => row.action))
+        .toEqual(expect.arrayContaining(["tool_connection.grant_revoked", "tool_connection.updated"]));
+      expect((await read(viewer.cookie, `/companies/${companyId}/activity`)).text).not.toContain(connectionId);
+    } finally { for (const page of Object.values(pages)) page.close(); }
   }, 90_000);
 });

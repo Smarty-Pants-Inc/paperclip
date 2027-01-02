@@ -741,7 +741,10 @@ export function setupLiveEventsWebSocketServer(
       if (issueIdOnlyNotice) return issueId ? { ...event, payload: { issueId } } : null;
       if (event.type === "agent.session.goal.changed") return issueId ? event : null;
       if (event.type === "activity.logged") return { ...event, payload: {
-        action: payload.action, entityType: payload.entityType, entityId: payload.entityId,
+        action: payload.action, entityType: payload.entityType,
+        // Fork: a connection's event names no connection. It can be a draft this reader may not see (draft-connection-activity.ts);
+        // the page reads its lists again, and each list applies that rule.
+        ...(payload.entityType === "tool_connection" ? {} : { entityId: payload.entityId }),
         // A closed boolean derived from details, so task pickers can tell a
         // created, deleted, hidden or renamed task from routine progress.
         ...(payload.entityType === "issue"
