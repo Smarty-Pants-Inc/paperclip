@@ -144,6 +144,27 @@ By default, Paperclip can evict older eligible snapshots to make room. Set
 that quota. Deletions already marked for cleanup still run. Unset the variable
 or use any value other than `off` to keep the default behavior.
 
+While there is clearly room, a save does not add up all stored snapshots under
+the company lock. Each server process adds them up in the background, after 10
+minutes or 2,000 newer reservations, whichever comes first. A save then adds only
+the newer reservations. The full sum still runs under the lock when a process has
+no recent sum, when 5,000 or more reservations are newer, and in the last
+sixteenth of the quota. Only the full sum can refuse a save or start an eviction.
+When a background sum failed, or left room and was then used up, the next one can
+start a tenth of the 10 minutes after the last one began. When the sum itself
+showed no room, the next one waits the whole 10 minutes, however many
+reservations are newer. `PAPERCLIP_RUNNER_API_CAPTURE_REMEASURE_SECONDS` changes
+the 10 minutes. It takes a whole number of seconds with one to four digits; a
+longer number, or any other text, means the default of 600. `0` or `off` makes
+every save run the full sum.
+
+The database writes the number of the inserting transaction into
+`runner_api_response_reservations.inserted_xact`, and a save uses it to find the
+newer reservations. After a restart, a crash or a restore, a process forgets its
+sum. Do not add a stored snapshot without a reservation, put back old rows with
+their old numbers, or delete a reservation and keep its snapshot: a save can miss
+those bytes until the next background sum, which logs the difference.
+
 Handled pre-storage failures release the company reservation after temporary
 file cleanup, but retain the run's charge against retry loops. After a metadata
 transaction fails, a locking read must prove the asset was not committed before
