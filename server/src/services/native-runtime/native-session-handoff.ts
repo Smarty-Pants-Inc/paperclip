@@ -12,6 +12,7 @@ import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { SAVED_CONVERSATION_LOST_HANDOFF, savedConversationWasLost } from "./unread-saved-conversation.fork.js";
 import { lastTurnWasNotSaved, NOT_CONTINUED_HANDOFF, unsavedLastTurnHandoff } from "./unsaved-last-turn.fork.js";
+import { chatMessagesForNewConversation, chatMessagesInPrompt } from "../chat-messages-between-turns.fork.js";
 import { takenBackByStop } from "../person-stop-result.js";
 import { messagesKeptForTheirOwnRun } from "../heartbeat/waiting-try-person.fork.js";
 import { earlierConversationNotice, noEarlierConversation, type ConversationRecipient } from "./earlier-conversation.fork.js";
@@ -33,7 +34,13 @@ export type NativeSessionHandoffLoader = (recipient?: ConversationRecipient) => 
 
 export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0]): NativeSessionHandoffLoader {
   let packet: Promise<string | null> | undefined;
-  return recipient => packet ??= buildNativeSessionHandoff(input, recipient);
+  // Fork: in a chat, what others wrote and nobody here has had whole stands behind the history, not in it.
+  return recipient => packet ??= (async () => {
+    const news = input.openingRun ? await chatMessagesForNewConversation(input.db, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, runId: input.openingRun.id }) : null;
+    const history = await buildNativeSessionHandoff(news ? { ...input, excludeCommentIds: [...(input.excludeCommentIds ?? []), ...news.ids] } : input, recipient);
+    await news?.given(history);
+    return [history, news?.text].filter(Boolean).join("\n\n") || null;
+  })();
 }
 
 /** Deterministic background, never a substitute for the current authorized wake. */
@@ -129,7 +136,9 @@ export async function buildNativeSessionHandoff(input: {
   // for the wrong person, and its author's run would then do it again.
   const takenIn = input.openingRun?.takenIn() ?? [];
   const waiting = input.openingRun ? [...await messagesKeptForTheirOwnRun(db, { companyId, issueId, agentId, runId: input.openingRun.id })] : [];
-  const leftOut = [...(input.excludeCommentIds ?? []), ...waiting.filter(id => !takenIn.includes(id))];
+  // Fork: what others wrote in the chat and the run's prompt tells, whole, doesn't stand here a second time.
+  const told = input.openingRun ? await chatMessagesInPrompt(db, { companyId, runId: input.openingRun.id }) : [];
+  const leftOut = [...(input.excludeCommentIds ?? []), ...waiting.filter(id => !takenIn.includes(id)), ...told];
   const commentFields = {
     // The whole comment, masked before it is cut (maskedExcerpt): a comment can repeat a run's command or reply.
     id: issueComments.id, body: issueComments.body,
