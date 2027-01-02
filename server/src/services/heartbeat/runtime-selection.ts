@@ -1023,6 +1023,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         : measureRunPhase("runtime_selection.interactions", async () => {
           // Ours: what a start that failed, or that the person's own parking held off, didn't bring (answers-not-brought.fork.ts). An outside chat's
           // answer has a delivery of its own.
+          // Which turn carries out an accepted confirmation is decided already (confirmationTurns).
+          const { later, held, past } = parseObject(context.confirmationTurns);
+          const notItsOrder = [later, held, past].flatMap(ids => Array.isArray(ids) ? ids as unknown[] : []);
           const owed = context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] ? null : await answersNotBrought(db,
             { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id });
           if (owed?.messageIds.length) {
@@ -1043,7 +1046,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                 ...(Array.isArray(context.interactionIds) ? context.interactionIds.filter(
                   (id): id is string => typeof id === "string",
                 ) : []),
-                ...(owed?.cardIds ?? []),
+                ...(owed?.cardIds ?? []).filter(id => !notItsOrder.includes(id)),
               ]),
             ],
           });
@@ -1373,9 +1376,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             const wakeNow = wakeWithHomeNotice(context, normalizedSessionId);
             const maskedWake = maskForProvider(finishedCallsIn?.(normalizedSessionId) === false ? { ...parseObject(wakeNow), finishedCalls: null } : wakeNow);
             const maskedContinuation = parseObject(parseObject(maskedWake).executionContinuation);
+            const { own, bring, past } = parseObject(context.confirmationTurns);
+            const brought = [own, bring, past].flatMap(ids => Array.isArray(ids) ? ids as unknown[] : []);
             const assignmentInput = { brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
-              wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes };
+              // An accepted confirmation counts from the turn that brings it. That turn gets the full framing, and the ones after it needn't.
+              wakeDecisions: [...(Array.isArray(maskedContinuation.humanResponses) ? maskedContinuation.humanResponses : [])
+                .filter(answer => !brought.includes(parseObject(answer).id)), ...brought.map(id => ({ id, status: "brought" }))],
+              wakeOutcomes: maskedContinuation.interactionOutcomes };
             const assignmentDigest = nativeAssignmentDigest(assignmentInput);
             // Recovery left a question for its own turn. The short turn carries that verified answer itself
             // (buildNativeContinuationPrompt). Compare the rest of the brief with what the session actually got,

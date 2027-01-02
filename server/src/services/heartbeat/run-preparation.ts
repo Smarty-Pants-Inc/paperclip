@@ -3295,6 +3295,7 @@ export async function buildPaperclipWakePayload(input: {
       : [],
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
+    ...(input.contextSnapshot.confirmationTurns ? { confirmationTurns: input.contextSnapshot.confirmationTurns } : {}),
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??

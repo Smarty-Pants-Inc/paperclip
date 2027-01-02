@@ -14768,6 +14768,25 @@ export function issueService(db: Db) {
         await recordChatCompletion(tx, receiptExisting, updated);
         // An operator explicitly choosing a disposition owns that decision,
         // including choosing In Review while the conversation is Idle.
+        if (actorUserId && !actorAgentId && (issueData.status === "done" || issueData.status === "cancelled")) {
+          // A person's closure supersedes an earlier waiting yes. Settle it
+          // under the issue lock, before a releasing run can reopen the task.
+          const { CANCELLED_BY_PERSON, CLOSED_BY_PERSON, wakeBearingConfirmation } = await import("./interaction-response-consumption.js");
+          // Also on a yes whose start has failed already: Cancelled calls it off for good, and after Done the server doesn't start it by itself.
+          const closed = { closedByPersonAt: new Date().toISOString(), ...(issueData.status === "cancelled" ? { calledOffByPerson: true } : {}) };
+          await tx.update(agentWakeupRequests).set({
+            payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify(closed)}::jsonb`, updatedAt: new Date() }).where(and(
+            eq(agentWakeupRequests.companyId, updated.companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${id}
+              AND ${agentWakeupRequests.payload} @> '{"mutation":"interaction","interactionStatus":"accepted"}'`));
+          await tx.update(agentWakeupRequests).set({ status: "cancelled", error: issueData.status === "cancelled" ? CANCELLED_BY_PERSON : CLOSED_BY_PERSON,
+            updatedAt: new Date(), finishedAt: new Date() }).where(and(
+            eq(agentWakeupRequests.companyId, updated.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+            isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.requestedByActorType, "user"),
+            sql`${agentWakeupRequests.payload}->>'issueId' = ${id}
+              AND ${agentWakeupRequests.payload} @> '{"mutation":"interaction","interactionStatus":"accepted"}'
+              AND ${agentWakeupRequests.payload}->>'interactionId' IN (SELECT id::text FROM issue_thread_interactions
+                WHERE company_id = ${updated.companyId} AND issue_id = ${id} AND ${wakeBearingConfirmation})`));
+        }
         if (actorUserId && issueData.status !== undefined) {
           await tx.update(chatConversations).set({ state: "active", updatedAt: new Date() })
             .where(and(eq(chatConversations.companyId, updated.companyId), eq(chatConversations.issueId, updated.id),

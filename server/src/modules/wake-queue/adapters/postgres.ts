@@ -80,14 +80,14 @@ import {
   documentAnnotationCommentReactions,
   documentAnnotationComments,
   heartbeatRuns,
-  issueComments,
+  issueComments, issueThreadInteractions,
   issueRecoveryActions,
   issueRelations,
   issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
-import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { confirmationStartEnded, laterWordsOwed, hasConsumedInteractionResponse, readQueuedInteractionResponse, tellConfirmationEnded } from "../../../services/queued-interaction-response.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -110,6 +110,7 @@ import { nativeStatusRetryIntents } from "../../../services/native-runtime/nativ
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
+import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../../../services/stopped-accepted-confirmation.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
@@ -491,10 +492,37 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
             ),
           )
-          .orderBy(...wakeDispatchOrder)
+          // A yes waits behind the message that its person wrote after it: that message's turn takes the yes along, and has the last word.
+          .orderBy(sql`case when ${agentWakeupRequests.payload} @> '{"mutation":"interaction","interactionStatus":"accepted"}'
+            and ${agentWakeupRequests.payload}->>'interactionKind' in ('request_confirmation', 'request_checkbox_confirmation')
+            and exists (select 1 from agent_wakeup_requests written where written.company_id = ${companyId} and written.agent_id = ${agentWakeupRequests.agentId}
+              and written.status = ${DEFERRED_WAKE_STATUS} and written.payload->>'issueId' = ${issueId} and written.payload->>'mutation' is distinct from 'interaction'
+              and written.requested_by_actor_type = 'user' and written.requested_by_actor_id = ${agentWakeupRequests.requestedByActorId}
+              and coalesce(written.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+              and written.requested_at > ${agentWakeupRequests.requestedAt}) then 1 else 0 end`, ...wakeDispatchOrder)
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
+        // A Retry of a stopped yes brings the card along, here as in the Retry's own start (queue.ts). Otherwise it depends on who starts it first.
+        // Only the turn's context gets it: a request with a card's answer in it would be called off, because the stopped turn has had that answer.
+        const stopped = row.reason === "task_retry" ? readTaskRetryIntent(row.payload)?.acceptedConfirmationOrigin : undefined;
+        const again = stopped && await readStrandedAcceptedConfirmation(tx as unknown as Db, { companyId, issueId, interactionId: stopped.interactionId, requiredResolvedByUserId: stopped.resolvedByUserId });
+        if (again && again.kind === stopped.interactionKind) row.payload = { ...row.payload,
+          [DEFERRED_WAKE_CONTEXT_KEY]: { ...parseObject(row.payload?.[DEFERRED_WAKE_CONTEXT_KEY]), ...buildAcceptedConfirmationWakeFields(again).contextSnapshot } };
+        // A yes that its person's later word or a newer Plan has overtaken ends here, before it becomes a turn: what waits behind it goes on.
+        const overtaken = row.payload?.mutation === "interaction" && !row.payload.queuedCommentInterrupt
+          ? await confirmationStartEnded(tx, { companyId }, parseObject(row.payload[DEFERRED_WAKE_CONTEXT_KEY])) : null;
+        if (overtaken?.line) {
+          if (await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId, reason: overtaken.reason, now: new Date() }))
+            await tellConfirmationEnded(tx as unknown as Db, { companyId, issueId, interactionId: String(row.payload?.interactionId), line: overtaken.line });
+          continue;
+        }
+        const later = row.payload?.mutation === "interaction" && row.payload.interactionStatus === "accepted" && !row.payload.queuedCommentInterrupt
+          ? await laterWordsOwed(tx, { companyId, issueId, interactionId: String(row.payload.interactionId) }) : [];
+        if (later.length) {
+          row.payload = withQueuedCommentIdsInWakePayload(row.payload, later);
+          await tx.update(agentWakeupRequests).set({ payload: row.payload, updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.companyId, companyId)));
+        }
         // Fork: a refused assignment can be newer than the stopped review.
         // The reservation belongs to the task, not the run releasing its queue.
         if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;
@@ -864,7 +892,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       if (!task || (task.completedAt && answeredAt.getTime() > task.completedAt.getTime())) return null;
       // in_progress is refused while blockers are unresolved, and reopening would throw inside this drain.
       const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
-      return readiness.unresolvedBlockerIssueIds.length > 0 ? "blocked" : "deliver";
+      if (readiness.unresolvedBlockerIssueIds.length) return "blocked";
+      if (payload.interactionStatus !== "accepted" ||
+          !["request_confirmation", "request_checkbox_confirmation"].includes(response.source.interactionKind)) return "deliver";
+      // The system line is also the once-only receipt. Read it under the same
+      // issue lock as the promotion, even if a later run has since failed.
+      const [prior] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system"),
+        eq(issueComments.clientRequestId, `confirmation-reopen:${response.source.interactionId}`))).limit(1);
+      return prior ? null : "confirmation";
     },
 
     async getCommentSelfAuthorship({ companyId, issueId, finishingRunId, commentIds }) {
@@ -977,8 +1013,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return toIssueSnapshot(updated as unknown as IssueRow);
     },
 
-    async reopenIssue({ companyId, issueId, status = "todo" }) {
+    async reopenIssue({ companyId, issueId, status = "todo", confirmationId }) {
       const updated = await issuesSvc.updateForCompany(issueId, companyId, { status, executionState: null }, tx);
+      if (updated && confirmationId) await issuesSvc.addComment(issueId, "Reopened to carry out your yes", {},
+        { authorType: "system", clientRequestId: `confirmation-reopen:${confirmationId}` }, tx);
       return updated ? toIssueSnapshot(updated as unknown as IssueRow) : null;
     },
 

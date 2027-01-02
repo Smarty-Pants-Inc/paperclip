@@ -189,6 +189,7 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "settingsChangeNotice", // Fork: names of the agent's own changed settings (settings-change-notice.fork.ts).
   "savedFolderNotice", // Fork: which of the task's own repositories its new folder has (remote-workspace-missing-save.fork.ts).
   "questionResponse",
+  "confirmationTurns", // The ids of this task's own accepted cards.
 ]);
 
 /**
