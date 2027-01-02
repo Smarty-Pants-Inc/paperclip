@@ -15,6 +15,7 @@ import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWor
 import { readWorkspaceGitCheck, readWorkspaceGitCheckRuns, type WorkspaceGitCheck, type WorkspaceGitCheckRuns } from "./remote-workspace-git-check.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
+import { NOTE_LAST_WRITES, readLastWrites, type LastWrites } from "./sandbox-restart-files.fork.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import type { GitRemoteAuthProvider } from "./git-credentials.js";
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
@@ -401,7 +402,7 @@ const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
 export const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
 const ensureCaptureCacheDir=async root=>{let p=root;for(const s of ['.paperclip-runtime','workspace-capture-cache']){p=path.join(p,s);
   await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe_capture_cache');}return p;};
-const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),whole=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
+const treeFingerprint=async(root,ms,recent)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),whole=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
   const add=(line,times)=>{hash.update(line.join('\0')+'\n');whole.update([...line,...times].join('\0')+'\n');};
   const top=await fs.lstat(root,{bigint:true});add(['.',top.mode,top.dev,top.ino],[]);const rootReal=await fs.realpath(root);
   const inside=async p=>{const real=await fs.realpath(p).catch(()=>null);return real!==null&&(real===rootReal||real.startsWith(rootReal+path.sep));};
@@ -426,7 +427,8 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
     // The digest counts a folder by its name and mode only, as the saved archive does: its times also move when a file in it comes
     // and goes (every "git status" does that in .git), and whatever is in it has its own line. The whole digest counts them.
     if(name==='FETCH_HEAD'&&s.isFile()&&r.split('/').includes('.git')&&!r.split('/').includes('refs'))continue;
-    const says=name==='index'&&s.isFile()&&path.basename(dir)==='.git'?await indexSays(path.dirname(dir)).catch(()=>null):null;
+    const index=name==='index'&&s.isFile()&&path.basename(dir)==='.git',says=index?await indexSays(path.dirname(dir)).catch(()=>null):null;
+    if(s.isFile()&&!index)recent?.push([Number(s.ctimeNs),r]);
     if(says)add([r,s.mode,'index',says],of);else if(folder)add([r,s.mode,'folder'],of);else add([r,s.mode,...of,s.isSymbolicLink()?await fs.readlink(abs):''],[]);
     if((name==='.git'||r.split('/').includes('.git'))&&!await gitCovered(dir,name,s,abs))return false;
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
@@ -450,7 +452,7 @@ const writeCaptureCache=async(root,fingerprint,receipt,archive)=>{const dir=awai
    const temp=path.join(dir,'manifest.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,Buffer.concat([head,body]),{mode:0o600,flag:'wx'});
    await fs.rename(temp,path.join(dir,'manifest.pcws'));manifestBytes=10+size;}finally{await handle.close();}
   const temp=path.join(dir,'record.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,JSON.stringify({schema:'paperclip.workspace-capture-cache.v1',
-   fingerprint:fingerprint.digest,manifestBytes,receipt:{manifestDigest:receipt.manifestDigest,sha256:receipt.sha256,byteSize:receipt.byteSize,entries:receipt.entries}}),{mode:0o600,flag:'wx'});
+   fingerprint:fingerprint.digest,manifestBytes,lastWrites:receipt.lastWrites,receipt:{manifestDigest:receipt.manifestDigest,sha256:receipt.sha256,byteSize:receipt.byteSize,entries:receipt.entries}}),{mode:0o600,flag:'wx'});
   await fs.rename(temp,path.join(dir,'record.json'));};`;
 
 /**
@@ -960,6 +962,8 @@ export type RemoteWorkspaceSavePhaseTiming = {
 const elapsedSince = (started: number) => Math.max(0, Math.round(performance.now() - started));
 
 export type CapturedWorkspaceReceipt = { manifestDigest: string; sha256: string; byteSize: number; entries: number };
+/** Fork: the boot the sandbox runs on, and the files it wrote last, for a start after a restart of its kernel. */
+type CapturedBoot = { boot?: string; lastWrites?: LastWrites };
 
 // Ours: transient read-only fallback failures of a save whose own capture met a full sandbox disk.
 const readOnlyFallbackAfterDiskFull = new WeakSet<Error>();
@@ -1135,6 +1139,7 @@ async function captureSandboxWorkspaceArchive(input: {
         timing.captureMs = elapsedSince(captureStarted); timing.byteSize = recorded.receipt.byteSize;
         timing.entries = recorded.receipt.entries; timing.unchangedTree = true;
         return { ...recorded.receipt, ...manifest, archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
+          boot: recorded.boot, lastWrites: recorded.lastWrites,
           ...(recorded.availableBytes !== undefined ? { sandboxAvailableBytes: recorded.availableBytes } : {}) };
       }
       await manifest.cleanup();
@@ -1143,7 +1148,7 @@ async function captureSandboxWorkspaceArchive(input: {
   const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, { measureTree: true });
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
-  const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}(async()=>{${startWriteToDisk(input.target)}
+  const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}${NOTE_LAST_WRITES}(async()=>{${startWriteToDisk(input.target)}
    const [helper,root,directory,budget]=process.argv.slice(1),canonical=path.join(directory,'captured');
    const readPair=async(dir,layout,required)=>{
     const st=await fs.lstat(dir).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(!st)return null;
@@ -1160,12 +1165,13 @@ async function captureSandboxWorkspaceArchive(input: {
    try{if(!result){
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
-    const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
+    const recent=[],before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS},recent).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
     const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...process.argv.slice(5)],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
-    await fs.writeFile(receipt,JSON.stringify(JSON.parse(captured.stdout)),{mode:0o600,flag:'wx'});
+    const lastWrites=${input.target.transport === "sandbox"}?await noteLastWrites(root,recent,path.basename(directory)).catch(()=>undefined):undefined;
+    await fs.writeFile(receipt,JSON.stringify({...JSON.parse(captured.stdout),lastWrites}),{mode:0o600,flag:'wx'});
     await readPair(attempt,'captured',true);
     try{await fs.rename(attempt,canonical);attempt=undefined}catch(e){if(!['EEXIST','ENOTEMPTY'].includes(e.code))throw e;}
     result=await readPair(canonical,'captured',true);if(!result)throw Error('capture_missing');
@@ -1175,6 +1181,7 @@ async function captureSandboxWorkspaceArchive(input: {
    }
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
    const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
+   result.boot=(await fs.readFile('/proc/sys/kernel/random/boot_id','utf8').catch(()=>'')).trim();
    process.stdout.write(JSON.stringify(Number.isSafeInteger(availableBytes)&&availableBytes>=0?{...result,availableBytes}:result));}finally{if(attempt)await fs.rm(attempt,{recursive:true,force:true});}
   })().catch(error=>{
    const gitOperation='remote_workspace_archive_git_operation_in_progress: finish or abort the Git operation before saving the workspace';
@@ -1209,10 +1216,11 @@ async function captureSandboxWorkspaceArchive(input: {
       throw retry instanceof Error && retry.message === REMOTE_WORKSPACE_RESTORE_PENDING ? new Error(REMOTE_WORKSPACE_SANDBOX_RESTORING) : retry;
     });
   }
-  const { layout, availableBytes, gitCheck: reportedGitCheck, gitCheckRuns: reportedGitCheckRuns, ...receipt } = JSON.parse(output) as {
+  const { layout, availableBytes, gitCheck: reportedGitCheck, gitCheckRuns: reportedGitCheckRuns, boot, lastWrites: reportedLastWrites, ...sealed } = JSON.parse(output) as CapturedBoot & {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
     gitCheck?: unknown; gitCheckRuns?: unknown;
   };
+  const receipt: typeof sealed & CapturedBoot = { ...sealed, boot, lastWrites: readLastWrites(reportedLastWrites) };
   const gitCheck = readWorkspaceGitCheck(reportedGitCheck), gitCheckRuns = readWorkspaceGitCheckRuns(reportedGitCheckRuns);
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
     ? availableBytes : undefined;
@@ -1270,16 +1278,17 @@ async function readUnchangedWorkspaceCapture(target: RemoteWorkspaceTarget, remo
    const now=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS});if(!now||now.digest!==cache.fingerprint)return miss();
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
    const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;${startWriteToDisk(target)}
-   process.stdout.write(JSON.stringify({hit:true,receipt:cache.receipt,manifestBytes:cache.manifestBytes,availableBytes}));
+   const boot=(await fs.readFile('/proc/sys/kernel/random/boot_id','utf8').catch(()=>'')).trim();
+   process.stdout.write(JSON.stringify({hit:true,receipt:cache.receipt,manifestBytes:cache.manifestBytes,availableBytes,boot,lastWrites:cache.lastWrites}));
   })().catch(()=>process.stdout.write('{"hit":false}'));`;
   const value = JSON.parse(await command(target, "capture", ["-e", script, remoteCwd], undefined,
-    CAPTURE_FINGERPRINT_BOUND_MS + 30_000)) as { hit: boolean; receipt?: CapturedWorkspaceReceipt; manifestBytes?: number; availableBytes?: number };
+    CAPTURE_FINGERPRINT_BOUND_MS + 30_000)) as CapturedBoot & { hit: boolean; receipt?: CapturedWorkspaceReceipt; manifestBytes?: number; availableBytes?: number };
   const receipt = value.receipt;
   if (value.hit !== true || !receipt || !/^[a-f0-9]{64}$/.test(receipt.manifestDigest) || !/^[a-f0-9]{64}$/.test(receipt.sha256)
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0 || !Number.isSafeInteger(receipt.entries) || receipt.entries < 0
     || !Number.isSafeInteger(value.manifestBytes)) return null;
   return { receipt: { manifestDigest: receipt.manifestDigest, sha256: receipt.sha256, byteSize: receipt.byteSize, entries: receipt.entries },
-    manifestBytes: value.manifestBytes!,
+    manifestBytes: value.manifestBytes!, boot: value.boot, lastWrites: readLastWrites(value.lastWrites),
     ...(typeof value.availableBytes === "number" && Number.isSafeInteger(value.availableBytes) && value.availableBytes >= 0
       ? { availableBytes: value.availableBytes } : {}),
     manifestPath: path.posix.join(remoteCwd, ".paperclip-runtime", "workspace-capture-cache", "manifest.pcws") };

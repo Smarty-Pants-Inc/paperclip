@@ -36,6 +36,7 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAcces
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
 import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { persistActivity } from "./activity-log.js";
+import { bootAtSave, bootAtStart, filesAfterRestart, type RestartNotice, type RestartLook } from "./sandbox-restart-files.fork.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
   captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, removeRemoteRepositoryStaging, remoteWorkspaceRepositoryPath,
@@ -539,6 +540,11 @@ async function isRetiredOwnAllocation(db: Db, workspace: Workspace, lease: Envir
   return Boolean(snapshot && !["pending", "uploaded"].includes(snapshot.status));
 }
 
+/** Fork: one entry for each restart of a sandbox's kernel that can have cost files: which save, and how many files are known to be damaged. No names. */
+const logRestart = (tx: Transaction, workspace: Workspace, runId: string, { snapshotId, epoch }: RemoteWorkspaceAuthority, { files, more }: RestartNotice) =>
+  persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces", action: "workspace.files_damaged_by_restart",
+    entityType: "execution_workspace", entityId: workspace.id, runId, details: { snapshotId, epoch, damagedFiles: files?.length ?? null, more: more ?? false } });
+
 // The originals-only checkpoint protects a failed acquisition, but it is not yet
 // the handoff. Keep checking the pins until a writer saves the completed setup.
 const RECOVERED_REPOSITORIES = "recovered_repositories";
@@ -716,6 +722,8 @@ export async function prepareRemoteWorkspace(input: {
   runId: string; issueId?: string | null; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   source?: RemoteWorkspaceSource; assertOwned?: () => Promise<void>;
   deferInitialSave?: boolean;
+  /** Fork: what the sandbox said at this start about a restart of its kernel. */
+  restartLook?: RestartLook;
   provisionCommand?: string | null; runtimeProvisionCommand?: string | null; storage?: StorageService;
   buildLeaseMetadata?: (ctx: { lease: EnvironmentLease; remoteRoot: string }) => Record<string, unknown>;
 }) {
@@ -741,6 +749,10 @@ export async function prepareRemoteWorkspace(input: {
   }
   const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
     && initial.location?.environmentId === input.lease.environmentId;
+  // Fork: after a restart of the kernel the files of the last turn can be empty. They stay as they are, and the agent is told.
+  const afterRestart = sameAllocation ? filesAfterRestart(input.workspace.metadata, initial, input.restartLook) : null;
+  if (afterRestart === "unread") logger.warn({ runId: input.runId, workspaceId: input.workspace.id },
+    "The sandbox could not say whether its files outlived a restart; the turn starts with them as they are");
   if (initial.location && !sameAllocation && initial.dirty) {
     throw conflict("The prior workspace has unsaved work; recover it before replacing its allocation.",
       { code: "remote_workspace_prior_allocation_unsaved" });
@@ -1031,6 +1043,7 @@ export async function prepareRemoteWorkspace(input: {
       ? newInitialRecipe(workspace, taskId, authority, checked, commands) : null;
     const [savedWorkspace] = await tx.update(executionWorkspaces).set({ cwd: remoteRoot, providerRef: remoteRoot,
       metadata: { ...workspace.metadata, remoteWorkspace: authority, [UNCHANGED_BASELINE_KEY]: unchangedBaseline,
+        ...bootAtStart(workspace.metadata, authority, input.restartLook, afterRestart),
         ...(recipe ? { [INITIAL_RECIPE]: recipe } : {}),
         // A live copy names the run it is shown to; the next preparation retires
         // it once that run has succeeded. Retired records stay so a sandbox
@@ -1040,6 +1053,7 @@ export async function prepareRemoteWorkspace(input: {
       updatedAt: new Date() }).where(eq(executionWorkspaces.id, workspace.id)).returning();
     const runReference = reference(workspace.id, authority, "prepared");
     const issueId = await persistRunReference(tx, workspace.companyId, input.runId, runReference, lockedRun);
+    if (afterRestart && afterRestart !== "unread") await logRestart(tx, workspace, input.runId, authority, afterRestart);
     if (restoredExport) {
       const [existing] = await tx.select().from(workspaceOperations).where(eq(workspaceOperations.id, restoredExport.operationId)).for("update");
       if (existing && (existing.companyId !== workspace.companyId || existing.executionWorkspaceId !== workspace.id
@@ -1575,7 +1589,10 @@ export async function saveRemoteWorkspace(input: {
       const initialBaseline: UnchangedBaseline | undefined = boundary === "initial" && current.snapshotId === null
         && current.writerRunId === input.runId
         ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: current.epoch, runId: input.runId, snapshotId: saved.id } : undefined;
-      await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority,
+      const boot = boundary === "final" ? bootAtSave(workspace.metadata, authority,
+        captured && "boot" in captured ? captured : null, input.ordinaryRunEnd === true) : null;
+      if (boot?.found) await logRestart(tx, workspace, input.runId, authority, {});
+      await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority, ...boot?.record,
         remoteWorkspaceSnapshotRepositories: { snapshotId: saved.id, repositories,
           ...(boundary !== RECOVERED_REPOSITORIES && setupPendingAtPublication(workspace, current)
             ? { pendingSetupRunId: input.runId } : {}) },
