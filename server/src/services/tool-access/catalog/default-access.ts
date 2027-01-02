@@ -72,13 +72,16 @@ export function createCatalogDefaultAccess(db: Db) {
         ),
       )
       .limit(1);
-    await lockManagedAppPolicies(dbClient, input.connection.companyId, input.connection.id);
     const createdProfile = !profile;
     const resetToRecommendedDefaults = !profile || profile.status !== "active";
+    // Discovery alone cannot tell a personal setup from a task request or a withdrawn profile.
+    // Leave the audience to explicit setup; ordinary refresh may only extend an active profile.
+    if (resetToRecommendedDefaults && input.connection.credentialPolicy === "per_user" && !input.restoreDraftDefaults) return;
+    await lockManagedAppPolicies(dbClient, input.connection.companyId, input.connection.id);
     if (resetToRecommendedDefaults) await lockToolAssignmentAgents(dbClient, input.connection.companyId, [{ targetType: "company", targetId: input.connection.companyId }]);
     const defaultBindingTargets = async () => {
       // Fork: a person's own sign-in that is set up again keeps the choice saved for it, or starts with that person's primary agent.
-      const own = input.restoreDraftDefaults && input.connection.credentialPolicy === "per_user"
+      const own = input.connection.credentialPolicy === "per_user"
         ? await ownSignInAccess(dbClient, input.connection, connectionActorUserId(input.actor))
         : "all_agents";
       return own === "all_agents"

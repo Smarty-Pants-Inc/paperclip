@@ -17,6 +17,7 @@ import { secretService } from "../../secrets.js";
 import type { OAuthCredentialStore } from "./credential-store.js";
 
 import type { FinishConnectionSetup } from "../catalog/contracts.js";
+import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import { connectionRemovedOrSignInCancelled, lockConnectionForSignIn } from "../connections/first-sign-in.js";
 
 type Dependencies = {
@@ -25,6 +26,7 @@ type Dependencies = {
   store: Pick<OAuthCredentialStore, "createOrRotateOAuthSecret" | "syncCredentialBindings">;
   assertAgentsInCompany(companyId: string, agentIds: string[]): Promise<void>;
   finishGalleryAppConnection: FinishConnectionSetup;
+  assertConnectorConnectionSetupEnabled: ConnectionSetupPolicy["assertConnectorConnectionSetupEnabled"];
 };
 
 export function createOAuthAccessFinalization(db: Db, dependencies: Dependencies) {
@@ -57,6 +59,7 @@ async function finalizeOAuthAccess(
       throw badRequest("This connection does not use browser sign-in");
     if (connectionRemovedOrSignInCancelled(connection))
       throw conflict("Archived app connections cannot be finished");
+    await dependencies.assertConnectorConnectionSetupEnabled(connection);
     const actorUserId = connectionActorUserId(actor);
     if (!actorUserId)
       throw badRequest("Finishing browser sign-in requires a signed-in user");

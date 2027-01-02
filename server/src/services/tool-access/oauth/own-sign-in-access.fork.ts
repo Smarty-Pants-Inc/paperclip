@@ -28,22 +28,29 @@ export async function defaultsForSignIn(
   connection: Connection & { credentialPolicy: string },
   userId: string | null | undefined,
   recommended: SuggestedDefaults,
+  completedAccess?: FinishToolApp["access"] | null,
 ): Promise<SuggestedDefaults> {
   return connection.credentialPolicy === "per_user"
-    ? { ...recommended, access: await ownSignInAccess(db, connection, userId) }
+    ? { ...recommended, access: completedAccess ?? await ownSignInAccess(db, connection, userId) }
     : recommended;
 }
 
-/**
- * Whether the access saved for a connection is in force. Whoever saves agents for an app saves its access profile with
- * them, and removing the app clears both, so saved agents without a profile mean that a person deleted the profile.
- */
+/** A saved empty selection has a configured marker too. If its profile is gone, do not rebuild it. */
 export async function savedOwnAccess(db: Pick<Db, "select">, connection: Connection): Promise<"in_force" | "taken_away" | "never_saved"> {
   const [profile] = await db.select({ status: toolProfiles.status }).from(toolProfiles)
     .where(and(eq(toolProfiles.companyId, connection.companyId), eq(toolProfiles.profileKey, `app:${connection.id}`))).limit(1);
   if (profile) return profile.status === "active" ? "in_force" : "taken_away";
-  if (!hasAgentAccessConfiguredMarker(connection.config ?? {})) return "never_saved";
-  const [install] = await db.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls)
-    .where(and(eq(toolConnectionInstalls.companyId, connection.companyId), eq(toolConnectionInstalls.connectionId, connection.id))).limit(1);
-  return install ? "taken_away" : "never_saved";
+  return hasAgentAccessConfiguredMarker(connection.config) ? "taken_away" : "never_saved";
+}
+
+/** Direct and Vercel sign-in activate the grant before discovery. A failed first discovery
+ * can therefore leave an active personal connection whose setup still needs to finish. */
+export async function needsOAuthSetup(
+  db: Db,
+  connection: Connection & { status: string; credentialPolicy: string },
+): Promise<boolean> {
+  return connection.status === "draft" || (
+    connection.status === "active" && connection.credentialPolicy === "per_user"
+    && await savedOwnAccess(db, connection) === "never_saved"
+  );
 }

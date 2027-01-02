@@ -7,7 +7,7 @@ import { join } from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, toolCatalogEntries, toolConnectionInstalls, toolProfileBindings, toolProfiles, userCompanyPreferences } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, issues, issueThreadInteractions, toolCatalogEntries, toolConnectionInstalls, toolProfileBindings, toolProfiles, userCompanyPreferences } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/index.js";
@@ -25,6 +25,7 @@ describe("the server's own default for who may use a new sign-in (fork)", () => 
   let keyDir: string;
   let provider: Server;
   let origin: string;
+  let discoveryUnavailable = false;
 
   beforeAll(async () => {
     keyDir = await mkdtemp(join(tmpdir(), "own-sign-in-default-"));
@@ -55,6 +56,7 @@ describe("the server's own default for who may use a new sign-in (fork)", () => 
           res.setHeader("www-authenticate", `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`);
           return json({}, 401);
         }
+        if (discoveryUnavailable) return json({ error: "temporarily unavailable" }, 503);
         const rpc = JSON.parse(body);
         if (rpc.method === "notifications/initialized") return void res.writeHead(202).end();
         return json({ jsonrpc: "2.0", id: rpc.id, result: rpc.method === "initialize"
@@ -135,6 +137,110 @@ describe("the server's own default for who may use a new sign-in (fork)", () => 
     return { installs, bindings };
   }
 
+  type Person = Awaited<ReturnType<typeof person>>;
+  const connectPersonal = (p: Person) => request(p.app).post(`/api/companies/${p.companyId}/tools/apps/connect`)
+    .send({ link: `${origin}/mcp`, name: "Meetings", grantKind: "user" }).expect(201);
+
+  async function authorizeAgain(p: Person, id: string, interactionId?: string) {
+    const started = await request(p.app).post(`/api/tools/oauth/${id}/start`)
+      .send({ asCurrentUser: true, interactionId }).expect(200);
+    const state = new URL(started.body.authorizationUrl).searchParams.get("state");
+    const callback = request(p.app).get("/api/tools/oauth/callback").query({ state, code: "fixture-code", iss: origin });
+    if (interactionId) callback.set("accept", "text/html").set("sec-fetch-site", "same-origin").set("sec-fetch-mode", "navigate");
+    return callback.expect(200);
+  }
+
+  async function duringOutage<T>(run: () => PromiseLike<T>) {
+    discoveryUnavailable = true;
+    try { return await run(); } finally { discoveryUnavailable = false; }
+  }
+
+  async function failedSetup(p: Person) {
+    const { body } = await connectPersonal(p);
+    const state = new URL(body.auth.startUrl).searchParams.get("state");
+    const result = await duringOutage(() => request(p.app).get("/api/tools/oauth/callback").query({ state, code: "fixture-code", iss: origin }));
+    expect(result.status).toBe(502);
+    expect(await reach(body.connectionId)).toEqual({ installs: [], bindings: [] });
+    return body.connectionId as string;
+  }
+
+  const denied = { list_meetings: "deny", share_notes: "deny" };
+  const allowed = { list_meetings: "allow", share_notes: "allow" };
+
+  it("refresh after failed discovery lists actions but grants no access on its own", async () => {
+    const p = await person({ primaryAgent: true });
+    const id = await failedSetup(p);
+    const result = await request(p.app).post(`/api/tool-connections/${id}/catalog/refresh`).send({}).expect(200);
+    expect(result.body.catalog).toHaveLength(2);
+    expect(await reach(id)).toEqual({ installs: [], bindings: [] });
+    expect(await decisions(p, id, p.other)).toEqual(denied);
+    await authorizeAgain(p, id);
+    expect(await decisions(p, id, p.own)).toEqual(allowed);
+    expect(await decisions(p, id, p.other)).toEqual(denied);
+  });
+
+  it.each([true, false])("retry after failed discovery grants only the primary agent if present (%s)", async (primaryAgent) => {
+    const p = await person({ primaryAgent });
+    const id = await failedSetup(p);
+    const result = await authorizeAgain(p, id);
+    const targets = primaryAgent ? [{ type: "agent", id: p.own }] : [];
+    expect(await reach(id)).toEqual({ installs: targets, bindings: targets });
+    expect(result.body.suggestedDefaults.access).toEqual({ agentIds: primaryAgent ? [p.own] : [] });
+    expect(await decisions(p, id, p.own)).toEqual(primaryAgent ? allowed : denied);
+    expect(await decisions(p, id, p.other)).toEqual(denied);
+  });
+
+  it.each([false, true])("only the requesting agent gets a task sign-in (failed discovery first: %s)", async (failFirst) => {
+    const p = await person({ primaryAgent: true });
+    const { body } = await connectPersonal(p);
+    const id = body.connectionId as string;
+    const [issue] = await db.insert(issues).values({
+      companyId: p.companyId, title: "Read the notes", status: "in_progress", assigneeAgentId: p.other,
+    }).returning();
+    const [card] = await db.insert(issueThreadInteractions).values({
+      companyId: p.companyId, issueId: issue!.id, kind: "connection_intent", status: "pending",
+      addresseeUserId: p.userId, createdByAgentId: p.other,
+      payload: {
+        version: 1, serviceSlug: `connection:${id}`, serviceName: "Meetings",
+        requestingAgentId: p.other, requestingAgentName: "Other agent", phase: "requested",
+        setupAccess: { connectionId: id, access: { agentIds: [p.other] } },
+      },
+    }).returning();
+    const readCard = async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.id)))[0];
+    if (failFirst) {
+      await duringOutage(() => authorizeAgain(p, id, card!.id));
+      expect(await readCard()).toMatchObject({ status: "pending", payload: { phase: "needs_retry" } });
+      expect(await reach(id)).toEqual({ installs: [], bindings: [] });
+    }
+    await authorizeAgain(p, id, card!.id);
+    expect(await readCard()).toMatchObject({ status: "accepted" });
+    const requested = [{ type: "agent", id: p.other }];
+    expect(await reach(id)).toEqual({ installs: requested, bindings: requested });
+    expect(await decisions(p, id, p.own)).toEqual(denied);
+    expect(await decisions(p, id, p.other)).toEqual(allowed);
+  });
+
+  it("a second sign-in reports the saved empty choice", async () => {
+    const p = await person({ primaryAgent: true });
+    const { connectionId } = await signIn(p, "user", { beforeCallback: (id) => putInstalls(p, id, []) });
+    const result = await authorizeAgain(p, connectionId);
+    expect(result.body.suggestedDefaults.access).toEqual({ agentIds: [] });
+    expect(await reach(connectionId)).toEqual({ installs: [], bindings: [] });
+  });
+
+  it("deleting a profile after saving no agents prevents finalization from recreating it", async () => {
+    const p = await person({ primaryAgent: true });
+    const { connectionId } = await signIn(p, "user");
+    await putInstalls(p, connectionId, []);
+    const profiles = () => db.select().from(toolProfiles).where(eq(toolProfiles.profileKey, `app:${connectionId}`));
+    const [profile] = await profiles();
+    await request(p.app).delete(`/api/tool-profiles/${profile!.id}`).send({}).expect(200);
+    await finalize(p, connectionId, 409);
+    await request(p.app).post(`/api/tool-connections/${connectionId}/catalog/refresh`).send({}).expect(200);
+    expect(await profiles()).toHaveLength(0);
+    expect(await decisions(p, connectionId, p.own)).toEqual(denied);
+  });
+
   it("a person's own sign-in goes to that person's primary agent only", async () => {
     const p = await person({ primaryAgent: true });
     const { connectionId, suggested } = await signIn(p, "user");
@@ -207,19 +313,104 @@ describe("the server's own default for who may use a new sign-in (fork)", () => 
     expect(await reach(connectionId)).toEqual({ installs: [], bindings: [] });
   });
 
+  function remoteCatalog(toolName: string) {
+    return {
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 as const }],
+      remoteHttpRequest: async (_url: string, init: RequestInit) => {
+        if (discoveryUnavailable) return new Response(null, { status: 503 });
+        const rpc = JSON.parse(String(init.body));
+        if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+        return Response.json({ jsonrpc: "2.0", id: rpc.id, result: rpc.method === "initialize" ? { protocolVersion: "2025-06-18" }
+          : { tools: [{ name: toolName, inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] } });
+      },
+    };
+  }
+
+  it("Vercel retry finishes personal setup and later reports a saved empty choice", async () => {
+    const p = await person({ primaryAgent: true });
+    const actor = { actorType: "user" as const, actorId: p.userId, sessionId: randomUUID() };
+    vi.stubEnv("PAPERCLIP_VERCEL_CONNECT_ENABLED", "true");
+    vi.stubEnv("PAPERCLIP_VERCEL_CONNECT_ACCESS_TOKEN", "fixture-bootstrap");
+    try {
+      const connector = { id: "scl_notion", uid: "notion-paperclip", type: "oauth" as const };
+      let state = "";
+      const service = toolAccessService(db, {
+        vercelConnectClient: {
+          getConnectorMetadata: async () => ({
+            ...connector, name: "Notion", service: "notion", createdAt: Date.now(), updatedAt: Date.now(), vendor: {},
+          }),
+          getToken: async () => ({ token: "fixture-access", tokenId: "stk_notion", connector, expiresAt: Date.now() + 60_000 }),
+          startAuthorization: async (_input, url) => {
+            state = new URL(url).searchParams.get("state")!;
+            return { request: randomUUID(), verifier: "fixture", url: "https://vercel.com/connect/authorize/fixture", expiresAt: Date.now() + 60_000 };
+          },
+          revoke: async () => {}, evict: () => {},
+        },
+        ...remoteCatalog("search_pages"),
+      });
+      const { connectionId } = await service.connectGalleryApp(p.companyId, {
+        galleryKey: "notion", credentialSource: "vercel_connect", vercelConnect: { connector: connector.uid }, grantKind: "user",
+      }, actor);
+      const authorize = async () => {
+        await service.startOAuth(p.companyId, connectionId, { redirectUri: "http://127.0.0.1:3100/api/tools/oauth/callback", actor });
+        return service.completeVercelConnectCallback({ state, actor });
+      };
+      await expect(duringOutage(authorize)).rejects.toMatchObject({ status: 502 });
+      expect(await reach(connectionId)).toEqual({ installs: [], bindings: [] });
+      const completed = await authorize();
+      const own = [{ type: "agent", id: p.own }];
+      expect(await reach(connectionId)).toEqual({ installs: own, bindings: own });
+      expect(completed.suggestedDefaults.access).toEqual({ agentIds: [p.own] });
+      await service.putConnectionInstalls(connectionId, { installs: [] }, actor);
+      expect((await authorize()).suggestedDefaults.access).toEqual({ agentIds: [] });
+      expect(await reach(connectionId)).toEqual({ installs: [], bindings: [] });
+    } finally {
+      vi.stubEnv("PAPERCLIP_VERCEL_CONNECT_ENABLED", "");
+      vi.stubEnv("PAPERCLIP_VERCEL_CONNECT_ACCESS_TOKEN", "");
+    }
+  });
+
+  it("Workspace reauthorization keeps nobody selected and switching Workspace off refuses finalization", async () => {
+    const p = await person({ primaryAgent: true });
+    const actor = { actorType: "user" as const, actorId: p.userId };
+    const settings = instanceSettingsService(db);
+    const before = await settings.getExperimental();
+    await settings.updateExperimental({ enableGoogleWorkspaceConnector: true });
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "fixture-tenant-token");
+    try {
+      const service = toolAccessService(db, {
+        paperclipCloudConnector: cloudBrokerFixture({ profiles: ["workspace.all"] }).connector(),
+        ...remoteCatalog("get_message"),
+      });
+      const { connectionId } = await service.connectGalleryApp(p.companyId, {
+        galleryKey: "google-workspace", connectionMethodKey: "paperclip-workspace", grantKind: "user",
+      }, actor);
+      await service.putConnectionInstalls(connectionId, { installs: [] }, actor);
+      for (const claimId of ["initial", "again"]) {
+        const started = await service.startOAuth(p.companyId, connectionId, {
+          redirectUri: "https://paperclip.example/api/tools/oauth/cloud-connector/callback", actor, workspaceServices: { gmail: "read" },
+        });
+        const state = new URL(started.authorizationUrl).searchParams.get("state")!;
+        const completed = await service.completePaperclipCloudConnectorCallback({ state, claimId, actor });
+        expect.soft(completed.suggestedDefaults.access).toEqual({ agentIds: [] });
+        expect(await reach(connectionId)).toEqual({ installs: [], bindings: [] });
+      }
+      await finalize(p, connectionId);
+      await settings.updateExperimental({ enableGoogleWorkspaceConnector: false });
+      await finalize(p, connectionId, 403);
+    } finally {
+      await settings.updateExperimental({ enableGoogleWorkspaceConnector: before.enableGoogleWorkspaceConnector });
+      vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "");
+    }
+  });
+
   it("Gmail through the managed sign-in goes to the person's primary agent only, also when it was removed and is added again", async () => {
     const p = await person({ primaryAgent: true });
     await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true });
     // The real connector client against the boundary fixture of the cloud broker.
     const service = toolAccessService(db, {
       paperclipCloudConnector: cloudBrokerFixture().connector(),
-      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
-      remoteHttpRequest: async (_url, init) => {
-        const rpc = JSON.parse(String(init?.body));
-        if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
-        return Response.json({ jsonrpc: "2.0", id: rpc.id, result: rpc.method === "initialize" ? { protocolVersion: "2025-06-18" }
-          : { tools: [{ name: "get_message", description: "Reads a mail", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] } });
-      },
+      ...remoteCatalog("get_message"),
     });
     const actor = { actorType: "user" as const, actorId: p.userId };
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "fixture-tenant-token");
