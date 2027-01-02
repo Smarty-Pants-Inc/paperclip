@@ -368,8 +368,11 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     eq(environmentLeases.id, initial.reference.leaseId), eq(environmentLeases.heartbeatRunId, input.runId)));
   if (sourceLease && !hasRemoteTerminationReceipt(sourceLease) && !hasRecoveredCleanupStopReceipt(sourceLease)
     && await sandboxHeldByAnotherLease(db, sourceLease)) return { kind: "ineligible", reason: "allocation_in_use" };
+  // Fork: no Runner was ever launched for this run, so there are no files of its own to read.
+  const { attachmentNeverLeft } = await import("./native-runtime/undelivered-attachment.fork.js");
+  const neverHadRunner = await attachmentNeverLeft(db, { companyId: input.companyId, runId: input.runId });
   // Read before stopping: a stopped sandbox cannot be read without resuming it.
-  const quarantine = await quarantineRetainedRoot(db, input, initial);
+  const quarantine = neverHadRunner ? unreadable("no_runner_launched") : await quarantineRetainedRoot(db, input, initial);
   const stop = await confirmSourceAllocationStopped(db, input, initial.reference.leaseId);
   if (stop !== "stopped") return { kind: "ineligible", reason: stop === "in_use" ? "allocation_in_use" : "execution_not_stopped" };
   await input.ownership.assertHeld();
@@ -379,8 +382,12 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     if (current.system.generationId !== initial.system.generationId || current.system.revision !== initial.system.revision)
       return { result: { kind: "ineligible" as const, reason: "source_changed" }, publication: null };
     const { issue, run, action, reference } = current;
-    const abandoned = await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: input.companyId, workspaceId: reference.workspaceId,
-      runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location! });
+    // Fork: that run left the folder as the last save did. Handed back unchanged, it stays where the saved conversation worked;
+    // set aside, the next run would get another folder, and the conversation can't be opened there.
+    const unchanged = neverHadRunner ? await (await import("./remote-workspace-unchanged-release.js")).releaseUnchangedRemoteWorkspaceWriterById(tx,
+      { companyId: input.companyId, workspaceId: reference.workspaceId, runId: run.id, retiredAttachmentOnly: true }) : null;
+    const abandoned = unchanged ? { ...unchanged, fromRecipe: false } : await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: input.companyId,
+      workspaceId: reference.workspaceId, runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location! });
     const [waitingInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(1);
@@ -388,11 +395,13 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       outcome: RETAINED_SOURCE_FALLBACK_OUTCOME, workspaceId: reference.workspaceId, abandonedEpoch: reference.epoch,
       epoch: abandoned.authority.epoch, snapshotId: reference.snapshotId, quarantine };
     const decision: ExecutionReconciliation = { runId: run.id, providerStopped: true, actionOutcome: "completed",
-      outcomeEvidence: retainedSourceFallbackNote({ runId: run.id, snapshotId: reference.snapshotId, quarantine, fromRecipe: abandoned.fromRecipe }),
+      outcomeEvidence: unchanged ? `Run ${run.id} ended before an agent started to work in it. The workspace is as the last save left it, and this task continues there.`
+        : retainedSourceFallbackNote({ runId: run.id, snapshotId: reference.snapshotId, quarantine, fromRecipe: abandoned.fromRecipe }),
       // The workspace repair that a restore failure requires before continuing:
       // the unverified epoch is abandoned and the next writer restores the last
       // committed save into a new root.
-      workspaceRepairEvidence: `Paperclip abandoned unverified workspace epoch ${reference.epoch} of run ${run.id}; `
+      workspaceRepairEvidence: unchanged ? `Run ${run.id} never had a Runner; its workspace was handed back unchanged at epoch ${reference.epoch}.`
+        : `Paperclip abandoned unverified workspace epoch ${reference.epoch} of run ${run.id}; `
         + `the continuation restores ${reference.snapshotId ? `committed snapshot ${reference.snapshotId}` : abandoned.fromRecipe ? "the pinned initial commits" : "the workspace source"} into a new root.`,
       retainedSourceFallback: fallback };
     const now = new Date();
@@ -423,7 +432,9 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       : withdrawn
       ? `Paperclip ${could} the previous run's unsaved files. Recovery kept the last save without starting another run.`
       : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version.`;
-    const userText = quarantine.state === "captured"
+    const userText = unchanged
+      ? `The previous run ended before its agent started, so no files were changed.${dispatchable ? " The task continues." : " A message continues the task."}`
+      : quarantine.state === "captured"
       ? `${continues} Those files are attached to the task, unapplied.`
       : `${continues} Those files could not be read.`;
     const evidence = { ...action.evidence, automaticRecovery: undefined, [RETAINED_SOURCE_FALLBACK_CHECK_KEY]: undefined,

@@ -72,13 +72,14 @@ describeEmbeddedPostgres("a start that was cut off, with files that nobody can v
       ["native_session_interrupted", "cancelled", true], ["native_continuation_requires_reconciliation", "resolved", false]]);
     expect(await settled(), "file recovery has not answered yet").toBeUndefined();
   }
-  /** File recovery opens the sandbox, finds another folder than the one on record, and settles the files' hold for good. */
+  /** File recovery opens the sandbox, finds another folder than the one on record, and settles the files' hold for good. That start
+   * never launched a Runner, so its folder goes back unchanged and nothing of it is missing. */
   const refuseFiles = () => expect.poll(async () => {
     const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
     await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
     await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
     return (await settled())?.nextAction;
-  }, { timeout: 60_000, interval: 250 }).toContain("could not verify the previous run's unsaved files, so the task continues from the last saved version");
+  }, { timeout: 60_000, interval: 250 }).toContain("The previous run ended before its agent started, so no files were changed.");
   /** The server's other passes, also an hour from now. */
   async function pass() {
     for (const now of [new Date(), new Date(Date.now() + 60 * 60_000)]) {

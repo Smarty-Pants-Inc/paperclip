@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect } from "vitest";
 import { agents, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { sha256DirectoryTree } from "../services/native-runtime/native-session-executor.js";
@@ -183,6 +183,10 @@ describe("a run started again before its provider conversation opened", () => {
     await writeFile(join(root, "provider"), `#!/bin/sh\nexec '${process.execPath}' '${join(root, "provider.cjs")}' "$@"\n`, { mode: 0o755 });
     const [port, runnerPort] = await Promise.all([freePort(), freePort()]);
     const certificate = await writeLoopbackSandboxPlugin(join(root, "plugin"), join(root, "boxes"), runnerPort);
+    // While the file "silent" is there, the provider gives no answer to the question for a Runner's address.
+    const worker = join(root, "plugin", "worker.js"), asked = "onEnvironmentRunnerIngressEndpoint({ lease, path }) {", program = await readFile(worker, "utf8");
+    expect(program).toContain(asked);
+    await writeFile(worker, program.replace(asked, `${asked} if (existsSync(${JSON.stringify(join(root, "silent"))})) throw new Error("The command's result is unconfirmed (possibly ran).");`));
     // The Runner of the sandbox, on a port that is free here. Its next start fails when the file "port-taken" is there: it gets the
     // port that the server already holds. Each start is counted.
     execFileSync("cc", ["-x", "c", "-o", join(root, "runnerd"), "-"], { input: `#include <stdio.h>\n#include <string.h>\n#include <unistd.h>
@@ -238,6 +242,7 @@ describe("a run started again before its provider conversation opened", () => {
 
   afterEach(async () => {
     // A case that stopped half way must not leave a gate or a failing Runner to the next one.
+    await rm(join(root, "silent"), { force: true });
     for (const name of ["open", "turn"]) {
       const path = join(root, name);
       if (!existsSync(path)) continue;
@@ -280,13 +285,14 @@ describe("a run started again before its provider conversation opened", () => {
   }
 
   /** A company with one agent on this provider. Each agent has its own sandbox environment. */
-  async function company(provider: Provider) {
+  async function company(provider: Provider, keepsSandbox = false) {
     const companyId = (await api("POST", "/companies", { name: "Made-up company" })).id;
     // Inserted, because the route first checks a new agent's provider account, and the scripted provider has none.
     const agent = async (name: string) => {
-      const environment = await api("POST", `/companies/${companyId}/environments`, { name: `${name} ${companyId}`, driver: "sandbox", config: { provider: "loopback" } });
+      const environment = await api("POST", `/companies/${companyId}/environments`, { name: `${name} ${companyId}`, driver: "sandbox",
+        config: { provider: "loopback", ...(keepsSandbox ? { reuseLease: true } : {}) } });
       const [row] = await db.insert(agents).values({ companyId, name, role: "engineer", status: "active", adapterType: "paperclip_runner",
-        defaultEnvironmentId: environment.id, adapterConfig: { provider, lifecycleMode: "per_turn",
+        defaultEnvironmentId: environment.id, adapterConfig: { provider, ...(keepsSandbox ? { lifecycleMode: "warm", idleTimeoutMs: 1_000 } : { lifecycleMode: "per_turn" }),
           ...(provider === "codex" ? { model: "test-model" } : { model: "example/model", piRpcThinkingLevel: "low" }) },
         runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } }, permissions: {} }).returning({ id: agents.id });
       return row!.id;
@@ -332,7 +338,7 @@ describe("a run started again before its provider conversation opened", () => {
       await api("POST", `/agents/${agentId}/runtime-state/reset-session`, { taskKey: turn.issueId });
       return turn;
     }
-    return { agent, agentId, ended, disposition, issue, comment, runs, finishedTurn, beforeNewConversation };
+    return { agent, agentId, events, ended, disposition, issue, comment, runs, finishedTurn, beforeNewConversation };
   }
   type Company = Awaited<ReturnType<typeof company>>;
 
@@ -381,6 +387,41 @@ describe("a run started again before its provider conversation opened", () => {
     expect(opens(entries)).toEqual(["thread/start", "thread/start"]);
     expectHandoff(entries, marker);
   }, CASE_MS);
+
+  // A start that breaks off before it launches a Runner touches nothing. The restore of saved files meets its folder before the
+  // task goes on: it must hand that folder back, because the conversation can only be opened where it worked.
+  realProcessIt.each([["the server is killed", "a new sandbox for each turn", false], ["the server is killed", "a kept sandbox", true],
+    ["the provider doesn't answer once", "a kept sandbox", true]] as const)("a message is heard once, in its own conversation, when %s before a Runner is launched (pi_rpc, %s)", async (breaks, _, keeps) => {
+    const c = await company("pi_rpc", keeps), { issueId, threadId } = await c.finishedTurn(), from = (await seen()).length, marker = `marker-${randomUUID()}`;
+    // A kept sandbox: the idle session closes first, or its Runner takes the message without a start.
+    if (keeps) await waitForCondition("the idle session is closed", async () => (await db.execute(sql`select 1 from environment_leases where issue_id = ${issueId}::uuid
+      and status not in ('active', 'pending_cleanup')`)).length > 0, STEP_MS);
+    const folder = async () => (await db.execute<{ cwd: string | null }>(sql`select metadata->'remoteWorkspace'->'location'->>'remoteCwd' as cwd from execution_workspaces
+      where source_issue_id = ${issueId}::uuid`))[0]!.cwd;
+    const before = await folder(), killed = breaks === "the server is killed";
+    expect(before, "the conversation has a folder").toBeTruthy();
+    if (!killed) await writeFile(join(root, "silent"), "");
+    await c.comment(issueId, marker);
+    if (killed) {
+      // Watched without a pause: the launch comes soon after.
+      for (const until = Date.now() + STEP_MS; Date.now() < until;) if ((await db.execute(sql`select 1 from native_runner_checkpoints saved
+        join heartbeat_runs run on run.id = saved.run_id where run.issue_id = ${issueId}::uuid and run.status = 'running'`)).length) break;
+      await kill();
+    } else {
+      await waitForCondition("the start breaks off", async () => (await c.runs(issueId))[1]?.status === "failed", STEP_MS);
+      await rm(join(root, "silent"));
+    }
+    const cut = (await c.runs(issueId))[1]!;
+    expect(await c.events(cut.id, "native.runner_launch_sent"), "no Runner was launched").toEqual([]);
+    if (killed) await start();
+    // The same run can't go on, so the task's next one answers.
+    expect((await c.ended(issueId, 3)).nativeSessionId).toBe(cut.nativeSessionId);
+    const entries = (await seen()).slice(from);
+    expect(inputs(entries).map(entry => [entry.threadId, copies(entry.text!, marker)])).toEqual([[threadId, 1]]);
+    expect(opens(entries)).toEqual(["thread/resume"]);
+    expect(await folder(), "in the same folder").toBe(before);
+    expect(await db.execute(sql`select 1 from issue_attachments where issue_id = ${issueId}::uuid`), "no files of a run that never worked").toHaveLength(0);
+  }, 400_000);
 
   realProcessIt("the same server gives the new conversation the handoff after the Runner did not start (codex)", async () => {
     const c = await company("codex"), { issueId, first, marker } = await c.beforeNewConversation(), from = (await seen()).length;
