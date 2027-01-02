@@ -499,10 +499,6 @@
    "error": "Error: runner_harness_state_mismatch: provider_state_unreadable"
   },
   {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > binds the remote launcher process identity to stagedRecovery.targetIdentity.runnerInstanceId",
-   "error": "Error: runner_harness_state_mismatch: provider_state_unreadable"
-  },
-  {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a created workspace lease: interrupted_bootstrap_unopened (isolated)",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
   },
@@ -581,66 +577,6 @@
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores a warm backup into a created lease only when the source sandbox was destroyed by Paperclip",
    "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: a cut-off Runner state, claimed: true, backup: matching)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: a cut-off provider state, claimed: true, backup: matching)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: a newer session, claimed: true, backup: matching)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: half the provider directory, before the…, claimed: true, backup: matching)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: half the provider directory, claimed: true, backup: matching)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: half the provider directory, claimed: true, backup: stored remotely)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: nothing, claimed: true, backup: damaged)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: nothing, claimed: true, backup: matching)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: nothing, claimed: true, backup: stored remotely)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: only the Runner directory, claimed: true, backup: matching)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: staged files, claimed: true, backup: matching)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: the session of this run, claimed: true, backup: matching)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: the session of this run, claimed: true, backup: missing)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > restores the saved session after a restart cut the same run's start (left: the session of this run, claimed: true, backup: stalled download)",
-   "error": "AssertionError: promise rejected \"Error: runner_harness_state_mismatch: pro…\" instead of resolving"
-  },
-  {
-   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > retires the prior controller projection only when settled after a warm predecessor on an inactive sandbox is replaced: resumed-other-sandbox",
-   "error": "AssertionError: promise rejected \"NativePredecessorRetirementUnprovenError: … { …(3) }\" instead of resolving"
   },
   {
    "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > uses a task-only acpx driver with a prior description for undefined without exposing Core paths or transferring the agent home",
