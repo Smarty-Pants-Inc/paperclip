@@ -13994,6 +13994,8 @@ export function issueService(db: Db) {
           .for(textSave ? "no key update" : "update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // Fork: choosing Done on a finished task finishes nothing, so the task keeps its finish time.
+        if (patch.status === "done" && receiptExisting.status === "done" && receiptExisting.completedAt) patch.completedAt = receiptExisting.completedAt;
         // The caller didn't hold the task since it read it: what it relied on must still be true.
         const changedField = expectedFreeTask && FREE_TASK_WRITE_BASIS.find(field =>
           !isDeepStrictEqual(receiptExisting[field], expectedFreeTask[field]));

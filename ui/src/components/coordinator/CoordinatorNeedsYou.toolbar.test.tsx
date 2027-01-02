@@ -40,6 +40,7 @@ vi.mock("@/api/access", () => ({ accessApi: {
   },
 } }));
 vi.mock("@/api/attention", () => ({ attentionApi: {
+  finished: async () => [],
   claim: vi.fn(async () => ({})),
   close: vi.fn(async () => ({ until: null })),
   list: async (_companyId: string, options: { view?: string }) => {

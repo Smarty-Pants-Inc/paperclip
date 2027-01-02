@@ -918,7 +918,7 @@ export function CoordinatorNeedsYou() {
       </div>
     </div>
     {folders}
-    <ReadyToLookAt tasks={ready} companyId={selectedCompanyId} userId={userId} agentMap={agentMap} />
+    <ReadyToLookAt ready={ready} alone={!feedWaiting && currentItems.length === 0} companyId={selectedCompanyId} userId={userId} agentMap={agentMap} />
     {feed.data && !waitingOpen && summarySections.length > 0 ? <p className="text-sm text-muted-foreground" data-needs-you-summary>
       {summarySections.map((section, index) => {
         const label = NEEDS_YOU_SECTIONS[section].title.toLocaleLowerCase();
@@ -928,7 +928,7 @@ export function CoordinatorNeedsYou() {
     {keepsSummaryRoom ? <p className="text-sm" aria-hidden="true">{"\u00a0"}</p> : null}
     {feedWaiting ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Loading decisions…</p> : null}
     {feedView.kind === "error" ? <QueryErrorState error={feedView.error} onRetry={feedView.retry} /> : null}
-    {!feedWaiting && feedView.kind !== "error" && currentItems.length === 0 && ready?.length === 0 && (
+    {!feedWaiting && feedView.kind !== "error" && currentItems.length === 0 && (!ready || (ready.tasks?.length === 0 && !ready.error)) && (
       staleItems.length || snoozedItems.length
         ? <p className="py-8 text-center text-sm text-muted-foreground">{staleItems.length ? "No current cards. Stale cards are below." : "No archived cards. Snoozed cards are below."}</p>
         : <EmptyState placement="upper" message={pendingItems.length ? "No open decisions match these filters." : waitingOpen ? "Nothing is waiting." : view === "mine" && feed.data?.waitingCount ? `You’re caught up. ${feed.data.waitingCount} ${feed.data.waitingCount === 1 ? "item is" : "items are"} waiting.` : EMPTY_VIEW_TEXT[view]} />

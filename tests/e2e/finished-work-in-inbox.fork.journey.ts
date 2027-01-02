@@ -62,6 +62,22 @@ for (const [size, viewport] of Object.entries(SIZES)) {
       expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), "nothing is wider than the screen").toBeLessThanOrEqual(0);
       await picture("ready");
 
+      // Choosing Done once more on a task they finished themselves is no news.
+      await json(await request.post(`/api/issues/${own.id}/read`, { data: {} }));
+      await json(await request.patch(`/api/issues/${own.id}`, { data: { status: "done" } }));
+      expect(await json(await request.get(`/api/companies/${f.company.id}/attention/finished`))).toHaveLength(3);
+
+      // A list that can't be read says so. It never says that the person is caught up.
+      await page.route("**/attention/finished", route => route.fulfill({ status: 500, json: { error: "Made-up failure" } }));
+      await page.reload();
+      await expect(ready(page).getByRole("alert")).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByText("You're caught up.")).toHaveCount(0);
+      await picture("could not be read");
+      await page.unroute("**/attention/finished");
+      await ready(page).getByRole("button", { name: "Retry" }).click();
+      await expect(ready(page).getByRole("listitem")).toHaveCount(3);
+      await expect(ready(page).getByRole("alert")).toHaveCount(0);
+
       // A card that needs an answer comes below it, and the number counts both.
       const asking = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: { title: "Choose the fence", status: "todo" } }));
       await json(await request.post(`/api/issues/${asking.id}/interactions`, { data: { kind: "ask_user_questions", title: "Fence", continuationPolicy: "none",
@@ -92,9 +108,12 @@ for (const [size, viewport] of Object.entries(SIZES)) {
       await page.reload();
       await expect(ready(page).getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
 
-      // Opened again and finished again: it is news again.
+      // The person asks for more on the finished task itself. Finished again, it is news again.
       const greenhouse = (await f.tasks()).find(task => task.title === "Price the greenhouse")!;
-      await json(await request.patch(`/api/issues/${greenhouse.id}`, { data: { status: "todo", comment: "With a second door, please." } }));
+      await page.goto(`/${f.company.issuePrefix}/issues/${greenhouse.identifier}`);
+      await send(page, "With a second door, please.");
+      await expect(page.getByText("With a second door, please.").first()).toBeVisible();
+      await page.goto(f.inbox);
       await expect(row(page, "Price the greenhouse")).toBeVisible({ timeout: 60_000 });
 
       // The search cuts the list down, too.
