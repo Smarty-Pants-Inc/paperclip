@@ -107,6 +107,24 @@ export const AI_AUTH_ENV_KEYS = [
   "CLAUDE_CODE_USE_VERTEX",
   "CLAUDE_CODE_USE_FOUNDRY",
 ] as const;
+
+// Clear these too, but don't mask their values throughout the run: ACPX needs the
+// original model in the checkpoint to verify a resume. Keep new keys and all URLs
+// (which may contain credentials) secret unless explicitly classified otherwise.
+const AI_NON_SECRET_ENV_KEYS = new Set<typeof AI_AUTH_ENV_KEYS[number]>([
+  "ANTHROPIC_MODEL",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "CLAUDE_CODE_SUBAGENT_MODEL",
+  "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "GOOGLE_GENAI_USE_VERTEXAI",
+]);
+export const AI_SECRET_ENV_KEYS = AI_AUTH_ENV_KEYS.filter(key => !AI_NON_SECRET_ENV_KEYS.has(key));
+
 export function stripAiAuthBindings(env: unknown): Record<string, unknown> {
   const result = {
     ...(env && typeof env === "object" ? (env as Record<string, unknown>) : {}),
