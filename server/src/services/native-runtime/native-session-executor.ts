@@ -56,7 +56,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES, recordStartEndedByStop } from "./stopped-follower.js";
-import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, besideTheSave, hasFewerEntries, showArchivedState, savedConversationFiles, SavedHistoryOutOfSightError } from "./runner-authority-collision.fork.js";
+import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision, stateBeforeStoppedStart, authorityArchiveKey, conversationHoldsSave, besideTheSave, mayLackEntries, showArchivedState, savedConversationFiles, conversationFilesIn, SavedHistoryOutOfSightError, type SavedFile } from "./runner-authority-collision.fork.js";
 import { turnBeforeIsSaved } from "./stopped-start-proof.fork.js";
 import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
@@ -9269,6 +9269,7 @@ export async function stageWarmCustodyBackup(input: NativeHarnessBackupManifestI
   if (asClosed && existsSync(lineage)) for (const name of (await readdir(lineage)).filter(isLineageRecord)) await rm(resolve(lineage, name));
   writeFileSync(resolve(input.backupRoot, "runner", "runner-state.json"), JSON.stringify({ ...runner, lifecycle: "suspended" }), { mode: 0o600 });
   const manifest = await buildNativeHarnessBackupManifestStreamed(manifestInput);
+  await recordConversationFiles(manifest, input.backupRoot);
   if (providerArtifacts) manifest.providerArtifacts = providerArtifacts;
   writeFileSync(resolve(input.backupRoot, "manifest.json.tmp"), JSON.stringify(manifest), { encoding: "utf8", mode: 0o600 });
   renameSync(resolve(input.backupRoot, "manifest.json.tmp"), resolve(input.backupRoot, "manifest.json"));
@@ -9302,6 +9303,7 @@ async function promoteWarmNativeCheckpoint(input: {
     if (canonicalJson(await buildNativeHarnessBackupManifestStreamed(manifestInput)) !== canonicalJson(capturedManifest)) return;
     writeFileSync(resolve(pendingRoot, "runner", "runner-state.json"), JSON.stringify({ ...runner, lifecycle: "suspended" }), { mode: 0o600 });
     const manifest = await buildNativeHarnessBackupManifestStreamed(manifestInput);
+    await recordConversationFiles(manifest, pendingRoot);
     if (providerArtifacts) manifest.providerArtifacts = providerArtifacts;
     writeFileSync(resolve(pendingRoot, "manifest.json"), JSON.stringify(manifest), { mode: 0o600 });
     if (!await ended() || await laterWork() || canonicalJson(readRunnerdDurableIdentity(root)) !== canonicalJson(identity)) return;
@@ -12667,6 +12669,9 @@ export interface NativeHarnessBackupManifest {
   providerArtifacts?: NativeProviderArtifactReceipt;
   /** Fork: what of the agent's home this save doesn't hold, because it was too large. */
   homeLeftOut?: HomeLeftOut;
+  /** Fork: each conversation file as it was saved, so that a damaged one can still be told from an older one. Not in the private copy of a
+   * warm session: an older server compares that manifest as a whole. */
+  conversationFiles?: SavedFile[];
 }
 
 export function resolveNativeHarnessPersistenceProfile(
@@ -13482,6 +13487,11 @@ function nativeHarnessBackupManifest(
   };
 }
 
+async function recordConversationFiles(manifest: NativeHarnessBackupManifest, backupRoot: string): Promise<void> {
+  const files = await conversationFilesIn(backupRoot);
+  if (files.length) manifest.conversationFiles = files;
+}
+
 /** `verifyNativeHarnessBackup` for run paths: the same checks, streamed. */
 export async function verifyNativeHarnessBackupStreamed(input: {
   root: string;
@@ -13551,7 +13561,8 @@ async function savedHarnessBackup(input: { db: Db; root: string; execution: Nati
 
 /** Fork: what this server can say of the last save before a close compares a start's own copy with it. `whole`: it can say that the new copy is
  * older. The server's file can be damaged while the stored one is good: then that one is fetched first. A Stop that ended the start doesn't end
- * this look. `gone`: the store has no whole one either. `doubtful`: it says so twice, but nothing shows that the store itself is sound. */
+ * this look. `gone`: the store has no whole one either. `doubtful`: it says so twice, but nothing shows that the store itself is sound. Or it gives
+ * the save out, and this server's disk doesn't keep it whole. */
 async function lastSaveState(input: { db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string }, lastSave: string): Promise<"whole" | "gone" | "doubtful"> {
   const whole = async () => await verifyNativeHarnessBackupStreamed({ ...input, recordRefusal: false }, [lastSave]) !== null;
   if (await whole()) return "whole";
@@ -13560,7 +13571,7 @@ async function lastSaveState(input: { db: Db; root: string; execution: NativeExe
   for (let second = false; ; second = true) {
     try {
       await restoreDurableHarnessForExecution(input.db, input.execution, input.root, { ...interruptedStartDownloadLimits, replaceLocal: true, afterStop: true });
-      return await whole() ? "whole" : "gone";
+      return await whole() ? "whole" : "doubtful";
     } catch (error) {
       if (!isLostSave(error) && !isDamagedNativeHarnessBackup(error)) throw error;
       // One such answer can be wrong. As for a start that reads its save (unreadSaveError), it is believed at a second look, a minute later, and
@@ -30546,6 +30557,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     input.durableEnvironmentLeaseId ??
                     "unknown",
                 });
+                if (!warm) await recordConversationFiles(manifest, pendingRoot);
                 if (providerArtifacts) manifest.providerArtifacts = providerArtifacts;
                 backupSpanAttributes.bytesTransferred =
                   manifest.directories.reduce(
@@ -30596,7 +30608,7 @@ async function createRunnerdBackendWithinSessionClaim(
                 const last = pi && !warm && !suspendedIdle && !await providerWorkedFor(input.db, runCtx.execution.binding)
                   ? await lastSaveState({ db: input.db, root, execution: runCtx.execution, runnerInstanceId: runCtx.runnerInstanceId }, lastSave) : null;
                 if (last === "whole" && await besideTheSave(lastSave, pendingRoot, nativeSessionKey(input.execution))
-                  || last === "doubtful" && await hasFewerEntries(lastSave, pendingRoot, nativeSessionKey(input.execution))) {
+                  || last === "doubtful" && await mayLackEntries(lastSave, pendingRoot, nativeSessionKey(input.execution))) {
                   await runCtx.onLog?.("stderr", "[paperclip-runner] The sandbox shows an older version of the conversation; its save was kept.\n");
                   return;
                 }
@@ -30722,8 +30734,8 @@ async function createRunnerdBackendWithinSessionClaim(
       ? async (archive: { archiveKey: string; priorIdentity?: DurableRecoveryIdentity }) => {
           const savedHistories = async () => {
             await restoreDurableHarnessForExecution(input.db, input.execution, root, interruptedStartDownloadLimits);
-            // No sandbox holds what a damaged file of this server's copy says. So the stored copy takes its place first. While the store
-            // doesn't give it out, only the number of entries tells an older version.
+            // No sandbox holds what a damaged file of this server's copy says. So the stored copy takes its place first. While the store doesn't
+            // give it out, the save's own record tells an older version, or in a save without one the length and the number of entries.
             const lastSave = resolve(harnessBackupRoot(root), "current"), copy = { db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId };
             const damaged = async () => (await resumableNativeHarnessBackupManifests(copy, [lastSave])).length > 0
               && !await verifyNativeHarnessBackupStreamed({ ...copy, recordRefusal: false }, [lastSave]);

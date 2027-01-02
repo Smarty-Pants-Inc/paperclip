@@ -24,7 +24,7 @@ const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdenti
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
 
 /** A conversation file as the current save has it, named as in the Runner's state directory. */
-type SavedFile = { path: string; bytes: number; sha256: string; /** Instead of them for a damaged file: a copy with fewer entries is older. */ entries?: number };
+export type SavedFile = { path: string; bytes: number; sha256: string; /** In place of the checksum for a damaged file of a save that has no record of it. */ entries?: number };
 type Run = { db: Db; execution: NativeExecutionInput; savedHistories?: () => Promise<SavedFile[]> };
 /** What names a start, also before its input is written. */
 type RunName = { db: Db; execution: { binding: Pick<NativeExecutionInput["binding"], "companyId" | "agentId" | "issueId" | "runId">;
@@ -36,11 +36,18 @@ function missingConversationFile(error: NodeJS.ErrnoException) {
   throw error;
 }
 
-/** Fork: the conversation files in this session's save, or none when the save is not of this session. */
+/** Fork: the conversation files in this session's save, or none when the save is not of this session. The save's own record tells them as
+ * they were saved, whatever became of the files since. A save from before that record can only show the files that are there now. */
 export async function savedConversationFiles(backup: string, sessionId: string | undefined, damaged = false): Promise<SavedFile[]> {
+  const text = await readFile(join(backup, "manifest.json"), "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
+  const manifest = text === null ? null : JSON.parse(text) as { normalizedSessionId?: unknown; conversationFiles?: SavedFile[] };
+  if (!manifest || manifest.normalizedSessionId !== sessionId) return [];
+  return manifest.conversationFiles ?? conversationFilesIn(backup, damaged);
+}
+
+/** Fork: the conversation files in this folder as they are now. A save keeps them in its manifest. */
+export async function conversationFilesIn(backup: string, damaged = false): Promise<SavedFile[]> {
   const missing = (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; };
-  const manifest = await readFile(join(backup, "manifest.json"), "utf8").catch(missing);
-  if (manifest === null || JSON.parse(manifest).normalizedSessionId !== sessionId) return [];
   const names = await readdir(join(backup, "runner", "pi-sessions")).catch(missing) ?? [];
   const files: SavedFile[] = [];
   for (const name of names) {
@@ -65,6 +72,12 @@ async function* entriesOf(file: string) {
 
 async function entriesIn(file: string) { let entries = 0; for await (const _ of entriesOf(file)) entries++; return entries; }
 
+async function shaOfBeginning(file: string, bytes: number) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file, { end: bytes - 1 }) as AsyncIterable<Buffer>) hash.update(chunk);
+  return hash.digest("hex");
+}
+
 /** Fork: what a new copy of this session is beside the current save. Null: it holds the whole conversation of the save, or
  * another conversation. `older`: it lacks entries and has none that the save doesn't know. A sandbox that was just woken can
  * show such a version for a while. `parted`: a turn was answered on an older version, so each has entries that the other
@@ -72,10 +85,9 @@ async function entriesIn(file: string) { let entries = 0; for await (const _ of 
 export async function besideTheSave(saved: string, copy: string, sessionId: string | undefined): Promise<"older" | "parted" | null> {
   for (const { path, bytes, sha256 } of await savedConversationFiles(saved, sessionId)) {
     if (!bytes) continue;
-    const file = join(copy, "runner", path), hash = createHash("sha256");
+    const file = join(copy, "runner", path);
     if (!(await stat(file).catch(missingConversationFile))?.isFile()) return "older";
-    for await (const chunk of createReadStream(file, { end: bytes - 1 }) as AsyncIterable<Buffer>) hash.update(chunk);
-    if (hash.digest("hex") === sha256) continue;
+    if (await shaOfBeginning(file, bytes) === sha256) continue;
     const known: { id: string; begins: boolean }[] = [];
     for await (const entry of entriesOf(join(saved, "runner", path))) known.push(entry);
     const ids = new Set(known.map(entry => entry.id));
@@ -90,12 +102,14 @@ export async function besideTheSave(saved: string, copy: string, sessionId: stri
   return null;
 }
 
-/** Fork: whether a new copy has fewer entries of the conversation than this server's file of the last save. For a file that is damaged, while
- * the store has no whole one to compare with: which entries are the same can't be told any more, but an older version has fewer. */
-export async function hasFewerEntries(saved: string, copy: string, sessionId: string | undefined): Promise<boolean> {
-  for (const { path, entries } of await savedConversationFiles(saved, sessionId, true)) {
-    const file = join(copy, "runner", path);
-    if (!(await stat(file).catch(missingConversationFile))?.isFile() || await entriesIn(file) < entries!) return true;
+/** Fork: whether a new copy can lack something of the last save, whose file on this server is damaged or gone while the store gives no whole one
+ * to compare with. The copy must begin with exactly what was saved. Beside a save that has no record of it, it must be as long as the
+ * damaged file and have as many entries. */
+export async function mayLackEntries(saved: string, copy: string, sessionId: string | undefined): Promise<boolean> {
+  for (const { path, bytes, sha256, entries } of await savedConversationFiles(saved, sessionId, true)) {
+    const file = join(copy, "runner", path), found = await stat(file).catch(missingConversationFile);
+    if (!found?.isFile() || found.size < bytes) return true;
+    if (entries !== undefined ? await entriesIn(file) < entries : bytes > 0 && await shaOfBeginning(file, bytes) !== sha256) return true;
   }
   return false;
 }
