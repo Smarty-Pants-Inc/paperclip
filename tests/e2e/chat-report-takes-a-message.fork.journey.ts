@@ -161,11 +161,13 @@ const CASES: Record<string, Case> = {
   "a message in the opening, one text": { mode: "one", three: true },
   "a message in the opening, two texts": { mode: "two", three: true },
   "a message in the opening, the model forgets the report": { mode: "only", three: true },
+  "a message in the opening, one text for both messages and then a note": { mode: "note", three: true },
   "the message joins the next try of a failed report": { mode: "fail-two" },
   "a failed report with nobody writing is reported by its repeat": { mode: "fail-alone", alone: true },
 };
 
-for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one text answers both", "the report, then a text for the message"]]] as const) {
+for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one text answers both", "the report, then a text for the message",
+  "a message in the opening, one text for both messages and then a note"]]] as const) {
   for (const name of names) {
     test(`${size}: a message sent during a report, ${name}`, async ({ browser }, testInfo) => {
       test.setTimeout(300_000);
@@ -245,7 +247,7 @@ for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one t
         await expect.poll(seen, { message: "the same after a reload" }).toEqual(once);
         await expect(page.getByTestId("task-chat-queued-messages")).toHaveCount(0);
         // A message that joined the report's turn, or opened it, is never started a second time: ONE alone started a turn.
-        if (["one", "two", "only"].includes(mode)) {
+        if (["one", "two", "only", "note"].includes(mode)) {
           const runs = await send<Array<{ agentId: string; invocationSource: string }>>(api, "get", `companies/${company.id}/heartbeat-runs`);
           expect(runs.filter(run => run.agentId === agent.id && run.invocationSource === "on_demand")).toHaveLength(1);
         }

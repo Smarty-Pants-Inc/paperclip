@@ -93,7 +93,8 @@ function provider(db: Db, play: (turn: Turn, ending: () => void, cancelled: Prom
           if (finish === "message, then two reports") {
             yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
               text: "The planter is 30 cm wide.", answers: inbox.map(m => m.id) }, `${turnId}:final:b0`);
-            for (const [index, task] of ["GRD-17", "GRD-19"].entries()) yield event("item.completed", { kind: "agentMessage",
+            const reported = (row?.context?.chatCompletionUpdates as { identifier: string }[]).map(update => update.identifier).sort();
+            for (const [index, task] of reported.entries()) yield event("item.completed", { kind: "agentMessage",
               channel: "final", providerPhase: "final_answer", text: `Counted: [${task}](/GRD/issues/${task}).`, answers: [] },
               `${turnId}:final:b${index + 1}`);
             yield event("turn.completed", { status: "completed" });
@@ -410,20 +411,22 @@ if (process.argv[2] === "--report-server") {
       expect(await steeredReleaseHoldsChat(db, companyId, issueId)).toBe(false);
     }, 120_000);
 
-    it("two finished tasks, each reported in a text of its own, are each settled by that text", async () => {
-      const finish = hold(0), reports: string[] = [];
-      for (const identifier of ["GRD-17", "GRD-19"]) {
+    it.each([false, true])("two finished tasks, each reported in a text of its own, are each settled by that text (the second task is opened again: %s)", async reopened => {
+      const finish = hold(0), reports: string[] = [], tasks: string[] = [];
+      const [one, two] = reopened ? ["GRD-27", "GRD-29"] : ["GRD-17", "GRD-19"];
+      for (const identifier of [one, two]) {
         const taskId = randomUUID(), delivery = randomUUID();
         await db.insert(issues).values({ id: taskId, companyId, identifier, title: "Garden task", status: "done", assigneeAgentId: agentId });
         await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
         await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
-        reports.push(delivery);
+        reports.push(delivery); tasks.push(taskId);
       }
       await start();
       await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(reports[0]!);
       const report = await turn(0);
       await send(words[0]!); await look();
       expect(inputs(report)).toEqual(["", words[0]]);
+      if (reopened) await issueService(db).update(tasks[1]!, { status: "todo" });
       finish("message, then two reports");
       expect(await settled()).toEqual([["", words[0]]]);
       const rows = await db.select({ status: chatCompletionDeliveries.status, body: issueComments.body }).from(chatCompletionDeliveries)
@@ -431,8 +434,11 @@ if (process.argv[2] === "--report-server") {
         .where(inArray(chatCompletionDeliveries.id, reports));
       // Both delivered, each by the text that links its task: neither is sent a second time.
       expect(rows.sort((a, b) => String(a.body).localeCompare(String(b.body)))).toEqual([
-        { status: "delivered", body: "Counted: [GRD-17](/GRD/issues/GRD-17)." },
-        { status: "delivered", body: "Counted: [GRD-19](/GRD/issues/GRD-19)." }]);
+        { status: "delivered", body: `Counted: [${one}](/GRD/issues/${one}).` },
+        { status: reopened ? "superseded" : "delivered", body: `Counted: [${two}](/GRD/issues/${two}).` }]);
+      // The line stands once, under the second report, and names only the task that was opened again.
+      const lines = (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system")))).map(line => line.body);
+      expect(lines).toEqual(reopened ? [`[${two}](/issues/${two}) has been opened again since.`] : []);
     }, 120_000);
 
     it.each(["first", "second", "twice"])("answer now: %s", async choice => {

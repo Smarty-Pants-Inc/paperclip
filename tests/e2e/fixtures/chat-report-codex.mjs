@@ -55,6 +55,11 @@ async function play(cur) {
     return end(cur);
   }
   const steers = take(), joined = steers.map((steer) => steer.name);
+  if (mode === "note" && joined.length) { // one text answers the opening and what joined but names the joined one only; a note follows
+    final(1, [...cur.names, ...joined], steers);
+    say(cur, "final-2", "Those are today's figures.", "final_answer", { answers: [] });
+    return end(cur);
+  }
   if (mode === "reopen" && steers.length) await ask("/reopen");
   // "one": one text for the report and the message. "only": the model answers the messages and forgets the report.
   final(1, mode === "only" && joined.length ? [...cur.names, ...joined] : ["REPORT", ...cur.names, ...joined], steers);
