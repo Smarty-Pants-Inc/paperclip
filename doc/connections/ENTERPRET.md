@@ -499,10 +499,11 @@ curl -s https://oauth.enterpret.com/introspect \
 `POST /tool-connections/:id/test-calls` evaluated policy only as the **board
 user**: it returned `decision: "allowed"` and executed a real provider call for
 an agent that was denied on all 8 tools. It now applies the chosen agent's rules
-too, so its `off` shows that the agent is denied. It still does not exercise the
-agent's own session. Every denial row below was produced through that real agent
-path: mint an agent API key, open a gateway session, and call with the session
-token.
+too. Its `off` means that at least one of the two policies, the person's or the
+agent's, denied the call, so it does not prove by itself that the agent is
+denied. It also does not exercise the agent's own session. Every denial row below
+was produced through that real agent path: mint an agent API key, open a gateway
+session, and call with the session token.
 
 ### Nine production-validation scenarios
 
