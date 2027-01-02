@@ -103,7 +103,14 @@ import {
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, recordUnblockAction, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
-import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import {
+  canOpenTaskSearchSnapshot,
+  parseTaskSearch,
+  probeSelectiveTaskSearchCandidates,
+  runInParallelTaskSearchSnapshot,
+  taskSearchCtes,
+  taskSearchScore,
+} from "./task-search.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
@@ -10457,46 +10464,6 @@ export function issueService(db: Db) {
           db.select(blockerAttentionRootSelect).from(issues).where(and(...conditions)).orderBy(...orderBy).$dynamic(),
         ) as never;
       }
-      // Phase 1 of two-phase candidate paths: rank page ids first (with exact
-      // canonical last-activity timestamps when computed), so the select-list
-      // subqueries below run only for the returned page instead of every row.
-      const candidateSelection = await selectIssueListCandidatePage(db, {
-        companyId,
-        filters,
-        participationCandidates,
-        agentParticipationCandidates,
-        createdFromCandidates,
-        participantAgentId: filters?.participantAgentId,
-        createdFromIssueId: filters?.createdFromIssueId,
-        touchedByUserId: participationUserId,
-        inboxArchivedByUserId,
-        hasSearch,
-        taskSearch,
-        baseConditions: conditions,
-        priorityOrder,
-        limit,
-        offset,
-        measure: (fn) => timePhase("candidates", fn),
-      });
-      const pageIds = candidateSelection?.ids ?? null;
-      const precomputedLastActivity = candidateSelection?.lastActivityByIssueId ?? null;
-      if (pageIds?.length === 0) return [];
-      const normalizedFilterIssueIds = filters?.issueIds?.length
-        ? [...new Set(filters.issueIds.map((id) => id.trim().toLowerCase()).filter(Boolean))]
-        : null;
-      const overlapTargetIds =
-        pageIds !== null
-          ? pageIds
-          : normalizedFilterIssueIds &&
-              normalizedFilterIssueIds.length > 0 &&
-              offset === 0 &&
-              (limit === undefined || normalizedFilterIssueIds.length <= limit)
-            ? normalizedFilterIssueIds
-            : null;
-      const overlapPageQueryWithWave3 =
-        overlapTargetIds !== null &&
-        isCompactProjection &&
-        !includeBlockedInboxAttention;
       const useFastExternalConversationCheck =
         isCompactProjection && !includeBlockedInboxAttention;
       const hasExternalConversationSql = sql<boolean>`CASE WHEN "issues"."assignee_agent_id" IS NULL THEN false ELSE EXISTS (
@@ -10519,27 +10486,84 @@ export function issueService(db: Db) {
             hasExternalConversation: hasExternalConversationSql,
           }
         : selectedFields;
-      const issueSource = (filters?.oneChildPerParent
-        ? db.selectDistinctOn([issues.parentId], pageSelectedFields)
-        : db.select(pageSelectedFields)).from(issues);
-      const searchedSource = hasSearch && !pageIds
-        ? issueSource.innerJoin(sql`(
-            ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), undefined, {
-              includeDisplayStatus: false,
-              scopeFilter: and(...conditions),
-            })}
-            SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
-          ) task_search`, sql`task_search.id = ${issues.id}`)
-        : issueSource;
-      const pageQuery = pageIds
-        ? searchedSource.where(and(
-          eq(issues.companyId, companyId),
-          sql`${issues.id} = ANY(${sql.param(pageIds)}::uuid[])`,
-          visibleIssueCondition(),
-          filters?.readCondition,
-        ))
-        : paginate(searchedSource.where(and(...conditions)).orderBy(...orderBy).$dynamic());
 
+      // Keep every handoff (sort seeds, literal and fuzzy probes, and finally
+      // the page IDs themselves) in one snapshot. In a caller's transaction
+      // even the two-phase page must fall back to the single joined query.
+      const multiTerm = taskSearch.tokens.length > 1;
+      const snapshot = multiTerm && canOpenTaskSearchSnapshot(db);
+      const preparePage = async (pageDb: Db) => {
+        // Phase 1 of two-phase candidate paths: rank page ids first (with exact
+        // canonical last-activity timestamps when computed), so the select-list
+        // subqueries below run only for the returned page instead of every row.
+        const candidateSelection = multiTerm && !snapshot ? null : await selectIssueListCandidatePage(pageDb, {
+          companyId,
+          filters,
+          participationCandidates,
+          agentParticipationCandidates,
+          createdFromCandidates,
+          participantAgentId: filters?.participantAgentId,
+          createdFromIssueId: filters?.createdFromIssueId,
+          touchedByUserId: participationUserId,
+          inboxArchivedByUserId,
+          hasSearch,
+          taskSearch,
+          baseConditions: conditions,
+          priorityOrder,
+          limit,
+          offset,
+          measure: (fn) => timePhase("candidates", fn),
+        });
+        const pageIds = candidateSelection?.ids ?? null;
+        if (pageIds?.length === 0) return null;
+        const issueSource = (filters?.oneChildPerParent
+          ? pageDb.selectDistinctOn([issues.parentId], pageSelectedFields)
+          : pageDb.select(pageSelectedFields)).from(issues);
+        const searchedSource = hasSearch && !pageIds
+          ? issueSource.innerJoin(sql`(
+              ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), undefined, {
+                includeDisplayStatus: false,
+                scopeFilter: and(...conditions),
+                // Score only: nothing here reads the context flags of a fuzzy row.
+                literalCandidateIds: snapshot ? await probeSelectiveTaskSearchCandidates(pageDb, companyId, taskSearch) : undefined,
+              })}
+              SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
+            ) task_search`, sql`task_search.id = ${issues.id}`)
+          : issueSource;
+        const pageQuery = pageIds
+          ? searchedSource.where(and(
+            eq(issues.companyId, companyId),
+            sql`${issues.id} = ANY(${sql.param(pageIds)}::uuid[])`,
+            visibleIssueCondition(),
+            filters?.readCondition,
+          ))
+          : paginate(searchedSource.where(and(...conditions)).orderBy(...orderBy).$dynamic());
+        const read = () => timePhase("query", async () => pageQuery);
+        // Other lists can still overlap page reads with enrichment below.
+        return { candidateSelection, pageIds, read, rows: snapshot ? await read() : null };
+      };
+      const page = snapshot
+        ? await runInParallelTaskSearchSnapshot(db, preparePage)
+        : await preparePage(db);
+      if (!page) return [];
+      const { candidateSelection, pageIds } = page;
+      const precomputedLastActivity = candidateSelection?.lastActivityByIssueId ?? null;
+      const normalizedFilterIssueIds = filters?.issueIds?.length
+        ? [...new Set(filters.issueIds.map((id) => id.trim().toLowerCase()).filter(Boolean))]
+        : null;
+      const overlapTargetIds =
+        pageIds !== null
+          ? pageIds
+          : normalizedFilterIssueIds &&
+              normalizedFilterIssueIds.length > 0 &&
+              offset === 0 &&
+              (limit === undefined || normalizedFilterIssueIds.length <= limit)
+            ? normalizedFilterIssueIds
+            : null;
+      const overlapPageQueryWithWave3 =
+        overlapTargetIds !== null &&
+        isCompactProjection &&
+        !includeBlockedInboxAttention;
       const precomputedArchiveRows =
         contextUserId &&
         candidateSelection?.archiveRowsByIssueId != null &&
@@ -10638,7 +10662,7 @@ export function issueService(db: Db) {
       overlappedLabelsPromise?.catch(() => {});
       overlappedWave3Promise?.catch(() => {});
 
-      const pageRows = await timePhase("query", async () => pageQuery);
+      const pageRows = page.rows ?? await page.read();
       if (pageIds) {
         const position = new Map(pageIds.map((id, index) => [id, index]));
         pageRows.sort((a, b) => position.get(a.id)! - position.get(b.id)!);
