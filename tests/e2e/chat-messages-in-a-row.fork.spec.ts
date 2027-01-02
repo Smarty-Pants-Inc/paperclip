@@ -1,4 +1,8 @@
+import fs from "node:fs";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { createServer, type Server } from "node:http";
+import path from "node:path";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { json } from "./agent-chat.shared";
 
@@ -12,6 +16,8 @@ import { json } from "./agent-chat.shared";
 // Real Pi: CHAT_ROWS_REAL_PI=1 on the same command. The first case then runs against a real Pi and its model (CHAT_ROWS_PI_MODEL
 // names the model, default paperclip/agent-default). It checks the same facts, but a real model's words are not scripted, so
 // it counts agent replies that contain each word (exactly one each) and has no exact reply count.
+// The last cases are the other side: a reply that takes nobody in. There the page never says that the next message is
+// going into the reply, and a Steer by hand is refused in words that fit the reason.
 test.setTimeout(180_000);
 
 const WORDS = ["ALPHA", "KIWI", "MANGO"] as const;
@@ -165,3 +171,71 @@ for (const mode of Object.keys(OPENING) as Array<keyof typeof OPENING>) {
     if (!realPi) expect(replies(seen.list)).toHaveLength(mode === "one-final" ? 1 : 2);
   });
 }
+
+const REFUSED = "The agent is reporting a finished task. This message stays queued for the next turn.";
+
+/** A finished task's report at work: it takes nobody in. The run is real; only its record of how it began is made up. */
+async function replyThatTakesNobody(request: APIRequestContext) {
+  const agent = await json(await request.post(`/api/companies/${companyId}/agents`, { data: {
+    name: `Chat agent report ${randomUUID().slice(0, 4)}`, role: "engineer", adapterType: "paperclip_runner",
+    adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+  } }));
+  const chat = await json(await request.post(`/api/companies/${companyId}/chats/${agent.id}`, { data: {} })) as { id: string };
+  await json(await request.post(`/api/issues/${chat.id}/comments`, { data: { body: "Please reply with the word ALPHA. CHAT-ROWS-STAYS", clientRequestId: randomUUID() } }));
+  let runId = "";
+  await expect.poll(async () => {
+    const live = await json(await request.get(`/api/issues/${chat.id}/live-runs`)) as Array<{ id: string; status: string }>;
+    runId = live.find((run) => run.status === "running")?.id ?? "";
+    return runId ? JSON.stringify(await json(await request.get(`/api/heartbeat-runs/${runId}/events`))) : "";
+  }, { timeout: 90_000 }).toContain("Working on it.");
+  const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
+  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(config.database.connectionString, { max: 1 });
+  await sql`update heartbeat_runs set context_snapshot = context_snapshot || ${sql.json({ wakeReason: "chat_task_completed" })} where id = ${runId}`;
+  await sql.end();
+  return { agentId: agent.id as string, issueId: chat.id, runId };
+}
+
+for (const view of [{ name: "desktop", width: 1280, height: 900 }, { name: "phone", width: 390, height: 844 }])
+test(`a message the reply will not take is never said to go into it (${view.name})`, async ({ page, request }) => {
+  await page.setViewportSize(view);
+  const reply = await replyThatTakesNobody(request);
+  try {
+    // The page's own read of the queue: nothing waits yet, and a message sent now would not be steered.
+    const read = page.waitForResponse(async (response) => {
+      if (!/\/queued-comments$/.test(new URL(response.url()).pathname) || !response.ok()) return false;
+      const queue = await response.json();
+      return queue.steeringDisposition !== "unsupported" && queue.sendWouldSteer === false && queue.entries.length === 0;
+    }, { timeout: 60_000 });
+    await page.goto(`/${prefix}/chats/${reply.agentId}`);
+    await read;
+    await expect(page.getByTestId("task-chat-composer-stop").last()).toBeVisible({ timeout: 45_000 });
+    // Held back on its way to the server, the message shows what the page itself makes of it.
+    let release!: () => void;
+    const held = new Promise<void>((done) => { release = done; });
+    await page.route(/\/api\/issues\/[^/]+\/comments$/, async (route) => {
+      if (route.request().method() === "POST") await held;
+      await route.continue();
+    });
+    await send(page, SECOND);
+    const thread = page.getByTestId("task-chat-thread");
+    await expect(thread.getByText(SECOND)).toBeVisible();
+    await expect(thread.getByText("Sending…", { exact: true })).toBeVisible();
+    await expect(page.getByText(/Sending into this reply/)).toHaveCount(0);
+    await page.screenshot({ path: test.info().outputPath("1-sending.png") });
+    release();
+    // Saved and held, it stands in the chat as a message of its own that can still be edited or deleted.
+    await expect(thread.getByRole("button", { name: "Delete message" })).toBeVisible({ timeout: 30_000 });
+    await expect(thread.getByText("Sending…", { exact: true })).toHaveCount(0);
+    await expect(page.getByText(/Sending into this reply/)).toHaveCount(0);
+    await page.screenshot({ path: test.info().outputPath("2-held.png") });
+    // By hand it is refused.
+    const queue = await json(await request.get(`/api/issues/${reply.issueId}/queued-comments`));
+    const waiting = queue.entries.find((entry: { comment: { body: string } }) => entry.comment.body === SECOND);
+    const refused = await request.post(`/api/issues/${reply.issueId}/queued-comments/${waiting.comment.id}/steer`,
+      { data: { queueId: queue.queueId, targetRunId: reply.runId, revision: queue.revision } });
+    expect(refused.status()).toBe(409);
+    expect((await refused.json()).error).toBe(REFUSED);
+  } finally {
+    await request.post(`/api/agents/${reply.agentId}/pause`, { data: {} });
+  }
+});

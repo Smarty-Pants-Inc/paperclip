@@ -5845,8 +5845,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // message and on the status line, until the reply takes it in ("Sent into this reply"). "Queued" stays where
   // steering is unsupported, the queue waits (a first-reply hold) or the message is held for a next run.
   // The server's own word on steering wins over the page's optimistic queue, which assumes it may become available.
+  // Steering can be available while a message sent now would still wait (several messages opened the reply, say).
+  const serverWouldHold = props.chatSendWouldSteer === false;
   const queueJoinsLiveReply = Boolean(conversationMode && !queuedMessageAutoSteerDelayMs && liveRun?.status === "running" &&
-    queuedMessageQueue?.targetRunId === liveRun.id && props.chatSteeringDisposition !== "unsupported");
+    queuedMessageQueue?.targetRunId === liveRun.id && props.chatSteeringDisposition !== "unsupported" && !serverWouldHold);
   const queueAgentStarting = Boolean(tailBeforeTurn && queuedMessageQueue?.targetRunId === tailRunId);
   const steersIntoLiveReply = useCallback((commentId: string) => {
     if (!queuedMessageQueue || stopPending || stoppingReply || queueAgentStarting) return false;
@@ -5859,7 +5861,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (props.chatSteeringDisposition === "temporarily_unavailable" && (queuedCommentIds.size === 0 || props.chatSendWouldSteer === true));
   const plainSendSteersIntoLiveReply = Boolean(conversationMode && onInterruptQueued && liveRun?.status === "running" &&
     !tailEnded && !stopPending && !stoppingReply && !queueAgentStarting && !queuedMessageAutoSteerDelayMs &&
-    nativeRuns.some(run => run.id === liveRun.id) && textCanJoin);
+    nativeRuns.some(run => run.id === liveRun.id) && textCanJoin && !serverWouldHold);
   // A message the queue is known to hold is not going into this reply: a hold on a whole queue (executionWait), or the
   // message's own hold, in either collection (saved entries or entries still posting). It keeps the neutral words,
   // "Sending…" while it posts and "Queued" once held.

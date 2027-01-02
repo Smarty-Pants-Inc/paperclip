@@ -207,6 +207,9 @@ export interface TaskInterruptionPresentation {
   state: "working" | "retry_scheduled" | "failed" | "waiting_for_user" | "resolved";
   nextRetryAt: string | null;
   retryScheduledReason?: "hourly_backoff";
+  /** With `state: "working"`: the attempt waits for something another run or service holds, and the run's own line says
+   * for what. Nothing is being recovered. */
+  namedWait?: true;
   canRetry: boolean;
   retryAction?: "move_forward";
   userAction: "approval" | "question" | "reconnect" | "provider_billing" | "assign_agent" | "choose_model" | "resume" | "budget" | "project_access"

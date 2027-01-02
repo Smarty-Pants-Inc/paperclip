@@ -48,6 +48,8 @@ export function isConversationRecovery(presentation: TaskInterruptionPresentatio
     && observedStatus !== "person_stopped" && !presentation.projectAccess && !presentation.setupFailure && !presentation.workspaceFailure && !presentation.runtimeSecretFailure
     // A configuration limit names what the person must change; its own card says it.
     && !presentation.configurationLimitFailure
+    // Fork: a wait the run's line names is not a recovery, or "Preparing your reply…" would take its place.
+    && !presentation.namedWait
     && presentation.retryWait?.reason !== "dependency_blocked"
     && presentation.retryWait?.reason !== STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON
     && presentation.retryAction !== "move_forward"

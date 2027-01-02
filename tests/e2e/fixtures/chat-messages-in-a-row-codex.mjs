@@ -9,7 +9,8 @@
 // that message's id, or null. The script reads no comment itself, holds no board access, and writes no file.
 // A turn opened by a message that carries CHAT-ROWS-ONE-FINAL works until it has taken in both KIWI and MANGO, then writes one
 // final naming them. A turn opened by CHAT-ROWS-TWO-FINALS writes a final as soon as KIWI has entered, then stays in the run
-// until MANGO has entered and writes a second final. Any other turn answers at once. CHAT_ROWS_HOLD_MS is only the longest
+// until MANGO has entered and writes a second final. A turn opened by CHAT-ROWS-STAYS only works, until it is stopped.
+// Any other turn answers at once. CHAT_ROWS_HOLD_MS is only the longest
 // a turn waits for the steers it expects.
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
@@ -84,7 +85,8 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const input = JSON.stringify(request.params?.input ?? "");
     const hello = input.includes("Respond only with hello");
     const current = { id: randomUUID(),
-      mode: input.includes("CHAT-ROWS-ONE-FINAL") ? "one-final" : input.includes("CHAT-ROWS-TWO-FINALS") ? "two-finals" : "short",
+      mode: input.includes("CHAT-ROWS-ONE-FINAL") ? "one-final" : input.includes("CHAT-ROWS-TWO-FINALS") ? "two-finals"
+        : input.includes("CHAT-ROWS-STAYS") ? "stays" : "short",
       opening: words(input), working: true, steers: [], taken: new Set(), part: 1, timer: null };
     turn = current;
     send({ id, result: { turn: { id: current.id, status: "inProgress" } } });
@@ -96,7 +98,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     }
     heard(current.id, `${current.id}:input:opening`);
     setTimeout(() => message(current.id, `${current.id}:m0:b0`, "Working on it.", "commentary"), 50);
-    current.timer = setTimeout(() => finalize(current), current.mode === "short" ? 1500 : holdMs);
+    current.timer = setTimeout(() => finalize(current), current.mode === "short" ? 1500 : current.mode === "stays" ? 150_000 : holdMs);
   } else if (method === "turn/steer") {
     const current = turn;
     const text = (request.params?.input ?? []).map((item) => item.text ?? "").join("\n");
