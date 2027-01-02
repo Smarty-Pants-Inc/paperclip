@@ -56,7 +56,7 @@ import {
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
-import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
+import { announceRunReply, settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
 import { materializeCommittedSteeredChatReplies } from "../native-runtime/native-run-finalizer.js";
 import { acknowledgedSteering } from "../native-runtime/native-steered-chat-replies.js";
 import { retryNativeChatReviewPresentation } from "../native-runtime/native-chat-review-presentation.js";
@@ -149,7 +149,6 @@ import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
-import { logActivity } from "../activity-log.js";
 import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagnostic, type UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
@@ -1493,28 +1492,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.warn({ err, runId: livenessRun.id }, "run presentation decision not saved before the reply was announced");
             }
           }
-          if (presentationDecision.commentAction === "create" || displayOnly) await measureRunPhase("response.activity", () => logActivity(db, {
-            companyId: livenessRun.companyId,
-            actorType: "agent",
-            actorId: agent.id,
-            agentId: agent.id,
-            runId: livenessRun.id,
-            issueId,
-            action: "issue.comment_added",
-            entityType: "issue",
-            entityId: issueId,
-            details: {
-              commentId: comment.id,
-              bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
-                ? LOW_TRUST_QUARANTINED_BODY
-                : comment.body.slice(0, 120),
-              identifier: issueRef?.identifier ?? null,
-              issueTitle: issueRef?.title ?? null,
-              authorizationReason: presentationAuthorizationReason,
-              source: "run_presentation_resolver",
-              presentationSource: presentationDecision.chosenSource,
-            },
-          }));
+          if (presentationDecision.commentAction === "create" || displayOnly) await measureRunPhase("response.activity", () =>
+            announceRunReply(db, livenessRun, { ...issueRef, id: issueId }, {
+              id: comment.id, body: comment.body,
+              snippetOverride: isLowTrustQuarantined(comment.sourceTrust) ? LOW_TRUST_QUARANTINED_BODY : undefined,
+            }, presentationAuthorizationReason, presentationDecision.chosenSource));
         } else if (!presentationDecisionRecorded && presentationDecision.commentAction === "create") {
           presentationDecision = {
             ...presentationDecision,
