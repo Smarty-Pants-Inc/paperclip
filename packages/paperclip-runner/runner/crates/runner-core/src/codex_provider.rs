@@ -1016,6 +1016,7 @@ pub struct CodexProvider {
     completion_reconciliation_pending: bool,
     goal_allows_autonomous_turns: bool,
     ambiguous_turn_start_pending: bool,
+    cut_off_turn_was_lost: bool,
     settled_provider_turn_ids: SettledProviderTurnIds,
     descendant_thread_ids: BTreeSet<String>,
     notification_identity_diagnostics: usize,
@@ -1529,6 +1530,7 @@ impl CodexProvider {
             completion_reconciliation_pending: false,
             goal_allows_autonomous_turns: false,
             ambiguous_turn_start_pending: false,
+            cut_off_turn_was_lost: false,
             settled_provider_turn_ids: SettledProviderTurnIds::default(),
             descendant_thread_ids: BTreeSet::new(),
             notification_identity_diagnostics: 0,
@@ -1800,6 +1802,11 @@ impl CodexProvider {
 
     pub(crate) fn restored_restart_lost_turn_id(&self) -> Option<&str> {
         self.restored_restart_lost_turn_id.as_deref()
+    }
+
+    /// Fork: see `ambiguous_turn_start_never_created_a_turn`.
+    pub(crate) fn cut_off_turn_was_lost(&self) -> bool {
+        self.cut_off_turn_was_lost
     }
 
     pub(crate) fn ambiguous_turn_start_pending(&self) -> bool {
@@ -2860,16 +2867,34 @@ impl CodexProvider {
     /// session with no message never received it. Any other history, an
     /// incomplete page, or another provider returns `false` and keeps the
     /// start ambiguous.
+    ///
+    /// Fork: Pi's driver answers from what it wrote down before the start and
+    /// from Pi's own session file. Where Pi had taken the input in, it names
+    /// that turn as lost with its process (`cut_off_turn_was_lost`). The start
+    /// is settled then too: when this run gives the input again, the driver
+    /// only tells Pi to go on with it. An older driver doesn't know the method.
     pub(crate) fn ambiguous_turn_start_never_created_a_turn(
         &mut self,
         settled_provider_turn_ids: &BTreeSet<String>,
     ) -> Result<bool, LocalRunnerError> {
-        if !matches!(self.config.provider.as_str(), "codex" | "opencode")
+        let pi = self.config.provider == "pi_rpc";
+        if !(pi || matches!(self.config.provider.as_str(), "codex" | "opencode"))
             || self.active_provider_turn_id.is_some()
         {
             return Ok(false);
         }
-        let page = self.request("thread/turns/list", self.newest_turn_page_params())?;
+        let page = match self.request("thread/turns/list", self.newest_turn_page_params()) {
+            Err(error) if pi && error.to_string().contains("-32601") => return Ok(false),
+            page => page?,
+        };
+        if pi {
+            let page = json!({"thread": {"turns": page.get("data")}});
+            if let Some(lost) = latest_recoverable_restored_lost_turn_id(&page) {
+                // A lost turn that is settled already is an older one: the driver has no note of this start.
+                self.cut_off_turn_was_lost = !settled_provider_turn_ids.contains(&lost);
+                return Ok(self.cut_off_turn_was_lost);
+            }
+        }
         Ok(newest_turn_page_proves_no_new_turn(
             &page,
             settled_provider_turn_ids,

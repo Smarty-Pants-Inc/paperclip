@@ -12553,6 +12553,13 @@ function providerSessionIdentityIsPresent(value: unknown): boolean {
   );
 }
 
+/** Fork: whether this run's record holds anything of this turn. */
+async function serverHeardOfTurn(db: Pick<Db, "select">, binding: { companyId: string; runId: string }, turnId: unknown): Promise<boolean> {
+  return typeof turnId === "string" && (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, binding.companyId), eq(heartbeatRunEvents.runId, binding.runId),
+    sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${turnId}`)).limit(1)).length > 0;
+}
+
 /**
  * The provider session a suspended Runner resumes in place. A turn start
  * whose outcome a transport timeout or a process loss hid leaves the session
@@ -12565,9 +12572,19 @@ function providerSessionIdentityIsPresent(value: unknown): boolean {
 export function remoteResumeProviderSessionIdentity(input: {
   execution: NativeExecutionInput;
   providerState: unknown;
+  /** Fork: this run's own Runner saved this state, and the server knows of no turn that is active in it. */
+  startUnanswered?: boolean;
 }): Record<string, unknown> {
   const identity = providerSessionIdentityFromDurableProviderState(input);
   const state = record(input.providerState);
+  // Fork: also for Pi, and also when its answer came only after the server had given the start up. Pi's driver knows from the conversation
+  // whether Pi had taken the input in. An ordinary turn that was cut off is not meant, nor a Pi that crashed ("provider_exited").
+  if (input.execution.provider.kind === "pi_rpc" && input.startUnanswered && !providerSessionIdentityIsPresent(identity)
+    && ["session_open", "turn_active"].includes(String(state.lifecycle))
+    && (state.ambiguousTurnStartPending === true || typeof state.activeProviderTurnId === "string")) {
+    return providerSessionIdentityFromDurableProviderState({ execution: input.execution, providerState: { ...state,
+      ambiguousTurnStartPending: false, activeProviderTurnId: null, lifecycle: "session_open" } });
+  }
   if (providerSessionIdentityIsPresent(identity) || state.ambiguousTurnStartPending !== true
     || !["codex", "opencode"].includes(input.execution.provider.kind)) return identity;
   // Every other condition of a resumable session still applies.
@@ -28275,6 +28292,8 @@ async function createRunnerdBackendWithinSessionClaim(
     const providerSessionIdentity = (source === "host_preparation"
       ? remoteResumeProviderSessionIdentity : providerSessionIdentityFromDurableProviderState)({
       execution: input.execution,
+      startUnanswered: source === "host_preparation" && runnerState.runId === input.execution.binding.runId
+        && !await serverHeardOfTurn(input.db, input.execution.binding, providerState.activeProviderTurnId),
       providerState,
     });
     if (!providerSessionIdentityIsPresent(providerSessionIdentity)) {
