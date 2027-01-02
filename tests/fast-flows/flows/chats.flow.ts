@@ -72,6 +72,8 @@ const waiting: Steps = async (x) => {
   await step(x, 'taken back', async () => { await button(x.main, NAME.remove).last().click(); await expect(says(x, 'And the opening hours?')).toHaveCount(0); await expect.poll(async () => (await words(x)).filter((w) => /^And the/.test(w))).toEqual([]); });
   await stopIt(x);
 };
+// What the server says about a stopped answer comes bit by bit, over half a minute: the pictures leave the conversation out.
+const THREAD = 'main [data-mobile-chrome-scroll]', AFTER_STOP = `${ABOVE},${THREAD}`;
 const now: Steps = async (x) => {
   await hold(x);
   await step(x, 'a second one waits', () => waits(x, 'And the prices?'));
@@ -80,14 +82,13 @@ const now: Steps = async (x) => {
     await button(x.main, NAME.now).last().click();
     await expect.poll(async () => (await runs(x)).map((r) => r.status)).toEqual(['cancelled']);
     await expect(says(x, 'And the prices?')).toHaveCount(1); await expect(button(x.main, NAME.edit)).toHaveCount(0);
-  });
+  }, AFTER_STOP);
   expect((await words(x)).filter((w) => w === 'And the prices?')).toHaveLength(1);
 };
 const stop: Steps = async (x) => {
   await hold(x);
-  await step(x, 'stopped', async () => { await stopIt(x); expect((await runs(x)).map((r) => r.status)).toEqual(['cancelled']); });
-  // the test agent is a plain program: the server doesn't start it again by itself after a stop, so no answer follows here. What the
-  // server then says about it comes bit by bit, over half a minute: no picture of it
+  await step(x, 'stopped', async () => { await stopIt(x); expect((await runs(x)).map((r) => r.status)).toEqual(['cancelled']); }, AFTER_STOP);
+  // the test agent is a plain program: the server doesn't start it again by itself after a stop, so no answer follows here
   await step(x, 'one can write again', async () => { await send(x, 'Once more, please'); await expect(says(x, 'Once more, please')).toHaveCount(1); await expect.poll(async () => (await words(x)).filter((w) => w === 'Once more, please').length).toBe(1); }, 'main');
 };
 // after a file was chosen, the field is sometimes tall and sometimes flat
@@ -120,7 +121,7 @@ const long: Steps = async (x) => {
   expect((await x.stored(`/api/issues/${x.extra.chat.id}/comments?limit=100`)).length).toBe(66);
 };
 // a question of the agent's: that it comes, and that it can be answered. Each takes a run of the agent, so each is a flow of its own.
-const THREAD = 'main [data-mobile-chrome-scroll]', ASKS = 'Please choose an audience.', cards = (x: X) => x.stored(`/api/issues/${x.extra.chat.id}/interactions`);
+const ASKS = 'Please choose an audience.', cards = (x: X) => x.stored(`/api/issues/${x.extra.chat.id}/interactions`);
 const waitsForAnswer = async (x: X) => { await x.see(ASKS); await expect(x.main.getByRole('radio', { name: 'Book club' }).first()).toBeVisible(); await expect(button(x.main, NAME.submit)).toBeVisible(); };
 // the card pushes the chat up, and how far depends on what came first
 const toTheEnd = (x: X) => x.browser.evaluate(() => { const e = document.querySelector('main [data-mobile-chrome-scroll]')!; e.scrollTop = e.scrollHeight; return null; });
