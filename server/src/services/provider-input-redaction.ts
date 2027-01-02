@@ -8,7 +8,7 @@ import { logActivity, type ActivityPublication } from "./activity-log.js";
 import { noteAiConnectionHostNames, valuesBesideHostNames } from "./ai-connection-host-names.fork.js";
 import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_NOT_SENT_CODES,
   PROVIDER_INPUT_UNMASKABLE } from "./provider-input-codes.fork.js";
-import { redactionForms, redactRegisteredSecretValues, registeredSecretEdges, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
+import { redactionForms, redactRegisteredSecretValues, registeredSecretEdges, registeredValuesAndAiAddresses } from "./run-secret-redaction.js";
 
 export { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_NOT_SENT_CODES, PROVIDER_INPUT_UNMASKABLE };
 
@@ -54,15 +54,16 @@ export async function providerInputRedactor(db: Db, input: {
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
       sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
   )) : [];
-  const byRun = await registeredSecretValuesForRuns(db, input.companyId,
+  const registered = await registeredValuesAndAiAddresses(db, input.companyId,
     [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]).catch((error: unknown) => {
       // Setup records the thrown message and stack. Never carry the local key diagnostic or its cause there.
       if (isSecretProviderClientError(error)) throw new Error(PROVIDER_INPUT_UNMASKABLE);
       throw error;
     });
-  const values = [...new Set([...[...byRun.values()].flat(), ...(input.extraValues ?? []).filter(value => typeof value === "string" && value)])]
-    .sort((left, right) => right.length - left.length);
-  await noteAiConnectionHostNames(executor, input.companyId, values);
+  const extraValues = (input.extraValues ?? []).filter(value => typeof value === "string" && value);
+  const values = [...new Set([...registered.values, ...extraValues])].sort((left, right) => right.length - left.length);
+  // A caller's own values say nothing about where they come from, so each counts as a secret.
+  await noteAiConnectionHostNames(executor, input.companyId, values, registered.aiAddresses.filter(address => !extraValues.includes(address)));
   // Nothing registered: nothing to mask (the text is returned as it is).
   if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
   return providerTextMasker(values, { scope: [input.companyId, issueId, input.runId ?? null], providerExcerpts: input.providerExcerpts });

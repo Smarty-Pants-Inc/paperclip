@@ -305,6 +305,8 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     ...privateKeyPem.split(/\r?\n/).filter(line => line && !line.startsWith("-----")),
   ])].sort((a, b) => b.length - a.length) : [];
   const secretSources: string[] = [];
+  /** Fork: the secretSources that came only as the address of the run's AI connection, never as a secret. */
+  const aiAddresses: string[] = [];
   const secretValues: string[] = [];
   const protectedValues: string[] = [];
   const pending = new Map<string, string>();
@@ -355,11 +357,23 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
   const redactor = {
     values,
     secretSources,
+    aiAddresses,
     secretValues,
     protectedValues,
     addSecretValues(secrets: readonly string[]) {
+      aiAddresses.splice(0, aiAddresses.length, ...aiAddresses.filter(address => !secrets.includes(address)));
       secretSources.splice(0, secretSources.length, ...new Set([...secretSources, ...secrets.filter(Boolean)]));
       secretValues.splice(0, secretValues.length, ...secretOutputForms(secretSources));
+    },
+    /** Fork: masked as a secret is. It is kept apart only until the same value comes as a secret, before or after. */
+    addAiAddress(address: string) {
+      if (secretSources.includes(address)) return;
+      redactor.addSecretValues([address]);
+      aiAddresses.push(address);
+    },
+    /** Fork: values read back from the run's own registry. One that is here already stays what it is. */
+    addRegisteredValues(registered: readonly string[]) {
+      redactor.addSecretValues(registered.filter(value => !secretSources.includes(value)));
     },
     /**
      * Text the run received that readers of its task must not see. Memory only: never
