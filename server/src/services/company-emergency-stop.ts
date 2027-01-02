@@ -24,6 +24,7 @@ import { notifyGitHubCompanyChange } from "./github-connection-notifications.js"
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { noticesFollowCancelledRequests } from "./deferred-execution-wait.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -251,7 +252,7 @@ export async function emergencyStopCompany(
     await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, companyId, "paused");
 
     // Cancel pending unstarted wakeup requests so nothing promotes after commit.
-    await tx
+    const unstarted = await tx
       .update(agentWakeupRequests)
       .set({
         status: "cancelled",
@@ -265,7 +266,8 @@ export async function emergencyStopCompany(
           inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
           isNull(agentWakeupRequests.runId),
         ),
-      );
+      ).returning({ id: agentWakeupRequests.id });
+    noticesFollowCancelledRequests(db, unstarted.map(wake => wake.id));
 
     // Collect runs to cancel via heartbeat control post-commit (and immediately cancel queued/scheduled_retry if no hook).
     const runsToCancel = await tx

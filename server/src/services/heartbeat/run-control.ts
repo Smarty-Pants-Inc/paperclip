@@ -1,6 +1,7 @@
 import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
+import { noticesFollowCancelledRequests } from "../deferred-execution-wait.js";
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
@@ -2121,6 +2122,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         updatedAt: now,
       })
       .where(cancellable(targetIds));
+    noticesFollowCancelledRequests(db, targetIds);
 
     return wakeupIds.length;
   }
@@ -3093,6 +3095,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), notStopHeldAnswer,
         isNull(agentWakeupRequests.runId),
       )).returning({ id: agentWakeupRequests.id });
+      noticesFollowCancelledRequests(db, cancelled.map(row => row.id));
       return cancelled.length;
     });
   }

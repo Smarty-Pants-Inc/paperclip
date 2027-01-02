@@ -25,6 +25,7 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
+import { upsertParkedAgentMessageNotice } from "../../../services/deferred-execution-wait.js";
 import { retryTransientLockContention } from "../../../services/transient-lock-contention.js";
 import { decideQueuedCommentReorder, decideQueuedCommentWakeLookup } from "../domain/policy.js";
 import { WAKE_DISPATCH_SLOT } from "../dispatch-order.js";
@@ -140,6 +141,8 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning()
         .then((rows) => rows[0] ?? null);
+      // Fork: once its last message is gone, no pass comes by this task again.
+      await upsertParkedAgentMessageNotice(tx, { companyId, issueId });
       return row ? (row as IssueComment) : null;
     },
 

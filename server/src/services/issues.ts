@@ -392,6 +392,7 @@ import {
 import { readLimitFromEnv } from "./env-limits.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
 import { PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX } from "./primary-agent-message-key.js";
+import { upsertParkedAgentMessageNotice } from "./deferred-execution-wait.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -14778,6 +14779,9 @@ export function issueService(db: Db) {
           const { issueThreadInteractionService } = await import("./issue-thread-interactions.js");
           await issueThreadInteractionService(tx).expireConnectionIntentsForOwnershipChange(updated);
         }
+        // Fork: the notice about waiting agent messages names this task's agent, and no pass comes by once its last request is gone.
+        if (updated.assigneeAgentId !== receiptExisting.assigneeAgentId || updated.status !== receiptExisting.status)
+          await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId: updated.companyId, issueId: updated.id });
         if (existing.status !== updated.status) {
           if (
             (existing.status === "done" || existing.status === "cancelled") &&
@@ -16528,6 +16532,7 @@ export function issueService(db: Db) {
           .set({ updatedAt: now })
           .where(eq(issues.id, comment.issueId));
 
+        await upsertParkedAgentMessageNotice(tx as unknown as Db, source); // Fork: it may have been the message that waits.
         const redacted = redactIssueComment(
           comment,
           currentUserRedactionOptions.enabled,
