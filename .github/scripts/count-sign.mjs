@@ -1,10 +1,10 @@
-// Read a single finished Count start attempt. Only the trusted line supplies
+// Read the latest finished Count start attempt. Only the trusted line supplies
 // executable code and exceptions. The PR supplies paths, never executable files.
 import { execFile } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { repeatPrefix, repeatHints } from './count-repeat.mjs';
 
 const exec = promisify(execFile);
@@ -100,7 +100,9 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
     // Only the line's reader knows which jobs may be skipped for this change.
     if (job.status === 'completed' && job.conclusion === 'skipped') return { ...job, name };
     let logError;
-    if (!finished(job) || !job.steps.some(step => step.name === 'Complete job' && step.conclusion === 'success')) {
+    if (job.lostRunner) {
+      logError = `hosted runner lost, job ${job.id}`;
+    } else if (!finished(job) || !job.steps.some(step => step.name === 'Complete job' && step.conclusion === 'success')) {
       logError = `no complete result (${job.conclusion})`;
     } else if (!/^[\dT:.-]+Z Cleaning up orphan processes\r?$/m.test(job.log ?? '')) {
       logError = 'missing or incomplete log';
@@ -207,16 +209,113 @@ async function verifyRepeats(run, workers) {
   return { jobs: workers, commits: { merge, base: TIP } };
 }
 
-async function main() {
-  const source = await reader('line');
-  if (!source) return { state: 'error', description: 'The line cannot compare whole assertions yet. Read the failed tests by hand.' };
-  const pages = JSON.parse(await api(`actions/runs/${RUN}/attempts/${ATTEMPT}/jobs?per_page=100`, '--paginate', '--slurp'));
-  const jobs = pages.flatMap(page => page.jobs);
-  if (!jobs.length || jobs.length !== pages[0].total_count || new Set(jobs.map(job => job.id)).size !== jobs.length) {
-    throw new Error('Empty or incomplete job list');
+const disconnect = 'The hosted runner lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error.';
+
+async function lostRunner(job) {
+  if (job.conclusion !== 'failure' || job.steps.some(step => step.conclusion === 'failure')) return false;
+  const notes = JSON.parse(await api(`check-runs/${job.id}/annotations?per_page=100`, '--paginate', '--slurp')).flat();
+  const failures = notes.filter(note => note.annotation_level === 'failure');
+  return failures.length > 0 && failures.every(note => note.path === '.github' &&
+    note.start_line === 1 && note.end_line === 1 && note.message === disconnect);
+}
+
+function sameExecution(job, previous) {
+  return job.started_at === previous.started_at && job.completed_at === previous.completed_at &&
+    job.conclusion === previous.conclusion && job.runner_id > 0 && job.runner_id === previous.runner_id &&
+    job.runner_name === previous.runner_name && isDeepStrictEqual(job.steps, previous.steps);
+}
+
+function verifiedAfter(job, earliest) {
+  const start = Date.parse(job.started_at);
+  const end = Date.parse(job.completed_at);
+  return start >= earliest && end >= start && job.steps?.length > 0 && job.steps.every(step => {
+    const from = Date.parse(step.started_at);
+    const to = Date.parse(step.completed_at);
+    return step.status === 'completed' && start <= from && from <= to && to <= end;
+  });
+}
+
+function nextRoster(previous, jobs, attempt, seenIds) {
+  if (!jobs.length || new Set(jobs.map(job => job.name)).size !== jobs.length ||
+      (previous && jobs.length !== previous.size)) {
+    throw Error('Incomplete or ambiguous Count jobs');
   }
+  const roster = new Map();
+  let lastRunnerEnd;
+  for (const job of jobs) {
+    if (job.run_id !== attempt.id || job.run_attempt !== attempt.run_attempt || job.head_sha !== attempt.head_sha ||
+        job.status !== 'completed' || !Number.isSafeInteger(job.id) || job.id <= 0 ||
+        (previous && !previous.has(job.name))) throw Error('Unexpected job for this Count attempt');
+
+    // An ID addresses a single log. A fresh job must not reuse any older ID,
+    // including one about to be restored for a different lane.
+    if (seenIds.has(job.id)) throw Error('Duplicate Count job ID across the run');
+    seenIds.add(job.id);
+
+    // GitHub reissues IDs even for unchanged jobs. Use the original evidence
+    // only for an exact execution match, never to fill a hole in this roster.
+    if (previous && job.conclusion !== 'skipped') {
+      const start = Date.parse(job.started_at);
+      const boundary = Date.parse(attempt.run_started_at);
+      if (!Number.isFinite(start) || !Number.isFinite(boundary)) throw Error('Missing execution time');
+      if (start < boundary) {
+        const prior = previous.get(job.name);
+        if (!sameExecution(job, prior)) throw Error('Unverified earlier execution');
+        roster.set(job.name, prior);
+        continue;
+      }
+      if (job.name.startsWith('suite / Verify Paperclip Runner (')) {
+        const end = Date.parse(job.completed_at);
+        if (!(end >= start)) throw Error('Inconsistent Runner execution time');
+        lastRunnerEnd = Math.max(lastRunnerEnd ?? boundary, end);
+      }
+    }
+    roster.set(job.name, job);
+  }
+  const verify = roster.get('suite / verify');
+  if (lastRunnerEnd !== undefined && (verify?.run_attempt !== attempt.run_attempt ||
+      !finished(verify) || !verifiedAfter(verify, lastRunnerEnd))) {
+    throw Error('Missing fresh verification of Runner jobs');
+  }
+  return roster;
+}
+
+export async function countJobs(run, pr) {
+  const path = `actions/runs/${RUN}/attempts`;
+  const seenIds = new Set();
+  let roster;
+  for (let number = 1; number <= Number(ATTEMPT); number++) {
+    const attempt = number === Number(ATTEMPT) ? run : JSON.parse(await api(`${path}/${number}`));
+    const callers = attempt.referenced_workflows.filter(w => w.ref === `refs/pull/${pr}/merge` &&
+      w.path === `${run.repository.full_name}/.github/workflows/fix-line-ci.yml@${w.sha}`);
+    if (String(attempt.id) !== RUN || attempt.run_attempt !== number || attempt.head_sha !== HEAD_SHA ||
+        attempt.status !== 'completed' || attempt.path !== run.path || attempt.event !== run.event ||
+        callers.length !== 1 || callers[0].sha !== process.env.MERGE) throw Error('Different Count or tested merge');
+
+    const pages = JSON.parse(await api(`${path}/${number}/jobs?per_page=100`, '--paginate', '--slurp'));
+    const jobs = pages.flatMap(page => page.jobs);
+    if (pages.some(page => page.total_count !== jobs.length)) throw Error('Incomplete Count page');
+    roster = nextRoster(roster, jobs, attempt, seenIds);
+  }
+  const jobs = [...roster.values()];
+  for (const job of jobs) {
+    if (await lostRunner(job)) job.lostRunner = true;
+  }
+  return jobs;
+}
+
+async function main() {
   const run = json('run.json');
   const pull = json('pull.json');
+  const jobs = await countJobs(run, pull.number);
+  const lost = jobs.filter(job => job.lostRunner);
+  const loss = lost.length > 0 && {
+    state: 'error',
+    description: `Hosted runner lost in job ${lost[0].id}. No verdict until the missing results are available.`,
+    report: lost.map(job => `${job.name}: hosted runner lost (${job.runner_name}, job ${job.id}, attempt ${job.run_attempt}). No verdict.`).join('\n'),
+  };
+  const source = await reader('line');
+  if (!source) return loss || { state: 'error', description: 'The line cannot compare whole assertions yet. Read the failed tests by hand.' };
   const files = JSON.parse(await api(`pulls/${pull.number}/files?per_page=100`, '--paginate', '--slurp')).flat();
   const now = JSON.parse(await api(`pulls/${pull.number}`));
   if (files.length !== pull.changed_files || files.length !== now.changed_files ||
@@ -225,9 +324,7 @@ async function main() {
   }
   for (let i = 0; i < jobs.length; i += 6) {
     await Promise.all(jobs.slice(i, i + 6).map(async job => {
-      if (String(job.run_id) !== RUN || String(job.run_attempt) !== ATTEMPT || job.head_sha !== HEAD_SHA) {
-        throw new Error('Job does not belong to this head and attempt');
-      }
+      if (job.lostRunner) return;
       // An interrupted optional pass may still have complete first-pass records.
       const interrupted = job.name.startsWith(repeatPrefix) && ['cancelled', 'timed_out'].includes(job.conclusion);
       if (finished(job) || interrupted) {
@@ -240,7 +337,10 @@ async function main() {
   const repeats = await verifyRepeats(run, jobs.filter(job => job.name.startsWith(repeatPrefix)))
     .catch(() => ({ problem: 'Could not verify the tested repeat workflow' }));
   const original = jobs.filter(job => !job.name.startsWith(repeatPrefix));
-  return count({ jobs: original, files, conclusion: ENDED, run, pull, repeats }, source);
+  const result = count({ jobs: original, files, conclusion: ENDED, run, pull, repeats }, source);
+  if (!loss) return result;
+  const prefix = loss.report + '\n';
+  return { ...result, ...loss, report: prefix + result.report, originalLength: prefix.length + result.originalLength };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
