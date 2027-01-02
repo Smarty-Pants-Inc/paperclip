@@ -125,7 +125,7 @@ describeEmbeddedPostgres("a finished turn whose save never reached the store", (
 
   boxIt.each(["is still there", "is gone"])("is stored when the server lives and the store was away for longer than its own tries last; its sandbox %s", async sandbox => {
     await task();
-    await t.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "warm", idleTimeoutMs: 5_000 } }).where(eq(agents.id, t.agentId));
+    await t.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "warm", idleTimeoutMs: 20_000 } }).where(eq(agents.id, t.agentId));
     Object.assign(STORAGE_OUTAGE_WAIT, { budgetMs: 1_000 }); Object.assign(warmIdleCloseRetryTiming, { retryMs: 200, backoffStartMs: 1_000 });
     warmCheckpointRepeat.delaysMs.splice(0, Infinity, 500);
     await looks();
