@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -251,6 +251,20 @@ describe.skipIf(!support.supported)("remote workspace migration", () => {
       expect(await migrateRemoteWorkspace({ db, storage, ...f, apply: true })).toMatchObject({ applied: true });
       expect(capture).toHaveBeenCalledTimes(1); expect(put).toHaveBeenCalledTimes(1); expect(get).not.toHaveBeenCalled();
     } finally { capture.mockRestore(); get.mockRestore(); put.mockRestore(); }
+  });
+  it("never publishes an earlier upload that this server can't open", async () => {
+    const f = await seed();
+    // The server stops after the upload: only the transaction that publishes the move is lost.
+    await db.execute(sql`alter table execution_workspace_snapshots add constraint stopped_here check (status <> 'committed') not valid`);
+    try { await expect(migrateRemoteWorkspace({ db, storage, ...f, apply: true })).rejects.toThrow(); }
+    finally { await db.execute(sql`alter table execution_workspace_snapshots drop constraint stopped_here`); }
+    const key = process.env.PAPERCLIP_SECRETS_MASTER_KEY; vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+    try { await expect(migrateRemoteWorkspace({ db, storage, ...f, apply: true })).rejects.toThrow(); }
+    finally { vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", key); }
+    expect((await db.select().from(executionWorkspaceSnapshots))[0]).toMatchObject({ status: "uploaded" });
+    expect(readRemoteWorkspaceAuthority((await workspace(f.workspaceId)).metadata)).toBeNull();
+    // With its own key again the same upload counts.
+    expect(await migrateRemoteWorkspace({ db, storage, ...f, apply: true })).toMatchObject({ applied: true });
   });
   it.each(["single", "cohort"] as const)("commits a queued %s import after the finite source writer releases", async kind => {
     const f = await queuedFixture(), writer = await sourceWriter(f.companyId, [f.issueId]);
