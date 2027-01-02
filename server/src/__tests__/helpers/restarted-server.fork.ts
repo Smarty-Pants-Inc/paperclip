@@ -54,7 +54,9 @@ const call = (name, args) => new Promise(resolve => {
 async function turn(input) {
   const text = (input ?? []).map(part => part.text ?? "").join("\\n");
   record({ kind: "input", threadId, text });
-  const criteria = [...new Set([...text.matchAll(/"criterionIds":\\s*\\[([^\\]]*)\\]/g)].flatMap(match => JSON.parse("[" + match[1] + "]")))];
+  // A message that an earlier start couldn't answer comes again with the next one, and each is a criterion of its own.
+  const criteria = [...new Set([...text.matchAll(/"criterionIds":\\s*\\[([^\\]]*)\\]/g)].flatMap(match => JSON.parse("[" + match[1] + "]"))
+    .concat([...text.matchAll(/\\{"id":"(pending_comment_\\d+)"/g)].map(match => match[1])))];
   await call("paperclip_finish", { schema: "paperclip.run_result.v1", summary: "The span is checked.", evidence: [], verification: [],
     artifacts: [], reportedWorkDisposition: "done", attentionRequests: [],
     completionClaim: { contractRevision: /"revision":\\s*"([^"]+)"/.exec(text)?.[1] ?? "1", objectiveSatisfied: true, remainingWork: [],
@@ -346,7 +348,7 @@ export async function restartedServer(name: string) {
     await close();
     throw error;
   }
-  return { db, store, start, kill, stop: () => end("SIGTERM"), isReady: () => server?.ready === true, task, close,
+  return { db, store, api, start, kill, stop: () => end("SIGTERM"), isReady: () => server?.ready === true, task, close,
     /** The provider ends no turn from here on, until `false`. */
     holdTurns: (hold: boolean) => hold ? writeFile(join(root, "hold"), "") : rm(join(root, "hold"), { force: true }),
     /** Each turn adds a file of this size to the conversation's save. */

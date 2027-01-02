@@ -539,6 +539,12 @@ current source. Successful save publication advances coverage and the snapshot
 pointer together. Older saved workspaces capture their previous source inventory
 at the next reservation. Newly attached repositories use normal acquisition;
 they cannot claim coverage from an older archive. No schema migration is needed.
+
+A repository that a task asked for (`prepare_repository`) is laid out when the
+task's next turn starts, and that start saves the whole folder before the turn
+(boundary `repositories:<id>:<commit>`). If the folder changed while it was
+read, the start saves it again, up to three times in all.
+
 `workspace_operations` journals preparation, save, restore, and local import;
 large file bodies stay outside the database. Ledger identities deliberately
 survive source-record deletion so object cleanup can finish.

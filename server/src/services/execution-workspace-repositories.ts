@@ -1,5 +1,5 @@
 import { measureRunTransaction } from "./execution-transaction-timing.js";
-import { prepareRemoteWorkspaceRepository, saveRemoteWorkspace, readRemoteWorkspaceAuthority } from "./remote-workspaces.js";
+import { prepareRemoteWorkspaceRepository, saveRemoteWorkspace, remoteWorkspaceSaveFailure, readRemoteWorkspaceAuthority } from "./remote-workspaces.js";
 import { currentMissingSave } from "./remote-workspace-missing-save.fork.js";
 import { isRemoteWorkspaceCloneRefusedError } from "./remote-workspace-transport.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -111,6 +111,23 @@ export function taskRepositoryRelativePath(identity: string) {
 export function assertRepositoryRetryMatches(row: Pick<RepositoryRow, "repositoryIdentity" | "requestedRef">, identity: string, ref: string) {
   if (row.repositoryIdentity !== identity || row.requestedRef !== ref) {
     throw conflict(repositoryRetryConflictMessage);
+  }
+}
+
+/** Fork: how often a start saves the folder to which it added repositories, and how long it waits before it does so again. */
+const ADDED_REPOSITORIES_SAVE_TRIES = 3, ADDED_REPOSITORIES_SAVE_PAUSE_MS = 2_000;
+
+/**
+ * Fork: a save is refused when something changes in the folder while it is being read: the agent's own programs can outlive its last
+ * turn in a used-again sandbox. At a turn's end such a save is simply done again. So is the one that a start makes after it added a
+ * repository, because a start that falls costs more: the task stands still until somebody asks again. Every other reason ends it at once.
+ */
+async function saveAddedRepositories(save: () => Promise<unknown>) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await save(); } catch (error) {
+      if (attempt === ADDED_REPOSITORIES_SAVE_TRIES || remoteWorkspaceSaveFailure(error).code !== "remote_workspace_archive_changed") throw error;
+      await new Promise(resolve => setTimeout(resolve, ADDED_REPOSITORIES_SAVE_PAUSE_MS));
+    }
   }
 }
 
@@ -482,12 +499,13 @@ export function executionWorkspaceRepositoryService(db: Db) {
       }
       for (const verify of verifications) await verify();
       if (requiresSave) {
+        const { remoteLease, remoteTarget } = input;
         try {
-          await saveRemoteWorkspace({ db, workspace, runId: input.runId, lease: input.remoteLease,
-            target: input.remoteTarget, boundary: `repositories:${prepared.map(row => `${row.id}:${row.pinnedCommit}`).sort().join(",")}`,
+          await saveAddedRepositories(() => saveRemoteWorkspace({ db, workspace, runId: input.runId, lease: remoteLease,
+            target: remoteTarget, boundary: `repositories:${prepared.map(row => `${row.id}:${row.pinnedCommit}`).sort().join(",")}`,
             repositories: prepared.map(row => ({ id: row.id, relativePath: row.relativePath, repoUrl: row.repoUrl,
               ref: rows.find(source => source.id === row.id)!.requestedRef, pinnedCommit: row.pinnedCommit })),
-            assertOwned: async () => { for (const verify of verifications) await verify(); } });
+            assertOwned: async () => { for (const verify of verifications) await verify(); } }));
         } catch (error) {
           for (const result of prepared) await db.update(executionWorkspaceRepositories)
             .set({ state: "needs_repair", failureCode: "repository_preparation_failed", updatedAt: new Date() })
