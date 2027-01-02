@@ -614,6 +614,8 @@ async function promoteDeferredWake(
   const promotedPayload = { ...workingCandidate.payload };
   delete promotedPayload["_paperclipWakeContext"];
   delete promotedPayload["queuedCommentInterrupt"];
+  // A Retry of a stopped yes names the card only in its context (findNextDeferredWake). Its turn has the card like the turn of any answered card.
+  if (workingCandidate.reason === "task_retry" && workingCandidate.deferredContextSeed.interactionStatus === "accepted") promotedPayload.mutation = "interaction";
 
   const promotedContextSeed: Record<string, unknown> = { ...workingCandidate.deferredContextSeed };
   // Fork: the other task can have come between the answer and now, so the saved wake doesn't always say it yet. Without it the turn would be refused at its start.

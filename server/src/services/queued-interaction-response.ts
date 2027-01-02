@@ -156,11 +156,14 @@ const steeredInto = (run: SQL) => sql`(CASE WHEN issue_thread_interactions.resol
 // Never NULL: most runs name no card, and NOT of an unknown would drop them.
 const namesCard = (run: SQL) => sql`(coalesce(${run}.context_snapshot->>'interactionId' = issue_thread_interactions.id::text, false)
   OR coalesce(${run}.context_snapshot->'interactionIds' ? issue_thread_interactions.id::text, false) OR ${steeredInto(run)})`;
+/** A Retry. The queue gives the saved request another reason when it starts it, so the order in it counts as well. */
+const isRetry = (wake: SQL) => sql`(${wake}.reason = 'task_retry' OR ${wake}.payload->'taskRetry' IS NOT NULL)`;
 /** When the person who gave the yes last ordered it again by Retry. What came before that, a Stop or a stopped turn, no longer counts against it. */
-const orderedAgainAt = (companyId: string, issueId: string) => sql`(SELECT max(again.created_at) FROM agent_wakeup_requests pressed
+const orderedAgain = (companyId: string, issueId: string) => sql`agent_wakeup_requests pressed
   JOIN heartbeat_runs again ON again.wakeup_request_id = pressed.id AND again.company_id = pressed.company_id
-  WHERE pressed.company_id = ${companyId} AND pressed.payload->>'issueId' = ${issueId} AND pressed.reason = 'task_retry' AND pressed.requested_by_actor_type = 'user'
-    AND pressed.requested_by_actor_id = issue_thread_interactions.resolved_by_user_id AND pressed.requested_at > issue_thread_interactions.resolved_at AND ${namesCard(sql`again`)})`;
+  WHERE pressed.company_id = ${companyId} AND pressed.payload->>'issueId' = ${issueId} AND ${isRetry(sql`pressed`)} AND pressed.requested_by_actor_type = 'user'
+    AND pressed.requested_by_actor_id = issue_thread_interactions.resolved_by_user_id AND pressed.requested_at > issue_thread_interactions.resolved_at AND ${namesCard(sql`again`)}`;
+const orderedAgainAt = (companyId: string, issueId: string) => sql`(SELECT max(again.created_at) FROM ${orderedAgain(companyId, issueId)})`;
 
 /** A run has brought the card, a turn has used it up, or the person has called it off: by a Stop of a run that brought it, by Cancelled or by
  * `/new`, whose new conversation has nothing to do with what came before. Closing the task as Done is no such word. */
@@ -185,17 +188,17 @@ const ownStart = (companyId: string, issueId: string) => sql`own_start.company_i
 const startFell = sql`(own_start.status IN ('failed', 'cancelled') OR own_turn.status IN ('failed', 'timed_out', 'interrupted', 'cancelled')
   OR own_start.status = 'skipped' AND (own_turn.error_code = 'issue_terminal_status' AND own_start.error LIKE '%terminal status (done)%'
     OR own_turn.error_code = 'confirmation_start_ended'))`;
-/** A card's start fell. `heard`: with a turn after it that left no record of cards (an earlier version's, or another adapter's) and so has
+/** A card's start fell, or the turn of its person's Retry. `heard`: with a turn after it that left no record of cards (an earlier version's, or another adapter's) and so has
  * heard of every one. Every other turn says on its context what it did about them (`confirmationTurns`). */
 export function confirmationStartFell(companyId: string, issueId: string, heard: boolean) {
-  return sql<boolean>`EXISTS (SELECT 1 FROM agent_wakeup_requests own_start LEFT JOIN heartbeat_runs own_turn
+  return sql<boolean>`(${heard ? sql`` : sql`EXISTS (SELECT 1 FROM ${orderedAgain(companyId, issueId)} AND again.status IN ('failed', 'timed_out', 'interrupted', 'cancelled')) OR `}EXISTS (SELECT 1 FROM agent_wakeup_requests own_start LEFT JOIN heartbeat_runs own_turn
       ON own_turn.id = own_start.run_id AND own_turn.company_id = own_start.company_id
     WHERE ${ownStart(companyId, issueId)} AND ${startFell} AND ${heard ? sql`` : sql`NOT`} EXISTS (SELECT 1 FROM heartbeat_runs later
       WHERE later.company_id = ${companyId} AND later.context_snapshot->>'issueId' = ${issueId} AND later.status = 'succeeded'
         AND (later.agent_id = own_start.agent_id OR later.agent_id = (SELECT assignee_agent_id FROM issues WHERE id = ${issueId} AND company_id = ${companyId}))
         AND later.context_snapshot->'confirmationTurns'->'past' IS NULL AND later.context_snapshot->>'contextCompactionRequestId' IS NULL
         AND later.context_snapshot->>'goalControlRequestId' IS NULL AND later.context_snapshot->'resumeSessionGoalHeartbeat' IS DISTINCT FROM 'true'::jsonb
-        AND later.started_at >= coalesce(own_start.finished_at, own_turn.finished_at, own_start.updated_at)))`;
+        AND later.started_at >= coalesce(own_start.finished_at, own_turn.finished_at, own_start.updated_at))))`;
 }
 /** The task's mode when the card was asked. */
 export const confirmationAskedIn = sql<string | null>`(SELECT asking.context_snapshot->'paperclipIssue'->>'workMode' FROM heartbeat_runs asking
@@ -370,7 +373,7 @@ export async function confirmationTurns(db: Db, input: { companyId: string; issu
 async function retryOf(db: Db, companyId: string, issueId: string, runId: string) {
   const [started] = await db.select({ id: agentWakeupRequests.id, key: agentWakeupRequests.idempotencyKey }).from(heartbeatRuns)
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), eq(agentWakeupRequests.companyId, heartbeatRuns.companyId)))
-    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user")));
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), isRetry(sql`agent_wakeup_requests`), eq(agentWakeupRequests.requestedByActorType, "user")));
   if (!started) return null;
   // The queue starts a Retry by a second request that names the first one. Only the first says who ordered it, and for which turn.
   const orderedBy = started.key?.match(/^task-retry-dispatch:([0-9a-f-]{36})$/)?.[1] ?? started.id;
@@ -379,7 +382,7 @@ async function retryOf(db: Db, companyId: string, issueId: string, runId: string
     byServer: sql<boolean>`(coalesce(${intent("initiatedBy")}, '') IN ('restart_recovery', 'provider_limit_reset')
       OR EXISTS (SELECT 1 FROM budget_resume_claims budget WHERE budget.company_id = ${companyId} AND budget.run_id::text = ${intent("sourceRunId")}
         AND ${retry.idempotencyKey} = 'task-retry:budget-resume:' || budget.run_id::text))`,
-  }).from(retry).where(and(eq(retry.companyId, companyId), eq(retry.reason, "task_retry"), eq(retry.requestedByActorType, "user"), sql`${retry.payload}->>'issueId' = ${issueId}`,
+  }).from(retry).where(and(eq(retry.companyId, companyId), isRetry(sql`agent_wakeup_requests`), eq(retry.requestedByActorType, "user"), sql`${retry.payload}->>'issueId' = ${issueId}`,
     sql`(${retry.id} = ${orderedBy} OR ${retry.status} = 'coalesced' AND ${intent("canonicalIntentId")} = ${orderedBy})`));
   const first = orders.find(order => order.id === orderedBy);
   return { byServer: !!first?.byServer, sourceRunId: first?.sourceRunId ?? null, presses: orders.filter(order => !order.byServer) };
