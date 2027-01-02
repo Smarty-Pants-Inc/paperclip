@@ -7,12 +7,12 @@ import type { RemoteWorkspaceSource } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { loadRemoteWorkspaceSnapshotRetention, loadWorkspaceDeltaSaves, type WorkspaceDeltaSaveConfig } from "../storage/config.js";
 import type { StorageService } from "../storage/types.js";
-import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, untilAborted } from "./remote-workspace-archive-io.js";
+import { DELTA_WORKSPACE_ARCHIVE_FORMAT, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, untilAborted } from "./remote-workspace-archive-io.js";
 import { DELTA_OVER_BYTES } from "./remote-workspace-transport.js";
 import { compareLater } from "./remote-workspace-delta-compare.fork.js";
 import { recordOutcome } from "./remote-workspace-delta-record.fork.js";
 import { recordLostBase } from "./remote-workspace-lost-base.fork.js";
-import { BASE_INVALID, baseReference, besideReference, DELTA_INVALID, isStoredWhole, uploadBesideDelta, type BesideDelta, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
+import { BASE_INVALID, baseReference, besideReference, DELTA_INVALID, getWorkspaceSnapshot, isStoredWhole, uploadBesideDelta, type BesideDelta, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
 
 type Row = typeof snapshots.$inferSelect;
 type Folder = { companyId: string; workspaceId: string };
@@ -50,36 +50,44 @@ const baseOf = (rule: DeltaRule, current: Row) => rule.mode === "on" ? current.b
 /** On a save's row: what the store called its object when it was written (the ETag). It changes with every writing, and to ask for it costs no further request. */
 export const STORE_MARK = "storeMark";
 /**
- * Asks the store for a base. One that is gone, not as long as its row says or damaged is asked for a second time a little later. Then it goes on record
- * and into the log. The caller saves whole. A good base that the store calls by another name than when it was written is read once, and its row gets the new name.
+ * Asks the store for a save: a base, or the delta that the folder stands on. One that is gone, not as long as its row says or damaged is asked for a second time a little
+ * later. Then it goes on record and into the log. The caller saves whole. A good one that the store calls by another name than when it was written is read once, and its row gets the new name.
  */
-export async function hasBase(input: Folder & { db: Db; storage: StorageService; runId: string; epoch: number }, base: WorkspaceSnapshotRef, beside = false, signal?: AbortSignal): Promise<boolean> {
+export async function hasSave(input: Folder & { db: Db; storage: StorageService; runId: string; epoch: number }, save: WorkspaceSnapshotRef, beside = false, signal?: AbortSignal): Promise<boolean> {
   // A trial goes by the length alone: its comparison reads all of the base, and the turn waits for it here.
-  const mark = beside ? undefined : (await read(input.db, input, base.id))?.metadata?.[STORE_MARK] as string | undefined;
+  const mark = beside ? undefined : (await read(input.db, input, save.id))?.metadata?.[STORE_MARK] as string | undefined;
   for (const wait of [0, 3_000]) {
     if (wait) await pause(wait, undefined, { signal });
-    const found = await isStoredWhole(input.storage, base, mark, signal);
-    if (typeof found === "object") await input.db.update(snapshots).set({ metadata: sql`${snapshots.metadata} || ${JSON.stringify({ [STORE_MARK]: found.mark })}::jsonb` }).where(and(own(input), eq(snapshots.id, base.id)));
+    const found = await isStoredWhole(input.storage, save, mark, signal);
+    if (typeof found === "object") await input.db.update(snapshots).set({ metadata: sql`${snapshots.metadata} || ${JSON.stringify({ [STORE_MARK]: found.mark })}::jsonb` }).where(and(own(input), eq(snapshots.id, save.id)));
     if (found) return true;
   }
   const { db, storage: _, ...found } = input;
-  if (!beside) await recordLostBase(db, { ...found, base });
-  logger.error({ ...found, snapshotId: base.id, objectKey: base.objectKey, beside }, "The store no longer has the whole save that a workspace's deltas need, or has it damaged. This save is whole");
+  if (!beside) await recordLostBase(db, { ...found, base: save });
+  logger.error({ ...found, snapshotId: save.id, objectKey: save.objectKey, beside }, save.format === DELTA_WORKSPACE_ARCHIVE_FORMAT
+    ? "The store no longer has the delta that a workspace stands on, or has it damaged. This save is whole"
+    : "The store no longer has the whole save that a workspace's deltas need, or has it damaged. This save is whole");
   return false;
 }
 
 /** How long the start of a save can wait for the store's word about the base. */
 const BASE_ANSWER_MS = 15_000;
-/** `named`: the base that this save could stand on, whether the store has it or not. `lost`: a save that counts finds it gone. `without`: why a trial can't go on. */
+/** `named`: the base that this save could stand on, whether the store has it or not. `lost`: a save that counts finds it gone, or the delta that the folder stands on. `without`: why a trial can't go on. */
 export type OfferedBase = { named: WorkspaceSnapshotRef | null; base: WorkspaceSnapshotRef | null; lost: boolean; without?: "base_gone" | "base_unanswered" };
-/** Before the reservation, so that no lock waits for the store: the base, if the store has it now. Without an answer the save is simply whole. */
-export async function findDeltaBase(input: Parameters<typeof hasBase>[0], rule: DeltaRule, currentId: string, trial: Trial | null): Promise<OfferedBase> {
+/** Before the reservation, so that no lock waits for the store: the base, if the store has it now, and with `on` also the folder's last save. Without an answer the save is simply whole. */
+export async function findDeltaBase(input: Parameters<typeof hasSave>[0], rule: DeltaRule, currentId: string, trial: Trial | null): Promise<OfferedBase> {
   const current = await read(input.db, input, currentId), id = current && baseOf(rule, current);
   const named = id ? baseReference(await read(input.db, input, id)) : null, began = performance.now();
   if (!named) return { named, base: null, lost: false };
   const signal = AbortSignal.timeout(Math.max(0, Math.floor(trial ? trial.leftMs : BASE_ANSWER_MS)));
+  // A run that changed nothing would go on from a delta that is damaged, however good its base is. What the sandbox has is still whole.
+  const both = async () => {
+    const last = trial || currentId === named.id ? null : await getWorkspaceSnapshot(input.db, { ...input, snapshotId: currentId });
+    const found = await Promise.all([named, ...(last ? [last] : [])].map(save => hasSave(input, save, trial !== null, signal)));
+    return found.every(Boolean);
+  };
   try {
-    return await untilAborted(hasBase(input, named, trial !== null, signal), signal) ? { named, base: named, lost: false } : { named, base: null, lost: trial === null, without: "base_gone" };
+    return await untilAborted(both(), signal) ? { named, base: named, lost: false } : { named, base: null, lost: trial === null, without: "base_gone" };
   } catch (error) {
     logger.warn({ err: error, companyId: input.companyId, workspaceId: input.workspaceId, runId: input.runId }, "The store didn't say whether it has the whole save that a delta needs. This save is whole");
     return { named, base: null, lost: false, without: "base_unanswered" };

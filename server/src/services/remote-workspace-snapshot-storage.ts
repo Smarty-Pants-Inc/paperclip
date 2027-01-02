@@ -222,8 +222,8 @@ export async function verifyRetentionSnapshot(storage: StorageService, row: Snap
 export async function findUnchangedWorkspaceSnapshot(input: {
   db: Db; storage: StorageService; snapshot: SnapshotRow; manifestDigest: string; archiveSha256: string; archiveBytes: number;
   timing?: WorkspaceSnapshotStorageTiming;
-  /** Asks for the base of a saved delta. Without it, a delta never counts as this folder, and the save is whole. */
-  hasBase?: (base: WorkspaceSnapshotRef) => Promise<boolean>;
+  /** Asks the store for the saved state and for the base of a delta, by the names it gave them. Without it a delta never counts as this folder, and for a whole save only its length is asked. */
+  hasSave?: (save: WorkspaceSnapshotRef) => Promise<boolean>;
 }): Promise<WorkspaceSnapshotRef | null> {
   // A background copy-back has no run's storage scope. Without its own wait it would fail at once in an outage.
   return withRequestStats(input.timing, () => waitOutStorageOutages(() => storageOutageWaitFor("saving the workspace", async () => {
@@ -242,11 +242,12 @@ export async function findUnchangedWorkspaceSnapshot(input: {
     const ref = await withBase(input.db, reference(parent));
     if (ref.format === DELTA_WORKSPACE_ARCHIVE_FORMAT) {
       // Its archive is never the folder's whole one, so the list alone decides: it has every file's hash.
-      if (!ref.base || !await input.hasBase?.(ref.base)) return null;
+      if (!ref.base || !await input.hasSave?.(ref.base)) return null;
     } else {
       const key = await snapshotKey(ref);
       if (key.plaintextSha256 !== input.archiveSha256 || key.plaintextBytes !== input.archiveBytes) return null;
     }
+    if (input.hasSave) return await input.hasSave(ref) ? ref : null;
     const head = await input.storage.headObject(ref.companyId, ref.objectKey);
     return head.exists && head.contentLength === ref.byteSize ? ref : null;
   })));

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { activityLog, executionWorkspaceSnapshots as snapshots, heartbeatRunEvents, type Db } from "@paperclipai/db";
+import { activityLog, environmentLeases, executionWorkspaceSnapshots as snapshots, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { baseListPath, sandboxedTasks } from "../__tests__/helpers/sandboxed-workspace-tasks.js";
 import { loadConfig } from "../config.js";
@@ -17,6 +17,7 @@ import { restoreRemoteWorkspaceArchive, workspaceArchive } from "./remote-worksp
 import { compareLater } from "./remote-workspace-delta-compare.fork.js";
 import { chooseDeltaBase, deltaRule } from "./remote-workspace-delta-save.fork.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
+import { hasFolderWithoutItsBase } from "./remote-workspace-lost-base.fork.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
 import { baseReference, beginWorkspaceSnapshot, besideReference, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 
@@ -321,6 +322,49 @@ describe("a save that keeps only what has changed", () => {
       expect(await turn(work)).toMatchObject(small(next.id));
     }, 180_000);
 
+    // The store damages or loses the save that the folder stands on now, while the next run works in the same box.
+    it.each((["whole", "small"] as const).flatMap(what => (["is gone", "is damaged at its full length"] as const).flatMap(how => [[what, how, true], [what, how, false]] as const)))(
+      "or that has lost the %s save which the folder stands on, is whole as well (it %s, a change in the folder: %s)", async (what, how, change) => {
+        const work = await wholeSaved(), before = what === "whole" ? work.base : await turn(work), stored = await object(before.id);
+        const next = await turn(work, async root => {
+          if (how === "is gone") await stored.remove(); else { const bytes = await stored.read(); bytes[bytes.length >> 1]! ^= 1; await stored.write(bytes); }
+          if (change) await fs.writeFile(path.join(root, "turn.txt"), randomUUID());
+        });
+        expect(next).toMatchObject({ ...WHOLE, unchanged: false });
+        expect(await missing(work)).toEqual([expect.objectContaining({ snapshotId: before.id, objectKey: before.objectKey, setAside: false })]);
+        expect(await opened(next.id)).toEqual(await tree(work.root));
+        expect(await turn(work)).toMatchObject(small(next.id));
+      }, 180_000);
+
+    it.each([false, true])("isn't handed on from a small save by a run that ended before its turn, if that save is damaged (damaged: %s)", async damaged => {
+      const work = await wholeSaved(), saved = await turn(work), run = await work.start(work.box);
+      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.runId));
+      if (damaged) { const stored = await object(saved.id), bytes = await stored.read(); bytes[bytes.length >> 1]! ^= 1; await stored.write(bytes); }
+      const next = await save((await run.save()).snapshotId);
+      const handedOn = await db.select().from(activityLog).where(and(eq(activityLog.companyId, work.companyId), eq(activityLog.action, "workspace.snapshot_skipped_unchanged"), eq(activityLog.runId, run.runId)));
+      expect(handedOn).toHaveLength(damaged ? 0 : 1); expect(next).toMatchObject(damaged ? WHOLE : { id: saved.id });
+      expect((await missing(work)).map(details => details?.snapshotId)).toEqual(damaged ? [saved.id] : []);
+      expect(await opened(next.id)).toEqual(await tree(work.root));
+    }, 120_000);
+
+    it("leaves the sandbox as the only one that has the folder when the small save is lost and the whole one fails, and the server knows that", async () => {
+      const work = await wholeSaved(), saved = await turn(work), run = await work.start(work.box), only = () => hasFolderWithoutItsBase(db, { companyId: work.companyId, provider: "fake", providerLeaseId: work.box });
+      // The server's own start ties the sandbox to the folder when it takes it.
+      await db.update(environmentLeases).set({ executionWorkspaceId: (await work.workspace()).id }).where(eq(environmentLeases.id, run.leaseId));
+      await (await object(saved.id)).remove(); expect(await only()).toBe(false);
+      store.onRequest = ({ method }) => method === "PUT" ? refuse() : undefined;
+      await expect(run.save()).rejects.toThrow(); expect(await only()).toBe(true);
+      store.onRequest = undefined; expect(await save((await run.save()).snapshotId)).toMatchObject(WHOLE); expect(await only()).toBe(false);
+    }, 180_000);
+
+    it("keeps an unchanged small save that the store calls by another name, if its bytes are the same", async () => {
+      const work = await wholeSaved(), saved = await turn(work), stored = await object(saved.id);
+      await db.update(snapshots).set({ metadata: sql`${snapshots.metadata} || '{"storeMark": "another name"}'::jsonb` }).where(eq(snapshots.id, saved.id));
+      const sent = requests("PUT"); expect(await turn(work, async () => undefined)).toMatchObject({ id: saved.id, unchanged: true }); expect(requests("PUT")).toBe(sent);
+      expect((await save(saved.id)).metadata!.storeMark).not.toBe("another name"); expect(await missing(work)).toEqual([]);
+      expect(await opened(saved.id)).toEqual(await tree(work.root)); expect(stored).toBeDefined();
+    }, 120_000);
+
     it("is whole when the base's list is damaged in the store, though it has its length and nothing says what the store called it", async () => {
       const work = await wholeSaved(); await turn(work);
       await db.update(snapshots).set({ metadata: sql`${snapshots.metadata} - 'storeMark'` }).where(eq(snapshots.id, work.base.id));
@@ -504,6 +548,16 @@ describe("a save that keeps only what has changed", () => {
       expect(await turn(work)).toMatchObject(WHOLE);
     }, 120_000);
   });
+
+  it("says in one question which folders can't go back to a server without deltas yet", async () => {
+    const document = await fs.readFile(fileURLToPath(new URL("../../../doc/workspace-storage.md", import.meta.url)), "utf8");
+    const question = /select w\.id as folder[^;]+/.exec(document)![0], left = async (work: Work) => { const own = (await work.workspace()).id;
+      return [...await db.execute<{ folder: string; save: string; status: string }>(sql.raw(question))].filter(row => row.folder === own).map(({ save: id, status }) => [id, status]); };
+    const work = await wholeSaved(); expect(await left(work)).toEqual([]);
+    const saved = await turn(work); expect(await left(work)).toEqual([[saved.id, "committed"]]);
+    setting(work.companyId, "off"); expect(await left(work)).toEqual([[saved.id, "committed"]]);
+    expect(await turn(work, async () => undefined)).toMatchObject(WHOLE); expect(await left(work)).toEqual([]);
+  }, 120_000);
 
   it("keeps the good folder without an end date when a poor one takes its place, and its base with it", async () => {
     const work = await wholeSaved(), good = await turn(work), content = await tree(work.root);

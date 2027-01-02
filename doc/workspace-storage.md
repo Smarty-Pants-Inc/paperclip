@@ -748,6 +748,10 @@ to another store, the row gets the new name and the base stays in use. If they a
 counts as lost, although its length is right. A save without a mark, written before this, goes
 by the length alone.
 
+**The delta that the folder stands on** is asked for in the same way, at its length and by its
+name. If the store has lost or damaged it, that goes on record too, and the save is whole even
+if its base is good: the sandbox still has every file.
+
 **Damage inside the store,** with the same length and the same name, goes past this. A save
 only notices it in the base's list of files, which each delta is checked against. In a file's
 bytes, the first to read all of the base notices it: a start in a new sandbox, or somebody who
@@ -756,8 +760,10 @@ never begins without the files. While the task goes on in its old sandbox, nobod
 next whole save ends it, because nothing newer needs the damaged base then. It comes after
 `_MAX_SAVES` deltas, or with the first save after `_MAX_HOURS`.
 
-**Nothing has changed** goes by the list's digest when the last save is a delta, and only
-while the store has its base. The list holds every file's hash.
+**Nothing has changed** goes by the list's digest when the last save is a delta. The list holds
+every file's hash. Either way the store has to have the last save and the base it needs, by the
+names it gave them. If it has lost one of them, the save is whole, also when the run ended
+before its turn. With the setting off or on `beside`, only the last save's length is asked, as before.
 
 **`metadata.folder` of a save has the folder's real size,** `bytes` and `files`, for every
 save of a folder that the setting covers, whole ones too. If a folder has lost more than
@@ -888,8 +894,20 @@ where company_id = '<company-uuid>' and (metadata->'besideResult'->>'reason' = '
 ```
 
 **The way back:** turn the setting off. The next save of each folder is whole, also when
-nothing has changed. The deltas from before still open. Before you go back to a build that
-can't read them, every folder needs a whole save.
+nothing has changed. The deltas from before still open.
+
+**Turning it off isn't enough for a build that can't read deltas.** A run that is still at work
+can finish one that was already in the store, and a quiet folder keeps standing on its last
+delta. So start every server anew with the setting off, and go back only when this answers
+nothing. A folder in the answer needs one more run on this build:
+
+```sql
+select w.id as folder, s.id as save, s.status from execution_workspace_snapshots s
+join execution_workspaces w on w.id = s.execution_workspace_id and w.company_id = s.company_id
+where s.base_snapshot_id is not null and (w.metadata->'remoteWorkspace'->>'snapshotId' = s.id::text
+  or s.status in ('pending', 'uploaded') and exists (select 1 from heartbeat_runs r
+    where r.id = s.source_run_id and r.company_id = s.company_id and r.status in ('queued', 'running')));
+```
 
 **Before you go back to a build that doesn't know `metadata.keptBeforeShrink`,** also after
 `beside` alone: where that build's own cleanup is on, it gives the saves with this mark an end

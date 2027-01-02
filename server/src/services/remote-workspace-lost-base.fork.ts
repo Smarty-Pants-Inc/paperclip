@@ -11,7 +11,7 @@ export async function recordLostBase(db: Db, input: { companyId: string; workspa
     snapshotId: input.base.id, objectKey: input.base.objectKey, setAside: false });
 }
 
-/** Whether this sandbox has a task's folder whose last save needs a base that the store has lost. Then nothing else has the folder whole. */
+/** Whether this sandbox has a task's folder whose last save is a delta, and the store has lost that or its base. Then nothing else has the folder whole. */
 export async function hasFolderWithoutItsBase(db: Pick<Db, "execute">,
   lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "provider" | "providerLeaseId">): Promise<boolean> {
   if (!lease.providerLeaseId) return false;
@@ -19,9 +19,9 @@ export async function hasFolderWithoutItsBase(db: Pick<Db, "execute">,
   return (await db.execute(sql`
     with held as materialized (select distinct execution_workspace_id as id from ${environmentLeases}
       where company_id = ${lease.companyId} and provider_lease_id = ${lease.providerLeaseId} and provider is not distinct from ${lease.provider}),
-    current as materialized (select w.id, s.base_snapshot_id as base from held join ${executionWorkspaces} w on w.id = held.id and w.company_id = ${lease.companyId}
+    current as materialized (select w.id, s.id as delta, s.base_snapshot_id as base from held join ${executionWorkspaces} w on w.id = held.id and w.company_id = ${lease.companyId}
       join ${executionWorkspaceSnapshots} s on s.id = (w.metadata->'remoteWorkspace'->>'snapshotId')::uuid and s.company_id = w.company_id
       where s.base_snapshot_id is not null and w.metadata->'remoteWorkspace'->'location'->>'providerLeaseId' = ${lease.providerLeaseId})
     select 1 from current join ${activityLog} missing on missing.company_id = ${lease.companyId} and missing.entity_type = 'execution_workspace' and missing.entity_id = current.id::text
-      and missing.action = 'workspace.snapshot_missing' and missing.details->>'snapshotId' = current.base::text limit 1`)).length > 0;
+      and missing.action = 'workspace.snapshot_missing' and missing.details->>'snapshotId' in (current.base::text, current.delta::text) limit 1`)).length > 0;
 }
