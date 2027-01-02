@@ -6161,6 +6161,23 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     },
   );
 
+  // A server that dies during a provider call also loses its database
+  // connection. Release only the lock connection for this fixture's exact
+  // allocation; the simulated provider can still reply late. Merely editing
+  // the claim under a live controller would now wait for that same reply.
+  async function disconnectRemovalOwner(lease: { companyId: string; provider: string | null; providerLeaseId: string | null }) {
+    const [owner] = await db.execute<{ ended: boolean }>(sql`
+      with allocation as (select hashtextextended(jsonb_build_array(
+        'environment-allocation'::text, ${lease.companyId}::uuid, ${lease.provider}::text, ${lease.providerLeaseId}::text
+      )::text, 0) as key)
+      select pg_terminate_backend(l.pid) as ended from pg_locks l, allocation
+      where l.locktype = 'advisory' and l.granted and l.objsubid = 1
+        and l.database = (select oid from pg_database where datname = current_database())
+        and l.classid::bigint = ((allocation.key >> 32) & 4294967295)
+        and l.objid::bigint = (allocation.key & 4294967295)`);
+    expect(owner?.ended).toBe(true);
+  }
+
   it("retries a run-release teardown at the next sweep after the releasing server dies", async () => {
     // Shape of a chaos incident: the run finished, its release claimed the lease
     // and called the provider, and the server was SIGKILLed before the reply.
@@ -6196,6 +6213,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       await new Promise(resolve => child.once("exit", resolve));
       const recorded = claimed.metadata?.pendingCleanupController as Record<string, unknown> | undefined;
       expect(recorded).toMatchObject({ attemptId });
+      await disconnectRemovalOwner(claimed);
       await db.update(environmentLeases).set({ metadata: { ...claimed.metadata,
         pendingCleanupController: { ...recorded, bootId: randomUUID(), pid: child.pid } } })
         .where(eq(environmentLeases.id, claimed.id));
@@ -6222,6 +6240,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
 
 
       const current = (await service.getLeaseById(seeded.reusableLease.id))!;
+      await disconnectRemovalOwner(current);
       const attemptId = randomUUID();
       await db.update(environmentLeases).set({ status: "pending_cleanup",
         metadata: { ...current.metadata, pendingCleanupAttemptId: attemptId },

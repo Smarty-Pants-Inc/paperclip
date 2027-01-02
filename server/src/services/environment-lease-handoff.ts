@@ -56,7 +56,10 @@ export function withoutReusableLeaseHandoff(metadata: Record<string, unknown> | 
 export function preserveReusableLeaseHandoff(previous: Record<string, unknown> | null,
   metadata: Record<string, unknown> | null | undefined) {
   const result = withoutReusableLeaseHandoff(metadata);
-  const proof = Object.fromEntries([outgoingKey, incomingKey]
+  // Same-row reacquisition and metadata refresh must not forget a newer
+  // server's retention marks, even when a provider doesn't echo them.
+  // A replacement mark already excludes the row from both writes.
+  const proof = Object.fromEntries([outgoingKey, incomingKey, "nativeHomeLeftOut", "lastCopyOfLostConversation"]
     .filter(key => Object.hasOwn(previous ?? {}, key)).map(key => [key, previous![key]]));
   return Object.keys(proof).length ? { ...result, ...proof } : result;
 }

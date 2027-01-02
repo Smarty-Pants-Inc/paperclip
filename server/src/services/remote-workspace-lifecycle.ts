@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, executionWorkspaces, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type EnvironmentLease } from "@paperclipai/shared";
+import { keepSandboxForNewerServer } from "./sandbox-retention-compatibility.fork.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readWorkspaceFilesUnavailable, WORKSPACE_FILES_UNAVAILABLE_MESSAGE } from "./workspace-files-unavailable.js";
 
@@ -100,7 +101,15 @@ export async function cleanupRemoteWorkspaceAllocation(input: {
       eq(environmentLeases.companyId, workspace.companyId), eq(environmentLeases.id, location.leaseId),
       eq(environmentLeases.environmentId, location.environmentId), eq(environmentLeases.providerLeaseId, location.providerLeaseId),
     ));
-    if (!destroyed(stored)) {
+    // After a confirmed stop, the retention obligation belongs to the
+    // lease. Detach the saved workspace instead of retrying its destruction
+    // forever. A pending stop or an uncommitted snapshot is not sufficient.
+    const retained = stored && stored.executionWorkspaceId === workspace.id && hasRemoteTerminationReceipt(stored)
+      && (stored.metadata?.remoteExecutionTermination as { state?: unknown })?.state === "stopped"
+      && !stored.metadata?.sandboxWakeAttempt && await keepSandboxForNewerServer(input.db, stored, {
+        condition: sql`${environmentLeases.executionWorkspaceId} = ${workspace.id} and ${environmentLeases.status} = ${stored.status}`,
+      });
+    if (!destroyed(stored) && !retained) {
       const released = await input.destroyLease({ companyId: workspace.companyId, workspaceId: workspace.id,
         leaseId: location.leaseId, environmentId: location.environmentId, providerLeaseId: location.providerLeaseId });
       if (!destroyed(released)) throw new Error("remote_workspace_cleanup_unconfirmed");

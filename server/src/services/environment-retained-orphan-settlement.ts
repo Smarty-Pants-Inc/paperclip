@@ -8,6 +8,7 @@ import type { OwnerProof } from "./owner-proof.js";
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY, prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import { homeDeadlineSql, sandboxRetention, sandboxRetentionSql } from "./sandbox-retention-compatibility.fork.js";
 import { replacedSandboxUnsaved } from "./replaced-sandbox-cleanup.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 
@@ -92,6 +93,7 @@ export function abandonedWarmSandboxCondition() {
     or(
       sql`${environmentLeases.status} = 'failed'`,
       and(sql`${environmentLeases.status} = 'released'`, taskMovedToAnotherWorkspace()),
+      sql`${environmentLeases.metadata}#>>'{orphanedRunLeaseRecovery,homeLeftOut}' = 'true'`,
     ),
     newestRowForSandbox(),
   );
@@ -132,15 +134,22 @@ export function softlyHeldSql(now?: Date) {
 /** Pure row-local metadata holds that require zero table/workspace lookups. */
 function localAlwaysHeldSql() {
   return sql`(${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain',
-      'workspaceRestoreRecovery', 'workspaceRecoveryCleanup']
+      'workspaceRestoreRecovery']
+    -- A queued removal converted to a home stop still has its old cleanup
+    -- receipt. The new stop replaces that attempt, not the duty at expiry.
+    or (${environmentLeases.metadata} ? 'workspaceRecoveryCleanup'
+      and not coalesce(${environmentLeases.metadata}->>'sandboxHomeStopRequestId'
+        = ${environmentLeases.metadata}#>>'{sandboxStopAndRetainReceipt,requestId}', false))
     -- Fork: the marker holds a sandbox to be kept, not one that was replaced and is to be removed.
     or (${environmentLeases.metadata} ? ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY} and not ${reusableSandboxRetiredSql()})
     or coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'true'
     or coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending', false))`;
 }
 
-function alwaysHeldSql() {
+function alwaysHeldSql(now?: Date) {
   return sql`(${localAlwaysHeldSql()}
+    -- A superseded running box still needs its first stop.
+    or (${environmentLeases.status} <> 'retained' and ${sandboxRetentionSql(now)} is not null)
     or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
     or coalesce((select run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
     -- A prepared native workspace bound to this exact sandbox, for a run with
@@ -180,7 +189,7 @@ function alwaysHeldSql() {
 /** Retained orphans that nothing appears to reference now. */
 // The listing is built once, so it reads the database clock.
 export function releasableRetainedOrphanCondition(now?: Date) {
-  return onlyForRetainedOrphans(sql`not ${alwaysHeldSql()} and not (${softlyHeldSql(now)})`);
+  return onlyForRetainedOrphans(sql`not ${alwaysHeldSql(now)} and not (${softlyHeldSql(now)})`);
 }
 
 function retainedOrphanCandidateCondition() {
@@ -209,6 +218,7 @@ function onlyForRetainedOrphans(
     // and no remaining binding. Reject bound workspaces before opening lease metadata.
     // Keep the exact move, newest-row and hold checks (and the locked recheck) intact.
     sql`case when ${environmentLeases.status} = 'failed' or ${environmentLeases.leasePolicy} = 'ephemeral'
+      or ${environmentLeases.metadata}#>>'{orphanedRunLeaseRecovery,homeLeftOut}' = 'true'
       or (${environmentLeases.executionWorkspaceId} is not null and
         (${environmentLeases.companyId}, ${environmentLeases.executionWorkspaceId}) not in
           (select company_id, execution_workspace_id from issues
@@ -223,11 +233,19 @@ function onlyForRetainedOrphans(
 export async function nextRetainedOrphanDueAt(db: Db, now: Date): Promise<Date | null> {
   const [row] = await db.select({ due: sql<string | null>`min(${environmentLeases.expiresAt})` }).from(environmentLeases)
     .where(onlyForRetainedOrphans(
-      sql`not ${alwaysHeldSql()} and ${softlyHeldSql(now)}`,
+      sql`not ${alwaysHeldSql(now)} and ${softlyHeldSql(now)}`,
       retainedOrphanSandboxCondition(),
       sql`${environmentLeases.expiresAt} is not null`,
     ));
-  return row?.due ? new Date(row.due) : null;
+  // The provider's lease deadline and an omitted home's deadline are
+  // independent. Only finite, future times can schedule a new pass.
+  const homes = db.select({ until: sql<string>`${homeDeadlineSql()}`.as("until") })
+    .from(environmentLeases).where(onlyForRetainedOrphans(sql`true`, undefined,
+      sql`${environmentLeases.status} <> 'retained'`)).as("homes");
+  const [home] = await db.select({ due: sql<string | null>`min(${homes.until})` }).from(homes)
+    .where(sql`isfinite(${homes.until}) and ${homes.until} > ${now.toISOString()}::timestamptz`);
+  const next = Math.min(row?.due ? Date.parse(row.due) : Infinity, home?.due ? Date.parse(home.due) : Infinity);
+  return Number.isFinite(next) ? new Date(next) : null;
 }
 
 /**
@@ -310,8 +328,12 @@ async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promis
   if (metadata.sandboxStopAndRetain !== undefined) return "stop_and_retain_intent";
   if (metadata.pendingCleanupInFlight === true) return "cleanup_claim_in_flight";
   if (metadata.workspaceRestoreRecovery !== undefined) return "workspace_restore_recovery";
-  if (metadata.workspaceRecoveryCleanup !== undefined) return "workspace_recovery_cleanup";
+  if (metadata.workspaceRecoveryCleanup !== undefined && (typeof metadata.sandboxHomeStopRequestId !== "string"
+      || metadata.sandboxHomeStopRequestId !== (metadata.sandboxStopAndRetainReceipt as { requestId?: unknown } | undefined)?.requestId)) {
+    return "workspace_recovery_cleanup";
+  }
   if (metadata[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] !== undefined && !reusableSandboxRetired(lease)) return "kept_after_replacement";
+  if (lease.status !== "retained" && await sandboxRetention(tx, lease, now)) return "sandbox_retained";
   if (await replacedSandboxUnsaved(tx, lease)) return "replaced_sandbox_unsaved";
   const shutdown = metadata.legacyShutdownWorkspaceSettlement as Record<string, unknown> | undefined;
   if (shutdown?.state === "pending") return "legacy_shutdown_fence";
