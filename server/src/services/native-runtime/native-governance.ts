@@ -294,7 +294,9 @@ export async function waitIsOver(input: { db: Db; companyId: string; issueId: st
 export async function personAsked(input: { db: Db; companyId: string; issueId: string; runId: string; agentId: string }): Promise<boolean> {
   const [run] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .innerJoin(agentWakeupRequests, directBoardWake(input, heartbeatRuns.wakeupRequestId))
-    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+    // The person's answer to a card starts a run with a comment's reason, but it names no comment: that is no message.
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+      sql`${agentWakeupRequests.payload}->>'commentId' is not null`)).limit(1);
   return Boolean(run);
 }
 
