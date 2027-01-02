@@ -38,6 +38,7 @@ import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleRe
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
+import { modelChangedSinceRefusal } from "../../../services/native-runtime/model-rejected-retry.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
 import { SAVED_CONVERSATION_UNREAD_ACTION, unreadSaveOf } from "../../../services/native-runtime/unread-saved-conversation.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
@@ -2400,8 +2401,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           run.runtimeModeResolvedAt === null && run.startedAt === null && run.processStartedAt === null &&
           run.processPid === null && run.processGroupId === null &&
           cancellation?.source === "operator" && cancellation.expected;
-        runSnapshot.configurationRestored = Boolean(issueRow && await projectGitAuthorizationService(tx as unknown as Db)
-          .hasAcceptedPreparationAuthorization(input.companyId, issueRow.id, run));
+        // Fork: the same after a refused model that somebody changed while the start was still opening. No later change comes
+        // then, and what was written meanwhile would wait for good.
+        runSnapshot.configurationRestored = Boolean(issueRow && (await projectGitAuthorizationService(tx as unknown as Db)
+          .hasAcceptedPreparationAuthorization(input.companyId, issueRow.id, run) || await modelChangedSinceRefusal(tx, run, issueRow)));
         // Only the original release is the Stop. A later stranded-queue pass
         // has already checked its own authority (e.g. a settled hold and its
         // exact waiting wakes). Preserve its existing dispatched-Stop rule.

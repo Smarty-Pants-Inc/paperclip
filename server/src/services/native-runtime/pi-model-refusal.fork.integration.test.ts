@@ -3,9 +3,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ne, sql } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, environments, environmentLeases, heartbeatRuns,
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environments, environmentLeases, heartbeatRuns,
   issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
@@ -99,7 +100,8 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
   realProcessIt.each(["resume only", "unavailable", "same pack", "successor pack", "reset", "missing", "authentication", "quota_exhausted", "policy", "started",
     "reason not saved", "warm", "warm, last answer on another server",
     "warm, last answer on another server and without a record of its settings",
-    "warm, last turn failed", "warm, last turn stopped"])("selects the conversation: %s", async scenario => {
+    "warm, last turn failed", "warm, last turn stopped", "written during the refusal", "warm, written during the refusal",
+    "model put back later, written during the refusal", "the task's own model, written during the refusal"])("selects the conversation: %s", async scenario => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const warm = scenario.startsWith("warm"), moved = scenario.includes("on another server"), unrecorded = scenario.includes("without a record");
     const ended = scenario === "warm, last turn failed" ? "failed" : scenario === "warm, last turn stopped" ? "cancelled" : null;
@@ -184,6 +186,13 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
       const normalizedSessionId = execution.session.normalizedSessionId!;
       const ready = (async () => {
         const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        if (!warm && transports.length) {
+          // This turn follows the one before it at once: wake() hasn't closed that one's Runner and restored its journal yet.
+          await Promise.allSettled(transports.splice(0).map(bundle => bundle.transport.close()));
+          const [before] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId), ne(heartbeatRuns.id, runId)))
+            .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+          await restoreNativeRunnerCheckpoint(db, { companyId, issueId, runId: before!.id }, directory);
+        }
         if (refusedRunId && ["same pack", "successor pack"].includes(scenario)) {
           // A second controller has only the database journal; the Runner's lifecycle
           // is in the retained workspace. Read the real daemon's bytes through the
@@ -258,14 +267,19 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
     } });
     let skip = 0;
     const frames = async () => (await readFile(join(root, "frames"), "utf8")).trim().split("\n").slice(skip).map(line => JSON.parse(line));
-    async function wake(body: string, model: string) {
-      await db.update(agents).set({ adapterConfig: { ...config, model } }).where(eq(agents.id, agentId));
-      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+    async function say(body: string) {
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner, body }).returning();
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
         requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
         contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      return comment!.id;
+    }
+    async function wake(body: string, model: string, meanwhile?: () => Promise<unknown>) {
+      await db.update(agents).set({ adapterConfig: { ...config, model } }).where(eq(agents.id, agentId));
+      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+      await say(body);
       await heartbeat.resumeQueuedRuns();
+      await meanwhile?.();
       await heartbeat.drainActiveRunExecutions();
       if (ended) {
         const [latest] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
@@ -334,6 +348,43 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
       if (ended === "cancelled") await db.update(heartbeatRuns).set({ status: ended }).where(eq(heartbeatRuns.id, first.run.id));
       else expect(first.run.status).toBe(ended);
       skip = 2;
+    }
+    if (scenario.endsWith("written during the refusal")) {
+      // The start with the unknown model is still opening. The person puts the model back and writes at once.
+      let later = "";
+      const putBackLater = scenario.startsWith("model put back later");
+      // In a chat the model is chosen for the task, not for its agent.
+      const own = scenario.startsWith("the task's own model");
+      const choose = (model: string | null) => db.update(issues).set({ assigneeAdapterOverrides: model ? { adapterConfig: { model } } : null }).where(eq(issues.id, issueId));
+      if (own) await choose(changed);
+      const starting = () => vi.waitFor(async () => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+        expect(run!.id).not.toBe(first.run.id);
+        expect(run!.status).toBe("running");
+      }, { timeout: 10_000, interval: 20 });
+      await wake(question, own ? original : changed, async () => {
+        await starting();
+        if (own) await choose(null);
+        else if (!putBackLater) await db.update(agents).set({ adapterConfig: config }).where(eq(agents.id, agentId));
+        later = await say("And the grey parcel?");
+      });
+      const settle = async () => { for (let pass = 0; pass < 3; pass++) { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); } };
+      await settle();
+      if (putBackLater) {
+        // With the refused model still set nothing starts by itself. Her next message after the change takes the waiting one along.
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(2);
+        await db.update(agents).set({ adapterConfig: config }).where(eq(agents.id, agentId));
+        await say("Any news?");
+        await settle();
+      }
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt));
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)).orderBy(asc(agentWakeupRequests.requestedAt));
+      console.info("AFTER", JSON.stringify({ runs: runs.map(run => [run.status, run.errorCode, run.nativeSessionId === first.run.nativeSessionId]),
+        wakes: wakes.map(wake => [wake.status, wake.reason, wake.payload?.executionWait ?? null, wake.payload?.commentId === later, Object.keys(wake.payload ?? {})]) }));
+      expect(runs.map(run => [run.status, run.errorCode])).toEqual([["succeeded", null], ["failed", "native_provider_model_rejected"], ["succeeded", null]]);
+      expect(runs[2]!.nativeSessionId).toBe(first.run.nativeSessionId);
+      expect(queuedCommentIdsFromRunContext(runs[2]!.contextSnapshot)).toContain(later);
+      return;
     }
     const second = await wake(question, changed);
     if (scenario === "reason not saved") {
