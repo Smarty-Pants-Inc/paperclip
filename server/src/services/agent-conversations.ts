@@ -7,6 +7,7 @@ import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
 import { postgresErrorCode } from "./transient-lock-contention.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { savedDecision, savedReceiptCurrent } from "./saved-receipt-authority.js";
+import { currentCrashReceipt } from "./native-runtime/crash-start-moved.fork.js";
 import { automaticCrashResume, crashDecisionCurrent } from "./native-runtime/native-terminal-hold.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -199,7 +200,7 @@ export async function prepareConversationTurn(
     const recorded = saved?.kind === "recorded";
     if (recorded && !await savedReceiptCurrent(tx as unknown as Db, issue, run.agentId, saved, run.id, true))
       throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
-    if (automaticCrashResume(context) && (!crashDecisionCurrent(issue, context) || issue.assigneeAgentId !== run.agentId ||
+    if (automaticCrashResume(context) && (!crashDecisionCurrent(issue, await currentCrashReceipt(tx as unknown as Db, issue.companyId, context), run.id) || issue.assigneeAgentId !== run.agentId ||
         issue.conversationAgentId !== run.agentId || issue.executionRunId !== run.id ||
         (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id))) {
       throw new StaleExecutionContinuationError("continuation_task_ownership_changed");

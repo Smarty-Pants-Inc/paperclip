@@ -15,7 +15,7 @@ export const CRASH_START_LIMIT_MS = 20 * 60_000;
 /** Whether the page shows that wait: somebody waits for the start after this fall. It goes on by itself, so there is nothing to retry. */
 export function crashStartWaitShown(task: { status: string }, run: { status: string; errorCode: string | null; finishedAt?: Date | null },
   waits: Array<{ executionWaitReason?: string | null } | undefined>, now: number): boolean {
-  return task.status === "in_progress" && run.status === "failed" && run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && !!run.finishedAt
+  return ["todo", "in_progress"].includes(task.status) && run.status === "failed" && run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && !!run.finishedAt
     && now - run.finishedAt.getTime() < CRASH_START_LIMIT_MS && waits.some(wait => wait?.executionWaitReason === CRASH_START_WAIT);
 }
 

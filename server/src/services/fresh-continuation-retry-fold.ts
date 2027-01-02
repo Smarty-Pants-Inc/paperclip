@@ -266,9 +266,9 @@ export async function takeCancelledCrashStart(tx: Db, run: typeof heartbeatRuns.
   const context: Record<string, unknown> = { ...kept, ...undeliveredContinuationContext(continuation, kept), requireSameSession: true };
   if (before.wakeReason === "issue_continuation_needed") {
     // Nobody asked for it: it goes on only while the task's decision stays what it was (automaticTurnStillOwned).
-    const [task] = await tx.select({ version: issues.statusVersion, decision: issues.lastStatusDecisionId }).from(issues)
+    const [task] = await tx.select({ version: issues.statusVersion, decision: issues.lastStatusDecisionId, status: issues.status }).from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-    Object.assign(context, { crashStatusVersion: task!.version, crashStatusDecisionId: task!.decision });
+    Object.assign(context, { crashStatusVersion: task!.version, crashStatusDecisionId: task!.decision, ...(task!.status === "todo" ? { crashTaskStatus: "todo" } : {}) });
   }
   await tx.update(heartbeatRuns).set({ contextSnapshot: context }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
   await deliverContinuationAsRun(tx, { companyId, issueId, runId: run.id, continuation });

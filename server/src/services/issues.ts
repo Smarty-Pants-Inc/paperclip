@@ -90,6 +90,7 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible-user.js";
 import { carryRecordedRestart, savedDecision, savedRunCurrent } from "./saved-receipt-authority.js";
+import { carryCrashStart } from "./native-runtime/crash-start-moved.fork.js";
 import { dependencyCheckoutVersion, hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
   activeBlockerRunStatusCondition,
@@ -14663,7 +14664,7 @@ export function issueService(db: Db) {
         const assigneeChanged = (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
         if ((actorUserId || actorAgentId) && !assigneeChanged && patch.status &&
-            await carryRecordedRestart(tx, receiptExisting, patch.status)) {
+            (await carryRecordedRestart(tx, receiptExisting, patch.status) || await carryCrashStart(tx as unknown as Db, receiptExisting, patch.status))) {
           // A return to todo must not drop the waiting restart's own claim.
           delete patch.checkoutRunId;
           delete patch.executionRunId;

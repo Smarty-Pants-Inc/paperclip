@@ -52,7 +52,7 @@ import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { approvedPlanNeedsNewConversation } from "../services/native-runtime/approved-plan-conversation.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
-import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
 import { cancelledAtDispatch } from "../services/fresh-continuation-eligibility.js";
 import { hasNewerIssueRun } from "../services/native-runtime/native-run-ownership.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
@@ -5277,7 +5277,11 @@ export function issueRoutes(
     // Clients often send every field, so a repeated blocker list or policy is no decision either: only a changed one is.
     // The task's timer is stored in its policy. It says when to look again, so a change of the timer alone is no decision.
     const policy = input.changes?.executionPolicy;
-    const decidesTask = input.statusChanged || input.assigneeChanged || input.changes?.blockedByIssueIds
+    // Nor is a move between To do and In progress, when that start went along with it (carryCrashStart).
+    const startWentAlong = input.statusChanged && !input.assigneeChanged && isSystemHeldProviderCrash(activeRecoveryAction)
+      && ["todo", "in_progress"].includes(input.issue.status)
+      && crashDecisionCurrent(input.issue, (await recoveryActionsSvc.getActiveForIssue(input.issue.companyId, input.issue.id, dbOrTx))?.evidence ?? {});
+    const decidesTask = (input.statusChanged && !startWentAlong) || input.assigneeChanged || input.changes?.blockedByIssueIds
       || (policy && policiesDifferBesidesMonitor(policy.from, policy.to))
       || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
     // A newer run owns the next wake, except when the execution gate refused it before it started.

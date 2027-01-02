@@ -50,6 +50,7 @@ import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
 import { SAVED_CONVERSATION_UNREAD_ACTION, unreadSaveOf } from "../../../services/native-runtime/unread-saved-conversation.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
+import { withCurrentCrashReceipt } from "../../../services/native-runtime/crash-start-moved.fork.js";
 import { AWAITS_REVIEW_STOP_KEY, automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
@@ -1777,7 +1778,7 @@ async function recordNativeTerminalRecoveryIfNeeded(
   if (run.errorCode === ANSWERED_FROM_ALARM) return false;
   // A stale automatic start that never reserved a turn cannot replace the
   // person's newer decision with a reconciliation hold during release.
-  if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, run)) return true;
+  if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, await withCurrentCrashReceipt(tx, run))) return true;
   // A committed task decision stands. A cancellation receipt alone still needs explicit new input.
   const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx) }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id),
