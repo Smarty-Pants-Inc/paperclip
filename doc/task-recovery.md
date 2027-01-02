@@ -70,8 +70,8 @@ the people, the environment and the task's own settings what the start asks
 A warning never promises a reset: a late save can let the run resume. A new
 session gets a bounded handoff, not a full replay. Its notice and first turn use
 the reason found at launch. Lists fetch the task before acting. If it shows another
-attempt, none or a hold, they send the press without a warning: the server
-refuses it and says why. Run Retry first
+attempt or a hold, they give that as the reason and send nothing, so that a hold
+that ends meanwhile starts no work. Run Retry first
 checks the exact-run gates with `POST /agents/:id/check-run-retry` (same input
 as a failed-run wakeup, plus `payload.issueId`). This starts nothing. A matching
 ordinary task offer uses the task endpoint with its own authorization. Other

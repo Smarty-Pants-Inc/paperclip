@@ -235,33 +235,52 @@ test("a card for a failed run says it at the first press, and the second one ret
   await submit(() => retry.click());
 });
 
-// A warning there would name a Retry that can't start, and in the Inbox it would send the person to the other agent's try.
-test("when the task has gone on to another agent, one press in a list brings the server's reason", async ({ page, request }, info) => {
-  const { root, presses, submit } = await failedTry(page, request, "todo", "handed on");
+// The page knows that nothing can start there. It says so and sends nothing: what it knows could change on the way.
+test("when the task has gone on to another agent, one press in a list brings the reason", async ({ page, request }, info) => {
+  const { root, presses } = await failedTry(page, request, "todo", "handed on");
   const reason = page.getByText("This attempt was already replaced, so Retry did not start new work.").first();
   await page.goto(`${root}/inbox/all`);
   const row = page.locator("div.group").filter({ hasText: "Alpha" }).filter({ has: page.getByRole("button", { name: "Retry", exact: true }) });
-  await submit(() => row.getByRole("button", { name: "Retry", exact: true }).filter({ visible: true }).click({ timeout: 30_000 }));
+  await row.getByRole("button", { name: "Retry", exact: true }).filter({ visible: true }).click({ timeout: 30_000 });
   await expect(reason).toBeVisible();
   await expect(page).toHaveURL(/\/(inbox\/all|issues\?view=everything)$/);
   await page.screenshot({ path: info.outputPath("row.png") });
-  presses.length = 0;
   await page.goto(`${root}/decisions?view=all`);
-  await submit(() => page.getByRole("button", { name: /^Retry( run)?$/ }).first().click({ timeout: 30_000 }));
+  await page.getByRole("button", { name: /^Retry( run)?$/ }).first().click({ timeout: 30_000 });
   await expect(reason).toBeVisible();
   await expect(page.getByText("Retry may start a new conversation")).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("card.png") });
+  expect(presses, "nothing was sent").toEqual([]);
 });
 
-test("a card for a held task says at the first press that the hold stops Retry", async ({ page, request }, info) => {
-  const { root, taskId, presses } = await failedTry(page, request, "todo");
-  await json(await request.post(`/api/issues/${taskId}/tree-holds`, { data: { mode: "pause", reason: "Wait for the new figures" } }));
+test("a card for a held task names the hold, and a hold that ends meanwhile starts nothing", async ({ page, request }, info) => {
+  const { root, taskId, presses, submit } = await failedTry(page, request, "todo");
+  const { hold } = await json(await request.post(`/api/issues/${taskId}/tree-holds`, { data: { mode: "pause", reason: "Wait for the new figures" } }));
+  // The page has read the hold. Somebody releases it before the page goes on.
+  let pressed = false, released = false;
+  await page.route(url => url.pathname === `/api/issues/${taskId}`, async route => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const response = await route.fetch(), task = await response.json();
+    if (pressed && !released && task.interruption?.retryRefusal) {
+      released = true;
+      await json(await request.post(`/api/issues/${taskId}/tree-holds/${hold.id}/release`, { data: { reason: "The figures are there", metadata: { wakeAgents: false } } }));
+    }
+    await route.fulfill({ response, json: task });
+  });
   await page.goto(`${root}/decisions?view=all`);
-  await page.getByRole("button", { name: /^Retry( run)?$/ }).first().click({ timeout: 30_000 });
+  const retry = page.getByRole("button", { name: /^Retry( run)?$/ }).first();
+  await expect(retry).toBeVisible({ timeout: 30_000 });
+  pressed = true;
+  await retry.click();
   await expect(page.getByText(/^Retry is unavailable\. This task is on hold/).first()).toBeVisible();
-  await expect(page.getByText("Retry may start a new conversation")).toHaveCount(0);
-  expect(presses).toHaveLength(1);
+  expect(released).toBe(true);
+  expect(presses, "nothing was sent").toEqual([]);
   await page.screenshot({ path: info.outputPath("held.png") });
+  // The next press is an ordinary one: first the warning, then the Retry.
+  await retry.click();
+  await expect(page.getByText(`${WORDS} Press Retry again to go on.`)).toBeVisible();
+  expect(presses, "nothing has started yet").toEqual([]);
+  await submit(() => retry.click());
 });
 });
 }

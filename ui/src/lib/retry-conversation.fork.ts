@@ -1,7 +1,7 @@
 import { agentsApi } from "../api/agents";
 import { ApiError } from "../api/client";
 import { issuesApi } from "../api/issues";
-import { taskRetryNotStartedReason } from "../hooks/useTaskRetry";
+import { STALE_TASK_RETRY_MESSAGE, taskRetryNotStartedReason } from "../hooks/useTaskRetry";
 import { createUuid } from "./uuid";
 
 const uncertain = "Retry may start a new conversation. The agent may not have all of its earlier work.";
@@ -12,11 +12,14 @@ async function offerFor(issueId: string, runId: string) {
   return interruption?.observedRunId === runId && !interruption.retryAction ? interruption : null;
 }
 
-/** What a list says before its press. Nothing where the task shows another attempt, none or a hold: the server
- * refuses that press and says why, so a warning would only keep the answer back. */
+/** What a list says before its press. A press that the task already refuses gets the reason here and isn't sent: the hold
+ * could end before it arrives, and it would begin a new conversation without a word. Without any attempt nothing can begin:
+ * there the server answers. */
 export async function retryConversationWarning(issueId: string, runId: string) {
   const { interruption } = await issuesApi.get(issueId);
-  if (interruption?.observedRunId !== runId || interruption.retryRefusal) return undefined;
+  if (!interruption?.observedRunId) return undefined;
+  if (interruption.retryRefusal) throw new Error(interruption.retryRefusal.message);
+  if (interruption.observedRunId !== runId) throw new Error(STALE_TASK_RETRY_MESSAGE);
   const offer = interruption.retryAction ? null : interruption;
   return offer?.retryConversation?.message ?? (offer?.canRetry ? undefined : uncertain);
 }

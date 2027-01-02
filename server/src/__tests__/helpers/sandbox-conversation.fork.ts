@@ -235,7 +235,7 @@ createServer(outer => {
       end.on("close", () => sockets.delete(end));
       end.on("error", () => { outer.destroy(); inner.destroy(); });
     }
-    hearsUntilDeaf(outer, inner);
+    hearsUntilDeaf(pid, outer, inner);
     outer.pipe(inner).pipe(outer);
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
