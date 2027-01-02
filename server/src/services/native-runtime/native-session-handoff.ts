@@ -11,7 +11,8 @@ import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { takenBackByStop } from "../person-stop-result.js";
 import { messagesKeptForTheirOwnRun } from "../heartbeat/waiting-try-person.fork.js";
-import { earlierConversationNotice, noEarlierConversation, type ConversationRecipient } from "./earlier-conversation.fork.js";
+import { cutTurnRecord } from "./cut-turn-record.fork.js";
+import { cutTurnBefore, earlierConversationNotice, noEarlierConversation, type ConversationRecipient } from "./earlier-conversation.fork.js";
 import { lastTurnWasNotSaved, unsavedLastTurnHandoff } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
@@ -258,8 +259,11 @@ export async function buildNativeSessionHandoff(input: {
   // Fitted after every slot above, into the bytes they leave (renderNativeSessionHandoff).
   const earlier: HandoffEntry[] = [];
   recent.slice(LIMIT, LIMIT + EARLIER_LIMIT).forEach(row => addComment(row, "message", earlier));
-  const conversation = recipient ? await earlierConversationNotice(db, { ...input, recipient, values: mask.values, after: boundary?.createdAt, boundaryId: issue.boundaryId,
-    generation: issue.conversationAgentId ? issue.generation : null }).catch(() => null) : null;
+  const before = recipient && { ...input, recipient, values: mask.values, after: boundary?.createdAt, boundaryId: issue.boundaryId, generation: issue.conversationAgentId ? issue.generation : null };
+  const conversation = before ? await earlierConversationNotice(db, before).catch(() => null) : null;
+  // Fork: the record of a turn that was cut off is there also when its file isn't.
+  const cut = before ? await cutTurnBefore(db, before).catch(() => null) : null;
+  const record = before && cut ? await cutTurnRecord(db, { companyId, runId: before.recipient.runId, cut }) : null;
   if (!entries.length && !conversation) return null;
   const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
   // Give each indispensable category an early slot before filling the budget
@@ -273,7 +277,7 @@ export async function buildNativeSessionHandoff(input: {
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
   const lost = await lastTurnWasNotSaved(db, input), why = lost ? unsavedLastTurnHandoff(lost) : undefined; // Fork
-  const done = conversation ?? undefined; // Fork
+  const done = [conversation, record].filter(Boolean).join("\n") || undefined; // Fork
   return renderNativeSessionHandoff({ why, done, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),

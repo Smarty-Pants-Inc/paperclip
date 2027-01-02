@@ -434,6 +434,14 @@ async function readEarlier(db: Db, input: Handoff, signal: AbortSignal, until: n
   return { name: `${prior.id}.jsonl`, ...copy, answered, prior };
 }
 
+/** The turn before this start, if it was cut off and this start may know of it: by the same questions as for its file. */
+export async function cutTurnBefore(db: Db, input: Handoff): Promise<string | null> {
+  const { target } = input.recipient;
+  if (!input.responsibleUserId || target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask || await leftOut(db, input.responsibleUserId)) return null;
+  const prior = await priorTurn(db, input);
+  return "reason" in prior || prior.status === "succeeded" || await refusal(db, input, prior) ? null : prior.id;
+}
+
 /** A late read cannot place a file or log a second outcome after timeout. */
 async function deliver(db: Db, input: Handoff, signal: AbortSignal, until: number) {
   const { recipient } = input, { target } = recipient;

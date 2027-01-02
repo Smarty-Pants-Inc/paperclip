@@ -7,6 +7,8 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { activityLog, agents, authUsers, companyMemberships, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
@@ -14,6 +16,8 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/cut-line-refusing-sandbox-provider.fork.js";
 import { serverWorksUntil } from "../../__tests__/helpers/cut-line-server-background-work.fork.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
+import { agentRoutes } from "../../routes/agents.js";
+import { cutTurnRecord } from "./cut-turn-record.fork.js";
 import { nobodyAsksForNew } from "./last-saved-turn-pin.fork.js";
 import { holdAgentStarts } from "../../__tests__/helpers/hold-agent-starts.fork.js";
 
@@ -21,6 +25,8 @@ const FIRST = "Check March.", CUT = "Check April too.", NEXT = "Check June as we
 const TOLD = "The connection to your last turn broke in the middle of it, and you don't remember that turn.";
 const ELSEWHERE = "Its last commands may have run, and it may already have acted elsewhere: comments, pull requests, messages.";
 const PERSON = "The connection to the agent’s computer broke in the middle of the last answer. Your agent continues on another computer, but doesn’t remember what it did there. Some of its last files may be missing.";
+
+const RECORD = /The server has the record of that turn.*?`GET (\/api\/heartbeat-runs\/([0-9a-f-]{36})\/events\?afterSeq=\d+&limit=200)`/;
 
 describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a start in another sandbox", () => {
   const fixture = nativeRestartFixture();
@@ -102,6 +108,12 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     return { opens, said: turns.at(-1)!, turns, last, told, seen: JSON.stringify({ opens, before: turns.map(turn => turn.before), told,
       runs: (await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"} ${run.nativeSessionId} fresh=${run.contextSnapshot?.forceFreshSession} back=${(run.runnerProfileJson?.lastSavedTurn as { missingRunIds?: string[] } | undefined)?.missingRunIds?.length ?? "no"} ${run.error ?? ""}`) }, null, 1) };
   };
+  /** The agent follows the address with its own run's token, as it would with its tool. */
+  const readsRecord = async (runId: string, path: string) => {
+    const actor = { type: "agent", source: "agent_jwt", agentId: t.agentId, companyId: t.companyId, runId };
+    const app = express().use((req, _res, next) => { Object.assign(req, { actor }); next(); }).use("/api", agentRoutes(t.db, { pluginWorkerManager: t.pluginWorkerManager }));
+    return request(app).get(path);
+  };
   const anotherTurn = async () => (await t.turns()).length > 2;
 
   boxIt.each(["nobody writes", "a message joins the server's own start", "the server had asked for a new conversation, only because the turn did not end", "the old sandbox is still awake at first", "nobody writes and the old sandbox is destroyed", "another server takes the message and the start"])("goes on from the last saved turn when %s", async who => {
@@ -136,6 +148,10 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     expect.soft(said.before, "it knows the saved turn").toBe(1);
     expect.soft(said.text).toContain(TOLD);
     expect.soft(said.text, "so that nothing is done twice").toContain(ELSEWHERE);
+    const [, path, run] = said.text!.match(RECORD) ?? [];
+    expect.soft(run, "where the record of the turn is that it doesn't remember").toBe(cut.id);
+    expect.soft(said.text, "and up to when it remembers").toContain(`What you remember ends on ${first.finishedAt!.toISOString().slice(0, 16).replace("T", " at ")} UTC.`);
+    if (path) expect.soft((await readsRecord(last.id, path)).body.map((step: { eventType: string }) => step.eventType)).toContain("turn.started");
     expect.soft(said.text!.split(CUT), "the words of the turn that was cut off, once").toHaveLength(2);
     if (who.startsWith("the old sandbox")) expect.soft(looks, "it was asked again").toBeGreaterThan(2);
     else if (!who.startsWith("nobody writes")) expect.soft(said.text!.split(NEXT), "the new message, once").toHaveLength(2);
@@ -379,6 +395,21 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     expect(after[0]!.before, seen).toBe(0);
     expect(after.some(turn => turn.thread === turns[0]!.thread), "nobody goes on in the old conversation").toBe(false);
     expect(after.map(turn => turn.text).join()).not.toContain(TOLD);
+    const [, path, run] = after[0]!.text!.match(RECORD) ?? [];
+    if (why.startsWith("the message")) expect(after.filter(turn => turn.text!.includes(NEXT)).map(turn => RECORD.test(turn.text!)), "nobody is sent to another person's turn").not.toContain(true);
+    else {
+      expect(run, "where the record of the turn is that it doesn't remember").toBe(cut.id);
+      const reader = (await t.runs()).find(started => started.nativeSessionId && started.nativeSessionId !== cut.nativeSessionId)!, answer = await readsRecord(reader.id, path!);
+      expect(answer.status, JSON.stringify(answer.body).slice(0, 300)).toBe(200);
+      expect(answer.body.map((step: { eventType: string }) => step.eventType)).toContain("turn.started");
+      // The route refuses an agent with low trust, so no record is named to it.
+      const named = () => cutTurnRecord(t.db, { companyId: t.companyId, runId: reader.id, cut: cut.id });
+      expect(await named()).toContain(path);
+      await t.db.update(agents).set({ permissions: { trustPreset: "low_trust_review", authorizationPolicy: {
+        trustBoundary: { mode: "low_trust_review", companyId: t.companyId, issueIds: [t.issueId], allowedAgentIds: [t.agentId] } } } }).where(eq(agents.id, t.agentId));
+      expect((await readsRecord(reader.id, path!)).status).toBe(403);
+      expect(await named()).toBeNull();
+    }
     if (why.startsWith("the message")) expect(after.some(turn => turn.text!.includes(NEXT)), "the message is heard").toBe(true);
     expect(told.filter(body => body === PERSON), seen).toEqual([]);
   }, 600_000);
