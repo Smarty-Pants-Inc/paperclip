@@ -22374,9 +22374,10 @@ async function executePaperclipNativeSessionAttempt(
         // Fork: a start that only answers a comment runs on a task that another one blocks.
         const answeredBlockedTask = crashSession !== null && failureTask?.status === "blocked" && !failureTask.checkoutRunId
           && answersPersonOnBlockedTask(updatedRun);
-        // Fork: somebody moved the task to To do while this automatic start was being prepared, and it went along (crash-start-moved.fork.ts).
-        const movedToTodo = failureTask?.status === "todo" && failureTask.executionRunId === input.execution.binding.runId
-          && automaticCrashResume(updatedRun.contextSnapshot ?? {});
+        // Fork: somebody moved the task to To do while this start was being prepared. An automatic one went along (crash-start-moved.fork.ts). Any
+        // other lost its hold on the task by that, but what it had to bring still waits: the server goes on as if nobody had moved it.
+        const movedToTodo = failureTask?.status === "todo" && (automaticCrashResume(updatedRun.contextSnapshot ?? {})
+          ? failureTask.executionRunId === input.execution.binding.runId : crashSession !== null);
         const stillOwnsTask =
           (updatedRun.resultJson?.firstTurnDispatchCommitted === true || automaticTurnStillOwned(failureTask, await withCurrentCrashReceipt(tx as unknown as Db, updatedRun))) &&
           failureTask?.assigneeAgentId === input.execution.binding.agentId &&

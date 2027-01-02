@@ -48,7 +48,7 @@ describeEmbeddedPostgres("a message whose start fell, on a task that somebody mo
     holds: (await t.holds()).map(hold => [hold.cause, hold.status, hold.outcome, hold.evidence.continuationDelivery]), opens: await t.opens() });
 
   /** An answered turn, its computer asleep, and a message whose start falls: the model never answers the opening of the conversation. */
-  async function fallen() {
+  async function fallen(meanwhile?: () => Promise<void>) {
     t = await refusingSandboxTask(fixture);
     t.provider.reopenRecordedFolder = true;
     const [first] = await t.wake();
@@ -59,8 +59,14 @@ describeEmbeddedPostgres("a message whose start fell, on a task that somebody mo
     for (const box of t.boxes.values()) box.halt();
     await t.holdNextResume();
     await t.say(WORDS);
-    expect((await t.drain())[1], await seen()).toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
-    expect((await task()).status).toBe("in_progress");
+    if (meanwhile) {
+      const over = t.drain();
+      await expect.poll(async () => (await t.opens()).length, { timeout: 60_000 }).toBe(2);
+      await meanwhile();
+      await over;
+    }
+    expect((await t.runs().then(runs => meanwhile ? runs : t.drain()))[1], await seen()).toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
+    if (!meanwhile) expect((await task()).status).toBe("in_progress");
   }
 
   /** The server's own work for more than an hour, or until the message is heard. */
@@ -125,6 +131,13 @@ describeEmbeddedPostgres("a message whose start fell, on a task that somebody mo
     expect(await t.heard(WORDS), await seen()).toBe(1);
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
     expect(new Set((await t.opens()).map(open => open.thread)).size, await seen()).toBe(1);
+  }, 300_000);
+
+  boxIt("is answered when the task was moved before the start fell", async () => {
+    await fallen(() => move("todo"));
+    await later();
+    expect(await t.heard(WORDS), await seen()).toBe(1);
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
   }, 300_000);
 
   boxIt("control: waits on a task that a person puts into the backlog", async () => {
