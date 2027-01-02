@@ -37,7 +37,11 @@ export function hasModelRoom(room: ModelSlots | null | undefined, maker: ModelMa
 
 /** Read the singleton in the existing statement. No extra round trip (even with a cold settings cache),
  * no creating the settings row, and all controllers see a committed change on their next look. */
-const limits = sql`nullif(${instanceSettings.general}->'runSlotsByModel', '{}'::jsonb)`;
+const stored = sql`${instanceSettings.general}->'runSlotsByModel'`;
+// As the settings read them: a damaged limit drops them all, and one of a newer version counts for nothing. A cast of it would stop the line.
+const limits = sql`case when jsonb_typeof(${stored}) = 'object' and not jsonb_path_exists(${stored}, 'strict $.keyvalue()
+  ? (@.key == "claude" || @.key == "claudeHelpers" || @.key == "gpt").value
+  ? (@.type() != "number" || @ < 0 || @ > 9007199254740991 || @ != @.floor())') then nullif(${stored}, '{}'::jsonb) end`;
 export function modelLimitsSql() {
   return sql<ModelSlots | null>`(select ${limits} from ${instanceSettings} where ${instanceSettings.singletonKey} = 'default')`;
 }

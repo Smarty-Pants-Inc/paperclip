@@ -282,6 +282,27 @@ describe("free run slots by model maker", () => {
     } finally { await pool.$client.end(); }
   });
 
+  it.each([
+    ["a limit of a newer version", { claude: 1, claudeHelpers: 1, gpt: 1, later: 1 }, { claude: 1, claudeHelpers: 1, gpt: 1 }],
+    ["a limit that is a word", { claude: 1, claudeHelpers: 1, gpt: "many" }, undefined],
+    ["a limit below zero", { claude: -1 }, undefined],
+    ["a limit with a fraction", { claude: 0.5 }, undefined],
+    ["a list as a limit", { claude: [1] }, undefined],
+    ["a word instead of the limits", "many", undefined],
+  ])("keeps every other setting beside %s, and the line goes on", async (_why, stored, kept) => {
+    const others = { censorUsernameInLogs: true, feedbackDataSharingPreference: "allowed" };
+    await db.update(instanceSettings).set({ general: { ...others, runSlotsByModel: stored } });
+    const settings = instanceSettingsService(db), read = async () => (await settings.getReadOnly())!.general;
+    expect(await read()).toMatchObject(others);
+    expect((await read()).runSlotsByModel).toEqual(kept);
+    const first = await turn(claude), next = await turn(claude), s = server();
+    await s.drain();
+    expect(s.started).toEqual(kept ? [first.id] : [first.id, next.id]);
+    await settings.updateGeneral({ reasoningDisplayDefault: "folded" });
+    expect(await read()).toMatchObject({ ...others, reasoningDisplayDefault: "folded" });
+    expect((await read()).runSlotsByModel).toEqual(kept);
+  });
+
   it("counts only turns of agents with the engineer role, even if they have reports, except for personal work", async () => {
     await limits({ claude: 3, claudeHelpers: 1 });
     const design = await turn(claude, { agent: { role: "designer" } }), mine = await turn(claude, { person: true });
