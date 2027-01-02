@@ -1,7 +1,7 @@
 import { and, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
-import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { commentComesBack, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
@@ -43,7 +43,7 @@ export function savedDecision(run: Pick<Run, "contextSnapshot" | "wakeupRequestI
 export async function heldPersonDecision(tx: Db, task: Task, wake: Wake): Promise<SavedDecision | null> {
   const wait = parseObject(wake.payload?.executionWait);
   const holdId = wait.recoveryActionId;
-  if (typeof holdId !== "string" || wait.reason !== "execution_recovery" || wake.requestedByActorType !== "user") return null;
+  if (typeof holdId !== "string" || wait.reason !== "execution_recovery" || wake.requestedByActorType !== "user" && !commentComesBack(wake.payload)) return null;
   const [source] = await tx.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt,
     named: sql<boolean>`${issueRecoveryActions.evidence} ?| array['runId', 'sourceRunId']` })
     .from(issueRecoveryActions).leftJoin(heartbeatRuns, and(

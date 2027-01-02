@@ -403,7 +403,8 @@ import {
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
-import { automaticCrashResume } from "./native-runtime/native-terminal-hold.js";
+import { automaticCrashResume, withdrawKeptPiCrash } from "./native-runtime/native-terminal-hold.js";
+import { COMMENT_AGAIN_KEY } from "../lib/queued-comment-context.js";
 import { handOffChangedCrashProvider } from "./native-interruption-continuation.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
@@ -2698,7 +2699,8 @@ export function heartbeatService(
       if (dispatchIssueId && (run.contextSnapshot?.requireSameSession === true || run.contextSnapshot?.preTurnRetrySession != null)
         && run.runtimeMode !== "native" &&
         (agent.adapterType !== "paperclip_runner" || (run.contextSnapshot.requireSameSession === true && agent.adapterConfig?.provider !== "pi_rpc") ||
-          (selectedAdapter && selectedAdapter !== agent.adapterType) || run.runtimeModeResolvedAt)) {
+          (selectedAdapter && selectedAdapter !== agent.adapterType) || run.runtimeModeResolvedAt)
+        && !(run.contextSnapshot && await withdrawKeptPiCrash(db, { companyId: run.companyId, agentId: agent.id, issueId: dispatchIssueId, runId: run.id }, run.contextSnapshot))) {
         throw new StaleExecutionContinuationError("continuation_provider_changed");
       }
       if (selectedAdapter && selectedAdapter !== agent.adapterType) {
@@ -3370,6 +3372,8 @@ export function heartbeatService(
               routineEnvContext: resolvedRoutineEnv,
             }),
           );
+          // Fork: a comment that comes back after a crash has its writer's own run. It takes over nobody from the run that fell.
+          const retryOf = context[COMMENT_AGAIN_KEY] != null ? null : run.retryOfRunId;
           return timePreparation("run_identity", () =>
             initializeRunIdentity(db, {
               companyId: agent.companyId,
@@ -3378,7 +3382,7 @@ export function heartbeatService(
               interactionId: readNonEmptyString(context.interactionId),
               issueId,
               messageIds:
-                (run.retryOfRunId || context.retryOfRunId) && !isFailedChatRunRetry
+                (retryOf || context.retryOfRunId) && !isFailedChatRunRetry
                   ? []
                   : queuedCommentIdsFromRunContext(context).length
                     ? queuedCommentIdsFromRunContext(context)
@@ -3390,7 +3394,7 @@ export function heartbeatService(
                         ? [wakeCommentId]
                         : [],
               parentContextId:
-                run.retryOfRunId || context.retryOfRunId
+                retryOf || context.retryOfRunId
                   ? null
                   : (readNonEmptyString(context.originIdentityContextId) ??
                     (run.triggerDetail === "manual" || context.parentRunId
@@ -3398,7 +3402,7 @@ export function heartbeatService(
                       : (issueContext?.continuationIdentityContextId ??
                         issueContext?.originIdentityContextId))),
               parentRunId:
-                run.retryOfRunId ??
+                retryOf ??
                 readNonEmptyString(context.retryOfRunId) ??
                 readNonEmptyString(context.parentRunId),
               cause:
@@ -4086,7 +4090,8 @@ export function heartbeatService(
       // Fork: this start left a sandbox that never gave out its last answered turn. When the conversation begins anew, the task says why.
       if (parseObject(acquired?.metadata?.sandboxLeaseAcquisition).lastAnswerUnsaved === true && !run.nativeSessionId) context.unsavedOwnerHandoffRunId = run.id;
       // Fork: the sandbox is destroyed and no save of its conversation opens (environment-runtime.ts). The task says so.
-      if (acquired?.metadata?.savedConversationLost === run.id && !run.nativeSessionId && !context.requireSameSession) {
+      if (acquired?.metadata?.savedConversationLost === run.id && !run.nativeSessionId && (!context.requireSameSession
+          || issueId && await withdrawKeptPiCrash(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id }, context))) {
         delete context.preTurnRetrySession;
         freshAskedFor(context);
         context.savedConversationLostRunId = run.id;
@@ -4821,7 +4826,8 @@ export function heartbeatService(
         });
         // Routing may also replace the configured provider during preparation.
         if ((context.requireSameSession === true || context.preTurnRetrySession != null) && (nativeRuntimeResolution.kind !== "native" ||
-            nativeRuntimeResolution.profile.backend !== (context.requireSameSession === true ? "pi_rpc" : parseObject(context.preTurnRetrySession).driverKind))) {
+            nativeRuntimeResolution.profile.backend !== (context.requireSameSession === true ? "pi_rpc" : parseObject(context.preTurnRetrySession).driverKind))
+          && !(issueRef && await withdrawKeptPiCrash(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id }, context))) {
           throw new StaleExecutionContinuationError("continuation_provider_changed");
         }
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"

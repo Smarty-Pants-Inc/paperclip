@@ -58,6 +58,15 @@ export function piCheckpointRefusalInProviderFailure(value: unknown): NativeChec
   return reason && PI_REFUSAL_CODES.has(reason) ? reason : null;
 }
 
+/** Fork: whether the server itself gave the saved conversation up, before Pi was asked for it: it is not the one that the record names, or the state
+ * that a fallen start left in the sandbox is damaged. A file that could not be read or moved in time proves no damage: then a person is asked. */
+export const refusedBeforePi = (error: unknown): boolean => findNativeCheckpointResumeRefusal(error)?.reason === "pi_crash_resume_refused"
+  || error instanceof Error && /\brunner_state_invalid_json\b/.test(error.message);
+/** And whether each earlier try of the same run ended before Pi too, for whatever reason that file stayed in the way. After any other end of a try Pi can
+ * have been asked. The history's last entry is this try. */
+export const earlierTriesRefusedBeforePi = (history: unknown): boolean => Array.isArray(history)
+  && history.slice(0, -1).every(one => /\b(runner_remote_authority_archive_failed|runner_state_invalid_json)\b/.test(String((one as { stderrTail?: unknown } | null)?.stderrTail)));
+
 /**
  * The refusal anywhere in an error: the typed error in its cause chain, a Pi provider failure it
  * carries, or the refusal's own words in a message that wrapped it.

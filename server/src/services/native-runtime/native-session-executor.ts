@@ -145,9 +145,9 @@ import { materializeNativeResumeRefusedContinuation } from "./native-provider-ca
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
-import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
+import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, mayBeginAnew, runMayBeginAnew, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
-import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
+import { earlierTriesRefusedBeforePi, findNativeCheckpointResumeRefusal, refusedBeforePi, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError, readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
 import {
@@ -11864,7 +11864,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
-  let movedAllocation = false, stoppedFollowerOwner = false;
+  let movedAllocation = false, stoppedFollowerOwner = false, damaged = false;
   if (target.runnerTask) {
     // The admitted task owner binds this read to the surviving physical task;
     // its suspended identity still belongs to the previous business turn.
@@ -11892,6 +11892,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     const runner = target.runner, stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)), limitMs = KEPT_SANDBOX_FIRST_READ_LIMIT_MS;
     const { companyId, issueId, agentId, runId: currentRunId } = input.execution.binding, goodRunId = prior.runId;
     state = await readRemoteRunnerState({ runner, stateDirectory, limitMs }).catch(async (error: unknown) => {
+      if (error instanceof SyntaxError && await runMayBeginAnew(input.db, input.execution.binding)) { damaged = true; return {}; }
       // Fork: a start whose server was killed had put this Runner's state aside and never got a Runner of its own. Its
       // archive bears this Runner's name; everything below still holds for what is read from there.
       const since = typeof goodRunId === "string"
@@ -11907,6 +11908,9 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
         `epoch-${authorityArchiveKey(prior as unknown as DurableRecoveryIdentity)}`, "runner-state.json")).catch(() => { throw error; });
       return readRemoteRunnerState({ runner, stateDirectory, limitMs });
     });
+    // Fork: the file is damaged, so it is no receipt of anybody's end. For a comment that comes back after a crash the run goes on to where that file
+    // has to be put aside. That refuses it, and the comment gets a new conversation.
+    if (damaged) return;
     // Fork: a start that a person's Stop ended can have written its own state there since.
     if (state.runId !== prior.runId) state = await stateBeforeStoppedStart({ runner: target.runner, stateDirectory, prior: prior as unknown as DurableRecoveryIdentity,
       live: state, current: { db: input.db, execution: input.execution } }) ?? state;
@@ -21171,6 +21175,8 @@ async function executePaperclipNativeSessionAttempt(
       const startupClassifiedFailureCode = requireSameSession && !crashResumeOpened && (
         startupFailure === "native_session_interrupted" || startupFailure === NATIVE_PROVIDER_STATE_INCOMPATIBLE
         || startupFailure === "provider_session_open_rejected" || startupFailure === "provider_session_open_timeout"
+        // Fork: a damaged state file, for the run of a comment that comes back after a crash (comment-after-crash.fork.ts). For any other run as before.
+        || startupFailure === NATIVE_HARNESS_STATE_MISMATCH && refusedBeforePi(error) && await runMayBeginAnew(input.db, input.execution.binding)
       ) ? NATIVE_CHECKPOINT_RESUME_REFUSED : startupFailure;
       // A timed-out session.open may still have opened a provider session
       // before its runner stopped. The same-run retry must not reuse it.
@@ -21786,7 +21792,7 @@ async function executePaperclipNativeSessionAttempt(
             sql`exists (select 1 from ${heartbeatRuns} where ${writtenFailureRun})`))
           .returning({ runId: nativeRunFinalizations.runId, resultId: nativeRunFinalizations.resultId,
             phase: nativeRunFinalizations.phase, failureCode: nativeRunFinalizations.failureCode,
-            failureDetail: nativeRunFinalizations.failureDetail });
+            failureDetail: nativeRunFinalizations.failureDetail, recoveryHistory: nativeRunFinalizations.recoveryHistory });
         // A refused coordinator write rolls back the run write in this same
         // transaction. Only register work once both writes returned a row.
         if (!updated) throw unsettledFailure;
@@ -21854,6 +21860,11 @@ async function executePaperclipNativeSessionAttempt(
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
             failureTask.checkoutRunId === input.execution.binding.runId);
+        // Fork: the server itself could not go on in the saved conversation, its own further tries included, and Pi was never asked for it. When the
+        // run need not have that conversation, its hold stays the system's and the task as it is: the comment comes back for a new conversation.
+        const beginsAnew = requireSameSession && !crashResumeOpened && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
+          && refusedBeforePi(error) && earlierTriesRefusedBeforePi(updated.recoveryHistory) && await mayBeginAnew(tx as unknown as Db, input.execution.binding, updatedRun.contextSnapshot);
+        if (beginsAnew) recoveryProjection = { ...recoveryProjection, issueStatus: null, recoveryActionOwnerType: "system", recoveryActionCause: NATIVE_PROVIDER_CRASH_HOLD_CAUSE };
         const replaceRefusedResume = !requireSameSession && preTurnRetrySession == null && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
           // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
@@ -21945,6 +21956,7 @@ async function executePaperclipNativeSessionAttempt(
             coordinatorAttempt: attempt,
             ...(piSignInWait ? { piSignInWait } : {}),
             ...(workspaceUnchanged ? { [WORKSPACE_UNCHANGED_KEY]: true } : {}),
+            ...(beginsAnew ? { beginsAnew, crashStatusVersion: failureTask!.statusVersion, crashStatusDecisionId: failureTask!.lastStatusDecisionId } : {}),
             ...(crashSession ? { crashSession, crashStatusVersion: failureTask!.statusVersion,
               crashStatusDecisionId: failureTask!.lastStatusDecisionId } : {}),
             sourceFailureCode,
@@ -24340,7 +24352,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
       ),
     );
   } catch {
-    throw new Error("runner_remote_authority_archive_failed");
+    throw new Error("runner_remote_authority_archive_failed: runner_state_invalid_json");
   }
 }
 
@@ -29917,6 +29929,10 @@ async function createRunnerdBackendWithinSessionClaim(
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             if ((error as { archiveOutOfSight?: unknown } | null)?.archiveOutOfSight === true) transientResumeProviderStateReadFailure = error as Error;
+            // Fork: whether that file is damaged is asked of the file itself. A comment gets a new conversation only then (comment-after-crash.fork.ts).
+            if (error instanceof Error && await runMayBeginAnew(input.db, input.execution.binding)
+              && await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory }).then(() => false, unread => unread instanceof SyntaxError))
+              error.message += ": runner_state_invalid_json";
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
             // nothing of it. Bring the save in and read it first, as a first rotation does. Anywhere else the answer stands.
             // Or this run goes back behind a turn that was cut: the cut Runner's state is in its place. The restore moves that aside first.

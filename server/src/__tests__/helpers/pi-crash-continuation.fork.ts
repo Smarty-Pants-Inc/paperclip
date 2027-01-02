@@ -107,6 +107,12 @@ createInterface({input:process.stdin}).on('line', line => {
     appendFileSync(${JSON.stringify(asked)}, params.model + '\\n');
     if (method === 'thread/resume') {
       const fault = readFileSync(${JSON.stringify(mode)}, 'utf8');
+      if (fault === 'hold-opening') {
+        const mode = ${JSON.stringify(mode)};
+        const crash = () => { if (readFileSync(mode, 'utf8') === 'exit') { child.stdin.end(); process.exit(1); } };
+        require('node:fs').watch(mode, crash);
+        return crash();
+      }
       if (fault === 'timeout') return;
       if (fault === 'exit') { child.stdin.end(); process.exit(1); }
       if (fault === 'refuse') {

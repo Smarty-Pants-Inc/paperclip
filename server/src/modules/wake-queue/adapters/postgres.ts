@@ -42,6 +42,7 @@ import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runt
 import { SAVED_CONVERSATION_UNREAD_ACTION, unreadSaveOf } from "../../../services/native-runtime/unread-saved-conversation.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
 import { AWAITS_REVIEW_STOP_KEY, automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { asksAboutComment } from "../../../services/native-runtime/comment-after-crash.fork.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
@@ -113,6 +114,7 @@ import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
+  commentComesBack,
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
@@ -530,7 +532,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               continue;
             }
             return null;
-          } else if (row.requestedByActorType === "user" && wait.reason === "execution_recovery" && wait.recoveryActionId &&
+          // Fork: also an agent's comment that comes back after a crash. Somebody can set the task aside while it waits.
+          } else if ((row.requestedByActorType === "user" || commentComesBack(row.payload)) && wait.reason === "execution_recovery" && wait.recoveryActionId &&
               !row.idempotencyKey?.startsWith("chat-inbound:") && candidate.wakeReason === "issue_commented") {
             decision = await heldPersonDecision(tx, task, row);
             if (!decision) return null;
@@ -1572,13 +1575,18 @@ async function recordNativeTerminalRecoveryIfNeeded(
 
   // A resolved workspace hold can also match the query below. Only this run's active
   // watchdog authorizes leaving the status alone while the system resumes the session.
-  if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
+  // Fork: nor does the run of a comment that the server is about to bring back for a new conversation.
+  if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE || run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED) {
     const [watchdog] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
-      eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), systemHeldProviderCrashCondition(),
+      eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), or(systemHeldProviderCrashCondition(),
+        // Or a person has just stopped that. The Stop leaves the status alone as well.
+        sql`${issueRecoveryActions.evidence}->'beginsAnew' = 'true'::jsonb and ${issueRecoveryActions.evidence}->>'continuationInvalidatedReason' = 'person_stop'`),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`)).limit(1);
     if (watchdog) return true;
   }
+  // Fork: nor does the new conversation of such a comment, when that falls as well. Then a person is asked.
+  if (issue.status === "in_review" && await asksAboutComment(tx, run, issue.id)) return true;
   const existing = await tx
     .select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence, ownerType: issueRecoveryActions.ownerType })
     .from(issueRecoveryActions)
@@ -1644,7 +1652,10 @@ async function recordNativeTerminalRecoveryIfNeeded(
         leaseExpiresAt: null,
         nextAttemptAt: null,
         recoveryState: "blocked",
-        failureCode: cause,
+        // A dependency already held this task. Keep the opening failure for fellOpeningConversation;
+        // the watchdog still records the ordinary reconciliation, not a request to run.
+        failureCode: issue.status === "blocked" && run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE
+          ? nativeRunFinalizations.failureCode : cause,
         updatedAt: now,
       })
       .where(

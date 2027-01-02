@@ -5,6 +5,7 @@
 // building the release half's promoted-run snapshot.
 
 import { extractWakeCommentIds, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
+import { COMMENT_AGAIN_KEY } from "../../../lib/queued-comment-context.js";
 import { parseObject, readNonEmptyString } from "./values.js";
 
 const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
@@ -86,6 +87,8 @@ export function wakeMustNotJoinActiveRun(
   return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
     Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||
+    // Fork: nor does anything join the run of a comment that came back after a crash.
+    parseObject(activeRunContext)[COMMENT_AGAIN_KEY] != null ||
     wakeChatConversationsConflict(activeRunContext, wakeContext);
 }
 

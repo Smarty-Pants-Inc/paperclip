@@ -3,7 +3,7 @@ import { wakeWithHomeNotice } from "../home-left-out.fork.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
-import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
+import { readKeptPiCrash, withdrawKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
@@ -1534,6 +1534,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         ...checkpointSelection,
         previousRun: previousNativeRun,
       });
+      // Fork: refused here, before Pi is asked. A run that need not have the saved conversation begins a new one.
+      if (crash !== undefined && !nativeExecutionWithCheckpoint.checkpoint
+          && await withdrawKeptPiCrash(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id }, context)) {
+        Object.assign(checkpointSelection, { requireSameSession: keptSessionBlockerContinuation, keptPiCrash: undefined });
+        Object.assign(nativeExecutionWithCheckpoint, buildNativeExecutionWithCheckpoint({ ...checkpointSelection, previousRun: previousNativeRun }));
+      }
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;

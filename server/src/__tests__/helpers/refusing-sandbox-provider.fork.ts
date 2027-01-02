@@ -77,8 +77,9 @@ const { join } = require("node:path");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
-const home = process.env.PAPERCLIP_PI_RUNTIME_DIR ? process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model" : process.env.CODEX_HOME + "/sessions/model", transcript = home + "/session.jsonl";
+const home = process.env.PAPERCLIP_PI_RUNTIME_DIR ? process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model" : process.env.CODEX_HOME + "/sessions/model", stock = process.env.PAPERCLIP_PI_RUNTIME_DIR && process.env.PAPERCLIP_NORMALIZED_SESSION_ID ? process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/" + createHash("sha256").update(process.env.PAPERCLIP_NORMALIZED_SESSION_ID).digest("hex") : home, transcript = stock + "/session.jsonl";
 mkdirSync(home, { recursive: true, mode: 0o700 });
+mkdirSync(stock, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
 // Pi's own contract: a new process names the turn its predecessor left open as failed, lost on restore.
@@ -198,7 +199,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   if (method === "turn/start") stopping = undefined;
   if (method === "thread/start" || method === "thread/resume") tools = (params.dynamicTools ?? []).map(tool => tool.name);
   if (method === "thread/start") {
-    thread = "talk-" + randomUUID();
+    thread = randomUUID();
     write({ type: "session", version: 3, id: thread });
     log({ event: "start", thread });
     if (existsSync(shared + "/hold-next-start")) {
@@ -966,7 +967,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** The conversation's own file in each box, in the order the boxes were made; also of a box that is gone. */
     histories: () => Promise.all(Array.from({ length: made }, async (_, n) => {
       const files = join(root, `b${n}`, "files");
-      const path = (await readdir(files, { recursive: true })).find(name => name.endsWith("pi-sessions/model/session.jsonl"));
+      const path = (await readdir(files, { recursive: true })).find(name => name.endsWith("/session.jsonl"));
       return path ? readFile(join(files, path), "utf8") : null;
     })),
     /** How often these words reached the model. */

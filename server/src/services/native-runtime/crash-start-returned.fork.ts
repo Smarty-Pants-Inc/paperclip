@@ -3,7 +3,7 @@ import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } fro
 import { isUuidLike } from "@paperclipai/shared";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
-import { CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
+import { COMMENT_AGAIN_KEY, CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { waitedRunActedForWriter } from "../native-local-process-stop.js";
@@ -12,6 +12,7 @@ import type { SavedDecision } from "../saved-receipt-authority.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
 import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
+import { crashInputReturnedSql } from "./crash-input-returned.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 import { personBlockedTaskDuringRun } from "./person-block.fork.js";
@@ -39,12 +40,14 @@ export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string;
   const { companyId } = scope;
   const [start] = await db.select({ status: heartbeatRuns.status, sourceId: heartbeatRuns.retryOfRunId,
     issueId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'issueId'`, actionId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'recoveryActionId'`,
-    keptAfter: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'crashStartKept'` })
+    keptAfter: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'crashStartKept'`, againAfter: sql<string | null>`${heartbeatRuns.contextSnapshot}->>${COMMENT_AGAIN_KEY}::text` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id)));
   // A message that had come back and went on in the saved conversation comes back once more, for a new one.
   const keptAfter = start?.keptAfter && isUuidLike(start.keptAfter) ? start.keptAfter : null;
-  if (!start?.issueId || !keptAfter && (!start.sourceId || !start.actionId) || !["failed", "timed_out", "interrupted", "cancelled"].includes(start.status)) return;
-  const issueId = start.issueId, sourceId = keptAfter ?? start.sourceId!, actionId = start.actionId ?? "";
+  // Or the run of a comment that had come back on a task in review, whichever conversation it was to open.
+  const againAfter = start?.againAfter && isUuidLike(start.againAfter) ? start.againAfter : null;
+  if (!start?.issueId || !keptAfter && !againAfter && (!start.sourceId || !start.actionId) || !["failed", "timed_out", "interrupted", "cancelled"].includes(start.status)) return;
+  const issueId = start.issueId, sourceId = keptAfter ?? againAfter ?? start.sourceId!, actionId = start.actionId ?? "";
   await db.transaction(async tx => {
     // The task before its runs, as everywhere.
     const [issue] = await tx.select({ ...decidedTaskFields, assigneeAgentId: issues.assigneeAgentId }).from(issues)
@@ -56,7 +59,7 @@ export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string;
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id))).for("update");
     const held = (by: string | null, at: Date) => ownStopHolds({ id: scope.id, resultJson: run!.resultJson }, by, at);
     if (!issue || !run || run.returned || run.status === "cancelled" && await stoppedAt({ id: scope.id, resultJson: run.resultJson }) === null || issue.assigneeAgentId !== run.agentId || ["done", "cancelled"].includes(issue.status)) return;
-    const [own] = keptAfter ? [{ id: keptAfter }] : await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+    const [own] = keptAfter ?? againAfter ? [{ id: sourceId }] : await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, issueId), sql`${issueRecoveryActions.id}::text = ${actionId}`,
       eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${scope.id}`,
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,session}' = 'kept'`)).limit(1);
@@ -94,6 +97,8 @@ export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string;
     // Once the first turn is committed to go out, the model may have read what that start carried, also when no event of it was ever written:
     // then that is not sent a second time, and the task stands at the board with its Retry.
     if (run.dispatched) return;
+    // A comment on a task in review had come back already, once. It gets no third run: a person is asked, and this run is not marked as answered.
+    if (againAfter) return;
     const owed: UnreadMessage[] = [];
     for (const comment of await unreadMessagesOf(tx, { companyId, issueId, agentId: run.agentId, context: run.context }, saved))
       if (!await held(comment.author, comment.createdAt)) owed.push(comment);
@@ -189,7 +194,7 @@ async function queueAgain(tx: Tx, run: { id: string; companyId: string; issueId:
 export async function returnOthersInputOfStoppedFall(db: Db, scope: { id: string; companyId: string; issueId: string }, holdId: string, stopper: string | null, now: Date): Promise<void> {
   const { companyId, issueId } = scope;
   const [run] = await db.select({ agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot, resultJson: personStopRecords,
-    settled: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb or ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb, false)` })
+    settled: sql<boolean>`${crashInputReturnedSql(issueId)} or coalesce(${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb, false)` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id))).for("update");
   if (!run || run.settled || !await runFellOpeningConversation(db, { companyId, runId: scope.id })) return;
   // The task has another agent now: that one reads the messages in the task, and nothing goes back to this one.

@@ -1,3 +1,4 @@
+import { asksAboutFallenComment } from "../native-runtime/comment-after-crash.fork.js";
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import type { StopGate } from "./stop-gate.js";
@@ -4368,6 +4369,12 @@ export function recoveryService(
         continue;
       }
       if (disposition.kind === "skip") {
+        result.skipped += 1;
+        continue;
+      }
+
+      // Fork: the card about a comment that fell twice stays beside another person's run (native-runtime/comment-after-crash.fork.ts).
+      if (await asksAboutFallenComment(db, action)) {
         result.skipped += 1;
         continue;
       }
