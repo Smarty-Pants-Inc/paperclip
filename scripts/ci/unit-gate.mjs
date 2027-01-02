@@ -2,6 +2,7 @@
 /**
  * Unit tests are off in CI. A test file counts as one when neither it nor its helpers start anything real: no database,
  * process or port. Pages rendered without a browser count as well. It's a rule and not a list, so a new file is off, too.
+ * The plugins name their Vitest files .spec. Elsewhere that name is Playwright's, and the rule leaves it alone.
  * What still runs: integration and e2e tests, tests with something real in them, and the files named in
  * unit-gate-keep.json: guards, pending reviews and tests whose real start the rule can't see.
  *
@@ -13,6 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
+const PLUGIN_SPEC = /^packages\/plugins\/.*\.spec\.[cm]?[jt]sx?$/;
 const REAL = /[pP]ostgres|[dD]escribeDatabase|createTestDb|sandboxConversation|nativeRestartFixture|piCrashFixture|realDatabase|DATABASE_URL|realProcessIt|child_process|spawn\(|fork\(|execFile|supertest|createServer|listen\(0/;
 const supportTree = /^(?:scripts|\.github|tests)\//;
 // Support suites also start browsers, bundlers and fixture executables through
@@ -60,7 +62,7 @@ function excludedFiles(candidates) {
     return false;
   };
   return (candidates ?? [...files]).filter((file) => files.has(file)
-    && /^(?:server|ui|cli|packages|scripts|\.github|tests)\/.*\.(?:test|node-test)\.[cm]?[jt]sx?$/.test(file)
+    && (/^(?:server|ui|cli|packages|scripts|\.github|tests)\/.*\.(?:test|node-test)\.[cm]?[jt]sx?$/.test(file) || PLUGIN_SPEC.test(file))
     && !file.startsWith("tests/e2e/") && !/\.(?:integration|e2e)\./.test(file)
     && !keep.has(file) && !startsSomething(file));
 }
@@ -105,7 +107,7 @@ export const named = (args) => args.filter((arg, index) => !arg.startsWith("-") 
   && !(index && /^--[\w-]+$/.test(args[index - 1]) && !/^--(?:no-|isolate|fileParallelism|passWithNoTests|json|filesOnly)/.test(args[index - 1])));
 
 /** Is this file asked for by name? @param {string} file @param {string[]} args */
-export const isNamed = (file, args) => named(args).some((arg) => /\.test\.[cm]?[jt]sx?$/.test(arg)
+export const isNamed = (file, args) => named(args).some((arg) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(arg)
   && (`/${file}`.endsWith(`/${arg.replace(/^(?:\.\.?\/)+/, "")}`) || path.resolve(arg) === path.join(root, file)));
 
 /**
@@ -116,8 +118,8 @@ export function packageIsAllUnitTests(directory, args) {
   const home = path.relative(root, directory).split(path.sep).join("/");
   if (home === "" || named(args).length) return false;
   const gone = new Set(unitTestFiles());
-  const tests = execFileSync("git", ["-C", root, "ls-files", "--", home], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\n")
-    .filter((file) => /\.test\.[cm]?[jt]sx?$/.test(file));
+  const tests = execFileSync("git", ["-C", root, "ls-files", "-z", "--", home], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\0")
+    .filter((file) => /\.test\.[cm]?[jt]sx?$/.test(file) || PLUGIN_SPEC.test(file));
   return tests.length > 0 && tests.every((file) => gone.has(file));
 }
 

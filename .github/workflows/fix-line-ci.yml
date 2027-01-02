@@ -1045,6 +1045,12 @@ jobs:
           ulimit -c 0
           node scripts/test-sandbox-providers.mjs
 
+      # Packages such as the MCP servers, the Tailscale broker and the workspace diff are in no lane of their own.
+      # The script finds every package under packages/ whose tests no other job plays, and runs them.
+      - name: Run the tests of every other package
+        if: ${{ !cancelled() }}
+        run: node scripts/test-other-packages.mjs
+
       # Eight S3-backed run-log and run-evidence suites skip unless both PAPERCLIP_ variables below are set. Two more, about skills
       # and queued work after a server change, skip unless PAPERCLIP_TEST_S3_ENDPOINT is set. No other job runs them; this step does
       # against a real Postgres database whose name ends in _test and a real S3-compatible server, rclone serve s3
