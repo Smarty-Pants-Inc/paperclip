@@ -657,7 +657,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   let lowMemory = false;
   let prepareOnly = false;
   let skipPrepare = false;
-  let includeProviders = true;
+  // The lane prepares and checks in separate processes. A rejected
+  // provider lockfile must exclude the same programs in both invocations.
+  let includeProviders = process.env.PAPERCLIP_CI_SKIP_PROVIDERS !== "1";
   let includeRunnerEval = true;
   let includePluginSdk = true;
   let noCoverage = false;
@@ -728,7 +730,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exitCode = await typecheckTestProgramsAsync({
       root,
       env,
-      programs: selectedPrograms,
+      programs: includeProviders
+        ? selectedPrograms
+        : selectedPrograms.filter((program) => !SANDBOX_PROVIDER_PROGRAMS.includes(program)),
       coverage,
       coverageFiles: checkFiles.length > 0 && !forceCoverage ? checkFiles : null,
       prepare: !skipPrepare,

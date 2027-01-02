@@ -220,7 +220,7 @@ jobs:
       - name: Block untrusted lockfile edits
         id: lockfile_writer
         if: github.event_name == 'pull_request'
-        env:
+        env: &lockfile_pr
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -729,16 +729,46 @@ jobs:
           restore-keys: |
             typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-
 
+      # This checkout has both parents, but not their common ancestor. Check
+      # the bytes the lane would install: the merge against its first parent.
+      - name: Check sandbox provider lockfiles before typechecking
+        id: provider_locks
+        if: github.event_name == 'pull_request'
+        env: *lockfile_pr
+        run: |
+          # Check sandbox provider lockfiles
+          set -euo pipefail
+          trap 'echo "::error::Skipping sandbox provider installation and type checks: provider lockfiles not approved."' ERR
+          base=$(git rev-parse "$GITHUB_SHA^1")
+          policy="$RUNNER_TEMP/lockfile-trust.mjs"
+          git show "$base:.github/scripts/lockfile-trust.mjs" > "$policy"
+          paths=$(cd "$RUNNER_TEMP" && node --input-type=module -e '
+            import { PROVIDER_LOCKFILES } from "./lockfile-trust.mjs";
+            console.log(PROVIDER_LOCKFILES.join("\n"));
+          ')
+          mapfile -t locks <<< "$paths"
+          if git diff --quiet "$base" "$GITHUB_SHA" -- "${locks[@]}"; then
+            exit 0
+          fi
+          BASE_SHA="$base" HEAD_SHA="$GITHUB_SHA" node "$policy" pr
+          grep -q '^writer=' "$GITHUB_OUTPUT"
+
       - name: Typecheck, CLI guidance safety and release registry tests
-        if: ${{ hashFiles('scripts/ci-typecheck-lane.mjs') != '' }}
+        if: >-
+          ${{ !cancelled() && (success() || steps.provider_locks.outcome == 'failure') &&
+          hashFiles('scripts/ci-typecheck-lane.mjs') != '' }}
         env:
+          PAPERCLIP_CI_SKIP_PROVIDERS: ${{ steps.provider_locks.outcome == 'failure' && '1' || '' }}
           # By its exact key: a landing has compiled this very Runner, so cargo needn't check it again (3 minutes).
           PAPERCLIP_RUNNER_CRATE_RESTORED: ${{ steps.runner_release_crate.outputs.cache-hit }}
         run: node scripts/ci-typecheck-lane.mjs
 
       - name: Typecheck a checkout that predates the typecheck lane script
-        if: ${{ hashFiles('scripts/ci-typecheck-lane.mjs') == '' }}
+        if: >-
+          ${{ !cancelled() && (success() || steps.provider_locks.outcome == 'failure') &&
+          hashFiles('scripts/ci-typecheck-lane.mjs') == '' }}
         env:
+          PAPERCLIP_CI_SKIP_PROVIDERS: ${{ steps.provider_locks.outcome == 'failure' && '1' || '' }}
           PAPERCLIP_TYPECHECK_LOW_MEMORY: "1"
         run: |
           pnpm run typecheck:build-gaps
