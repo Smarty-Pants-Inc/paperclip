@@ -7303,9 +7303,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (runnerSuspended && !providerDrained) providerDrained = this.#drainConfirmedLate();
       runnerLost = !runnerSuspended && runnerAlreadyGone;
       if (!runnerSuspended) {
-        const command = [...this.#core.store.state.commands].reverse().find(
-          (candidate) => candidate.type === "runner.suspend",
-        );
+        const orders = this.#core.store.state.commands;
+        const lastSuspend = orders.findLastIndex(({ type }) => type === "runner.suspend");
+        // Fork: a run that went on after an ordered close keeps that close's finished order in its journal. A Runner that suspended answers
+        // nothing more, so one that answered a later command isn't the one that it ended, and this close has no order of its own.
+        const command = orders[lastSuspend]?.status === "completed" && orders.slice(lastSuspend + 1).some(({ status }) => status === "completed")
+          ? undefined : orders[lastSuspend];
         // Reuse the barrier's last observation. Diagnostic reads must not
         // extend the close deadline or depend on a now-unreachable remote root.
         let state = lastSuspensionState as Record<string, unknown> | null;
