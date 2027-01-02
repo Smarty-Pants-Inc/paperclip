@@ -86,6 +86,7 @@ import {
   appendBoardEvent,
   assertCanonicalIssueAccess,
   assertChannelAccess,
+  assertIssueChannelReadAccess,
   assertIssueChannelScopeAccess,
   buildSqlIssueLabelFilterCondition,
   canAccessChannel,
@@ -1674,7 +1675,7 @@ export function headlessChannelsSchemasRoutes(
         requiredAction: "read",
       });
       await assertCanonicalIssueAccess(db, req, targetIssue, "issue:read");
-      await assertIssueChannelScopeAccess(db, targetIssue, actor);
+      const { channelReadable } = await assertIssueChannelReadAccess(db, req.actor, targetIssue, actor);
 
       if (!explicitThreadView && (isBrowserRequest || req.actor?.source === "mcp_oauth")) {
         next();
@@ -1710,7 +1711,7 @@ export function headlessChannelsSchemasRoutes(
         ? await withholdHeldAnswers(db, targetIssue.companyId, interactionRows) : interactionRows;
       const detail: ThreadDetailView = {
         kind: "thread",
-        issue: issueView,
+        issue: channelReadable ? issueView : { ...issueView, channel: null },
         comments: commentRows.map((c) =>
           serializeCommentView(c, identifier, issueView.cursor),
         ),

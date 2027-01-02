@@ -14,11 +14,12 @@ import {
   type TaskDependencyItemView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, notFound } from "../errors.js";
-import { authorizationService, type AuthorizationActor } from "./authorization.js";
+import { authorizationService, ownerPrimaryAccess, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import {
   allowsUnchanneledScope,
   appendBoardEvent,
+  assertIssueChannelReadAccess,
   assertIssueChannelScopeAccess,
   canAccessChannel,
   enforceHeadlessScopes,
@@ -132,6 +133,7 @@ async function filterVisibleDependencyItems(
     assigneeAgentId: string | null;
     assigneeUserId: string | null;
   }>,
+  anyChannel: boolean,
 ): Promise<TaskDependencyItemView[]> {
   if (rows.length === 0) return [];
 
@@ -156,7 +158,7 @@ async function filterVisibleDependencyItems(
       const ch = channelMap.get(row.channelId);
       if (ch) {
         if (!isChannelAllowedByScopes(actor, ch.path)) continue;
-        if (!(await canAccessChannel(dbOrTx, ch, actor))) continue;
+        if (!anyChannel && !(await canAccessChannel(dbOrTx, ch, actor))) continue;
       }
     } else if (!unchanneledAllowed) {
       continue;
@@ -179,6 +181,8 @@ async function loadDependenciesView(
   issue: typeof issues.$inferSelect,
   actor: HeadlessActorContext,
   cursor: string,
+  /** Fork: an owner's primary agent sees the tasks of a private channel too; each task's own read check still decides. */
+  anyChannel = false,
 ): Promise<TaskDependenciesView> {
   const [incoming, outgoing] = await Promise.all([
     dbOrTx
@@ -226,8 +230,8 @@ async function loadDependenciesView(
   ]);
 
   const [blockedBy, blocks] = await Promise.all([
-    filterVisibleDependencyItems(dbOrTx, issue.companyId, actor, incoming),
-    filterVisibleDependencyItems(dbOrTx, issue.companyId, actor, outgoing),
+    filterVisibleDependencyItems(dbOrTx, issue.companyId, actor, incoming, anyChannel),
+    filterVisibleDependencyItems(dbOrTx, issue.companyId, actor, outgoing, anyChannel),
   ]);
 
   return {
@@ -283,6 +287,7 @@ export async function listTaskDependencies(
   db: Db,
   issueId: string,
   actor: HeadlessActorContext,
+  authActor: AuthorizationActor,
 ): Promise<TaskDependenciesView> {
   enforceHeadlessScopes(actor, { action: "read" });
   const [issue] = await db
@@ -293,9 +298,9 @@ export async function listTaskDependencies(
   if (!issue) {
     throw notFound("Issue not found");
   }
-  await assertIssueChannelScopeAccess(db, issue, actor);
+  await assertIssueChannelReadAccess(db, authActor, issue, actor);
   const cursor = await getLatestCompanyEventCursor(db, issue.companyId);
-  return loadDependenciesView(db, issue, actor, cursor);
+  return loadDependenciesView(db, issue, actor, cursor, await ownerPrimaryAccess(db, authActor, issue.companyId));
 }
 
 export async function mutateTaskDependencies(

@@ -13,6 +13,7 @@ import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-tru
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   assertCanonicalIssueAccess,
+  assertIssueChannelReadAccess,
   assertIssueChannelScopeAccess,
   resolveHeadlessActor,
   resolveHeadlessIssueReadCondition,
@@ -173,7 +174,8 @@ async function resolveIssueAndActor(
   });
 
   await assertCanonicalIssueAccess(db, req, issue, canonicalAction);
-  await assertIssueChannelScopeAccess(db, issue, actor);
+  if (canonicalAction === "issue:read") await assertIssueChannelReadAccess(db, req.actor, issue, actor);
+  else await assertIssueChannelScopeAccess(db, issue, actor);
 
   return { issue, actor };
 }
@@ -480,7 +482,7 @@ export function headlessQueuesEventsRoutes(
       "read",
       "issue:read",
     );
-    const result = await listTaskDependencies(db, issue.id, actor);
+    const result = await listTaskDependencies(db, issue.id, actor, req.actor);
     res.json(result);
   });
 
