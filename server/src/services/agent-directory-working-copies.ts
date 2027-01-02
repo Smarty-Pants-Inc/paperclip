@@ -765,13 +765,16 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     const cleanupLeaseId = (row.receipt?.cleanup as { leaseId?: string } | undefined)?.leaseId;
     // Maintenance may run while the collector is still cached. A cached target
     // cannot override the current lease's stopped/destroyed/uncertain state.
-    const remoteUnavailable = row.location !== "local" && !destroyed && (!lease || terminated
-      || Boolean(lease && (lease.releasedAt || lease.status !== "active"))
-      || Boolean(cleanupLeaseId && (!lease || cleanupTarget?.kind === "remote" && cleanupTarget.leaseId !== lease.id)));
+    const leaseEnded = !lease || terminated || Boolean(lease.releasedAt) || lease.status !== "active";
+    const remoteUnavailable = row.location !== "local" && !destroyed && (leaseEnded
+      || Boolean(cleanupLeaseId && cleanupTarget?.kind === "remote" && cleanupTarget.leaseId !== lease.id));
     // A failed collection leaves the only copy of any changes in the sandbox:
     // remove the host projection, never the sandbox copy.
     const keepRemote = isAgentDirectoryCollectionFailure(row);
-    if (remoteUnavailable) cleanupPending = !keepRemote;
+    // This run's lease can no longer reach the sandbox, and no retry changes that: the
+    // copy stays there and goes with the sandbox. Close the host's part at once.
+    const sandboxCopyLeft = remoteUnavailable && leaseEnded && !keepRemote;
+    if (remoteUnavailable) cleanupPending = sandboxCopyLeft ? cleanupPending : !keepRemote;
     else if (!destroyed && !keepRemote && row.processStoppedAt && completed.has(row.state) && cleanupTarget?.kind === "remote") {
       const expected = path.posix.join(cleanupTarget.remoteCwd, ".paperclip-runtime", "agent-files", row.agentId, typeof row.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : String(row.receipt?.directoryRunId ?? row.runId));
       if (row.executionRoot !== expected) throw new Error("Agent directory cleanup path changed");
@@ -796,6 +799,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         ...(row.receipt?.directoryRunId ? { directoryRunId: row.receipt.directoryRunId } : {}),
         ...(row.receipt?.refusedSave ? { refusedSave: row.receipt.refusedSave } : {}),
         ...(keepRemote && row.location !== "local" && !destroyed ? { sandboxCopyRetained: true, cleanup: row.receipt?.cleanup } : {}),
+        ...(sandboxCopyLeft ? { sandboxCopyLeft: true, cleanup: row.receipt?.cleanup } : {}),
         ...(cleanupPending ? { cleanup: row.receipt?.cleanup, ...(destroyedOnly ? { cleanupDestroyedOnly: true } : {}) } : {}) },
         nextAttemptAt: cleanupPending ? new Date(Date.now() + 30_000) : null });
     }

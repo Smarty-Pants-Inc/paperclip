@@ -289,6 +289,13 @@ unavailable local copy can still contain uncollected edits; this cleanup path
 preserves those bytes even if local stop proof arrives later.
 Deferred cleanup retries after a
 delay so one blocked copy does not prevent other copies from being cleaned.
+
+Once the lease of a copy's run has ended, cleanup can't reach the sandbox any
+more, and no retry changes that. It removes the host projection and closes with
+`sandboxCopyLeft: true`: nothing waits, retries, or wakes the sandbox. The copy
+stays there and goes when the sandbox is destroyed. A failed save or a failed
+collection never gets this mark, because its sandbox copy can hold the only copy
+of the changes.
 If releasing a run's instruction copy fails, the run records a cleanup warning
 and leaves the durable copy for the recovery sweep. Cleanup does not replace the
 provider's result, discard usage accounting, or prevent environment lease release.
