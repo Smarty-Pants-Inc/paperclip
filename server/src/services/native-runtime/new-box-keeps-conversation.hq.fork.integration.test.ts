@@ -1,5 +1,7 @@
 // Fork: a start that takes a new box goes on with the same conversation, at whichever try it gets that far. Real queue,
 // worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the provider is a stand-in.
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { desc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { environmentLeases, environments, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
@@ -101,10 +103,17 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     expect([...t.boxes.values()].reduce((sum, box) => sum + box.runners(), 0), "Runners alive in all").toBe(1);
   }
 
-  boxIt.each(["waits once", "never waits", "waits once and the box is being removed", "waits once and the removal has only stopped the box"])(
+  boxIt.each(["waits once", "never waits", "waits once and the box is being removed", "waits once and the removal has only stopped the box", "waits once and the box has been removed",
+    "waits once, the box has been removed, and this run had begun in the new one"])(
     "restores from a stopped box awaiting cleanup when the replacement %s", async mode => {
-    const waits = mode !== "never waits", removing = mode.includes("being removed"), onlyStopped = mode.includes("only stopped");
-    let removal: Promise<unknown> | undefined, letGo = () => {};
+    const waits = mode !== "never waits", removing = mode.includes("being removed"), onlyStopped = mode.includes("only stopped"), removed = mode.includes("has been removed"), begun = mode.includes("had begun");
+    let removal: Promise<unknown> | undefined, letGo = () => {}, conversation = "", saved = "";
+    /** Every copy of the conversation in the new box: the one in use, and those beside it. */
+    const copies = (id: string) => {
+      const root = t.boxes.get(id)!.outside("/box");
+      return readdirSync(root, { recursive: true }).map(String).filter(path => path.endsWith("pi-sessions/model/session.jsonl"))
+        .map(path => ({ aside: /\/sessions\/[0-9a-f]{64}\.begun-before-/.test(path), path, text: readFileSync(join(root, path), "utf8") }));
+    };
     const first = await firstTurn(waits ? (await t.otherServer()).wakeup : undefined);
     const { db, companyId, agentId, environmentId, issueId } = t;
     const leases = environmentService(db);
@@ -150,7 +159,9 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
       expect(await t.histories()).toEqual([expect.any(String), null]);
       expect(await t.heard(WORDS)).toBe(0);
       await expect.poll(async () => (await owner(first.id)).failureDetail?.warmSessionClosed, { timeout: 30_000 }).toBeTruthy();
-      if (removing || onlyStopped) {
+      const [copy] = copies(providerLeaseId);
+      [conversation, saved] = [copy!.path, copy!.text];
+      if (removing || onlyStopped || removed) {
         // The server's own cleanup takes the given-up box first. Nothing else has stopped it.
         const held = new Promise<void>(resolve => { letGo = resolve; }), before = t.provider.before;
         let asked = false;
@@ -161,11 +172,11 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
         };
         removal = t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
         await expect.poll(() => asked, { timeout: 15_000 }).toBe(true);
-        if (onlyStopped) await removal;
+        if (onlyStopped || removed) await removal;
       } else await stop();
       const tip = await leaseFor(failed!.id);
       if (removing) expect(tip).toMatchObject({ status: "pending_cleanup", metadata: { pendingCleanupInFlight: true } });
-      if (onlyStopped) expect(tip).toMatchObject({ status: "expired", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+      if (onlyStopped || removed) expect(tip).toMatchObject({ status: "expired", metadata: { remoteExecutionTermination: { state: removed ? "destroyed" : "stopped" } } });
       expect(tip.metadata?.sandboxStopAndRetain).toBeUndefined();
       const stamp = readNativeHarnessBackupStamp(tip.metadata?.nativeHarnessBackup, providerLeaseId)!;
       expect(stamp.normalizedSessionId).toBe(first.nativeSessionId);
@@ -178,9 +189,17 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
             eventType: danger === "later work" ? "turn.started" : danger, message: danger });
           expect(await retiredSourceAuthorizesNativeBackupRestore(tx as unknown as Db, { companyId, currentRunId: next!.id,
             normalizedSessionId: stamp.normalizedSessionId, manifest: stamp, manifestSha256: stamp.manifestSha256,
-            targetProviderLeaseId: target.providerLeaseId }), danger).toBe(false);
+            // Nobody gets that box any more: the save may be opened, but not over what this run has begun in the new one.
+            targetProviderLeaseId: target.providerLeaseId }), danger).toBe((onlyStopped || removed) && danger !== "later work" ? "begun" : false);
           throw undo;
         }).catch(error => { if (error !== undo) throw error; });
+      }
+      if (begun) {
+        // The server was gone in the middle of the answer, and the box came back without the Runner's own state.
+        const path = join(t.boxes.get(target.providerLeaseId!)!.outside("/box"), conversation);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, `${saved}${JSON.stringify({ type: "message", message: { role: "assistant", content: "Halfway through." } })}\n`);
+        await appendHeartbeatRunEvent(db, { companyId, agentId, runId: next!.id, eventType: PROCESS_IDENTITY_RECORDED, message: "the earlier try" });
       }
       // Make only this wait due. Don't advance the cleanup clock or send another wake.
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.runId, next!.id));
@@ -195,8 +214,19 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     expect((await leaseFor(next!.id)).id).toBe(target.id);
     const opens = await t.opens();
     expect(opens).toEqual([{ event: "start", thread: expect.any(String) }, { event: "resume", thread: opens[0]!.thread }]);
-    const [before, after] = await t.histories();
-    expect(after?.startsWith(before!)).toBe(true);
+    if (begun) {
+      const now = copies(target.providerLeaseId!), used = now.filter(({ aside }) => !aside);
+      expect(now.filter(({ aside }) => aside).map(({ text }) => text.includes("Halfway through.")), "what it had begun is kept beside it").toEqual([true]);
+      expect(used.map(({ text }) => text.startsWith(saved) && !text.includes("Halfway through."))).toEqual([true]);
+      // Nor does closing the task take it away.
+      await environmentRuntimeService(db, { pluginWorkerManager: t.pluginWorkerManager }).destroyReusableSandboxLeases({ companyId, issueId });
+      for (let pass = 0; pass < 3; pass++) await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      expect(copies(target.providerLeaseId!).filter(({ aside }) => aside)).toHaveLength(1);
+      expect(t.boxes.get(target.providerLeaseId!)!.runners(), "nothing runs in it").toBe(0);
+    } else {
+      const [before, after] = await t.histories();
+      expect(after?.startsWith(before!)).toBe(true);
+    }
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
     expect(await t.heard(WORDS)).toBe(1);
     if (mode === "waits once") expect((await leaseFor(failed!.id)).metadata?.reusableSandboxLeaseSuperseded).toMatchObject({

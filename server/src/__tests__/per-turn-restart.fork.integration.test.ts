@@ -77,13 +77,16 @@ describe("the next message after a server restart, one turn at a time", () => {
     await goesOn(await secondSaveCutOff(provider, { reuseLease: true }));
   }, CASE_MS);
 
-  // Known limit: the newest state is lost with its sandbox. The older save isn't opened in its place.
-  realProcessIt.each(["codex", "pi_rpc"] as const)("new sandbox for each turn, save cut off: a new conversation, no failed start (%s)", async provider => {
+  // The newest state is lost with its sandbox. Pi goes on from the save before it and is told what is missing. Known limit: the other one begins anew.
+  realProcessIt.each(["codex", "pi_rpc"] as const)("new sandbox for each turn, save cut off: no failed start, and Pi goes on from the turn before (%s)", async provider => {
     const task = await secondSaveCutOff(provider, { reuseLease: false });
     await task.say("three");
     const third = await task.ended(3);
     expect([third.status, third.error]).toEqual(["succeeded", null]);
-    expect((await opens(task)).slice(2)).toEqual([["thread/start", []]]);
+    expect((await opens(task)).slice(2)).toEqual([provider === "pi_rpc" ? ["thread/resume", ["first"]] : ["thread/start", []]]);
+    const heard = (await task.received()).findLast(entry => entry.kind === "input" && entry.text!.includes("say-three"))!.text!;
+    if (provider === "pi_rpc") expect(heard).toMatch(/you don't remember/i);
+    expect(heard, "the message whose answer is lost").toContain("say-two");
     expect([await inputsWith(task, "three"), (await task.runs()).length]).toEqual([1, 3]);
   }, CASE_MS);
 
