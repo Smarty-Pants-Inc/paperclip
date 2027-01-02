@@ -127,6 +127,6 @@ describeEmbeddedPostgres("a message after a person's Stop ended the start of the
     expect(last.thread === opens[0]!.thread, seen).toBe(how.settled);
     expect(last.before, "what the conversation knows, a stopped turn as well").toBe(how.settled ? known : 0);
     const told = (await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).map(comment => comment.body);
-    if (how.settled) expect(told.filter(body => body.startsWith("New session") || body.startsWith("The computer stopped") || body.includes("press Retry")), JSON.stringify(told)).toEqual([]);
+    if (how.settled) expect(told.filter(body => body.startsWith("New session") || body.startsWith("The computer stopped") || body.includes("press Retry") || body.startsWith("Couldn't answer your message")), JSON.stringify(told)).toEqual([]);
   }, 600_000);
 });

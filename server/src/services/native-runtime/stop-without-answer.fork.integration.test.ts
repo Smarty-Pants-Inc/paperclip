@@ -108,7 +108,7 @@ describeEmbeddedPostgres("a person's Stop when the sandbox doesn't answer", () =
     expect.soft(opens.at(-1), seen).toEqual(earlier ? { event: "resume", thread: opens[0]!.thread } : { event: "start", thread: expect.not.stringMatching(opens[0]!.thread) });
     expect.soft(last.before, "what the conversation knows").toBe(earlier);
     expect.soft(told.filter(body => body === PERSON), JSON.stringify(told)).toHaveLength(earlier);
-    expect.soft(told.filter(body => body.includes("press Retry")), "nothing asks for a Retry that isn't needed").toEqual([]);
+    expect.soft(told.filter(body => body.includes("press Retry") || body.startsWith("Couldn't answer your message")), "nothing asks for a Retry that isn't needed").toEqual([]);
     // Never two at once: the old Runner's sandbox was stopped before the conversation opened again, and nothing of it is left.
     expect(t.stops[0]!.at).toBeLessThan((await t.openedAt()).at(-1)!);
     expect(hung.filter(alive)).toEqual([]);

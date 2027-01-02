@@ -1047,6 +1047,8 @@ export async function taskInterruptionPresentations(
     liftPause?: boolean;
     /** Fork: false leaves out the words about a wait. The sweep reads its facts so, because the words ask the sweep. */
     setupWaits?: boolean;
+    /** Fork: read as of this time. */
+    now?: number;
   },
 ) {
   const selected = input.filter(issue => issue.companyId === companyId);
@@ -1376,7 +1378,7 @@ export async function taskInterruptionPresentations(
     if (run && presentation?.observedRunId === run.id && run.resultJson?.personStopped === true) presentation.observedRunPersonStopped = true;
     return presentation;
   };
-  const now = Date.now();
+  const now = options?.now ?? Date.now();
   const projectionInputs = new Map<string, ProjectionState>();
   for (const issue of selected) {
     const required = requirements.get(issue.id);
