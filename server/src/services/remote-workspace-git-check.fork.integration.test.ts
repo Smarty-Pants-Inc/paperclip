@@ -555,12 +555,16 @@ exec "${realGit}" "$@"
       return exec(process.execPath, [helper, "capture", root, archive], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: state,
         ROOT: root, STATE: state, AT: String(at), CHANGE: change, OBJECT: object } }).then(() => "saved", (error: { stderr: string }) => error.stderr);
     };
-    const touched = "touch -d 2001-01-01 \"$OBJECT\"", added = `echo $AT | "${realGit}" -C "$ROOT" hash-object -w --stdin`;
+    const touched = "touch -d 2001-01-01 \"$OBJECT\"", moved = "cp -p \"$OBJECT\" \"$STATE/same\" && mv -f \"$STATE/same\" \"$OBJECT\"", added = `echo $AT | "${realGit}" -C "$ROOT" hash-object -w --stdin`;
     // Other bytes in the same file, with the same size and the old time.
     const overwritten = `cp -p "$OBJECT" "$STATE/old"; chmod u+w "$OBJECT"; printf '\\377' | dd of="$OBJECT" bs=1 seek=${good.length - 1} conv=notrunc 2>/dev/null; chmod u-w "$OBJECT"; touch -r "$STATE/old" "$OBJECT"`;
     for (const [at, check] of [[2, "git_copy"], [3, "git_recheck"]] as const) {
       const refused = `remote_workspace_archive_changed: check=${check} key=signature`;
       expect(await capture(at, touched), check).toBe("saved");
+      // The same bytes in another file, as after a restored sandbox got its real disk.
+      const number = (await fs.stat(object)).ino;
+      expect(await capture(at, moved), check).toBe("saved");
+      expect((await fs.stat(object)).ino).not.toBe(number);
       expect(await capture(at, added), check).toBe(refused);
       expect(await capture(at, overwritten), check).toBe(refused);
       expect((await fs.readFile(object)).equals(good)).toBe(false);
