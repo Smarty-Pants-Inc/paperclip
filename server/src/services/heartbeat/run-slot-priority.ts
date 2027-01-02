@@ -1,15 +1,14 @@
-import { agents, companies, heartbeatRuns, issueRelations, issues, type Db } from "@paperclipai/db";
+import { agents, companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { and, eq, gte, or, sql, type SQLWrapper } from "drizzle-orm";
 import { RESTART_CLASS_FAILURE_CODES } from "../continuation-cause.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
 import { codingProviderChoice, movableCodingRunSql, type CodingRefusals } from "./coding-provider-choice.js";
 import { askedByPersonSql } from "./queued-run-line.js";
-import { fallenStartsSql, type NextRun } from "./fallen-starts.js";
+import { fallenStartsSql, tookPlaceOfSql, type NextRun } from "./fallen-starts.js";
 import { runModelMakerSql } from "./run-model.js";
 import { engineerRoleSql, modelRoomSql, reservedPlaceFreeSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
-import { HOLDS_MANY, waitingPriorities } from "./run-priority.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 /** How long the line waits for the answer of a run it gave a place to. */
@@ -75,10 +74,11 @@ const cutOffCodes = () => sql.join([...RESTART_CLASS_FAILURE_CODES, NATIVE_PROVI
   .map(code => sql`${code}`), sql`, `);
 
 /** Whether the agent's last run of this task had its place and lost it to a lost machine, a lost Runner or this server,
- * not to anything the agent or a person did. Null when the task has not run yet. For a run that has begun: when it began. */
+ * not to anything the agent or a person did. Null when the task has not run yet. For a run that has begun: as it was then. */
 export const cutOffSql = (run: NextRun & { id: SQLWrapper }, issueId: SQLWrapper) => sql<boolean | null>`(select (array_agg(last.cut order by last.created_at desc))[1] and not (count(*) = ${CUT_OFF_IN_A_ROW} and bool_and(last.cut))
   from (select before.created_at, before.status in ('failed', 'timed_out', 'interrupted') and before.error_code is not null
-      and (before.error_code in (${cutOffCodes()}) or coalesce(before.result_json ? 'nativeRunnerLost', false)) as cut
+      and (before.error_code in (${cutOffCodes()}) or coalesce(before.result_json ? 'nativeRunnerLost', false))
+      and coalesce(before.finished_at, '-infinity') <= coalesce(${run.startedAt}, 'infinity') as cut
     from heartbeat_runs before where before.company_id = ${run.companyId} and before.issue_id = ${issueId}
       and before.agent_id = ${run.agentId} and before.started_at < coalesce(${run.startedAt}, 'infinity') and before.id <> ${run.id}
     order by before.created_at desc limit ${CUT_OFF_IN_A_ROW}) last)`;
@@ -86,33 +86,21 @@ export const cutOffSql = (run: NextRun & { id: SQLWrapper }, issueId: SQLWrapper
 /** Since when a run counts as waiting: it goes on with the time that the starts before it had waited which fell before the agent
  * could begin. Only time in the line counts, not the time between two of them, and time that two of them waited side by side
  * counts once. After `CUT_OFF_IN_A_ROW` such falls in a row it waits anew: one that never gets through must not keep the longest
- * wait's place. */
-export const waitsSinceSql = (run: NextRun, issueId: SQLWrapper) => sql<Date>`coalesce((select case when count(*) < ${CUT_OFF_IN_A_ROW}
-    then ${run.createdAt} - coalesce(sum(greatest(waited.until - greatest(waited.since, waited.counted), interval '0')), interval '0') end
-  from (select fallen.created_at as since, least(fallen.started_at, ${run.createdAt}) as until,
-      max(least(fallen.started_at, ${run.createdAt})) over (order by fallen.created_at, fallen.id rows between unbounded preceding and 1 preceding) as counted
-    from ${fallenStartsSql(run, issueId, CUT_OFF_IN_A_ROW)} fallen) waited), ${run.createdAt})`;
+ * wait's place. Being replaced by the sweep is no fall: what such a run waited after the last fall counts in any case. */
+const goesOnSinceSql = (run: NextRun, issueId: SQLWrapper) => sql`(select ${run.createdAt} - coalesce(sum(greatest(waited.until - greatest(waited.since, waited.counted), interval '0')), interval '0')
+  from (select counts.since, counts.until, max(counts.until) over (order by counts.since, counts.id rows between unbounded preceding and 1 preceding) as counted
+    from (select fallen.id, fallen.created_at as since, least(fallen.started_at, ${run.createdAt}) as until,
+        count(*) filter (where not fallen.replaced) over () as falls,
+        count(*) filter (where not fallen.replaced) over (order by fallen.started_at desc, fallen.id desc) as falls_since
+      from ${fallenStartsSql(run, issueId, 2 * CUT_OFF_IN_A_ROW + 1)} fallen) counts
+    where counts.falls < ${CUT_OFF_IN_A_ROW} or counts.falls_since = 0) waited)`;
 
-/** From how many blocked tasks on that wait for it a task goes right behind the critical ones, whatever its own priority:
- * each hour it waits, all of them wait. Those that wait behind a waiting one count, too: a chain of four has one that can
- * start, and it blocks only the next one itself. */
-export const holdsManySql = (companyId: SQLWrapper, issueId: SQLWrapper) => sql<boolean>`(with recursive waits_for_it(id) as (
-    select edge.related_issue_id from ${issueRelations} edge join ${issues} held on held.company_id = edge.company_id and held.id = edge.related_issue_id and held.status = 'blocked'
-    where edge.company_id = ${companyId} and edge.issue_id = ${issueId} and edge.type = 'blocks'
-    union select edge.related_issue_id from waits_for_it join ${issueRelations} edge on edge.company_id = ${companyId}
-      and edge.issue_id = waits_for_it.id and edge.type = 'blocks'
-    join ${issues} held on held.company_id = edge.company_id and held.id = edge.related_issue_id and held.status = 'blocked')
-  select count(*) >= ${HOLDS_MANY} from (select 1 from waits_for_it limit ${HOLDS_MANY}) counted)`;
+/** The same for the line: a run that the sweep put in the place of another stands where that one stood. */
+export const waitsSinceSql = (run: NextRun & { contextSnapshot: SQLWrapper }, issueId: SQLWrapper) => sql<Date>`coalesce(
+  (select ${goesOnSinceSql({ ...run, id: sql.raw("place.id"), createdAt: sql.raw("place.created_at") }, issueId)}
+    from heartbeat_runs place where place.id = ${tookPlaceOfSql(run, issueId)}), ${goesOnSinceSql(run, issueId)})`;
 
-// Start retries copy the original context, but can have a different wake reason.
-export const checkEndedSql = (context: SQLWrapper) =>
-  sql<boolean>`coalesce(${context}->'monitorCheckEnded' = 'true'::jsonb, false)`;
-
-/** Whoever others report to, or a role that decides for others. Their people wait for their word. */
-const leadsSql = sql<boolean>`(${agents.role} in ('ceo', 'cto', 'cmo', 'cfo', 'pm', 'security') or exists (select 1 from ${agents} report
-  where report.company_id = ${agents.companyId} and report.reports_to = ${agents.id} and report.status <> 'terminated'))`;
-
-/** Every run that waits for a place, longest wait first, with one shared dependency walk. While the server is full only reserved runs come
+/** Every run that waits for a place, longest wait first, in one read. While the server is full only reserved runs come
  * back, and only with `reserved`, and those of an agent that has one of its guaranteed places free (`placeFree`). */
 export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
   const r = heartbeatRuns, i = issues, limit = serverRunLimit();
@@ -128,17 +116,11 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     }),
     id: r.id, companyId: r.companyId, agentId: r.agentId, issueId: i.id, projectId: i.projectId, priority: i.priority,
     reserved: reservedRunSql(), placeFree: limit === null ? sql<boolean>`false` : reservedPlaceFreeSql(), person: askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`),
-    readsFinishedWork: sql<boolean>`coalesce(${agents.metadata}->'readsFinishedWork' = 'true'::jsonb, false)`,
     // How many more runs its agent can take now; none while the agent may not work.
     agentRoom: sql<number>`(case when ${agents.lifecycleState} = 'ready'
         and ${agents.status} not in ('paused', 'terminated', 'pending_approval') then ${maxConcurrentRunsSql()}
       - coalesce(${work.runs}, 0) else 0 end)::int`,
-    agentIdle: sql<boolean>`coalesce(${work.runs}, 0) = 0`,
     cutOff: cutOffSql(r, i.id),
-    checkEnded: checkEndedSql(r.contextSnapshot),
-    leads: leadsSql,
-    // Terminal roots cannot inherit a priority, so they are absent from the shared walk below.
-    holdsMany: sql<boolean>`case when ${i.status} in ('done','cancelled') then ${holdsManySql(r.companyId, i.id)} else false end`,
   }).from(r)
     .innerJoin(companies, eq(companies.id, r.companyId))
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
@@ -148,45 +130,20 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
       limit === null ? undefined : or(serverRunHasRoomSql(limit), reservedPlaceFreeSql(), reserved ? reservedRunSql() : undefined)))
     .orderBy(waitsSinceSql(r, i.id), r.id);
   // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.
-  const eligible = rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.engineer)
+  return rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.engineer)
     || (run.codingGroup && hasModelRoom(run.room, run.maker === "gpt" ? "claude" : "gpt", true)));
-  const many = new Set<string>();
-  const ranks = await waitingPriorities(db, eligible.flatMap(run => run.issueId ? [run.issueId] : []), many);
-  return eligible.map(run => {
-    const rank = run.issueId && ranks.get(run.issueId);
-    const borrowed = !!rank && priorityRank(rank) < priorityRank(run.priority);
-    return { ...run, priority: borrowed ? rank : run.priority, borrowed, holdsMany: run.holdsMany || (!!run.issueId && many.has(run.issueId)) };
-  });
 }
 type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[number];
 
 const priorityRank = (priority: string | null) => priority === "critical" ? 1 : priority === "high" ? 2 : priority === "low" ? 4 : 3;
 
-/** The line at a free place: what a person asked for, then by the best of the task's priority and those waiting for it.
- * Three or more blocked tasks, or a return from a finished check, lift it to at least the place right behind the critical ones.
- * Within one priority, first such a return or what a lost machine or this server cut off: both had their place already. Then what a
- * reader of finished work has to read; then one
- * run of each agent that has nothing at work, or one busy agent after another could keep it waiting for hours; then the
- * longest wait. Who leads others and has nothing at work comes with its best run right behind those that many wait for, but never
- * with a low one: a low task takes no place from a high one. An agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile.
- * `waiting` comes longest wait first. */
+/** The line at a free place: what a person asked for, then by the task's priority. Within one priority, first what a lost
+ * machine or this server cut off, as it had its place already; then the longest wait. An agent that asks (`agentIds`, its
+ * turn has just ended) goes on with what a person asked of it meanwhile. `waiting` comes longest wait first. */
 export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlySet<string>) {
-  const line = waiting.map((run, age) => ({
-    ...run, age, checked: false,
-    rank: run.person ? 0 : run.holdsMany || run.checkEnded ? Math.min(priorityRank(run.priority), 1.5) : priorityRank(run.priority),
-    lift: run.person || run.agentRoom <= 0 ? 0 : run.cutOff || run.checkEnded ? 3 : run.readsFinishedWork ? 2 : 0,
-  }))
+  return waiting.map((run, age) => ({ ...run, age, checked: false, rank: run.person ? 0 : priorityRank(run.priority),
+    lift: run.cutOff && run.agentRoom > 0 && !run.person ? 1 : 0 }))
     .sort((a, b) => a.rank - b.rank || (a.person ? Number(agentIds.has(b.agentId)) - Number(agentIds.has(a.agentId)) : 0) || b.lift - a.lift || a.age - b.age);
-  // Only its best run, whatever the rest of its queue: with that one it is at work.
-  const served = new Set<string>();
-  for (const run of line) {
-    if (run.agentIdle && run.agentRoom > 0 && !served.has(run.agentId) && !run.person) {
-      run.lift ||= 1;
-      if (run.leads && run.priority !== "low") run.rank = Math.min(run.rank, 1.6);
-    }
-    served.add(run.agentId);
-  }
-  return line.sort((a, b) => a.rank - b.rank || b.lift - a.lift || (a.rank === 0 ? 0 : a.age - b.age));
 }
 type SlotLine = ReturnType<typeof lineUpForSlots>;
 

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
-  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueRelations, issues, projects, userCompanyPreferences, type Db } from "@paperclipai/db";
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, projects, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -117,19 +117,6 @@ describe("coding provider choice at slot admission", () => {
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first.id));
     await s.drain();
     expect(await run(last.id)).toMatchObject({ status: "running", createdAt: last.createdAt });
-  });
-
-  it("moves a boosted second run when its original agent just filled its only place", async () => {
-    const owner = await agent(gpt), peer = await agent(claude), s = server();
-    const first = await queue(owner, { priority: "critical" });
-    const older = await queue(peer, { priority: "high" });
-    const low = await queue(owner, { priority: "low" });
-    const [waiter] = await db.insert(issues).values({ companyId, title: "Waiting", status: "blocked", priority: "critical" }).returning();
-    await db.insert(issueRelations).values({ companyId, type: "blocks", issueId: low.issueId, relatedIssueId: waiter!.id });
-    await s.drain();
-    expect(s.started).toEqual([first.id, low.id]);
-    expect(await run(low.id)).toMatchObject({ agentId: peer.id, status: "running" });
-    expect(await run(older.id)).toMatchObject({ status: "queued" });
   });
 
   it("sees a waiter from a full provider and chooses the least loaded ready peer", async () => {

@@ -15,7 +15,6 @@ import {
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
-  issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
 // Opt-in private physical candidate; normal CI uses the staged pinned package.
@@ -323,8 +322,6 @@ describeEmbeddedPostgres("chat channels: github review workflow", () => {
       expect((await webhook("opened", opened)).status).toBe(202);
       await expect.poll(async () => (await reviews()).length, { timeout: 10_000 }).toBe(1);
       const [receipt] = await reviews();
-      const [task] = await db.select({ priority: issues.priority }).from(issues).where(eq(issues.id, receipt.issueId));
-      expect(task.priority).toBe("high");
       const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
         status: "running", runtimeMode: "native", contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id,
           issueId: receipt.issueId, provider: "github", providerMessageId: `pr-event:${opened}` }) }).returning();
