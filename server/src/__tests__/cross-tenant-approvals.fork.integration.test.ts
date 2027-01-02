@@ -15,12 +15,14 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 
 // Fork: approving a proposal whose agent is not activated answers 422 and leaves the proposal open.
 // cross-tenant-approvals.test.ts, "never activates or rejects another company's pending agent when deciding a legacy approval", expects 200 there.
-describeEmbeddedPostgres("an old hire proposal that names another company’s agent", () => {
+// The two cases before it are upstream's, word for word.
+describeEmbeddedPostgres("hire proposals that name another company’s agent", () => {
   let db!: Db;
   let cleanupDb!: () => Promise<void>;
   let companyAId!: string;
   let companyBId!: string;
   let pendingAgentBId!: string;
+  let activeAgentBId!: string;
 
   beforeAll(async () => {
     const pg = await startEmbeddedPostgresTestDatabase("paperclip-approvals-tenant-");
@@ -49,6 +51,16 @@ describeEmbeddedPostgres("an old hire proposal that names another company’s ag
       adapterType: "process",
     }).returning();
     pendingAgentBId = pendingB!.id;
+
+    const [activeB] = await db.insert(agents).values({
+      companyId: companyBId,
+      name: "Active Victim Agent",
+      role: "engineer",
+      status: "idle",
+      lifecycleState: "ready",
+      adapterType: "process",
+    }).returning();
+    activeAgentBId = activeB!.id;
   }, 60_000);
 
   afterAll(async () => {
@@ -72,6 +84,44 @@ describeEmbeddedPostgres("an old hire proposal that names another company’s ag
     app.use(errorHandler);
     return app;
   }
+
+  it("rejects hire_agent approval referencing another company's pending agent", async () => {
+    const app = makeApp();
+    const res = await request(app)
+      .post(`/api/companies/${companyAId}/approvals`)
+      .send({
+        type: "hire_agent",
+        payload: {
+          agentId: pendingAgentBId,
+          name: "Hijacked",
+          role: "ceo",
+        },
+      });
+    expect(res.status).toBe(422);
+
+    const [stillPending] = await db.select().from(agents).where(eq(agents.id, pendingAgentBId));
+    expect(stillPending?.status).toBe("pending_approval");
+  });
+
+  it("rejects approval creation with requestedByAgentId from another company or malformed agentId", async () => {
+    const app = makeApp();
+    const res = await request(app)
+      .post(`/api/companies/${companyAId}/approvals`)
+      .send({
+        type: "approve_ceo_strategy",
+        requestedByAgentId: activeAgentBId,
+        payload: { summary: "spoofed wake" },
+      });
+    expect(res.status).toBe(422);
+
+    const malformed = await request(app)
+      .post(`/api/companies/${companyAId}/approvals`)
+      .send({
+        type: "hire_agent",
+        payload: { agentId: "not-a-uuid", name: "Bad" },
+      });
+    expect(malformed.status).toBe(422);
+  });
 
   it("refuses the approval, and neither approve nor reject touches that agent", async () => {
     const app = makeApp();
