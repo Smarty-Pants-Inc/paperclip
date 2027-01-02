@@ -63,7 +63,7 @@ import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../
 import { pendingHeldReview } from "../../../services/held-github-review.js";
 import { carrySavedStarts, holdsPersonsMessage, isPersonsStart, refusedTaskAwaitsPerson } from "../../../services/refused-task-hold.fork.js";
 import type { Db } from "@paperclipai/db";
-import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, personAuthorSql, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
 import {
   agentWakeupRequests,
@@ -1851,9 +1851,22 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,
       }).where(and(eq(agentWakeupRequests.id, primary.id), eq(agentWakeupRequests.companyId, input.companyId),
         eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, current.id), eq(agentWakeupRequests.status, primary.status)));
+      // A sweep isn't a new instruction. Only the locked task batch can tell a person's message
+      // from an agent's comment with the same wake reason, including messages joined after admission.
+      let context = input.mergedContextSnapshot;
+      if (coalescedIssueId && input.requestedByActorType === "system" && input.payload?.mutation === "assigned_work_invariant"
+          && commentIds.length && current.contextSnapshot) {
+        const [person] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+          eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, coalescedIssueId),
+          inArray(issueComments.id, commentIds.filter(isUuidLike)), isNull(issueComments.deletedAt),
+          isNull(issueComments.createdByRunId), personAuthorSql(input.companyId, coalescedIssueId),
+        )).limit(1);
+        if (person) context = { ...context, wakeReason: current.contextSnapshot.wakeReason,
+          source: current.contextSnapshot.source, wakeSource: current.contextSnapshot.wakeSource };
+      }
       const mergedRun = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
+        .set({ contextSnapshot: withRunRedactionHistory(context, current.contextSnapshot), updatedAt: now })
         .where(
           and(
             eq(heartbeatRuns.id, input.activeExecutionRunId),

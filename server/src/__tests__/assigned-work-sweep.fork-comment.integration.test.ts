@@ -85,4 +85,38 @@ describe("assigned work racing a message on a finished task", () => {
     expect(opening.messages.map(message => message.id)).toContain(old.id);
     expect(opening.originCommentIds).toEqual(status === "succeeded" ? [latest] : [latest, old.id]);
   });
+
+  it("keeps a person's reason and source when the sweep joins their run", async () => {
+    const { run, opening, latest } = await reopen("comment");
+    expect(run.contextSnapshot).toMatchObject({ wakeReason: "issue_reopened_via_comment", source: "issue.comment.reopen",
+      wakeSource: "automation", assignedWorkViolation: "no_pending_path" });
+    expect(opening.originCommentIds).toEqual([latest]);
+  });
+
+  it.each(["user", "agent"] as const)("only preserves a person's comment wake (%s)", async author => {
+    const { db } = ctx;
+    const { companyId, userId } = await seedCompanyWithBoardAccess(db, "Comment wake");
+    await db.insert(authUsers).values({ id: userId, name: "Writer", email: `${userId}@example.invalid`,
+      createdAt: new Date(), updatedAt: new Date() });
+    const [worker, peer] = await db.insert(agents).values(["Builder", "Reviewer"].map(name => ({
+      companyId, name, status: "idle", adapterType: "process", adapterConfig: { command: "true" },
+    }))).returning();
+    const [{ id: issueId }] = await db.insert(issues).values({ companyId, title: "Check the heading", status: "todo",
+      assigneeAgentId: worker.id, responsibleUserId: userId, createdAt: new Date(Date.now() - 600_000) }).returning();
+    const heartbeat = heartbeatService(db);
+    const pass = assignedWorkSweep(db, { enqueueWakeup: async (id, opts) => {
+      const [{ id: commentId }] = await db.insert(issueComments).values({ companyId, issueId, authorType: author,
+        ...(author === "user" ? { authorUserId: userId } : { authorAgentId: peer.id }), body: "Review the heading" }).returning();
+      await heartbeat.wakeup(id, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: author, requestedByActorId: author === "user" ? userId : peer.id,
+        payload: { issueId, commentId, mutation: "comment" }, contextSnapshot: { issueId, commentId, source: "issue.comment" } });
+      return heartbeat.wakeup(id, opts);
+    } });
+    expect(await pass.checkIssue({ companyId, issueId })).toMatchObject({ outcome: "repaired" });
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+    expect(runs).toHaveLength(1);
+    expect(runs[0].contextSnapshot).toMatchObject(author === "user"
+      ? { wakeReason: "issue_commented", source: "issue.comment", wakeSource: "automation" }
+      : { wakeReason: "issue_assigned", source: "issue.assigned_work_invariant", wakeSource: "assignment" });
+  });
 });
