@@ -53,7 +53,7 @@ export function connectionHealthSchedule(db: Db, checkHealth: ConnectionHealth["
     const [before] = await load(undefined, id);
     if (!before || before.dueAt > Date.now()) return before ?? null;
     let failure: unknown;
-    try { await checkHealth(id, { actorType: "system", actorId: "tool_health_sweep" }); }
+    try { await checkHealth({ id, companyId: before.companyId }, { actorType: "system", actorId: "tool_health_sweep" }); }
     catch (error) {
       failure = error;
       logger.warn({ companyId: before.companyId, connectionId: id }, "Scheduled tool connection health check failed");

@@ -17,7 +17,9 @@ jobs:
     # (ready_for_review on a non-draft) or on an explicit CI label; opened,
     # synchronize and reopened start no runner. The ci-base/ and ci-tip/
     # baseline drafts keep running on every event.
+    # Not for future-line: count-start.yml runs the same jobs there, on the same commit.
     if: >-
+      github.base_ref != 'future-line' &&
       !startsWith(github.head_ref, 'mergify/merge-queue/') &&
       (((startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
          startsWith(github.event.pull_request.head.ref, 'ci-tip/')) &&
