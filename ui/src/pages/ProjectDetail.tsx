@@ -719,7 +719,7 @@ function ProjectDetailContent() {
     return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
   }
 
-  if (activeTab === "workspaces" && workspaceTabDecisionLoaded && !showWorkspacesTab) {
+  if (activeTab === "workspaces" && project && workspaceTabDecisionLoaded && !showWorkspacesTab) {
     return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
   }
 
