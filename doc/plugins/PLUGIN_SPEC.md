@@ -799,6 +799,11 @@ The host provides:
 - parsed parameters matching the tool's declared schema
 - run context: agent ID, run ID, company ID, project ID
   (the project ID is an empty string when the run has no project)
+- `chat`, only when the run belongs to a person's own chat with the agent that
+  calls the tool: that person's user ID, and the ID and time of their newest
+  message there (`null` before the first one). The host reads it from the run,
+  for private chats too. It is absent in a task and when a person makes the
+  call, and it never holds the chat's words, title or task ID
 
 The worker executes the tool and returns a typed result (string content, structured data, or error).
 

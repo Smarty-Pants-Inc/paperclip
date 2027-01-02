@@ -136,6 +136,11 @@ ctx.connectors.listTools("records", async (connection) => [
 ]);
 ```
 
+When the agent calls a tool from a person's own chat with it, `runCtx.chat`
+says whose chat that is: `{ userId, latestMessage: { id, createdAt } | null }`.
+The host sets it from the run, for private chats too. It is absent in a task and
+when a person makes the call, and it never holds the chat's words.
+
 A connector behaves like a built-in one: enabling the plugin only adds it to
 the Connectors catalog, and agents get its tools only from a connection
 installed for them or for the whole company. The host validates settings

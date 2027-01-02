@@ -287,6 +287,24 @@ export interface ToolRunContext {
    * gateway session; tool arguments can never change it.
    */
   connection?: ToolRunConnection;
+  /**
+   * The person's chat this call comes from. Present only when the run belongs
+   * to a person's own chat with the agent that invokes the tool, private chats
+   * included; absent in a task and when a person, not the agent, makes the
+   * call. The host reads it from the run; tool arguments can never set it.
+   */
+  chat?: ToolRunChat;
+}
+
+/**
+ * Whose chat a tool call comes from. It never holds the chat's words, title or
+ * task ID.
+ */
+export interface ToolRunChat {
+  /** ID of the person whose chat it is. */
+  userId: string;
+  /** That person's newest message in the chat, or null before their first one. */
+  latestMessage: { id: string; /** ISO 8601 timestamp. */ createdAt: string } | null;
 }
 
 /**

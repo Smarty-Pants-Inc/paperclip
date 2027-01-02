@@ -371,6 +371,7 @@ export type {
   PluginEvent,
   PluginJobContext,
   PluginLauncherRegistration,
+  ToolRunChat,
   ToolRunContext,
   ToolResult,
   PluginEntityUpsert,

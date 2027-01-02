@@ -84,6 +84,7 @@ import { MCP_APPS_CLIENT_CAPABILITY, MCP_APP_MAX_HTML_BYTES, mcpAppToolCallableF
 import { mcpAppCallToolResult, recordMcpAppView } from "./mcp-app-views.js";
 import { slackToolsForSession } from "./connectors/slack-catalog.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { pluginToolChat } from "./plugin-tool-chat.js";
 import { executeSlackTool } from "./connectors/slack.js";
 import {
   GITHUB_DURABLE_PUBLICATION_TOOLS,
@@ -7141,6 +7142,7 @@ export function createToolGatewayService(
           runId: session.runId ?? "",
           companyId: session.companyId,
           projectId: session.projectId ?? "",
+          ...await pluginToolChat(db, { ...session, openedByUserId: session.createdByUserId }),
           connection: {
             id: connection.id,
             appSlug: identity.appSlug,
@@ -17281,6 +17283,7 @@ export function createToolGatewayService(
                     runId: session.runId!,
                     companyId: session.companyId,
                     projectId: session.projectId ?? "",
+                    ...await pluginToolChat(db, { ...session, openedByUserId: session.createdByUserId }),
                   },
                 ),
                 executionTimeoutMs,
@@ -17737,7 +17740,16 @@ export function createToolGatewayService(
         const result = await pluginToolDispatcher.executeTool(
           input.tool,
           requestedParameters,
-          input.runContext,
+          {
+            agentId: input.runContext.agentId,
+            runId: input.runContext.runId,
+            companyId: input.runContext.companyId,
+            projectId: input.runContext.projectId,
+            // Only a credential of this very run proves which chat the agent is in.
+            ...(input.actor.type === "agent" && input.actor.runId === input.runContext.runId
+              ? await pluginToolChat(db, input.runContext)
+              : {}),
+          },
         );
         const resultValidation = await validateToolContent({
           value: result,
