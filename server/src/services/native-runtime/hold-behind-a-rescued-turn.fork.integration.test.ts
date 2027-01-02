@@ -50,7 +50,8 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
       await t.db.update(issues).set({ conversationState: "active" }).where(eq(issues.id, t.issueId));
     }
     await t.writeMonthOnNextTurn();
-    t.provider.refuse = tr => tr.direction === "out";
+    // The turn opens its conversation first. Only from its request on does no file come out any more.
+    t.provider.refuse = async tr => tr.direction === "out" && (await t.turns()).length > 1;
     await say("Check May.");
     const last = (await t.drain()).at(-1)!;
     for (let i = 0; i < 4 && !await hold(); i++) {
@@ -60,6 +61,7 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
       await t.drain();
     }
     const run = (await t.runs())[1]!;
+    expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     expect(run.errorCode).toBe(exhausted);
     await expect.poll(async () => (await recovery())?.state, { timeout: 60_000 }).toBe("scheduled");
     // A due save still waits for the conversation close without spending a try.
