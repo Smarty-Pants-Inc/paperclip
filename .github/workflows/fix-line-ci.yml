@@ -229,6 +229,7 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
+          # Block untrusted lockfile edits
           # GitHub does not move pull_request.base.sha forward on every push, so
           # it can name an old base-branch commit. The checkout is GitHub's merge
           # commit: its first parent is the current base-branch tip, and its
@@ -259,6 +260,8 @@ jobs:
           fi
 
       - name: Setup Node.js for pnpm bootstrap
+        id: policy_node
+        if: ${{ !cancelled() && (success() || steps.lockfile_writer.outcome == 'failure') }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version-file: .nvmrc
@@ -349,8 +352,10 @@ jobs:
           git archive origin/master scripts .github/scripts | tar -x -C "$trusted_dir"
           node "$trusted_dir/scripts/ci/merge-queue-health.mjs" --verify-master-anchor
 
+      # Only checks that need no install may run after a failed lockfile check.
+      # Leave pnpm setup and dependency resolution on the default success() gate.
       - name: Validate migration ordering against target branch
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        if: &diff_check ${{ !cancelled() && steps.policy_node.outcome == 'success' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
         run: |
           base_sha="${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || github.event.pull_request.base.sha }}"
           if [[ "${{ github.event_name }}" == 'merge_group' ]]; then
@@ -361,35 +366,45 @@ jobs:
             "${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}"
 
       - name: Validate Dockerfile deps stage
+        if: &node_check ${{ !cancelled() && steps.policy_node.outcome == 'success' }}
         run: |
           node ./scripts/check-docker-deps-stage.mjs
           node "$CI_NODE_TEST" ./scripts/docker-deps-postinstall.test.mjs
 
       - name: Validate Node version policy
-        run: pnpm check:node-version
+        if: *node_check
+        run: node scripts/check-node-version-policy.mjs
 
       - name: Reject git push in adapter/runtime code
+        if: *node_check
         run: node ./scripts/check-no-git-push.mjs
 
       - name: Test no-git-push check
+        if: *node_check
         run: node "$CI_NODE_TEST" ./scripts/check-no-git-push.test.mjs
 
       - name: Validate feature module boundaries
-        run: pnpm check:module-boundaries
+        if: *node_check
+        run: node scripts/check-module-boundaries.mjs
 
       - name: Test feature module boundary check
+        if: *node_check
         run: node "$CI_NODE_TEST" ./scripts/check-module-boundaries.test.mjs
 
       - name: Reject raw query-error rendering
+        if: *node_check
         run: node scripts/check-query-error-rendering.mjs --enforce --summary
 
       - name: Test query-error rendering check
+        if: *node_check
         run: node "$CI_NODE_TEST" ./scripts/check-query-error-rendering.test.mjs
 
       - name: Test PR quality-gate scripts
+        if: *node_check
         run: node "$CI_NODE_TEST" '.github/scripts/tests/*.test.mjs'
 
       - name: Test general-server shard partition
+        if: *node_check
         run: |
           tests=(./scripts/__tests__/run-vitest-stable-shard.test.mjs)
           if [[ -f ./scripts/__tests__/run-vitest-stable-pr-mode.test.mjs ]]; then tests+=(./scripts/__tests__/run-vitest-stable-pr-mode.test.mjs); fi
@@ -397,10 +412,12 @@ jobs:
           node "$CI_NODE_TEST" "${tests[@]}"
 
       - name: Test e2e shard partition
+        if: *node_check
         # Upstream's test, unedited: the fork's own browser specs are *.fork.journey.ts, outside its *.spec.ts partition.
         run: node "$CI_NODE_TEST" ./scripts/__tests__/e2e-shard.test.mjs
 
       - name: Check CI test budget policy
+        if: *node_check
         run: |
           if [[ -f ./scripts/check-test-budget.mjs ]]; then
             base_sha="${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}"
@@ -415,6 +432,7 @@ jobs:
           fi
 
       - name: Test release verify workflow wiring
+        if: *node_check
         run: |
           tests=(./scripts/__tests__/release-verify-workflow.test.mjs ./scripts/__tests__/eval-schedule-monitor.test.mjs ./scripts/__tests__/prepare-runner-release-image.test.mjs ./scripts/cloud-source-verification.test.mjs ./scripts/cloud-readiness-runner-loss.test.mjs ./scripts/standard-image-contract.test.mjs ./scripts/reuse-canary-image.test.mjs)
           for test in ./scripts/github-actions-rate-limit.test.mjs ./scripts/docker-image-metadata.test.mjs; do
@@ -424,6 +442,7 @@ jobs:
           node "$CI_NODE_TEST" "${tests[@]}"
 
       - name: Test merge-queue workflow wiring
+        if: *node_check
         # This workflow loads from master and tests the caller's checkout. A
         # rerun of an older pull request has no copy of these tests.
         run: |
@@ -434,19 +453,23 @@ jobs:
           if (( ${#tests[@]} > 0 )); then node "$CI_NODE_TEST" "${tests[@]}"; fi
 
       - name: Test the count of own reds
+        if: *node_check
         run: node "$CI_NODE_TEST" ./scripts/ci/ci-count.integration.test.mjs
 
       - name: Test the search for the landing behind a red
+        if: *node_check
         run: node "$CI_NODE_TEST" ./scripts/ci/line-reds.integration.test.mjs
 
       - name: Test standalone package build concurrency
+        if: *node_check
         run: node "$CI_NODE_TEST" ./scripts/__tests__/build-standalone-concurrency.test.mjs
 
       - name: Validate release package manifest
+        if: *node_check
         run: node ./scripts/release-package-map.mjs check
 
       - name: Verify release package bootstrap for changed manifests
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        if: *diff_check
         env:
           BOOTSTRAP_BASE_SHA: ${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}
           BOOTSTRAP_HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
@@ -534,6 +557,7 @@ jobs:
       # Share the checked-in lockfile key with master. PR merge refs must not
       # save full copies of the store or evict the post-merge build caches.
       - name: Restore materialized dependencies and shared builds
+        id: materialized
         if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') != ''
         uses: ./.github/actions/setup-ci-dependencies
 
@@ -553,6 +577,7 @@ jobs:
           restore-keys: node-cache-${{ runner.os }}-${{ steps.pnpm_store.outputs.arch }}-pnpm-
 
       - name: Install dependencies
+        id: installed
         if: hashFiles('.github/actions/setup-ci-dependencies/action.yml') == ''
         # Manifest-changing and stacked PRs can hold a pnpm-lock.yaml that is
         # stale for the merge tree. Resolve it inline instead of waiting on a
@@ -565,20 +590,6 @@ jobs:
             pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
             pnpm install --frozen-lockfile
           fi
-
-      # Judge the full inventories before the PR's proximity filter. Use
-      # the checker from the tested merge's first parent once it has landed.
-      - name: Report tests lost from the line
-        if: github.event_name == 'pull_request'
-        run: |
-          set -euo pipefail
-          base=$(git rev-parse HEAD^1)
-          checker=scripts/ci/test-gate-losses.mjs
-          if git cat-file -e "$base:$checker" 2>/dev/null; then
-            git show "$base:$checker" > "$RUNNER_TEMP/test-gate-losses.mjs"
-            checker="$RUNNER_TEMP/test-gate-losses.mjs"
-          fi
-          node "$checker" "$base" --core | tee -a "$GITHUB_STEP_SUMMARY"
 
       # The typecheck lane builds @paperclipai/server, whose build script
       # rebuilds the Runner release binary; without the shared Rust cache that
@@ -736,6 +747,23 @@ jobs:
           node scripts/typecheck-test-projects.mjs --low-memory --reuse-declarations
           pnpm exec vitest run --project @paperclipai/server server/src/__tests__/cli-invocation-safety.test.ts
           pnpm run test:release-registry
+
+      # Compare full inventories even if typechecking failed. Both need the
+      # installed toolchain, but neither should suppress the other's result.
+      - name: Report tests lost from the line
+        if: >-
+          ${{ !cancelled() && github.event_name == 'pull_request' &&
+          (steps.materialized.outcome == 'success' || steps.installed.outcome == 'success') }}
+        run: |
+          # Report tests lost from the line
+          set -euo pipefail
+          base=$(git rev-parse HEAD^1)
+          checker=scripts/ci/test-gate-losses.mjs
+          if git cat-file -e "$base:$checker" 2>/dev/null; then
+            git show "$base:$checker" > "$RUNNER_TEMP/test-gate-losses.mjs"
+            checker="$RUNNER_TEMP/test-gate-losses.mjs"
+          fi
+          node "$checker" "$base" --core | tee -a "$GITHUB_STEP_SUMMARY"
 
       # What the compiler knows of unchanged files, 4 MB. A landing saves it, and the next pull requests and landings
       # start from it. Upstream saves it on master in release-verify.yml, which never runs for a line.
