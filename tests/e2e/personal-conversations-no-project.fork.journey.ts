@@ -175,6 +175,7 @@ test("personal conversations stay private and messages reach the intended agent 
           && new URL(r.url()).pathname.startsWith(`/api/${scope}/chats/`));
         await composer.getByTestId("task-chat-composer-send").click();
         const chat = await (await opened).json();
+        await ownerPage.waitForURL(/\/chats\//);
         await expect(ownerPage.getByText(message, { exact: true }).first()).toBeVisible();
         const saved = await read(admin, chat.id);
         expect.soft(saved.body.conversationAgentId).toBe(firstAgent.id);
