@@ -1179,6 +1179,7 @@ export function AgentDetail() {
           showChat
           showStatus={false}
           workActionsInMenu
+          onHarnessSettings={activeView === "runtime"}
           menuItems={[{ label: "Agent history", icon: HistoryIcon, onSelect: () => setHistoryOpen(true) }]}
           actionsDisabled={agentAction.isPending || (activeView === "advanced" && configSaving)}
           workActionsDisabled={hasInvalidOrgChain}

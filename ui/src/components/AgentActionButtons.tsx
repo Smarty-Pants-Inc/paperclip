@@ -188,6 +188,7 @@ export function AgentActionButtons({
   pauseConfirm,
   hideTerminate = false,
   workActionsInMenu = false,
+  onHarnessSettings = false,
   menuItems = [],
   children,
   className,
@@ -219,6 +220,8 @@ export function AgentActionButtons({
   hideTerminate?: boolean;
   /** Put Run now, Pause/Resume and Clear error in the overflow menu, leaving Assign task (or Finish setup, while setup is pending) as the one button. */
   workActionsInMenu?: boolean;
+  /** The page shows the agent's harness settings, which carry their own Finish setup. */
+  onHarnessSettings?: boolean;
   /** Extra overflow items shown after the work actions when `workActionsInMenu` is on. */
   menuItems?: ReadonlyArray<{ label: string; icon: typeof Plus; onSelect: () => void; disabled?: boolean }>;
   /**
@@ -384,11 +387,15 @@ export function AgentActionButtons({
       : null;
   const persistentProviderTrace = runtimeDebug?.providerTrace === "raw";
 
+  // Setup finishes in a dialog for these; for all others this button leads to the harness settings.
+  const setupOpensDialog = agent.metadata?.setupAdapterPending === true
+    || MODAL_AUTH_HARNESSES.has(agentHarnessType(agent.adapterType, agent.adapterConfig));
+  // A button that leads to the page one is already on does nothing.
+  const showFinishSetup = needsSetup && (setupOpensDialog || !onHarnessSettings);
+
   const finishSetup = () => {
     if (!confirmNavigationStart(agentActionStartedDirtyRef)) return;
-    const harness = agentHarnessType(agent.adapterType, agent.adapterConfig);
-    const pendingAdapter = agent.metadata?.setupAdapterPending === true;
-    if (!pendingAdapter && !MODAL_AUTH_HARNESSES.has(harness)) {
+    if (!setupOpensDialog) {
       navigate(`/agents/${canonicalAgentRef}/runtime`);
       return;
     }
@@ -568,7 +575,7 @@ export function AgentActionButtons({
           <MessagesSquare className="size-4" />
           Chat
         </Button>}
-        {needsSetup ? (
+        {needsSetup ? showFinishSetup && (
           <Button size={size} disabled={disabled} onClick={finishSetup}>
             <Play className="size-4" />
             Finish setup
@@ -611,7 +618,7 @@ export function AgentActionButtons({
         <Plus className="h-3.5 w-3.5 sm:mr-1" />
         <span className="hidden sm:inline">{assignLabel}</span>
       </Button>
-      {needsSetup ? (
+      {needsSetup ? showFinishSetup && (
         <Button variant="outline" size={size} disabled={disabled} onClick={finishSetup}>Finish setup</Button>
       ) : showRun && <RunButton
         onClick={() => {
