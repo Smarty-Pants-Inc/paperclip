@@ -43,7 +43,8 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
 import { computeMaterializedIssueSchemaBlocks } from "../issue-structured-fields.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
-import { lockNativeGovernanceSources, nativeInteractionResponsePath, pendingNativeGovernance } from "./native-governance.js";
+import { lockNativeGovernanceSources, nativeInteractionResponsePath, pendingNativeGovernance, POSTED_BEFORE_FILES } from "./native-governance.js";
+import { tooOldToPost } from "./native-response-publication-receipt.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
@@ -2802,7 +2803,14 @@ export async function commitNativeStatusDecision(input: {
       ))).some(comment => boardReplyForComparison(comment.body) === storedAnswer);
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
-      if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
+      // Fork: nor does an answer come again that went on the task before the turn's files were saved, also if somebody took it away since.
+      // And none comes that was written more than a day ago: the presentation pass after this commit keeps why on the run.
+      const [written] = await tx.select({ at: nativeRunResults.createdAt,
+        early: sql<boolean>`coalesce(${heartbeatRuns.resultJson} #> '{presentationDecision,reasonCodes}' ? ${POSTED_BEFORE_FILES}::text, false)` })
+        .from(heartbeatRuns).leftJoin(nativeRunResults, and(eq(nativeRunResults.id, coordinator.resultId!), eq(nativeRunResults.runId, heartbeatRuns.id),
+          eq(nativeRunResults.companyId, heartbeatRuns.companyId)))
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+      if (!postedAsWritten && !written?.early && !(written?.at && tooOldToPost(written.at))) await issueService(tx as unknown as Db).addComment(
         input.issueId,
         boardReply.replyText,
         { agentId: boardReply.source.agentId, runId: input.runId },
