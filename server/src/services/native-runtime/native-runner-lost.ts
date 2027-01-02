@@ -167,15 +167,22 @@ export function createNativeRunnerLossObservation() {
   };
 }
 
-/** Keep why the turn failed on its running run, for whatever settles the run later. A failed write never fails the turn's end. */
-export async function storeNativeTurnLoss(db: Pick<Db, "update">, run: { runId: string; companyId: string },
+/**
+ * Keep why the turn failed on its running run, for whatever settles the run later. A failed write never fails the turn's end.
+ * The save of the work folder waits behind this write, so on a busy row it gives up after a second. The database ends the
+ * statement itself, so nothing is written later.
+ */
+export async function storeNativeTurnLoss(db: Pick<Db, "transaction">, run: { runId: string; companyId: string },
   { runnerLost, piTurnFailure }: { runnerLost: NativeRunnerLostEvidence | null; piTurnFailure: NativePiTurnFailure | null }): Promise<void> {
   const loss = runnerLost ? { nativeRunnerLost: runnerLost } : piTurnFailure ? { nativePiTurnFailure: piTurnFailure } : null;
-  if (loss) await db.update(heartbeatRuns).set({
-    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(loss)}::jsonb`,
-  }).where(and(eq(heartbeatRuns.id, run.runId), eq(heartbeatRuns.companyId, run.companyId),
-    eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'nativeRunnerLost')`))
-    .catch(() => undefined);
+  if (loss) await db.transaction(async tx => {
+    // Not lock_timeout: that bounds each lock wait by itself, and one update can wait for several in a row.
+    await tx.execute(sql`set local statement_timeout = '1s'`);
+    await tx.update(heartbeatRuns).set({
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(loss)}::jsonb`,
+    }).where(and(eq(heartbeatRuns.id, run.runId), eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'nativeRunnerLost')`));
+  }).catch(() => undefined);
 }
 
 /** Count and name the same calls whether the whole Runner or only Pi ended. */

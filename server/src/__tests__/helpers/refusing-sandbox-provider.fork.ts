@@ -244,7 +244,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     log({ event: "turn", thread, text, before, tools, ...(endless ? { endless } : {}) });
     if (existsSync(shared + "/refuse-next-turn")) {
       // The model's provider declines the request: its typed answer ends the turn, at once or after some work.
-      const how = readFileSync(shared + "/refuse-next-turn", "utf8"), worked = how === "after work", turn = { id: "refused-" + randomUUID() };
+      const worked = readFileSync(shared + "/refuse-next-turn", "utf8") === "after work", turn = { id: "refused-" + randomUUID() };
       renameSync(shared + "/refuse-next-turn", shared + "/turn-refused");
       const send = frame => process.stdout.write(JSON.stringify(frame) + "\\n"), message = "Provider declined this request.", code = "provider_policy_refusal";
       send({ id, result: { turn } });
@@ -254,12 +254,6 @@ createInterface({ input: process.stdin }).on("line", line => {
         send({ method: "item/started", params: { threadId: thread, turnId: turn.id, item } });
         send({ method: "item/agentMessage/delta", params: { threadId: thread, turnId: turn.id, itemId: item.id, delta: "I looked at the first page." } });
         send({ method: "item/completed", params: { threadId: thread, turnId: turn.id, item: { ...item, text: "I looked at the first page." } } });
-      }
-      // Or Pi's driver fails the turn itself: the history store did not confirm it.
-      if (how === "unconfirmed") {
-        send({ method: "turn/completed", params: { threadId: thread, turn: { ...turn, status: "failed", error: {
-          code: "pi_history_unverified", why: "seal_tool_call:deadline_7500ms", message: "The history store could not verify this Pi turn." } } } });
-        return;
       }
       send({ method: "turn/completed", params: { threadId: thread, turn: { ...turn, status: "failed", error: { code, message, providerFailure: {
         schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request", providerCode: code,
@@ -969,7 +963,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       const files = join(root, `b${n}`, "files");
       return (await readdir(files, { recursive: true })).filter(name => name.endsWith("codex-provider-state.json")).map(name => join(files, name));
     }))).flat(),
-    refuseNextTurn: (when: "at once" | "after work" | "unconfirmed") => writeFile(join(shared, "refuse-next-turn"), when),
+    refuseNextTurn: (when: "at once" | "after work") => writeFile(join(shared, "refuse-next-turn"), when),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     /** The turn goes on, and its answer waits; the model takes a steered message, and its acceptance waits. */
     hold: (what: "answer" | "steer") => writeFile(join(shared, `hold-${what}`), ""),
