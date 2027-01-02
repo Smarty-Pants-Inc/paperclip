@@ -44,10 +44,11 @@ describeEmbeddedPostgres("Mine inbox snapshot routes (fork guards)", () => {
     await ctx.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, issueId: f.root.id, status: "failed", contextSnapshot: { issueId: f.root.id } });
     for (const readable of [false, true]) {
       if (readable) await ctx.db.insert(issueAccessGrants).values({ issueId: f.hidden.id, subjectType: "user", subjectId: f.userId, source: "explicit" });
-      const res = await f.board.get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
+      const res = await f.board.get(`/api/companies/${f.companyId}/inbox/mine`).query({ includeNextMove: true }).expect(200);
       const row = res.body.contextIssues.find((issue: CompactIssue) => issue.id === f.root.id);
       expect(row.listProjection).toBe("rows");
       expect(row.blockerAttention.state).toBe("needs_attention");
+      expect(row.nextMove).toEqual({ kind: "dependency", title: readable ? f.hidden.title : null });
       const json = JSON.stringify(res.body);
       for (const secret of [f.hidden.id, f.hidden.identifier!, f.hidden.title]) {
         if (readable) expect(json).toContain(secret); else expect(json).not.toContain(secret);

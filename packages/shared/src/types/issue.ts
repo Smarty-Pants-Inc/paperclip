@@ -937,7 +937,17 @@ export type IssueSummary = Pick<
   unreadSubtaskCount?: number;
 };
 
+/** Display evidence only. A null name or title never falls back to a raw identifier. */
+export type IssueNextMove =
+  | { kind: "working" | "assigned" | "queued" | "answer" | "review" | "action"; name: string | null }
+  | { kind: "dependency"; title: string | null }
+  | { kind: "monitor"; at: string }
+  | { kind: "done"; at: string | null }
+  | { kind: "cancelled" | "unassigned" | "waiting" | "paused" };
+
 export interface Issue {
+  /** Viewer-specific projection on task list reads. */
+  nextMove?: IssueNextMove;
   /** Read-only status for task presentation; never use it for execution admission. */
   displayStatus?: IssueDisplayStatus;
   /** Collection projections omit task bodies or run settings and cannot seed the detail cache. */
@@ -1086,6 +1096,7 @@ export type IssueInboxArchiveFilter = "include" | "archived";
 export type CompactIssue = Pick<
   Issue,
   | "listProjection"
+  | "nextMove"
   | "unblockDescriptor"
   | "externalConversationState"
   | "id"

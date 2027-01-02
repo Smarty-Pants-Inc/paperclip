@@ -2155,6 +2155,8 @@ type IssueWithLabels = IssueRow & {
   watchdog?: IssueWatchdogSummary | null;
 };
 type IssueWithLabelsAndRun = IssueWithLabels & {
+  blockerAttention?: IssueBlockerAttention;
+  reviewAttention?: IssueReviewAttention;
   activeRun: IssueActiveRunRow | null;
 };
 type IssueUserCommentStats = {
