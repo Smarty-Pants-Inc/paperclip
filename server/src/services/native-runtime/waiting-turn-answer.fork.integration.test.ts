@@ -52,7 +52,8 @@ const cases: Array<[string, Turn, Left]> = [
   // The card can predate that comment, still be open, or have been answered before the result commits.
   ["a person's comment, earlier card, asks for review as well", { waits: "a message", card: "earlier", by: "a person", review: true }, { onTask: [], comment: "not_applicable" }],
   ["a person's comment, no card, asks for review as well", { waits: "a message", by: "a person", review: true }, { onTask: [], comment: "not_applicable" }],
-  ["a person's comment, own card, asks for review as well", { waits: "a message", card: "own", by: "a person", review: true }, { onTask: [], comment: "not_applicable" }],
+  // The server replaces the requested review with the card's own wait, not the agent's explicit final.
+  ["a person's comment, own card, asks for review as well", { waits: "a message", card: "own", by: "a person", review: true }, { onTask: [ANSWER], comment: "satisfied" }],
   ["a person's comment, own card answered early, asks for review as well", { waits: "a message", card: "answered", by: "a person", review: true }, { onTask: [SUMMARY], comment: "not_applicable" }],
   ["same shorter link in a longer report with a later note after it", { waits: "a message", by: "an assignment", closing: link("http://localhost:3100"), posted: around(link("http://localhost:3100")), another: NOTE }, { onTask: [around(saved), NOTE], comment: "not_applicable" }],
   ["only the last final stands, not progress, unknown or summary", { waits: "a message", by: "an assignment", extraEvents: true }, { onTask: [ANSWER], comment: "satisfied" }],
@@ -76,10 +77,11 @@ const cases: Array<[string, Turn, Left]> = [
   // It can't be saved: the agent isn't started again either.
   ["the database refuses it once, no card", { waits: "a message", by: "an assignment", refused: 1 }, { onTask: [], comment: "not_applicable" }],
   ["the database refuses it once, beside a card", { waits: "a check", card: "earlier", by: "an assignment", refused: 1 }, { onTask: [], comment: "not_applicable" }],
-  // As before.
-  ["a card of its own answers a person's message", { waits: "a message", card: "own", by: "a person" }, { onTask: [], comment: "not_applicable" }],
-  ["a card of its own answers a person's message, and the yes comes before the turn has ended", { waits: "a message", card: "answered", by: "a person" },
-    { onTask: [SUMMARY], comment: "not_applicable" }],
+  // A card carries the action, not the written answer. If answered during
+  // the turn, the successor still posts its own summary exactly once.
+  ["a person's message gets both the card and the answer", { waits: "a message", card: "own", by: "a person" }, { onTask: [ANSWER], comment: "satisfied" }],
+  ["the card's yes comes before the answering turn has ended", { waits: "a message", card: "answered", by: "a person" },
+    { onTask: [ANSWER, SUMMARY], comment: "satisfied" }],
   ["only the summary, no closing message", { waits: "a message", card: "earlier", closing: null }, { onTask: [], comment: "not_applicable" }],
   ["a finished turn", { by: "an assignment" }, { onTask: [ANSWER], comment: "satisfied" }],
   ["a finished turn beside a card, refused once, still counts as missing its comment", { card: "earlier", by: "an assignment", refused: 1 },
