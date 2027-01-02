@@ -389,13 +389,13 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
     expect((await t.starts()).map(start => start.context?.wakeCommentId)).toEqual(order === "after" || order === "missed" ? [t.commentId] : []);
   }, 60_000);
 
-  // A Pause of the task leaves the same receipt on the run as a Stop, and takes nothing back. What is sent later than that is new.
-  it.each(["a Stop", "a Pause of the task", "a Stop before it was sent again"])("the run's receipt takes the message back after a Stop only (%s)", async what => {
+  // A Pause that follows the Stop doesn't undo it: a Pause alone never writes this receipt. What is sent later than that is new.
+  it.each(["a Stop", "a Stop, then a Pause of the task", "a Stop before it was sent again"])("the run's receipt takes the message back until it is sent again (%s)", async what => {
     const t = await saved({ hold: "restored" }), [message] = await db.select({ sent: sql<string>`${issueComments.createdAt}::text` }).from(issueComments).where(eq(issueComments.id, t.commentId));
     await db.update(heartbeatRuns).set({ resultJson: { personStop: { userId: person, requestedAt: message!.sent, returned: [t.commentId], returnedSentAt: { [t.commentId]: message!.sent } },
-      ...(what === "a Pause of the task" ? { treeHoldTurnStop: { holdId: randomUUID() } } : {}) } }).where(eq(heartbeatRuns.id, t.runId));
+      ...(what.endsWith("task") ? { treeHoldTurnStop: { holdId: randomUUID() } } : {}) } }).where(eq(heartbeatRuns.id, t.runId));
     if (what.endsWith("again")) await db.update(issueComments).set({ createdAt: new Date() }).where(eq(issueComments.id, t.commentId));
-    expect([...await returnedByPersonStop(db, companyId, [t.commentId])]).toEqual(what === "a Stop" ? [t.commentId] : []);
+    expect([...await returnedByPersonStop(db, companyId, [t.commentId])]).toEqual(what.endsWith("again") ? [] : [t.commentId]);
   }, 60_000);
 
   it.each(["blocked", "backlog"] as const)("a colleague's message survives a refused first try after %s", async status => {
