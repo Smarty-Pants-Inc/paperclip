@@ -129,7 +129,9 @@ export function registerDeferredReceiptWork(
         return rows.map(row => JSON.stringify(row));
       },
       batchSize: kind === "native" ? 100 : undefined,
-      reconstructionIntervalMs: 30_000,
+      // Fork: a gate that opened names one receipt, which is read by its id. A second gate can open seconds after the first (the stopped
+      // run ends, then its agent is ready), and the message must not wait for the rest of the interval then.
+      reconstructionIntervalMs: scope => scope?.requestId && scope.immediate ? 0 : 30_000,
       beforePass: async () => {
         enabled = !(await owner.schedulingSuppressed());
         if (kind === "native") dispatchNative = owner.createNativeBatch();
