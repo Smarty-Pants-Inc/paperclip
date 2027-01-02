@@ -81,11 +81,13 @@ export async function authorizeCommittedChatResponse(
   await authority(tx, input);
 }
 
-type InboundChatSenderAuthority = (input: { companyId: string; issueId: string; commentId: string }) => Promise<boolean>;
+/** Why a waiting inbound chat message starts no work at its run's start. */
+export type InboundChatRefusal = "chat_sender_access_ended" | "github_reviews_paused";
+type InboundChatSenderAuthority = (input: { companyId: string; issueId: string; commentId: string }) => Promise<InboundChatRefusal | null>;
 
 const inboundChatSenderAuthorities = new WeakMap<Db, InboundChatSenderAuthority>();
 
-/** The live chat service answers whether the sender of an inbound chat message may still start work. */
+/** The live chat service answers whether an inbound chat message may still start work: null, or why it may not. */
 export function registerInboundChatSenderAuthority(db: Db, authority: InboundChatSenderAuthority): () => void {
   inboundChatSenderAuthorities.set(db, authority);
   return () => {
@@ -93,14 +95,15 @@ export function registerInboundChatSenderAuthority(db: Db, authority: InboundCha
   };
 }
 
-/** The messages of one run whose senders may no longer start work. An incoming message locks its sender's identity and
+/** The messages of one run that may no longer start work, each with the reason. An incoming message locks its sender's identity and
  * then the task, so ask this before the task is locked; each message is asked on its own and holds nothing afterwards. */
-export async function refusedInboundChatMessages(db: Db, input: { companyId: string; issueId: string; commentIds: string[] }): Promise<Set<string>> {
+export async function refusedInboundChatMessages(db: Db, input: { companyId: string; issueId: string; commentIds: string[] }): Promise<Map<string, InboundChatRefusal>> {
   const authority = inboundChatSenderAuthorities.get(db);
-  const refused = new Set<string>();
+  const refused = new Map<string, InboundChatRefusal>();
   if (!authority) return refused;
   for (const commentId of input.commentIds) {
-    if (!(await authority({ companyId: input.companyId, issueId: input.issueId, commentId }))) refused.add(commentId);
+    const refusal = await authority({ companyId: input.companyId, issueId: input.issueId, commentId });
+    if (refusal) refused.set(commentId, refusal);
   }
   return refused;
 }
@@ -282,7 +285,9 @@ export const DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS = [60_000, 10 * 60_000, 60 * 60_
 /** Fork: a comment still depends on a newer review's saved request (superseded-review-stop.ts). */
 export const REVIEW_COMMENTS_NOT_SEPARATED = "review_comments_not_separated";
 const SETTLED_AUTHORITY_REASONS = new Set<string>(["source_shape", "delivery_binding", "conversation_binding",
-  "destination_binding", "source_comment"]);
+  "destination_binding", "source_comment",
+  // Fork: the review sweep asks for a paused review again. A retry of this request could wait for a day after the pause.
+  "reviews_paused"]);
 const DECLINED_CHAT_INPUT_NOTICE =
   "Input saved. Its work request was skipped, cancelled, or failed; no automatic replay was performed.";
 

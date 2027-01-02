@@ -293,14 +293,15 @@ export async function queuedCommentInteractionDenial(db: Executor, input: {
 
 export async function filterQueuedInteractionComments(db: Executor, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[];
-  wake?: Wake | null; lock?: boolean; refusedSenders?: ReadonlySet<string>;
+  wake?: Wake | null; lock?: boolean; refusedSenders?: ReadonlyMap<string, string>;
 }): Promise<{ allowedIds: string[]; denials: Record<string, unknown> }> {
   const previous = record(record(input.wake?.payload)[DENIALS_KEY]);
   const denials = { ...previous };
   const allowedIds: string[] = [];
   for (const commentId of input.commentIds) {
-    const denial = previous[commentId] ?? (input.refusedSenders?.has(commentId)
-      ? { code: "chat_sender_access_ended", operation: "comment", targetAgentId: input.agentId, issueId: input.issueId }
+    const refusal = input.refusedSenders?.get(commentId);
+    const denial = previous[commentId] ?? (refusal
+      ? { code: refusal, operation: "comment", targetAgentId: input.agentId, issueId: input.issueId }
       : await queuedCommentInteractionDenial(db, { ...input, commentId }));
     if (denial) denials[commentId] = denial;
     else allowedIds.push(commentId);
@@ -457,7 +458,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = 
   // Asked before the task is locked. A message that joins the run after this has just passed the chat's own admission.
   const refused = issueId && !run.startedAt ? await refusedInboundChatMessages(db, {
     companyId: run.companyId, issueId, commentIds: queuedRunCommentIds(run, await queuedRunWakes(db, run)),
-  }) : new Set<string>();
+  }) : new Map<string, string>();
   const askedAt = performance.now();
   let latest = run;
   const checked = await db.transaction(async tx => {
@@ -482,7 +483,8 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = 
     const denials: Record<string, unknown> = {};
     const allowed = new Set(allIds);
     // A reviewed chat run with no permitted message is left whole: its setup asks the same question, and fails the run.
-    const refusedSenders = isReviewedChatRun(issue?.status, record(current.contextSnapshot).source) && allIds.every(id => refused.has(id))
+    // Not for a paused GitHub review: recovery would wake the agent for that failure, with the same request, during the pause.
+    const refusedSenders = isReviewedChatRun(issue?.status, record(current.contextSnapshot).source) && allIds.every(id => refused.get(id) === "chat_sender_access_ended")
       ? undefined : refused;
     if (issueId && allIds.length) {
       const checkedIds = new Set<string>();

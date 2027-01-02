@@ -64,6 +64,48 @@ export interface GitHubChatConfiguration {
   defaults: GitHubReviewPolicy;
   /** Keys are stable GitHub repository IDs; labels never grant access. */
   repositories: Record<string, Partial<GitHubReviewPolicy>>;
+  /**
+   * Since when this connection's automatic pull request reviews are paused.
+   * Absent while they run. Only the review pause changes it: a saved
+   * configuration keeps the pause as it is, whatever the request holds.
+   */
+  reviewsPausedAt?: string;
+}
+
+/** The pull request events that start a review with no request from a person. */
+export const GITHUB_AUTOMATIC_REVIEW_EVENTS = ["opened", "synchronize", "reopened", "ready_for_review"] as const satisfies readonly GitHubReviewEvent[];
+
+/** After a pause, only an open pull request pushed in the last this many hours gets its review by itself. */
+export const GITHUB_REVIEW_CATCH_UP_HOURS = 48;
+
+/** The pause of one connection's automatic pull request reviews. */
+export interface GitHubReviewPauseState {
+  endpointId: string;
+  paused: boolean;
+  pausedAt: string | null;
+}
+
+/** The pause, and what a person should know before switching it. */
+export interface GitHubReviewPause extends GitHubReviewPauseState {
+  /** The reviews that stop with the pause: each enabled repository whose rules start one by themselves. */
+  reviews: Array<{
+    repositoryId: string;
+    repository: string;
+    events: Array<(typeof GITHUB_AUTOMATIC_REVIEW_EVENTS)[number]>;
+    checkName: string;
+    /** False where the rules start no review for a pushed commit: reviews that the pause held there need a mention or a new event. */
+    startsAfterPause: boolean;
+  }>;
+  /**
+   * The checks those reviews publish. During the pause a merge waits wherever
+   * a pull request needs one of them. Paperclip cannot see which ones do: the
+   * rule can stand in GitHub or in a merge queue's own file.
+   */
+  mergesCanWaitFor: string[];
+  /** Hours before the end of the pause in which a push must lie for its review to start by itself. */
+  catchUpHours: number;
+  /** Reviews that start by themselves if the pause ends now. Null while it is not paused, or when they could not all be counted. */
+  startAfterPause: number | null;
 }
 
 export interface GitHubReviewEventContext {

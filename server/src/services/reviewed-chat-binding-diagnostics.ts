@@ -17,7 +17,7 @@ const reasons = [
   "binding_missing", "issue_status", "assignee_mismatch", "owner_mismatch",
   "run_not_running", "native_issue_mismatch", "agent_not_invokable",
   "context_mismatch", "question_response_missing",
-  "binding_denied", "destination_denied", "principal_denied",
+  "binding_denied", "destination_denied", "principal_denied", "reviews_paused",
 ] as const;
 
 export type ReviewedChatBindingDenialReason = typeof reasons[number];

@@ -1,6 +1,7 @@
 import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
+import { assertGitHubConfigurationMember } from "./chat-github-access.js";
 import { githubBotCredentials } from "./chat-github-client.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
 import { agents, toolCatalogEntries } from "@paperclipai/db";
@@ -113,25 +114,8 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
       throw notFound("GitHub bot not found");
     return row;
   }
-  async function member(companyId: string, userId: string, executor: Db | DbTransaction = db) {
-    const [row] = await executor
-      .select()
-      .from(companyMemberships)
-      .where(
-        and(
-          eq(companyMemberships.companyId, companyId),
-          eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.principalId, userId),
-          eq(companyMemberships.status, "active"),
-        ),
-      )
-      .for("share");
-    if (!row || row.membershipRole === "viewer")
-      throw forbidden(
-        "An active company member with permission to start work is required",
-      );
-    return row;
-  }
+  const member = (companyId: string, userId: string, executor: Db | DbTransaction = db) =>
+    assertGitHubConfigurationMember(executor, companyId, userId);
   async function configuration(endpointId: string, userId: string) {
     const bot = await endpoint(endpointId);
     const [saved] = await db
@@ -249,11 +233,14 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           (allowUnlinkedPeople && currentEndpoint.sponsorUserId !== config.responsibleUserId)) {
         await notifyChatCompanyAuthorityChange(tx, { companyId: bot.companyId });
       }
+      // Only the review pause starts and ends a pause: a saved draft neither carries one in nor drops one.
+      const { reviewsPausedAt: _sent, ...settings } = config;
+      const reviewsPausedAt = current?.configuration.reviewsPausedAt;
       const values = {
         companyId: bot.companyId,
         endpointId,
         revision: parsed.expectedRevision + 1,
-        configuration: config,
+        configuration: { ...settings, ...(reviewsPausedAt ? { reviewsPausedAt } : {}) },
         updatedByUserId: userId,
         updatedAt: new Date(),
       };

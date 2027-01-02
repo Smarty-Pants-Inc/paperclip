@@ -1,4 +1,7 @@
 import { githubRetryDecisionPending } from "./retry-decision.fork.js";
+import { wakeEndedWithoutRun } from "./review-sweep.js";
+import { githubAutomaticAdmission } from "../../chat-github-events.js";
+import { INTERACTION_DELIVERY_DENIED } from "../../agent-interaction-delivery.js";
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, exists, isNotNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
@@ -15,6 +18,8 @@ type PublishedAssessmentShape = "base" | "issue" | "exclude" | "issue_exclude";
 // Its grace runs from the durable finish time, never from a worker restart.
 const LOSS_GRACE_MS = 10_000;
 const RETRY_CHAIN_LIMIT = 16;
+/** Fork: how a run ends that the chat refuses at its start: at its claim, or in its setup for a task in review. */
+const REFUSED_BEFORE_WORK: Array<string | null> = [INTERACTION_DELIVERY_DENIED, "setup_failed"];
 /** Fork: how many of the task's runs since the review's first are read for the review's own. What goes on from it comes soon after it. */
 const TASK_RUNS_LIMIT = 200;
 
@@ -422,7 +427,12 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   const admissionEnded =
     !review &&
     (delivery?.state === "filtered" || delivery?.state === "failed");
-  const terminal = Boolean(skipped) ||
+  // Fork: the pause ended this request before a run took it. The review sweep asks for the review again after the pause.
+  // A review that had begun and then failed is not held, and neither is a person's request or one the policy would refuse anyway.
+  const heldByPause = Boolean(source.configuration.reviewsPausedAt) && !!review && !isDiscussionCorrection && !retry && isUuidLike(review.deliveryId) &&
+    (run ? REFUSED_BEFORE_WORK.includes(run.errorCode) : await wakeEndedWithoutRun(db, source.endpoint, review.deliveryId)) &&
+    (await githubAutomaticAdmission(db, source.endpoint, event))?.allowed === true;
+  const terminal = Boolean(skipped) || heldByPause ||
     !retry && !!run &&
     [
       "succeeded",
@@ -452,6 +462,6 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   // Fork: the provider refused the review's text, and no other model could take it.
   const refused = state === "error" && !!review && !!run
     && (await runsOfReview(db, action.companyId, review.issueId, run.id))[0]?.reason === PROVIDER_POLICY_REFUSAL;
-  return { disposition: "publish" as const, source, review, run, terminal, state, status, refused,
+  return { disposition: "publish" as const, source, review, run, terminal, state, status, refused, heldByPause,
     retryDecisionPending: retry === "deciding" };
 }

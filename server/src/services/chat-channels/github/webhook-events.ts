@@ -5,8 +5,8 @@ import { notifyChatDeliveryWork } from "../../chat-work-notifications.js";
 import { parseMarkdown } from "chat";
 import { githubPublicAttachmentsFromMessage } from "../../chat-github-attachments.js";
 import { githubReviewCheckService } from "../../chat-github-checks.js";
-import { claimGitHubReviewRequest, githubReviewSweepDelivery } from "./review-sweep.js";
-import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
+import { claimGitHubReviewRequest, githubReviewAfterPause, githubReviewSweepDelivery } from "./review-sweep.js";
+import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticStartAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
 import { githubReviewPrompt, githubHeadIsOutsideRepository, GITHUB_CONFIGURED_SKILL_GUIDANCE } from "../../chat-github-review-policy.js";
 import { createHash } from "node:crypto";
 
@@ -28,7 +28,7 @@ type EventOptions = Pick<Parameters<typeof createGitHubMessageProvenance>[0], "g
 export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
   const { processMessage, recordLifecycleDelivery, githubAutomaticMessages, githubIssueMessages, fetchImpl, runtimeCallbackEndpoint } = options;
   async function recordGitHubAutomaticSkip(
-    endpoint: EndpointRow, deliveryId: string, event: string, reason: string | undefined, runtimeContext: LifecycleRuntimeFence,
+    endpoint: EndpointRow, deliveryId: string, event: string, reason: string | undefined, runtimeContext: LifecycleRuntimeFence, detail?: string,
   ) {
     const details: Record<string, string> = {
       mentions_only: "This bot runs only when mentioned. No new mention was found in this event.",
@@ -51,7 +51,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       await tx.insert(chatDeliveries).values({
         companyId: current.companyId, endpointId: current.id,
         providerEventId, deduplicationKey: providerEventId, eventKind: "message", state: "filtered", processedAt: new Date(),
-        redactedError: `GitHub ${event} ignored. ${details[reason ?? ""] ?? "Automatic runs are restricted by this bot's review policy."}`,
+        redactedError: `GitHub ${event} ignored. ${detail ?? details[reason ?? ""] ?? "Automatic runs are restricted by this bot's review policy."}`,
         normalizedEvent: { providerEventId, kind: "message", filtering: { contentRetained: false, reason: reason ?? "automatic_policy_unavailable" } },
       }).onConflictDoNothing();
     });
@@ -98,7 +98,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
     if (request.headers.get("x-github-event") === "issues") {
       const event = githubAutomaticIssueEvent(await request.clone().json(), request.headers.get("x-github-delivery") ?? "");
       if (!event) return new Response("ignored", { status: 200 });
-      const admission = await githubAutomaticAdmission(db, endpoint, event);
+      const admission = await githubAutomaticStartAdmission(db, endpoint, event);
       if (!admission?.allowed) {
         await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "issue opened", admission?.reason, runtimeContext);
         return new Response("ignored", { status: 200 });
@@ -147,7 +147,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "head_already_assessed", runtimeContext);
       return false;
     }
-    const admission = await githubAutomaticAdmission(db, endpoint, event);
+    const admission = await githubAutomaticStartAdmission(db, endpoint, event);
     // One review request per head across deliveries and the review sweep: while
     // the other path's request for this head is live, its review and check stand.
     if (admission?.allowed && !await claimGitHubReviewRequest(db, endpoint, event)) {
@@ -157,7 +157,8 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
     }
     if (admission) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, admission.allowed, admission.reason);
     if (!admission?.allowed) {
-      await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", admission?.reason, runtimeContext);
+      await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", admission?.reason, runtimeContext,
+        admission?.reason === "reviews_paused" ? `Automatic reviews are paused for this connection. ${githubReviewAfterPause(admission.policy)} Mention the bot to request it now.` : undefined);
       return false;
     }
     const previousAssessment = await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber);

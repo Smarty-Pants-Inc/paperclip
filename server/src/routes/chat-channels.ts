@@ -13,7 +13,7 @@ import {
 } from "express";
 import { z } from "zod";
 import { githubChatManagementService } from "../services/chat-github-management.js";
-import { updateGitHubChatConfigurationSchema } from "@paperclipai/shared";
+import { updateGitHubChatConfigurationSchema, updateGitHubReviewPauseSchema } from "@paperclipai/shared";
 import type { Db } from "@paperclipai/db";
 import {
   CHAT_PROVIDERS,
@@ -332,6 +332,16 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
   router.put("/chat-endpoints/:endpointId/github/configuration", managementGuard("connections:configure", "PUT /chat-endpoints/:endpointId/github/configuration"), validate(updateGitHubChatConfigurationSchema), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.json(await github.saveConfiguration(endpointId(req), req.body, githubUser(req), connectionRequestContext(req)));
+  });
+  router.get("/chat-endpoints/:endpointId/github/review-pause", managementGuard("connections:read", "GET /chat-endpoints/:endpointId/github/review-pause"), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    const { companyId } = await service.get(endpointId(req));
+    res.json(await service.githubReviewPause.read({ companyId, endpointId: endpointId(req) }));
+  });
+  router.put("/chat-endpoints/:endpointId/github/review-pause", managementGuard("connections:configure", "PUT /chat-endpoints/:endpointId/github/review-pause"), validate(updateGitHubReviewPauseSchema), async (req, res) => {
+    if (!(await assertEndpointManagementAccess(req, res))) return;
+    const { companyId } = await service.get(endpointId(req));
+    res.json(await service.githubReviewPause.set({ companyId, endpointId: endpointId(req) }, req.body.paused, githubUser(req), connectionRequestContext(req)));
   });
   router.post("/chat-endpoints/:endpointId/github/verify", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/verify"), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;

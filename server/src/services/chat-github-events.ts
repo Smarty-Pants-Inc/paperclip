@@ -313,10 +313,12 @@ export async function githubAutomaticAdmission(
     activeSponsorUserIds: active,
     manual: false,
   });
+  const reviewsPaused = Boolean(saved.configuration.reviewsPausedAt);
   // An explicitly revoked link must not regain authority through guest fallback.
   if (link?.status === "revoked")
     return {
       ...decision,
+      reviewsPaused,
       allowed: false,
       reason: "identity_revoked",
       revision: saved.revision,
@@ -327,12 +329,27 @@ export async function githubAutomaticAdmission(
     };
   return {
     ...decision,
+    reviewsPaused,
     revision: saved.revision,
     policy: effectiveGitHubReviewPolicy(
       saved.configuration,
       context.repositoryId,
     ),
   };
+}
+
+/**
+ * Admission of automatic work that has not started: the policy and, for a pull
+ * request, the connection's pause. Work under way asks githubAutomaticAdmission,
+ * so a pause lets a running review finish and publish. A new issue is no review.
+ */
+export async function githubAutomaticStartAdmission(
+  ...input: Parameters<typeof githubAutomaticAdmission>
+) {
+  const admission = await githubAutomaticAdmission(...input);
+  return admission?.allowed && admission.reviewsPaused && input[2].event !== "issue_opened"
+    ? { ...admission, allowed: false, reason: "reviews_paused" }
+    : admission;
 }
 
 export async function githubPreviousAssessment(

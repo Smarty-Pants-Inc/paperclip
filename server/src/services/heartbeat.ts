@@ -3262,7 +3262,8 @@ export function heartbeatService(
         if (isReviewedChatRun(issueContext?.status, context.source)) {
           const commentIds = extractWakeCommentIds(context);
           const refused = await refusedInboundChatMessages(db, { companyId: agent.companyId, issueId, commentIds });
-          if (commentIds.every((id) => refused.has(id))) throw new ReviewedChatBindingDeniedError("principal_denied");
+          if (commentIds.every((id) => refused.has(id))) throw new ReviewedChatBindingDeniedError(
+            commentIds.length > 0 && commentIds.every((id) => refused.get(id) === "github_reviews_paused") ? "reviews_paused" : "principal_denied");
         }
         context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] = true;
       }

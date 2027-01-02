@@ -98,6 +98,8 @@ export const githubChatConfigurationSchema = z
     repositories: z
       .record(githubIdSchema, githubReviewPolicyOverrideSchema)
       .refine((value) => Object.keys(value).length <= 500),
+    // A client sends back what it read. Saving never changes the pause.
+    reviewsPausedAt: z.string().datetime().optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -117,6 +119,7 @@ export const updateGitHubChatConfigurationSchema = z
     configuration: githubChatConfigurationSchema,
   })
   .strict();
+export const updateGitHubReviewPauseSchema = z.object({ paused: z.boolean() }).strict();
 export const githubReviewAssessmentSchema = z
   .object({
     reviewedCommit: githubCommitSchema,
