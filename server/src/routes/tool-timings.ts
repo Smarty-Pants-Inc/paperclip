@@ -1,7 +1,9 @@
 import { Router } from "express";
+import { z } from "zod";
+import { toolRefusalReport } from "../services/tool-refusals.js";
 import type { Db } from "@paperclipai/db";
 import { badRequest } from "../errors.js";
-import { assertBoard, assertCompanyAccess } from "./authz.js";
+import { assertBoard, assertBoardOrAgent, assertCompanyAccess } from "./authz.js";
 import {
   TOOL_TIMING_DEFAULT_SINCE_HOURS,
   TOOL_TIMING_MAX_SINCE_HOURS,
@@ -17,7 +19,7 @@ function sinceHoursParam(value: unknown): number {
   return parsed;
 }
 
-/** Read-only board report of native tool execution timing for one company. */
+/** Company tool reports. Only the board may read execution timing. */
 export function toolTimingRoutes(db: Db) {
   const router = Router();
   const service = toolTimingReportService(db);
@@ -26,6 +28,14 @@ export function toolTimingRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     assertBoard(req);
     res.json(await service.report(companyId, { sinceHours: sinceHoursParam(req.query.sinceHours) }));
+  });
+  router.get("/companies/:companyId/telemetry/tool-refusals", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoardOrAgent(req);
+    const day = z.iso.date().safeParse(req.query.day);
+    if (!day.success || day.data.startsWith("0000")) throw badRequest("day must be a UTC date (YYYY-MM-DD)");
+    res.json(await toolRefusalReport(db, companyId, day.data));
   });
   return router;
 }

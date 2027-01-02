@@ -4564,7 +4564,15 @@ export class SessionAuthorityEpoch {
 
   async execute(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]) {
     this.#assertCurrent();
-    const execute = () => this.#repeatedFailures.run(call, () => this.#authority.execute(call)).catch(async (error: unknown) => {
+    let dispatched = false;
+    // An identical call waits in the guard, outside the authority. A close in that time still waits for its count.
+    const release = this.#authority.holdRefusals?.();
+    const execute = () => this.#repeatedFailures.run(call, () => {
+      dispatched = true;
+      return this.#authority.execute(call);
+    }).catch(async (error: unknown) => {
+      // The guard can refuse a repeat without ever entering the authority.
+      if (!dispatched) this.#authority.recordGuardRefusal?.(call, error);
       if (error instanceof ToolCallLoopError) {
         await this.#authority.scheduleToolCallLoopContinuation?.(error).catch((scheduleError: unknown) => {
           logger.warn({ err: scheduleError, runId: this.runId, tool: error.tool }, "tool-call loop continuation was not queued");
@@ -4574,7 +4582,7 @@ export class SessionAuthorityEpoch {
     });
     return dispatchToolCallback(this.runId, call.callId, async () => this.toolTrace
       ? await this.toolTrace.execute({ ...call, operation: this.#authority.telemetryOperation?.(call.tool) }, execute)
-      : await execute());
+      : await execute()).finally(() => release?.());
   }
 }
 

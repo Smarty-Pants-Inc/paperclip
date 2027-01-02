@@ -13622,6 +13622,25 @@ registerCurrentRoute({
   responses: { 200: r.ok(observabilitySettingsEnvelopeSchema), 401: r.unauthorized, 403: r.forbidden },
 });
 registerCurrentRoute({
+  method: "get", path: "/api/companies/{companyId}/telemetry/tool-refusals", tags: ["telemetry"],
+  summary: "Count refused tool calls and affected runs for one UTC day",
+  description: "Company agents and board members can read totals by tool, catalog operation, HTTP status and error code. "
+    + "Includes thrown errors and failed, isError or ok:false results. Missing routes and statuses are null. "
+    + "Only listed gateway, runner bridge and API client reasons are named. Tool replies, HTTP bodies and unknown reasons count as other. "
+    + "Counts appear when the tool authority closes. A crash loses open counts, a failed write drops a batch, and a run moved to another server can count twice. "
+    + "Excludes local refusals before dispatch (wrong field or value above a schema maximum), refusals in shell output (public text gate or gh), "
+    + "reads refused because the answer belongs to a private thread, and calls with an unknown outcome (a restart cut them off, or the answer to a write got lost). "
+    + "A day is deleted 90 days after it ends.",
+  query: z.object({ day: z.iso.date() }),
+  responses: { 200: r.ok(z.object({
+    day: z.iso.date(),
+    groups: z.array(z.object({
+      tool: z.string(), route: z.string().nullable(), status: z.number().int().nullable(),
+      code: z.string(), calls: z.number().int(), runs: z.number().int(),
+    }).strict()),
+  }).strict()), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+});
+registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/telemetry/tool-timings", tags: ["telemetry"],
   summary: "Report native tool execution timing per operation from the company's run log",
   description: "Board only. Aggregates `tool.execute` run performance spans recorded in the last `sinceHours` hours (default 24, at most 336). "

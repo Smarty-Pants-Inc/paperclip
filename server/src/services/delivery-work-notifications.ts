@@ -92,6 +92,7 @@ export const DELIVERY_QUEUES = {
   decisionPrioritization: "decision-prioritization",
   decisionProfileDistillation: "decision-profile-distillation",
   toolConnectionHealth: "tool-connection-health",
+  toolRefusalRetention: "tool-refusal-retention",
   toolConnectionContentDeletion: "tool-connection-content-deletion",
   googlePendingRevocation: "google-pending-revocation",
   googleTechnicalInformation: "google-technical-information",

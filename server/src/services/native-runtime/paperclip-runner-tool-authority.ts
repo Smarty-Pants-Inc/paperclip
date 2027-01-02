@@ -233,6 +233,7 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { nativeToolAssigneeOverrides, normalizePiIssueModelSelection, validatePiGatewayModelSelection } from "../../adapters/pi-model-selection.js";
 import { measureToolPhase } from "./native-tool-trace.js";
+import { RunToolRefusals } from "../tool-refusals.js";
 
 type AssigneePickPreflight = { fingerprint: string | null; error: unknown };
 /** What the gateway check of an assignee's model depends on: its adapter, its saved config and its AI binding. */
@@ -579,6 +580,7 @@ export class PaperclipRunnerToolAuthority {
   /** Fork: this run's saved API answers, gone with the run. */
   #savedAnswers = new RunnerApiSavedAnswers();
   #scriptAbortController = new AbortController();
+  #refusals = new RunToolRefusals();
   close() {
     this.#fullContextSnapshot = null;
     this.#fullContextCoverage.clear();
@@ -592,6 +594,7 @@ export class PaperclipRunnerToolAuthority {
       this.#scriptAbortController.abort(closed);
     }
     this.binding.assignedMcpTools?.close?.();
+    return this.#refusals.close(this.db, this.binding.companyId);
   }
 
   async scheduleToolCallLoopContinuation(loop: ToolCallLoopError): Promise<boolean> {
@@ -853,13 +856,16 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
+    const release = this.holdRefusals();
     // Fork: while it is open whose run it is, a read gets that as its answer, and a write is a call whose outcome the restart has cut off.
     return asAgentCall(() => this.#recover(call)).catch(async error => {
       if (!isRunIdentityReconcilingError(error)) throw error;
       const reads = RECOVERABLE_READ_OPERATIONS.has(call.tool) || call.tool === "call_api" && await this.#isScriptToolCallReadOnly(call.tool, call.arguments).catch(() => false);
-      return reads ? { isError: true, result: { success: false,
-        contentItems: [{ type: "inputText", text: (error as Error).message }] } } : null;
-    });
+      if (!reads) return null;
+      this.#refusals.recordOnce(error, () => this.#refusalLabels(call));
+      return { isError: true, result: { success: false,
+        contentItems: [{ type: "inputText", text: (error as Error).message }] } };
+    }).finally(release);
   }
 
   async #recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
@@ -898,6 +904,7 @@ export class PaperclipRunnerToolAuthority {
       try { return { result: await this.#downloadArtifact(call.arguments, true) }; }
       catch (error) {
         if (error instanceof Error && /^artifact_install_(missing|conflict)$/.test(error.message)) {
+          this.#refusals.recordOnce(error, () => this.#refusalLabels(call));
           return { result: { outcome: "failed", error: error.message }, isError: true };
         }
         throw error;
@@ -922,7 +929,7 @@ export class PaperclipRunnerToolAuthority {
       if (!Object.hasOwn(receipt, "result")) return null;
       return { result: await this.#withInstructionMutationReceipt(call.tool, call.callId, input, true) };
     }
-    if (TRANSACTIONAL_RECEIPT_OPERATIONS.has(call.tool)) return this.#recoverTransactionalWrite(call.tool, input);
+    if (TRANSACTIONAL_RECEIPT_OPERATIONS.has(call.tool)) return this.#recoverTransactionalWrite(call, input);
     // Recovery goes through the receipt owner: it must use the same parsed
     // input, current authority and safe post-commit dispatch as an ordinary
     // retry, without ever falling through to an uncertain mutation.
@@ -1037,16 +1044,17 @@ export class PaperclipRunnerToolAuthority {
    * base, a reused key, invalid input) is the call's real outcome and returns
    * as a tool error; any other failure stays unsettled.
    */
-  async #recoverTransactionalWrite(tool: string, input: Record<string, unknown>) {
+  async #recoverTransactionalWrite(call: { tool: string; arguments: unknown }, input: Record<string, unknown>) {
     try {
-      if (tool === "write_document") return { result: await this.#writeDocument(input, true) };
-      throw new Error(`paperclip_runner_transactional_recovery_unsupported: ${tool}`);
+      if (call.tool === "write_document") return { result: await this.#writeDocument(input, true) };
+      throw new Error(`paperclip_runner_transactional_recovery_unsupported: ${call.tool}`);
     } catch (error) {
       // Each of these is raised before the transaction commits, so it rolls the
       // write back: the call's outcome is this refusal, not an unknown one.
       const definite = error instanceof HttpError ? error.status >= 400 && error.status < 500
         : error instanceof Error && TRANSACTIONAL_RECOVERY_REFUSALS.has(error.message);
       if (!definite) throw error;
+      this.#refusals.recordOnce(error, () => this.#refusalLabels(call));
       return { isError: true, result: {
         success: false, contentItems: [{ type: "inputText", text: (error as Error).message }],
       } };
@@ -1141,7 +1149,36 @@ export class PaperclipRunnerToolAuthority {
     }
   }
 
-  async #execute(
+  #execute(
+    call: { tool: string; callId: string; arguments: unknown },
+    options?: { forceScriptReadOnly?: boolean; signal?: AbortSignal },
+  ) {
+    return this.#refusals.observe(() => this.#dispatch(call, options), () => this.#refusalLabels(call),
+      () => this.#isScriptToolCallReadOnly(call.tool, call.arguments));
+  }
+
+  /** Taken when a call is accepted: the totals of this run are written only after the returned release. */
+  holdRefusals() {
+    return this.#refusals.hold();
+  }
+
+  recordGuardRefusal(call: { tool: string; arguments: unknown }, error: unknown) {
+    this.#refusals.record(error, true, () => this.#refusalLabels(call));
+  }
+
+  #refusalLabels(call: { tool: string; arguments: unknown }) {
+    const tool = this.telemetryOperation(call.tool);
+    const operation = tool === "call_api" || tool === "save_api_response" ? record(call.arguments).operationId
+      : tool === "hire_agent" ? "POST /api/companies/{companyId}/agent-hires"
+      : Object.hasOwn(TASK_API_PATHS, tool) ? TASK_API_PATHS[tool]!.join(" ") : null;
+    // Only the catalog can supply a route. An unknown operation may be a literal URL.
+    const route = typeof operation === "string"
+      ? runnerApiCatalog().find(entry => entry.operationId === operation)?.operationId ?? null : null;
+    const bridge = RUNNER_BRIDGE_SCHEMAS.has(call.tool) || Object.hasOwn(TASK_ATTACHMENT_SCHEMAS, call.tool);
+    return { tool, route, bridge };
+  }
+
+  async #dispatch(
     call: { tool: string; callId: string; arguments: unknown },
     options?: { forceScriptReadOnly?: boolean },
   ): Promise<unknown> {
@@ -2457,6 +2494,7 @@ export class PaperclipRunnerToolAuthority {
           error: message,
         }).catch(() => undefined);
       } else if (publishStarted && uncertainPayload) {
+        this.#refusals.leaveOpen(error);
         await this.#writeProposePullRequestReceipt(key, digest, {
           state: "uncertain",
           payload: uncertainPayload,
@@ -2561,7 +2599,7 @@ export class PaperclipRunnerToolAuthority {
         const recorded = await this.#recordImageCharge(key, charge).then(() => true, () => false);
         if (recorded) await setReceipt({ state: "failed", charge, error: `The image request may have been billed but returned no usable image: ${message}` }).catch(() => undefined);
         await audit("unconfirmed", { error: message }).catch(() => undefined);
-        throw badRequest(`The image request may have been billed but returned no usable image: ${message}`);
+        throw this.#refusals.leaveOpen(badRequest(`The image request may have been billed but returned no usable image: ${message}`));
       }
       await setReceipt({ state: "failed", error: message }).catch(() => undefined);
       await audit("failed", { error: message }).catch(() => undefined);
@@ -2625,7 +2663,7 @@ export class PaperclipRunnerToolAuthority {
       resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{imageToolReceipts}',
         coalesce(${heartbeatRuns.resultJson} -> 'imageToolReceipts', '{}'::jsonb) || ${JSON.stringify({ [key]: { ...receipt, state: "failed", error: message } })}::jsonb)`,
     }).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId)));
-    throw badRequest(message);
+    throw this.#refusals.leaveOpen(badRequest(message));
   }
 
   async #readToolResult(value: unknown): Promise<unknown> {
