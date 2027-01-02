@@ -15,6 +15,11 @@ import type {
 } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
+/** Fork: a finished task its asker has not looked at since (server: finished-work.fork.ts). */
+export interface FinishedTask {
+  id: string; identifier: string | null; title: string; finishedAt: string; agentId: string | null; projectId: string | null;
+}
+
 function cardPath(companyId: string, sourceKind: AttentionSourceKind, sourceId: string, action: string) {
   return `/companies/${companyId}/attention/${encodeURIComponent(sourceKind)}/${encodeURIComponent(sourceId)}/${action}`;
 }
@@ -25,6 +30,7 @@ export const attentionApi = {
       ? api.get<AttentionSummary>(`/companies/${companyId}/attention/summary`, requestOptions)
       : api.get<AttentionSummary>(`/companies/${companyId}/attention/summary`),
   taskIndex: (companyId: string) => api.get<AttentionTaskIndex>(`/companies/${companyId}/attention/tasks`),
+  finished: (companyId: string) => api.get<FinishedTask[]>(`/companies/${companyId}/attention/finished`),
   runHistory: (companyId: string, before?: { at: string; id: string }) => {
     const query = before ? `?${new URLSearchParams(before)}` : "";
     return api.get<AttentionRunHistoryEntry[]>(`/companies/${companyId}/attention/run-history${query}`);
