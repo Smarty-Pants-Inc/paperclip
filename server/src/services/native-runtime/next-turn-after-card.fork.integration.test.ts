@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { activityLog, companyMemberships, issues, issueThreadInteractions } from "@paperclipai/db";
+import { activityLog, companyMemberships, heartbeatRunEvents, issues, issueThreadInteractions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -76,7 +76,11 @@ describeEmbeddedPostgres("the next turn after a card", () => {
           if (when !== "outside") {
             await t.waitForInput();
             await t.say("Check March.");
-            await waitForCondition("the asking turn", async () => (await t.turns()).length === 1, 30_000);
+            const [run] = await t.runs();
+            await waitForCondition("the asking turn", async () =>
+              (await t.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+                eq(heartbeatRunEvents.runId, run!.id), eq(heartbeatRunEvents.eventType, "turn.started"),
+              )).limit(1)).length > 0, 30_000);
           }
           const reply = await t.ask(card, (await t.runs())[0]?.id);
           const changes = await t.changes();
