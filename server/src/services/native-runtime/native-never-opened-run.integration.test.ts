@@ -282,7 +282,9 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
       const wait = { ...priorLeaseReleaseWait };
       Object.assign(priorLeaseReleaseWait, { timeoutMs: 50, pollMs: 10 });
       try {
-        expect((await f.selected())?.id).toBe(f.cutId);
+        // Fork: a start without a controller record and without a turn is passed over when the server looks for the last turn.
+        // What it left in the folder still stops the next start there.
+        expect((await f.selected())?.id).toBe(gap === "no controller record" ? f.sourceId : f.cutId);
         await expect(f.follow()).rejects.toThrow();
         expect(await archives(f.root)).toEqual([]);
       } finally { Object.assign(priorLeaseReleaseWait, wait); }
@@ -296,7 +298,11 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
       const event = { companyId: f.companyId, runId, agentId: f.agentId, seq: 1, stream: "system", level: "info" };
       if (evidence === "turn") await db.insert(heartbeatRunEvents).values({ ...event, eventType: "turn.started", sourceEventId: randomUUID() });
       if (evidence === "process start requested") await db.insert(heartbeatRunEvents).values({ ...event, eventType: PROCESS_START_REQUESTED });
-      if (evidence === "process id") await db.update(heartbeatRuns).set({ processPid: 4242 }).where(run);
+      // The server writes a Runner's own process id together with this event.
+      if (evidence === "process id") await db.transaction(async tx => {
+        await tx.update(heartbeatRuns).set({ processPid: 4242 }).where(run);
+        await tx.insert(heartbeatRunEvents).values({ ...event, eventType: PROCESS_IDENTITY_RECORDED });
+      });
       if (evidence === "controller record") await db.transaction(async tx => insertMigratedNativeRunnerCheckpoint(tx,
         { companyId: f.companyId, issueId: f.issueId, runId }, await f.connectedCheckpoint(runId)));
       if (evidence === "open turn") await db.update(heartbeatRuns).set({ runnerProfileJson:
@@ -309,6 +315,15 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
       if (evidence === "owner") await db.update(nativeRunFinalizations).set({ leaseOwner: randomUUID() }).where(eq(nativeRunFinalizations.runId, runId));
       expect((await f.selected())?.id).toBe(runId);
     });
+
+  it("goes on from the last turn when a refused run only carries the process id of the run before it", async () => {
+    const f = await history(2);
+    await db.update(heartbeatRuns).set({ processPid: 4242, runnerProfileJson:
+      sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{inheritedProcessIdentityRunId}', to_jsonb(${f.sourceId}::text))` }).where(eq(heartbeatRuns.id, f.lastRefusedId));
+    expect((await f.selected())?.id).toBe(f.sourceId);
+    await f.follow();
+    expect(await f.owner()).toBe(f.sourceId);
+  });
 
   it.each(["connected", "command delivered", "ticket used", "session opened", "third command", "replayed"] as const)(
     "starts no second copy of the saved session when the run's own start may have reached its Runner: %s", async opened => {

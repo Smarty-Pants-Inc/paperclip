@@ -102,12 +102,17 @@ describeEmbeddedPostgres("native runner restart recovery: preparation", () => {
       });
       expect(result).toMatchObject({
         commands: 0,
-        errorName: "NativeControllerDetachedForRestartError",
-        errorMessage: "native_controller_detached_for_restart",
+        // Fork: a remote start that works one turn at a time isn't handed over as it stands. The same run is tried again.
+        errorName: "LocalRuntimeApiListenerClosedError",
+        errorMessage: "local_runtime_api_listener_unavailable",
       });
       expect(await exited).toBe(0);
       const [handoff] = await fixture.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
-      expect(handoff).toMatchObject({ phase: "observed", recoveryState: "awaiting_runner_reattach", attempt: 1, failureCode: null });
+      expect(handoff).toMatchObject(mode === "provider event"
+        ? { phase: "terminal_failure", attempt: 1, leaseOwner: null, nextAttemptAt: null, failureCode: "local_runtime_api_listener_unavailable" }
+        : { phase: "retryable_failure", recoveryState: "resuming_session", attempt: 1, leaseOwner: null, nextAttemptAt: expect.any(Date), failureCode: "native_session_interrupted" });
+      // The next try is due.
+      if (handoff!.nextAttemptAt) await fixture.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, fixture.runId));
       if (mode === "cancelled task") {
         await fixture.db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, fixture.issueId));
       }

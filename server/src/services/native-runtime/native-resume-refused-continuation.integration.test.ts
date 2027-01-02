@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions,
   issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
@@ -46,6 +46,9 @@ describe("native run whose environment refuses to resume its saved session", () 
       adapterConfig: { provider: "codex", model: "test-model" } });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user", status: "active", membershipRole: "member" });
   });
+  // No case starts its follow-up run. Three that wait fill the agent's line, and the next case would get none.
+  afterEach(async () => { await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued"))); });
   afterAll(async () => { await temporary?.cleanup(); });
 
   async function refuseAdmission(input: { reason: Reason; resumedFrom: string | null; scheduledRetryReason?: string;
