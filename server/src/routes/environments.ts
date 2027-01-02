@@ -69,6 +69,7 @@ import { sandboxProviderForAssignee } from "../services/agent-runner-selection.j
 import { z } from "zod";
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "../services/environment-custom-image-runtime.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { openRemovedKeyCleanups, removedCleanupKeyPaths } from "../services/removed-cleanup-key.fork.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { closeWarmNativeSessionsForEnvironment } from "../services/native-runtime/native-session-executor.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
@@ -429,6 +430,9 @@ function assertNoClientPlatformProvisionedMarkers(metadata: unknown): void {
   }
 }
 
+/** Fork: how long saving a new key waits for the sandboxes it opens to stop. */
+const REPLACED_KEY_CLEANUP_WAIT_MS = 45_000;
+
 export function environmentRoutes(
   db: Db,
   options: {
@@ -438,6 +442,8 @@ export function environmentRoutes(
      * environment, without the retry cooldown. Absent, a delete waits for the
      * scheduled cleanup sweep. */
     retryPendingEnvironmentCleanup?: (input: { environmentId: string; actorId: string }) => Promise<unknown>;
+    /** Fork: runs one ordinary cleanup attempt now for each sandbox of this environment that a newly saved key has opened. */
+    retryReplacedKeyCleanup?: (input: { environmentId: string; actorId: string }) => Promise<unknown>;
   } = {},
 ) {
   const router = Router();
@@ -1347,13 +1353,16 @@ export function environmentRoutes(
     const changesProviderTarget =
       (req.body.driver !== undefined && req.body.driver !== existing.driver) ||
       req.body.config !== undefined;
-    if (changesProviderTarget && (await svc.hasUnresolvedPendingCleanupLeases(existing.id))) {
-      throw conflict(
-        "Cannot change the driver or provider config while a sandbox cleanup is pending. Wait for the cleanup sweep to destroy the orphan sandbox, then retry.",
-        { code: "environment_pending_sandbox_cleanup" },
-      );
-    }
     const actor = getActorInfo(req);
+    const refusePendingCleanup = (message = "Cannot change the driver or provider config while a sandbox cleanup is pending. Wait for the cleanup sweep to destroy the orphan sandbox, then retry.",
+      details: Record<string, unknown> = {}) => {
+      throw conflict(message, { code: "environment_pending_sandbox_cleanup", ...details });
+    };
+    // Fork: a cleanup whose provider key was removed can't end by itself. Another key in the settings being saved can end it.
+    const cleanupPending = changesProviderTarget && (await svc.hasUnresolvedPendingCleanupLeases(existing.id));
+    const pendingCleanups = cleanupPending ? await svc.listLeases(existing.id, { status: "pending_cleanup" }) : [];
+    const keyRemoved = (await Promise.all(pendingCleanups.map((lease) => removedCleanupKeyPaths(db, lease)))).some((paths) => paths.length > 0);
+    if (cleanupPending && !keyRemoved) refusePendingCleanup();
     const nextDriver = req.body.driver ?? existing.driver;
     const nextName = req.body.name ?? existing.name;
     const companyIdForSecrets =
@@ -1409,6 +1418,26 @@ export function environmentRoutes(
           }
         : {}),
     };
+    if (keyRemoved) {
+      const { locked, opened } = await openRemovedKeyCleanups(db, {
+        leases: pendingCleanups, config: patch.config ?? {}, actorId: actor.actorId,
+        inspect: (lease) => environmentRuntime.inspectPendingCleanup(lease),
+      });
+      if (opened > 0) {
+        // A stop can take longer than this request may. The cleanup goes on by itself then.
+        const ended = options.retryReplacedKeyCleanup?.({ environmentId: existing.id, actorId: actor.actorId }).catch(() => undefined);
+        await Promise.race([ended, new Promise((resolve) => setTimeout(resolve, REPLACED_KEY_CLEANUP_WAIT_MS).unref())]);
+      }
+      if (locked > 0) {
+        refusePendingCleanup(`The key of ${locked === 1 ? "a sandbox" : `${locked} sandboxes`} in this environment was removed before the sandbox was stopped, and the key in these settings doesn't open ${locked === 1 ? "it" : "them"}. Choose a working key of the same provider account and save again. Paperclip then stops ${locked === 1 ? "the sandbox" : "the sandboxes"} with it.`,
+          { removedKeySandboxCount: locked });
+      }
+      if (await svc.hasUnresolvedPendingCleanupLeases(existing.id)) {
+        refusePendingCleanup(opened > 0
+          ? "The new key works. Paperclip is stopping this environment's old sandboxes with it. Save again in a few minutes."
+          : undefined);
+      }
+    }
     // Persist the config change and its binding rows atomically: a binding
     // ref that fails validation (e.g. a deleted secret) must roll the whole
     // save back instead of leaving the config re-pointed with stale bindings.

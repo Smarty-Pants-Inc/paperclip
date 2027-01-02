@@ -1042,6 +1042,7 @@ export async function createApp(
     environmentRoutes(db, {
       pluginWorkerManager: workerManager,
       retryPendingEnvironmentCleanup: input => connectionIntentHeartbeat.sweepPendingCleanupLeases({ environmentRetry: input }),
+      retryReplacedKeyCleanup: input => connectionIntentHeartbeat.sweepPendingCleanupLeases({ replacedKeyRetry: input }),
       recoverMissingPluginWorker: recoverManagedBundledPluginWorker
         ? {
             pluginKeys: managedBundledPluginKeys,

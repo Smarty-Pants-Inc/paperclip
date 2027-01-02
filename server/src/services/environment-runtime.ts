@@ -68,6 +68,7 @@ import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForRe
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
+import { cleanupKeyReplaced, withReplacedCleanupKeys } from "./removed-cleanup-key.fork.js";
 import { claimedWorkspaceRecoveryLease, ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_PUT_AWAY, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
@@ -750,6 +751,8 @@ export interface EnvironmentDriverRunnerIngressInput
 export interface EnvironmentRuntimeDriver {
   readonly driver: string;
   inspectLeaseResource?(input: { environment: Environment | null; lease: EnvironmentLease }): Promise<PluginEnvironmentLeaseObservation | undefined>;
+  /** Fork: read a sandbox that waits for its cleanup, with the keys recorded on the lease given here. Never starts or stops it. */
+  inspectPendingCleanup?(input: { lease: EnvironmentLease }): Promise<PluginEnvironmentLeaseObservation | undefined>;
   acquireRunLease(input: EnvironmentDriverAcquireInput): Promise<EnvironmentLease>;
   releaseRunLease(input: EnvironmentDriverReleaseInput): Promise<EnvironmentLease | null>;
   resumeRunLease?(input: EnvironmentDriverResumeInput): Promise<PluginEnvironmentLease | EnvironmentLease | null>;
@@ -2031,6 +2034,12 @@ function createSandboxEnvironmentDriver(
     };
 
     const metadataConfig = sandboxConfigFromLeaseMetadataLoose(input.lease);
+    // Fork: the environment isn't bound to this key yet. Its settings can only be saved once this cleanup is done.
+    if (input.leaseEnding && metadataConfig?.provider === input.provider && cleanupKeyReplaced(input.lease)) {
+      return dropInternalPluginSandboxConfigKeys(await resolveSandboxCleanupConfigSecrets(db, input.lease.companyId, withReplacedCleanupKeys(input.lease, metadataConfig), {
+        issueId: input.lease.issueId, heartbeatRunId: input.lease.heartbeatRunId, leaseId: input.lease.id,
+      }) as unknown as Record<string, unknown>);
+    }
     if (metadataConfig && metadataConfig.provider === input.provider) {
       const parsed = await resolveEnvironmentDriverConfigForRuntime(db, input.lease.companyId, {
         id: input.environment.id,
@@ -3335,6 +3344,24 @@ function createSandboxEnvironmentDriver(
       }, 15_000);
     },
 
+    async inspectPendingCleanup({ lease }) {
+      const config = sandboxConfigFromLeaseMetadataLoose(lease);
+      if (!lease.provider || config?.provider !== lease.provider || isBuiltinSandboxProvider(lease.provider)
+        || !lease.providerLeaseId || !pluginWorkerManager) return undefined;
+      const recordedPluginId = readString(lease.metadata?.pluginId);
+      const resolved = await resolveSandboxProviderPlugin({ provider: lease.provider, ...(recordedPluginId ? { pluginId: recordedPluginId } : {}) });
+      if (resolved.state !== "running") return undefined;
+      const pluginId = resolved.resolved.plugin.id;
+      if (!pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentInspectLease")) return undefined;
+      const withKeys = await resolveSandboxCleanupConfigSecrets(db, lease.companyId, withReplacedCleanupKeys(lease, config),
+        { issueId: lease.issueId, heartbeatRunId: lease.heartbeatRunId, leaseId: lease.id });
+      return await pluginWorkerManager.call(pluginId, "environmentInspectLease", {
+        driverKey: lease.provider, companyId: lease.companyId, environmentId: lease.environmentId ?? "", issueId: lease.issueId,
+        config: stripSandboxProviderEnvelope(withKeys as SandboxEnvironmentConfig),
+        providerLeaseId: lease.providerLeaseId, leaseMetadata: lease.metadata ?? {},
+      }, 15_000);
+    },
+
     async retryPendingSandboxTeardown(input) {
       const exportResume = hasStopOnlyCleanup(input.lease);
       if (!exportResume && await nativeWorkspaceExportPendingForLease(db, input.lease)) {
@@ -3405,7 +3432,7 @@ function createSandboxEnvironmentDriver(
         const config = await resolveSandboxCleanupConfigSecrets(
           db,
           input.lease.companyId,
-          metadataConfig,
+          withReplacedCleanupKeys(input.lease, metadataConfig),
           {
             issueId: input.lease.issueId,
             heartbeatRunId: input.lease.heartbeatRunId,
@@ -5975,6 +6002,10 @@ export function environmentRuntimeService(
       // cleanup label is treated as proof. Explicit provider answers win.
       return await getDriver(getLeaseDriverKey(lease, environment))?.inspectLeaseResource?.({ environment, lease })
         ?? await inspectCloudSandboxCleanupAbsence(lease);
+    },
+
+    async inspectPendingCleanup(lease: EnvironmentLease): Promise<PluginEnvironmentLeaseObservation | undefined> {
+      return await getDriver(getLeaseDriverKey(lease, null))?.inspectPendingCleanup?.({ lease });
     },
 
     async retryPendingSandboxTeardown(input: {
