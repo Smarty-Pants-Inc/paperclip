@@ -1167,6 +1167,8 @@ fn run_durable_runner_session<E: CommandExecutor>(
             continue;
         }
         let mut control_frame_consumed = false;
+        // Fork: an interrupt got no answer or was refused, and the provider's output has not been read since.
+        let mut interrupt_failed = false;
         let mut quiet_through_source_seq = replayed_through_source_seq;
         // A replayed suffix still requires the original ACK + quiet control
         // read before ordinary provider ingress can resume.
@@ -1324,6 +1326,7 @@ fn run_durable_runner_session<E: CommandExecutor>(
                 &control_message,
             )?;
             if polls_provider {
+                interrupt_failed = false;
                 quiet_through_source_seq = source_seq_before_poll;
                 #[cfg(unix)]
                 {
@@ -1387,6 +1390,39 @@ fn run_durable_runner_session<E: CommandExecutor>(
                     )?;
                     #[cfg(unix)]
                     admit_host_claim(host_control.as_ref(), &command, next_authority.as_ref())?;
+                    // Fork: while an interrupt waits for its answer, what the provider writes is held back. When it gives
+                    // up, the next one can be here already, and would hold it back for as long again: the controller then
+                    // takes a provider that writes for a silent one. So what is there goes out first. The ACKs before this
+                    // command are read, so the usual window holds.
+                    let interrupts = matches!(
+                        command.command_type.as_str(),
+                        "turn.interrupt" | "run.cancel"
+                    );
+                    if interrupts
+                        && std::mem::take(&mut interrupt_failed)
+                        && state.pending_provider_cleanup.is_none()
+                        && executor.provider_poll_is_live()
+                        && state
+                            .highest_source_seq()
+                            .saturating_sub(state.acked_source_seq)
+                            < LIVE_PROVIDER_EVENT_WINDOW
+                    {
+                        poll_executor_events(&mut state, &store, &config, &mut executor)?;
+                        // The last words as well: they would wait for more to join them.
+                        drain_retained_events(&mut state, &store, &config, &mut executor)?;
+                        if let Err(error) = send_outbox(
+                            &mut transport,
+                            &state,
+                            &mut sent_source_seq,
+                            connection.protocol_version,
+                        ) {
+                            disconnected_since.get_or_insert_with(Instant::now);
+                            state.record_diagnostic(error.to_string());
+                            state.reconnect_count = state.reconnect_count.saturating_add(1);
+                            store.save(&state)?;
+                            break;
+                        }
+                    }
                     // Fork: see process_command_watching_for_stop.
                     let (result, lifecycle) = process_command_watching_for_stop(
                         &mut transport,
@@ -1398,6 +1434,7 @@ fn run_durable_runner_session<E: CommandExecutor>(
                         &mut executor,
                         &command,
                     )?;
+                    interrupt_failed = interrupts && result.status == "failed";
                     let next_authority = next_authority.filter(|_| completed_attachment(&result));
                     if let Some(durable_lifecycle) = lifecycle.durable_state() {
                         persist_lifecycle_before_command_delivery(
