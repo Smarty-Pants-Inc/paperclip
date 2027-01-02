@@ -155,3 +155,22 @@ it.each([256, 12_000])("reuses both indexed plans automatically with %i finished
   await inspect("nextPendingAt", reviews.nextPendingAt, later.getTime());
   await inspect("processPending", reviews.processPending, 0);
 });
+
+it("keeps both plans when a thousand other texts came first", async () => {
+  const a = await seedGitHubReviewWait(db);
+  const later = new Date(Date.now() + 3_600_000);
+  await db.insert(chatActions).values([action(a, "future", "failed", later)]);
+  // A server prepares the first thousand texts it meets; a text that comes later is planned at every call.
+  for (let n = 0; n < 1_000; n++) await db.execute(sql`select ${sql.raw(String(n))} as n where ${1}::int = 1`);
+  await db.execute(sql`select 'late' as kind where ${1}::int = 1`);
+  const service = githubChatReviewService(db, github);
+  for (let n = 0; n < 10; n++) {
+    expect(await service.nextPendingAt()).toBe(later.getTime());
+    expect(await service.processPending()).toBe(0);
+  }
+  const kept = await db.$client`select generic_plans::int as kept from pg_prepared_statements
+    where statement like '%prepare-pin:github.publications-%' and statement not like '%pg_prepared_statements%'`;
+  expect(kept.map(row => row.kept)).toEqual([5, 5]);
+  const late = await db.$client`select 1 from pg_prepared_statements where statement like '%''late'' as kind%' and statement not like '%pg_prepared_statements%'`;
+  expect(late).toHaveLength(0);
+}, 60_000);

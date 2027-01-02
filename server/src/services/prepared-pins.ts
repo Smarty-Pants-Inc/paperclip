@@ -12,6 +12,8 @@ export type PreparedPin =
   | "chat.run-origin-walk"
   | "heartbeat.settled-hold-wakes"
   | "execution-blocker.verify-candidate"
+  | "github.publications-due"
+  | "github.publications-next"
   | "github.response-run-state"
   | "github.terminal-by-issue"
   | "native.response-presentation"
