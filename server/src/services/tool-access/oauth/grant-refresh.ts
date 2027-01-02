@@ -9,12 +9,13 @@ import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceEffectiveScopes, goog
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
 import { deleteGoogleContentWhenAccessEnds } from "../connections/google-content-retention.js";
 import { connectionHasOAuthCredential } from "../connections/first-sign-in.js";
+import { namesOtherSecretsAt, withAccessTokenHeader, withOwnRefs } from "../connections/own-credential-paths.js";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, companySecrets, toolConnections } from "@paperclipai/db";
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { conflict, HttpError, unprocessable } from "../../../errors.js";
-import { secretService } from "../../secrets.js";
+import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "../../secrets.js";
 import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
 
@@ -387,6 +388,24 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
       if (!lease.leaseId) return lease.grant;
       try {
         const grant = lease.grant;
+        const ownsLease = and(
+          eq(connectionGrants.id, grant.id),
+          eq(connectionGrants.companyId, grant.companyId),
+          eq(connectionGrants.status, "active"),
+          sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
+        );
+        // The grant as it stands under its lock, or null when this refresh no
+        // longer owns it: its lease ended, or another write put another
+        // sign-in's token at one of the paths this refresh writes.
+        const lockOwnedGrant = async (tx: Pick<Db, "select">) => {
+          const [owned] = await tx.select().from(connectionGrants).where(ownsLease).for("update");
+          return owned && !namesOtherSecretsAt(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, owned.credentialSecretRefs, grant.credentialSecretRefs) ? owned : null;
+        };
+        const lockConnectionRow = async (tx: Pick<Db, "select">) => {
+          const [current] = await tx.select().from(toolConnections)
+            .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId))).for("update");
+          return current ?? connection;
+        };
         // Machine sign-in has no refresh token: it simply asks for a new access
         // token with the connection's own client credentials.
         const machineSignIn = usesClientCredentials(connection);
@@ -466,28 +485,21 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             error instanceof HttpError &&
             asRecord(error.details).code === "oauth_reauthorization_required"
           ) {
-            const retainedCredentialSecretRefs =
-              grant.credentialSecretRefs.filter(
-                (ref) =>
-                  ref.configPath !== "oauth.access_token" &&
-                  ref.configPath !== "oauth.refresh_token",
-              );
             const accessEndedAtGoogle = asRecord(error.details).providerError === "invalid_grant";
-            const [marked] = await db.transaction(async (tx) => {
-              const rows = await tx
+            const ended = await db.transaction(async (tx) => {
+              const owned = await lockOwnedGrant(tx);
+              if (!owned) return null;
+              const [marked] = await tx
               .update(connectionGrants)
               .set({
                 status: "needs_reauthorization",
                 providerTenant: sql`${connectionGrants.providerTenant} #- '{oauth,refreshLease}' #- '{oauth,accessTokenExpiresAt}'`,
-                credentialSecretRefs: retainedCredentialSecretRefs,
+                credentialSecretRefs: withOwnRefs(owned.credentialSecretRefs, { "oauth.access_token": null, "oauth.refresh_token": null }),
                 updatedAt: now(),
               })
               .where(
                 and(
-                  eq(connectionGrants.id, grant.id),
-                  eq(connectionGrants.companyId, grant.companyId),
-                  eq(connectionGrants.status, "active"),
-                  sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
+                  ownsLease,
                   sql`exists (
                 select 1 from ${companySecrets}
                 where ${companySecrets.id} = ${refreshRef.secretId}
@@ -497,10 +509,37 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                 ),
               )
               .returning();
-              if (rows[0] && accessEndedAtGoogle) await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "provider_access_ended");
-              return rows;
+              if (!marked) return null;
+              if (accessEndedAtGoogle) await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "provider_access_ended");
+              // The grant is locked, then the connection. Both lose the tokens
+              // in one step, so a new sign-in is never undone halfway.
+              const current = await lockConnectionRow(tx);
+              if (marked.kind !== "organization") {
+                const needsSignIn = await markConnectionNeedsSignInWhenNoGrantIsActive(tx as unknown as Db, connection);
+                await syncCredentialBindings(current, [], tx);
+                return { previous: connection, updated: needsSignIn };
+              }
+              const [updated] = await writeToolConnectionHealthChange(tx as unknown as Db, current, inner => inner
+                .update(toolConnections)
+                .set({
+                  status: "draft",
+                  enabled: false,
+                  credentialSecretRefs: withOwnRefs(current.credentialSecretRefs, { "oauth.access_token": null, "oauth.refresh_token": null }),
+                  credentialRefs: withAccessTokenHeader(current.credentialRefs, null)
+                    .filter((ref) => ref.name !== "oauth.refresh_token"),
+                  updatedAt: now(),
+                })
+                .where(
+                  and(
+                    eq(toolConnections.id, current.id),
+                    eq(toolConnections.companyId, current.companyId),
+                  ),
+                )
+                .returning());
+              await syncCredentialBindings(updated!, [], tx);
+              return { previous: current, updated: updated! };
             });
-            if (!marked) {
+            if (!ended) {
               const latest = await getOAuthGrantRow(input);
               const latestExpiresAt = oauthGrantExpiresAtMs(latest, connection);
               if (
@@ -517,62 +556,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                 },
               );
             }
-            if (marked.kind === "organization") {
-              const latestConnection = await getConnectionRow(
-                connection.id,
-                connection.companyId,
-              );
-              const [reauthorizationRequired] = await writeToolConnectionHealthChange(db, latestConnection, tx => tx
-                .update(toolConnections)
-                .set({
-                  status: "draft",
-                  enabled: false,
-                  credentialSecretRefs:
-                    latestConnection.credentialSecretRefs.filter(
-                      (ref) =>
-                        ref.configPath !== "oauth.access_token" &&
-                        ref.configPath !== "oauth.refresh_token",
-                    ),
-                  credentialRefs: latestConnection.credentialRefs.filter(
-                    (ref) =>
-                      ref.name !== "oauth.access_token" &&
-                      ref.name !== "oauth.refresh_token",
-                  ),
-                  updatedAt: now(),
-                })
-                .where(
-                  and(
-                    eq(toolConnections.id, latestConnection.id),
-                    eq(toolConnections.companyId, latestConnection.companyId),
-                  ),
-                )
-                .returning());
-              await syncCredentialBindings(reauthorizationRequired);
-              emitConnectionUpdated(
-                reauthorizationRequired,
-                latestConnection,
-                "credential_refresh",
-              );
-            } else {
-              const needsSignIn = await markConnectionNeedsSignInWhenNoGrantIsActive(db, connection);
-              if (needsSignIn) emitConnectionUpdated(needsSignIn, connection, "credential_refresh");
-              const activeGrantRefs = await db
-                .select({
-                  refs: connectionGrants.credentialSecretRefs,
-                })
-                .from(connectionGrants)
-                .where(
-                  and(
-                    eq(connectionGrants.companyId, connection.companyId),
-                    eq(connectionGrants.connectionId, connection.id),
-                    eq(connectionGrants.status, "active"),
-                  ),
-                );
-              await syncCredentialBindings(
-                connection,
-                activeGrantRefs.flatMap((row) => row.refs),
-              );
-            }
+            if (ended.updated) emitConnectionUpdated(ended.updated, ended.previous, "credential_refresh");
             throw new HttpError(error.status, error.message, {
               ...asRecord(error.details),
               setupUrl: connectionSetupUrl(connection),
@@ -626,15 +610,6 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
         // its token is written only inside the commit that proves this refresh
         // still owns the lease (below). Other grants keep their existing order.
         const accessRef = machineSignIn ? null : await writeAccessToken();
-        const credentialSecretRefsWith = (access: ToolCredentialSecretRef) => [
-          ...grant.credentialSecretRefs.filter(
-            (ref) =>
-              ref.configPath !== "oauth.access_token" &&
-              (!nextRefreshRef || ref.configPath !== "oauth.refresh_token"),
-          ),
-          access,
-          ...(nextRefreshRef ? [nextRefreshRef] : []),
-        ];
         const expiresAt = token.expiresIn
           ? new Date(Date.now() + token.expiresIn * 1000).toISOString()
           : null;
@@ -674,41 +649,34 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             tokenType: token.tokenType,
             refreshedAt: now().toISOString(),
         };
-        const commitGrant = (tx: Db, access: ToolCredentialSecretRef) =>
-          withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+        const commitGrant = async (tx: Db) => {
+          const owned = await lockOwnedGrant(tx);
+          if (!owned) return null;
+          const access = accessRef ?? await writeAccessToken(tx as unknown as DbTransaction);
+          const credentialSecretRefs = withOwnRefs(owned.credentialSecretRefs, {
+            "oauth.access_token": access, ...(nextRefreshRef ? { "oauth.refresh_token": nextRefreshRef } : {}),
+          });
+          const [committed] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
             tx
               .update(connectionGrants)
               .set({
                 providerTenant: sql`jsonb_set(coalesce(${connectionGrants.providerTenant}, '{}'::jsonb), '{oauth}', (coalesce(${connectionGrants.providerTenant}->'oauth', '{}'::jsonb) || ${JSON.stringify(oauthUpdates)}::jsonb) - 'refreshLease')`,
-                credentialSecretRefs: credentialSecretRefsWith(access),
+                credentialSecretRefs,
                 status: "active",
                 updatedAt: now(),
               })
-              .where(
-                and(
-                  eq(connectionGrants.id, grant.id),
-                  eq(connectionGrants.companyId, grant.companyId),
-                  eq(connectionGrants.status, "active"),
-                  sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
-                ),
-              )
+              .where(ownsLease)
               .returning(),
           );
-        const [updated] = machineSignIn
+          // A new token secret needs its binding. Every other write rebuilds the bindings of what it changed itself.
+          if (committed && namesOtherSecretsAt(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, owned.credentialSecretRefs, credentialSecretRefs))
+            await syncCredentialBindings(await lockConnectionRow(tx), [], tx);
+          return committed ?? null;
+        };
+        const updated = machineSignIn
           ? await withAccountHomeSecretMutationLock(undefined, connection.companyId, () =>
-            writeToolConnectionHealthChange(db, connection, async (tx) => {
-              const [owned] = await tx.select({ id: connectionGrants.id }).from(connectionGrants)
-                .where(and(
-                  eq(connectionGrants.id, grant.id),
-                  eq(connectionGrants.companyId, grant.companyId),
-                  eq(connectionGrants.status, "active"),
-                  sql`${connectionGrants.providerTenant} -> 'oauth' -> 'refreshLease' ->> 'id' = ${lease.leaseId}`,
-                ))
-                .for("update");
-              if (!owned) return [];
-              return commitGrant(tx, await writeAccessToken(tx as unknown as DbTransaction));
-            }))
-          : await writeToolConnectionHealthChange(db, connection, (tx) => commitGrant(tx, accessRef!));
+            writeToolConnectionHealthChange(db, connection, commitGrant))
+          : await writeToolConnectionHealthChange(db, connection, commitGrant);
         if (!updated) {
           throw conflict(
             "OAuth credentials changed while refresh was in progress. Retry the request.",
@@ -718,11 +686,8 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             },
           );
         }
-        if (grant.kind === "organization") {
-          const latestConnection = await getConnectionRow(
-            connection.id,
-            connection.companyId,
-          );
+        if (grant.kind === "organization") await db.transaction(async (tx) => {
+          const latestConnection = await lockConnectionRow(tx);
           const latestOauth = oauthConfig(latestConnection);
           const nextConfig = {
             ...latestConnection.config,
@@ -748,7 +713,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             },
           };
           await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
-            db
+            tx
               .update(toolConnections)
               .set({
                 config: nextConfig,
@@ -762,38 +727,7 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
                 ),
               ),
           );
-        }
-        const previousKeys = new Set(
-          grant.credentialSecretRefs.map(
-            (ref) => `${ref.secretId}:${ref.configPath}`,
-          ),
-        );
-        const nextKeys = new Set(
-          updated.credentialSecretRefs.map(
-            (ref) => `${ref.secretId}:${ref.configPath}`,
-          ),
-        );
-        if (
-          previousKeys.size !== nextKeys.size ||
-          [...previousKeys].some((key) => !nextKeys.has(key))
-        ) {
-          const activeGrantRefs = await db
-            .select({
-              refs: connectionGrants.credentialSecretRefs,
-            })
-            .from(connectionGrants)
-            .where(
-              and(
-                eq(connectionGrants.companyId, connection.companyId),
-                eq(connectionGrants.connectionId, connection.id),
-                eq(connectionGrants.status, "active"),
-              ),
-            );
-          await syncCredentialBindings(
-            connection,
-            activeGrantRefs.flatMap((row) => row.refs),
-          );
-        }
+        });
         return updated;
       } finally {
         await clearOAuthGrantRefreshLease(lease.grant, lease.leaseId).catch(

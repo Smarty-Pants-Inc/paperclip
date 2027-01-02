@@ -3,7 +3,7 @@ import { claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude
 import { PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL, resolvePaperclipRunnerModel } from "@paperclipai/adapter-utils";
 import { DEFAULT_GROK_LOCAL_MODEL, grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
 import { DEFAULT_KIMI_LOCAL_MODEL, modelSupportsEffort, KIMI_SUPPORTED_EFFORTS } from "@paperclipai/adapter-kimi-local";
-import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
+import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides, isMuseWireProvider } from "@paperclipai/shared";
 
 export interface ComposerRunSettings {
   model: string | null;
@@ -24,7 +24,7 @@ const MODEL_ADAPTERS = new Set([
 
 export function supportsComposerModel(agent: Agent | undefined): boolean {
   return Boolean(agent && MODEL_ADAPTERS.has(agent.adapterType)
-    && !(agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "muse"));
+    && !(agent.adapterType === "paperclip_runner" && isMuseWireProvider(agent.adapterConfig.provider)));
 }
 
 /** Resolve visible defaults; host environment and a local CLI's own config are unknown. */
