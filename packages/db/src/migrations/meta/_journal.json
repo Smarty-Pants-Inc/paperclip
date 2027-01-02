@@ -4278,6 +4278,13 @@
       "when": 1798675200008,
       "tag": "0638_own_computer_connection",
       "breakpoints": true
+    },
+    {
+      "idx": 692,
+      "version": "7",
+      "when": 1798675200062,
+      "tag": "0692_sign_in_places",
+      "breakpoints": true
     }
   ]
 }
