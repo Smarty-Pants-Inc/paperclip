@@ -24,7 +24,7 @@ async function runsOnTask(issueId: string) {
 }
 
 /**
- * Deletes a whole task after one question. The server deletes no task that an agent is at work on, so the yes first presses the
+ * Deletes a whole task after one question. A run that loses its task while it works never ends, so the yes first presses the
  * page's ordinary Stop (`stopRun` settles when that run is over) and deletes only then. A refusal at any point leaves the task.
  */
 export function useDeleteTask({ issue, pageRef, stopRun, onDeleted }: {

@@ -42,7 +42,10 @@ async function worker(api: APIRequestContext, f: Fixture, testInfo: TestInfo, { 
 
 const input = (page: Page) => page.getByTestId("task-chat-composer-input").last();
 async function open(page: Page, f: Fixture, task: Task) {
+  // The page hears of a delete over its live connection, so that stands first.
+  const connected = page.waitForEvent("websocket", (ws) => new URL(ws.url()).pathname.endsWith("/events/ws")).then((ws) => ws.waitForEvent("framereceived"));
   await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+  await connected;
   await expect(input(page)).toBeVisible({ timeout: 30_000 });
   await expect(page.getByTestId("task-chat-history-loading")).toHaveCount(0);
 }
@@ -135,7 +138,7 @@ for (const [form, viewport] of FORMS) {
         expect((await request.get(`/api/issues/${task.id}`)).status()).toBe(404);
         const sql = database();
         try {
-          expect((await sql`select status from heartbeat_runs where id = ${runId}`).map((run) => run.status), "the run is over").toEqual(["cancelled"]);
+          expect((await sql`select status from heartbeat_runs where company_id = ${f.company.id} and id = ${runId}`).map((run) => run.status), "the run is over").toEqual(["cancelled"]);
         } finally {
           await sql.end();
         }
@@ -326,7 +329,7 @@ test("a run that waits for its next try is withdrawn before its task is deleted"
       await question(page).getByRole("button", { name: "Delete task" }).click();
       await expect(page).toHaveURL(LIST, { timeout: 30_000 });
       expect((await request.get(`/api/issues/${task.id}`)).status()).toBe(404);
-      expect((await sql`select status from heartbeat_runs where id = ${runId}`).map((run) => run.status)).toEqual(["cancelled"]);
+      expect((await sql`select status from heartbeat_runs where company_id = ${f.company.id} and id = ${runId}`).map((run) => run.status)).toEqual(["cancelled"]);
     } finally {
       await sql.end();
     }
