@@ -803,6 +803,8 @@ const justWaited = (leftAt: number | null | undefined) => leftAt === null || (le
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onRestoreTask?: () => void;
   composerInactive?: boolean; // the dock is drawn but inert until the task's pause state is known
+  /** Fork: whether this person may send isn't known yet. The message box takes its place, so that nothing moves when it comes, but it isn't there for anybody. */
+  composerReserved?: boolean;
   /** Existing host controls only; explicit server remedies still own visibility. */
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
@@ -7015,11 +7017,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   const QueuedMessagesComponent = resolvedTaskChatQueuedMessages ?? LazyTaskChatQueuedMessages;
 
+  const composerReserved = showComposer && Boolean(props.composerReserved);
   const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
   const assigneeNotice = assignedAgentForNotice && !isTerminalIssueStatus(issueStatus) &&
     (companyState === "stopped" || assignedAgentForNotice.status === "paused") ? (
     <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2",
-      !noticeInDock && "md:mb-[calc(var(--task-composer-dock-height)+var(--task-chat-status-space))]", ANALYTICS_MASK_CLASS)}>
+      !noticeInDock && "md:mb-[calc(var(--task-composer-dock-height)+var(--task-chat-status-space))]",
+      composerReserved && historyRevealed && "visible", ANALYTICS_MASK_CLASS)}>
       <IssueAssigneePausedNotice
         agent={assignedAgentForNotice}
         companyState={companyState}
@@ -7315,7 +7319,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             {!noticeInDock && assigneeNotice}
             {!showComposer ? <div className="mx-auto w-full max-w-(--tc-shell-max-w) px-4">{statusLine}{composerDisabledReason ? <p role="status" className="py-3 text-sm text-muted-foreground">{composerDisabledReason}</p> : null}</div> : null}
             {showComposer ? (
-              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed} inactive={props.composerInactive}>
+              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed} inactive={props.composerInactive} reserved={composerReserved}>
                 {prepareInitialContent ? (
                   <>
                     {composerAccessory}
@@ -7354,7 +7358,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           userProfileMap={userProfileMap}
                           onEdit={beginQueuedEdit}
                           editingCommentId={queuedEdit?.commentId ?? null}
-                          autoSteerDelayMs={stopPending || stoppingReply || props.composerInactive ? null : browserSteerDelayMs}
+                          autoSteerDelayMs={stopPending || stoppingReply || props.composerInactive || composerReserved ? null : browserSteerDelayMs}
                           attemptedAutoSteerKeys={queuedMessageAutoSteerDelayMs ? autoSteerChoices.attempted : attemptedAutoSteer.current}
                           cancelledAutoSteerIds={autoSteerChoices.cancelled}
                           autoSteerCommentIds={locallySubmittedCommentIds}
@@ -7384,9 +7388,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onRowActions={conversationMode ? setQueuedRowActions : undefined}
                         /> : null}
                       </Suspense>
-                      <div className="relative z-10">
+                      <div className="relative z-10" inert={composerReserved}>
+                        {/* Reserved, it takes no text, no message that a Stop gave back and no send that still waits: those stay where they are. */}
                         <TaskChatComposer
-                          composerRef={composerRef}
+                          composerRef={composerReserved ? undefined : composerRef}
                           onAdd={handleThreadAdd}
                           modelRetryControl={props.modelRetryControl}
                           deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
@@ -7398,8 +7403,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                               defaultMode: assigneeChatDelivery === "steer" ? undefined : assigneeChatDelivery,
                               // A saved default the page holds back would still apply on the server: Steer is posted explicitly.
                               postSteer: assigneeNeedsExplicitSteer } : undefined}
-                          onRetainedSubmissionChange={onRetainedSubmissionChange}
-                          onRestoreReady={onRestoreReady}
+                          onRetainedSubmissionChange={composerReserved ? undefined : onRetainedSubmissionChange}
+                          onRestoreReady={composerReserved ? undefined : onRestoreReady}
                           resubmittedCommentIds={resubmittedCommentIds}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
@@ -7413,7 +7418,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onWorkModeChange={onWorkModeChange}
                           disabled={Boolean(runtimeComposerDisabledReason)}
                           disabledReason={runtimeComposerDisabledReason}
-                          resendHeld={props.composerInactive}
+                          resendHeld={props.composerInactive || composerReserved}
                           onAttachImage={onAttachImage}
                           onImageUpload={imageUploadHandler}
                           mentions={mentions}
@@ -7438,7 +7443,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onCancelQueuedEdit={settleQueuedEdit}
                           pause={composerPause}
                           takeover={composerTakeover}
-                          onWelcomeChoicesRevealed={historyRevealed && selectedPendingInput?.kind === "durable"
+                          onWelcomeChoicesRevealed={historyRevealed && !composerReserved && selectedPendingInput?.kind === "durable"
                             && isOnboardingWelcomeChoice(selectedPendingInput.interaction)
                             && props.onboardingWelcomeAnimation?.phase === "choices"
                             ? props.onboardingWelcomeAnimation.onComplete : undefined}

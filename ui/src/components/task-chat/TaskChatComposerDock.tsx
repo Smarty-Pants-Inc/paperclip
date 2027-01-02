@@ -9,9 +9,11 @@ interface TaskChatComposerDockProps {
   concealed?: boolean;
   placeholder?: boolean;
   inactive?: boolean;
+  /** Takes its place at its full height, but the box isn't drawn and takes nothing. The turn's status line is shown. */
+  reserved?: boolean;
 }
 
-export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, inactive = false }: TaskChatComposerDockProps) {
+export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, inactive = false, reserved = false }: TaskChatComposerDockProps) {
   const dockRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (placeholder) return;
@@ -59,12 +61,17 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     data-conversation-typography=""
     inert={concealed || placeholder || inactive}
     aria-hidden={concealed || placeholder || undefined}
+    // A chat's last screen (LastScreen.fork.tsx) is saved once more when this goes: the card in the box is there only then.
+    data-last-screen-omit={reserved ? "" : undefined}
+    // Inline: on a phone a rule in index.css makes a docked card's dock visible again.
+    style={reserved ? { visibility: "hidden" } : undefined}
     className={cn(
       "task-chat-composer-dock flex max-w-(--tc-shell-max-w) shrink-0 flex-col gap-2",
       // Customer content (queued messages, turn status, drafts): masked in
       // session replay. The task chat container itself carries no mask.
       ANALYTICS_MASK_CLASS,
       concealed && "invisible",
+      reserved && !concealed && "[&_.task-chat-status-line]:visible",
       mobile
         ? cn("w-auto px-1 pb-1", streamlined ? "-mx-2" : "mx-2")
         : "mx-auto w-full px-1 pb-1 md:px-4 md:pb-2",

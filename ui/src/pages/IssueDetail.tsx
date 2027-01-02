@@ -1548,6 +1548,8 @@ type IssueDetailChatTabProps = {
   composerPause?: TaskComposerPause | null;
   composerPausePending?: boolean;
   composerAvailability?: { available: boolean; reason?: string };
+  /** The first answer on that is still on its way. */
+  composerAvailabilityPending?: boolean;
   composerDisabledReason: string | null;
   composerHint: string | null;
   queuedCommentReason: "hold" | "active_run" | "other";
@@ -1715,6 +1717,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   composerPause,
   composerPausePending = false,
   composerAvailability,
+  composerAvailabilityPending = false,
   composerDisabledReason,
   composerHint,
   queuedCommentReason,
@@ -3479,7 +3482,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             mentions={mentions}
             composerPause={composerPause}
             composerInactive={composerPausePending}
-            showComposer={!conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
+            // Until the answer is there the box only takes its place. Coming later, it would push the newest answer up.
+            composerReserved={composerAvailabilityPending}
+            showComposer={!conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true || (composerAvailabilityPending && !classicTaskInterfaceEnabled))}
             composerDisabledReason={readOnlyLine ? null : conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? (composerPausePending ? "Checking whether this task is paused…" : null)}
             composerHint={composerHint}
             onVote={viewedPrimaryConversation ? undefined : onVote}
@@ -10601,6 +10606,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
+                  composerAvailabilityPending={!!issue.conversationAgentId && !availability.data && !availability.isError && !availability.failureCount && !availability.errorUpdateCount}
                   composerAvailability={!issue.conversationAgentId ? undefined : (availability.isError || availability.failureCount || (!availability.data && availability.errorUpdateCount)) ? { available: false, reason: "Couldn’t check whether you can send messages here. Refresh to try again." } : availability.data ?? { available: false }}
                   composerDisabledReason={
                     issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
