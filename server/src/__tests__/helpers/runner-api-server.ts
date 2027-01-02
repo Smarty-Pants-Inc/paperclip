@@ -33,6 +33,8 @@ export async function startRunnerApiTestServer(options: {
   // Fork: opt in only for tests with real browser sessions.
   liveEvents?: boolean;
   databaseUrl?: string;
+  // Fork: a self-hosted server, where an admin may install a plugin from a folder.
+  selfHostedPlugins?: boolean;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "paperclip-api-eval-"));
   const temporary = options.databaseUrl
@@ -54,7 +56,7 @@ export async function startRunnerApiTestServer(options: {
     authPublicBaseUrl: options.authPublicBaseUrl, chatWebhookPublicBaseUrl: options.authPublicBaseUrl,
     ...(auth ? { betterAuthHandler: createBetterAuthHandler(auth), resolveSession: (req: import("express").Request) => resolveBetterAuthSession(auth, req) } : {}),
     companyDeletionEnabled: false, instanceId: `eval-${randomUUID()}`,
-    localPluginDir: join(root, "plugins"), managedPluginAutoInstall: [],
+    localPluginDir: join(root, "plugins"), managedPluginAutoInstall: options.selfHostedPlugins ? undefined : [],
     decisionServiceOptions: { wakeOriginAgent: async () => undefined },
   });
   if (options.manualScheduledPosts) {
