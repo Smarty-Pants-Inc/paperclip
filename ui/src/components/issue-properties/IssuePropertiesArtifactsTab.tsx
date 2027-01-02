@@ -14,7 +14,7 @@ import {
   getMarkdownWorkProductAttachmentMetadata,
   isArtifactReviewDocumentKey,
 } from "@paperclipai/shared";
-import { Download, ExternalLink, FileText } from "lucide-react";
+import { Download, ExternalLink, FileText, MoreHorizontal, Trash2 } from "lucide-react";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import { authApi } from "@/api/auth";
@@ -49,6 +49,8 @@ import { useLocation } from "@/lib/router";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactFileRow, ArtifactRow, ROW_ACTION_CLASS, fileRowSourceFromAttachment, fileRowSourceFromWorkProduct, subjectFromAttachment, subjectFromIssueDocument, subjectFromWorkProduct, workProductStateBadge, type ArtifactSubject } from "@/components/artifacts/v1";
 import { artifactUrl } from "@/lib/artifact-card-data";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { PersonDeleteContext, type PersonDelete } from "@/context/PersonDeleteContext";
 
 export type TaskDocumentEditorOptions = Pick<ComponentProps<typeof IssueDocumentsSection>,
   "mentions" | "imageUploadHandler" | "externalReferences" | "feedbackVotes" | "feedbackDataSharingPreference"
@@ -154,6 +156,8 @@ function MarkdownWorkProductRow({
   face?: ArtifactFace;
 }) {
   const openTextAttachment = useContext(TextAttachmentContext);
+  const askToDelete = useContext(PersonDeleteContext)?.askToDeleteFile;
+  const inMenu = Boolean(face && askToDelete);
   const [expanded, setExpanded] = useState(false);
   const [annotationPanelOpen, setAnnotationPanelOpen] = useState(false);
   const headerRef = useRef<HTMLDivElement | null>(null);
@@ -289,16 +293,18 @@ function MarkdownWorkProductRow({
                   <FileText className="h-3 w-3" />
                 </button>
               ) : null}
-              <a
-                href={metadata.openPath}
-                target="_blank"
-                rel="noreferrer"
-                aria-label={`Open raw ${workProduct.title}`}
-                title="Open raw"
-                className={face ? ROW_ACTION_CLASS : "shrink-0 px-1.5 py-1.5 text-muted-foreground hover:text-foreground"}
-              >
-                <ExternalLink className="h-3 w-3" />
-              </a>
+              {inMenu ? null : (
+                <a
+                  href={metadata.openPath}
+                  target="_blank"
+                  rel="noreferrer"
+                  aria-label={`Open raw ${workProduct.title}`}
+                  title="Open raw"
+                  className={face ? ROW_ACTION_CLASS : "shrink-0 px-1.5 py-1.5 text-muted-foreground hover:text-foreground"}
+                >
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
               <a
                 href={metadata.downloadPath}
                 aria-label={`Download ${workProduct.title}`}
@@ -307,6 +313,7 @@ function MarkdownWorkProductRow({
               >
                 <Download className="h-3 w-3" />
               </a>
+              {inMenu ? <MarkdownFileMenu metadata={metadata} filename={metadata.originalFilename ?? workProduct.title} onDelete={askToDelete!} /> : null}
             </>
   );
   return (
@@ -334,6 +341,31 @@ function MarkdownWorkProductRow({
         <div className="border-t border-border px-2.5 py-2">{expandedBody}</div>
       ) : null}
     </div>
+  );
+}
+
+/** With a delete, this row has more controls than the panel is wide: the rarer ones share a menu, so that the file's name keeps its place. */
+function MarkdownFileMenu({ metadata, filename, onDelete }: {
+  metadata: AttachmentArtifactWorkProductMetadata;
+  filename: string;
+  onDelete: NonNullable<PersonDelete["askToDeleteFile"]>;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button type="button" className={ROW_ACTION_CLASS} aria-label={`More actions for ${filename}`} title="More actions">
+          <MoreHorizontal className="h-3 w-3" aria-hidden="true" />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem asChild>
+          <a href={metadata.openPath} target="_blank" rel="noreferrer"><ExternalLink aria-hidden="true" />Open raw</a>
+        </DropdownMenuItem>
+        <DropdownMenuItem variant="destructive" onSelect={() => onDelete({ attachmentId: metadata.attachmentId, filename })}>
+          <Trash2 aria-hidden="true" />Delete file
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
