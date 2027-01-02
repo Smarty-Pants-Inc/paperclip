@@ -1,6 +1,6 @@
 import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
-import { nobodyAsksForNew, somebodyAsksForNew } from "../native-runtime/last-saved-turn-pin.fork.js";
+import { FRESH_BY_SERVER, nobodyAsksForNew, somebodyAsksForNew } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { pendingSteeredWakeReleases, steeredReleaseHoldsChat } from "../pending-steered-wake-release.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
@@ -28,7 +28,7 @@ import {
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "./run-json-keys.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBackup, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { automaticCrashResume, crashDecisionCurrent, crashSourceStillSaved, unansweredPiStart } from "../native-runtime/native-terminal-hold.js";
+import { automaticCrashResume, crashDecisionCurrent, crashSourceStillSaved, messageOpeningPolicy } from "../native-runtime/native-terminal-hold.js";
 import { neverStartedDispatchCancellationPredicate } from "../pre-dispatch-review-wait.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
@@ -6220,6 +6220,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
           delete enrichedContextSnapshot.requireSameSession;
+          // Fork: only the server's own wake, or one it saved, can say that nobody asked for the new conversation.
+          if (opts.requestedByActorType !== "system" && !executionWaitRequestId) delete enrichedContextSnapshot[FRESH_BY_SERVER];
           delete enrichedContextSnapshot.preTurnRetrySession;
           delete enrichedContextSnapshot.settledDependencyDecision;
           delete enrichedContextSnapshot.savedPersonDecision;
@@ -7783,7 +7785,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // Don't add a reset for an unanswered opening of their saved conversation. Never undo a requested reset.
             const keepsOpening = samePerson && startupStopper && reason === "issue_commented" && !opts.queuedCommentInterruptId
               && !durableRequest && !deliveryId && !recovery.conversationResetCommentId && agent.adapterType === "paperclip_runner"
-              && await unansweredPiStart(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: explicitContinuation.previousRunId });
+              && await messageOpeningPolicy(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: explicitContinuation.previousRunId });
+            if (keepsOpening === "exact" && enrichedContextSnapshot.forceFreshSession !== true) enrichedContextSnapshot.requireSameSession = true;
             if (!taskRetryKeepsSession && !startRefused && !keepsOpening
               && !(samePerson && await nativeRunOnlyWaitedForPredecessor(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId }))
               && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,

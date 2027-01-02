@@ -1,6 +1,6 @@
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
-import { readKeptPiCrash } from "./native-terminal-hold.js";
+import { personsPiCrash, readKeptPiCrash } from "./native-terminal-hold.js";
 
 type Session = { companyId: string; agentId: string; issueId: string; normalizedSessionId: string; currentRunId: string };
 type Run = { id: string; createdAt: Date; runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } };
@@ -25,13 +25,14 @@ async function noTurnBegan(db: Db, companyId: string, runId: string): Promise<bo
 /**
  * Fork: a start signed its Runner in and crashed while it opened the saved conversation. It wrote no session record of its own, so a
  * server without that start's files can't go on from it. It goes on from the run that saved the conversation, as the server that has
- * the files does. Only the start that the system's hold of that crash delivered may ask, and only for the conversation that the hold
- * names. The step goes over starts in which no turn began, one or more in a row, and never over a run that had one.
+ * the files does. Only the system's crash delivery or the same person's intervening message or Retry may ask, and only for the
+ * conversation that the hold names. The step goes over starts in which no turn began, one or more in a row, and never over a run that had one.
  */
 export async function writerBeforeFallenOpening<R extends Run>(db: Db, session: Session, fallen: R,
   runBefore: (skipped: string[]) => Promise<R | null>): Promise<R | null> {
   const { companyId, agentId, issueId, currentRunId } = session;
-  const kept = await readKeptPiCrash(db, { companyId, agentId, issueId, runId: currentRunId });
+  const binding = { companyId, agentId, issueId, runId: currentRunId };
+  const kept = await readKeptPiCrash(db, binding) ?? await personsPiCrash(db, binding, fallen.id);
   if (!kept || kept.sourceRunId !== fallen.id || kept.nativeSessionId !== session.normalizedSessionId) return null;
   const skipped: string[] = [];
   for (let run: R | null = fallen; run && skipped.length < MOST; run = await runBefore(skipped)) {

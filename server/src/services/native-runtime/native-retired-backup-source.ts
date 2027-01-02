@@ -7,7 +7,7 @@ import { executionStartedEventPredicate } from "../pre-dispatch-execution-eviden
 import { hasBoundRemoteStopReceipt, hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
-import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { openingWriterStamp, readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { hasNativeWorkspaceExportResume } from "./native-workspace-export-resume.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
 import { readReplaceBeforeReuseMarker } from "./predecessor-retirement.js";
@@ -93,14 +93,29 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     // final one. Only its own undelivered attach permits reading the direct
     // predecessor's current publication on that exact handoff.
     const previous = predecessors[0];
+    // A warm close can also finish after handoff to the timed-out opening. Only the pinned,
+    // stopped refusal may cross both empty starts to that exact writer's final stamp.
+    if (stamp && stamp.manifestSha256 !== input.manifestSha256 && lease.heartbeatRunId && lease.issueId &&
+        previous?.heartbeatRunId && predecessors[1]?.heartbeatRunId && await settledRestoreHoldRetiresSource(db, lease)) {
+      const [run] = await db.select({ agentId: heartbeatRuns.agentId, pin: sql<Record<string, string>>`${heartbeatRuns.resultJson}->'unadmittedOpening'` })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeIssueId, lease.issueId),
+          eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId)));
+      if (run?.pin?.writerId === predecessors[1].heartbeatRunId && run.pin.fallenId === previous.heartbeatRunId &&
+          run.pin.leaseId === lease.id && run.pin.manifestSha256 === input.manifestSha256 &&
+          await (await import("./unadmitted-opening.fork.js")).stoppedOpening(db,
+            { companyId: input.companyId, agentId: run.agentId, issueId: lease.issueId, runId: lease.heartbeatRunId }, run.pin)) {
+        stamp = openingWriterStamp(lease.providerLeaseId!, predecessors[1].metadata?.nativeHarnessBackup,
+          previous.metadata?.nativeHarnessBackup, stamp);
+        if (stamp?.manifestSha256 !== input.manifestSha256) return false;
+      }
+    }
     if (stamp && stamp.manifestSha256 !== input.manifestSha256 && previous?.heartbeatRunId && lease.heartbeatRunId &&
         lease.issueId && previous.issueId === lease.issueId && stamp.normalizedSessionId === input.normalizedSessionId &&
         stamp.runnerInstanceId === input.manifest.runnerInstanceId
         // Also when the follower's box was given up since: its end is confirmed as well, and the proof below is the same.
         && (destroyed || obsoleteStopped || await settledRestoreHoldRetiresSource(db, lease))) {
-      const final = readNativeHarnessBackupStamp(previous.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
-      if (!final || final.sessionScopeSha256 !== stamp.sessionScopeSha256 || final.manifestSha256 !== input.manifestSha256 ||
-          Date.parse(final.completedAt) <= Date.parse(stamp.completedAt)) return false;
+      const final = openingWriterStamp(lease.providerLeaseId!, previous.metadata?.nativeHarnessBackup, stamp);
+      if (final?.manifestSha256 !== input.manifestSha256) return false;
       const { preTurnFailure } = await import("./pre-turn-session.js");
       const proof = await preTurnFailure(db, { companyId: input.companyId, issueId: lease.issueId, runId: lease.heartbeatRunId });
       if (!proof || !("retiredLeases" in proof) || proof.inherited !== previous.heartbeatRunId ||

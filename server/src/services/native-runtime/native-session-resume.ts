@@ -795,6 +795,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode,
       supersededByFreshContinuation: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`,
+      unadmittedOpening: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? 'unadmittedOpening', false)`,
       createdAt: heartbeatRuns.createdAt,
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
@@ -1418,6 +1419,7 @@ export function rebindNativeSessionCheckpoint(input: {
     supersededByFreshContinuation?: boolean;
     [keptForSuccessor]?: string;
     [retriedOpening]?: string;
+    unadmittedOpening?: boolean;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -1490,7 +1492,7 @@ export function rebindNativeSessionCheckpoint(input: {
     const { binding, provider, session } = input.currentExecution;
     const saved = record(previousProfile.sessionCheckpoint);
     // The delivery names the fallen opening. Its pinned writer must not itself have been superseded.
-    const source = input.previousRun.supersededByFreshContinuation === true
+    const source = input.previousRun.supersededByFreshContinuation === true || input.previousRun.unadmittedOpening
       ? input.previousRun.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.previousRun.id
       : input.previousRun[retriedOpening];
     if (!crash || !input.requireSameSession || !source || source !== crash.sourceRunId
@@ -1651,7 +1653,8 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("remote_workspace_root", "assigned", "moved"); } catch { /* measuring only */ }
     return null;
   }
-  const providerRecoveryPolicy = hasUnfinishedGoal || input.requireSameSession === true || acceptedTransport
+  // An owner's message can reach the stopped opening before the system wake. It too must open the exact thread.
+  const providerRecoveryPolicy = hasUnfinishedGoal || input.requireSameSession === true || acceptedTransport || input.previousRun.unadmittedOpening
     ? ("same_session_only" as const)
     : !input.refreshTools && priorSemanticResult.reportedWorkDisposition === "yielded" &&
         priorContinuation.kind === "response_wake"

@@ -33,6 +33,8 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
   const remote = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
   const disposition = legacy?.resourceDisposition ?? (remote.success ? run.runnerProfileJson?.nativeResourceDisposition : undefined);
   if (disposition === "destroy") return [];
+  // Saving the files cannot retire a provider stuck in startup. Keep this stopped disk out of warm reuse.
+  if (run.resultJson?.unadmittedOpening) return [];
   // The hold settled only when this recovery is complete with saved files and
   // its own workspace_finalize receipt.
   const [action] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(

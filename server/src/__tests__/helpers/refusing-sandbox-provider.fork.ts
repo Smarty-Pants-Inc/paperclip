@@ -326,7 +326,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
 }
 
 export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: {
-  agentFiles?: boolean; ownCompany?: boolean; codex?: boolean;
+  agentFiles?: boolean; ownCompany?: boolean; codex?: boolean; providerKey?: string;
   /** Install the case's own workers instead of starting a second coordinator on the same database. */
   startServer?: typeof crossProcessServer;
 } = {}) {
@@ -510,7 +510,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "@test/boat", version: "1.0.0", apiVersion: 1,
     categories: ["automation"], status: "ready", manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0", displayName: "Boat",
       description: "Boxes", author: "Test", categories: ["automation"], capabilities: ["environment.drivers.register"],
-      entrypoints: { worker: "worker.js" }, environmentDrivers: [{ driverKey: PROVIDER, kind: "sandbox_provider", displayName: "Boat",
+      entrypoints: { worker: "worker.js" }, environmentDrivers: [{ driverKey: options.providerKey ?? PROVIDER, kind: "sandbox_provider", displayName: "Boat",
         supportsReusableLeases: true, sandboxCapabilities: { reusableLeases: true, nativeSyncIn: true, nativeSyncOut: true,
           independentControlCommands: true, runnerWebSocketIngress: true }, configSchema: { type: "object" } }] } as never });
   const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }), call } as unknown as PluginWorkerManager;
@@ -520,7 +520,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
   await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
   await db.insert(environments).values({ id: environmentId, name: `Box ${issueId}`, driver: "sandbox", status: "active",
-    config: { provider: PROVIDER, reuseLease: true } });
+    config: { provider: options.providerKey ?? PROVIDER, reuseLease: true } });
   // The agent's own files, kept by the product and copied into each box, as the owner's agents have them.
   const agentFiles = resolveManagedInstructionsRoot({ companyId, id: agentId, name: "Worker", adapterConfig: {} });
   if (options.agentFiles) {
@@ -564,7 +564,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
       });
     });
-    const request = (action: { wake: Parameters<typeof heartbeat.wakeup> } | { stopCompany: string; owner: string }) =>
+    const request = (action: { wake: Parameters<typeof heartbeat.wakeup> } | { stopCompany: string; owner: string } | { recover: true }) =>
       new Promise<void>((resolve, reject) => {
         asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
         child.send({ ask, ...action });
@@ -572,6 +572,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     return {
       child,
       emergencyStop: () => request({ stopCompany: companyId, owner }),
+      recover: () => request({ recover: true }),
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
       wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => request({ wake }),
     };

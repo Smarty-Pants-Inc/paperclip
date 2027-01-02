@@ -170,6 +170,21 @@ export function readNativeHarnessBackupStamp(
   return stamp as unknown as NativeHarnessBackupStamp;
 }
 
+// A warm close may finish after one or more lease handoffs. Each inherited stamp
+// must describe this writer's session and either the same save or a strictly older one.
+export function openingWriterStamp(providerLeaseId: string, writer: unknown, ...inherited: unknown[]) {
+  const final = readNativeHarnessBackupStamp(writer, providerLeaseId);
+  if (!final) return null;
+  for (const value of inherited) {
+    const prior = readNativeHarnessBackupStamp(value, providerLeaseId);
+    if (!prior || prior.normalizedSessionId !== final.normalizedSessionId || prior.runnerInstanceId !== final.runnerInstanceId ||
+        prior.sessionScopeSha256 !== final.sessionScopeSha256 || (prior.manifestSha256 === final.manifestSha256
+          ? Date.parse(prior.completedAt) !== Date.parse(final.completedAt)
+          : Date.parse(prior.completedAt) >= Date.parse(final.completedAt))) return null;
+  }
+  return final;
+}
+
 function matchingBackupDirectories(candidate: string, stamp: NativeHarnessBackupStamp): Array<{ path: string; sha256: string; bytes: number }> | null {
   const manifestPath = resolve(candidate, "manifest.json");
   if (!isRealDirectory(candidate) || !isRealFile(manifestPath) || lstatSync(manifestPath).size > 4 * 1024 * 1024) return null;

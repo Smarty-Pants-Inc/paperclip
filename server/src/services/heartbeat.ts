@@ -9,7 +9,7 @@ import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueC
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
-import { conversationsGoBack, nobodyAsksForNew } from "./native-runtime/last-saved-turn-pin.fork.js";
+import { conversationsGoBack, FRESH_BY_SERVER, nobodyAsksForNew } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { startInOwnScope } from "./outside-run-scope.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
@@ -2676,6 +2676,21 @@ export function heartbeatService(
         return;
       }
       const context = parseObject(run.contextSnapshot);
+      // Fork: a stopped opening is still the task's saved conversation. Without somebody's decision no run may begin a blank one,
+      // also where only the server asked for it. A reset that somebody asked for, a Retry and an assignment do decide.
+      const { forceFreshSession: _asked, ...wake } = context;
+      if (dispatchIssueId && agent.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc" && !run.nativeSessionId &&
+          !context.requireSameSession && (context.forceFreshSession !== true || context[FRESH_BY_SERVER] === true) && !context.chatFailedRunRetry && !["task_retry", "retry_failed_run"].includes(String(context.wakeReason)) && !shouldResetTaskSessionForWake(wake)) {
+        const { owesStoppedOpening } = await import("./native-runtime/unadmitted-opening.fork.js");
+        if (await owesStoppedOpening(db, { companyId: run.companyId, agentId: run.agentId, issueId: dispatchIssueId, runId: run.id })) {
+          for (const key of ["forceFreshSession", FRESH_BY_SERVER, "freshOnlyAfterUnfinishedRun"]) delete context[key];
+          context.requireSameSession = true;
+          await db.update(heartbeatRuns).set({ contextSnapshot: sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'forceFreshSession'
+            - 'freshByServer' - 'freshOnlyAfterUnfinishedRun') || '{"requireSameSession":true}'::jsonb` })
+            .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+          run = { ...run, contextSnapshot: context };
+        }
+      }
       const hasChatFailedRunRetryKey = Object.hasOwn(context, "chatFailedRunRetry");
       const [runtime, wakeupActionIsFailedRunRetry] = await Promise.all([
         timePreparation("runtime_state", () => ensureRuntimeState(agent)),

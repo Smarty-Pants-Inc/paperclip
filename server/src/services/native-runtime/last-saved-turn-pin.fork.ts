@@ -65,22 +65,31 @@ export async function goesOnBehindCutOffTurn(db: Pick<Db, "select">, run: Run, h
 }
 
 const ONLY_AFTER_UNFINISHED_RUN = "freshOnlyAfterUnfinishedRun";
+/** The same fact without the switch: only the server asked for the new conversation. Without this mark somebody did. */
+export const FRESH_BY_SERVER = "freshByServer";
 
 /**
  * Stands beside `forceFreshSession: true` for a new conversation that nobody asked for: the run before did not end, and what follows it
  * began anew. The start takes that back when the conversation can go on (crashedTurn). One that was asked for before stays one.
  */
 export function nobodyAsksForNew(context: Record<string, unknown>): Record<string, unknown> {
-  return conversationsGoBack() && (context.forceFreshSession !== true || context[ONLY_AFTER_UNFINISHED_RUN] === true) ? { [ONLY_AFTER_UNFINISHED_RUN]: true } : {};
+  return {
+    ...(conversationsGoBack() && (context.forceFreshSession !== true || context[ONLY_AFTER_UNFINISHED_RUN] === true) ? { [ONLY_AFTER_UNFINISHED_RUN]: true } : {}),
+    ...(context.forceFreshSession !== true || context[FRESH_BY_SERVER] === true ? { [FRESH_BY_SERVER]: true } : {}),
+  };
 }
 
 export const onlyAfterUnfinishedRun = (context: Record<string, unknown>) => context.forceFreshSession === true && context[ONLY_AFTER_UNFINISHED_RUN] === true;
 
 /** Stands beside `forceFreshSession = true` where somebody does ask for it. */
-export const somebodyAsksForNew = (context: Record<string, unknown>) => { if (conversationsGoBack()) delete context[ONLY_AFTER_UNFINISHED_RUN]; };
+export const somebodyAsksForNew = (context: Record<string, unknown>) => {
+  delete context[FRESH_BY_SERVER];
+  if (conversationsGoBack()) delete context[ONLY_AFTER_UNFINISHED_RUN];
+};
 
 /** Two wakes become one: it goes on only when neither of them asked for a new conversation. */
 export function mergeAsksForNew(merged: Record<string, unknown>, ...wakes: Record<string, unknown>[]): void {
+  if (wakes.some(wake => wake.forceFreshSession === true && wake[FRESH_BY_SERVER] !== true)) delete merged[FRESH_BY_SERVER];
   if (conversationsGoBack() && !wakes.filter(wake => wake.forceFreshSession === true).every(onlyAfterUnfinishedRun)) somebodyAsksForNew(merged);
 }
 
