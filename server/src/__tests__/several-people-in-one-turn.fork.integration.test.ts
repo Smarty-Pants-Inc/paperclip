@@ -50,7 +50,8 @@ class Person {
   }
 }
 
-/** The stand-in model. `action.json` says what the next turn does: it reads a note, or not, and works on until `release` is there. */
+/** The stand-in model. `action.json` says what the next turn does: it reads a note, or not, and works on until `release` is there.
+ * With `steered`, it reads that note once a message has come into the turn. */
 const PROVIDER = String.raw`
 const fs = require("node:fs"), { randomUUID } = require("node:crypto"), { createInterface } = require("node:readline");
 const file = dir + "/threads.json", read = (name, other) => { try { return JSON.parse(fs.readFileSync(name, "utf8")); } catch { return other; } };
@@ -80,13 +81,13 @@ function work(action) {
   held = setInterval(() => { if (fs.existsSync(dir + "/release")) finish(); }, 100);
 }
 function readNote(name, action) {
-  const got = (result) => { add({ tool: JSON.stringify(result) }); work(action); };
+  const got = (result) => { add({ tool: JSON.stringify(result) }); log({ kind: "note", text: JSON.stringify(result) }); work(action); };
   const direct = tools.find((tool) => tool.includes(name));
   if (direct) return call(direct, {}, got);
   call("paperclip_search_assigned_tools", { query: name.replace("_", " ") }, (result) => {
-    const found = [...JSON.stringify(result).split("\\").join("").matchAll(/"name":\s*"([^"]+)"/g)].map((match) => match[1]).find((tool) => tool.includes(name));
-    if (!found) { log({ kind: "no such tool", name }); return work(action); }
-    call("paperclip_call_assigned_tool", { name: found, arguments: {} }, got);
+    const tool = [...JSON.stringify(result).split("\\").join("").matchAll(/"name":"([^"]+)","ref":"([^"]+)"/g)].find((match) => match[1].replace(/-/g, "_").includes(name));
+    if (!tool) { log({ kind: "no such tool", name }); return work(action); }
+    call("paperclip_call_assigned_tool", { name: tool[1], ref: tool[2], arguments: {} }, got);
   });
 }
 createInterface({ input: process.stdin }).on("line", (line) => {
@@ -116,6 +117,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     const text = JSON.stringify(p.input); add({ text }); log({ kind: "steer", text });
     send({ id: m.id, result: { accepted: true, turnId: active } });
     for (const method of ["item/started", "item/completed"]) send({ method, params: { threadId, turnId: active, item: { id: "written-into-" + randomUUID(), type: "userMessage", content: [] } } });
+    const { steered } = read(dir + "/action.json", {});
+    if (steered) { clearInterval(held); held = null; readNote(steered, { hold: true }); }
     return;
   }
   if (m.method === "turn/interrupt") { clearInterval(held); held = null; send({ id: m.id, result: {} }); const turn = active; active = null; return send({ method: "turn/completed", params: { threadId, turn: { id: turn, status: "interrupted" } } }); }
@@ -159,7 +162,8 @@ type Queue = { queueId: string | null; targetRunId: string | null; revision: str
 describe("several people write on one task while the agent works", () => {
   // Sam, who founded the company, has a sign-in of his own. Ann and Pat have none.
   const sam = new Person("sam"), ann = new Person("ann"), pat = new Person("pat");
-  let companyId = "", worker = "", colleague = "";
+  let companyId = "", worker = "", colleague = "", helper = "", appUrl = "";
+  let start: (extra?: Record<string, string>) => Promise<void>;
   const file = (name: string) => path.join(providerDir, name);
   const model = (): Entry[] => existsSync(file("provider.jsonl")) ? readFileSync(file("provider.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
 
@@ -169,7 +173,8 @@ describe("several people write on one task while the agent works", () => {
     providerDir = path.join(work, "provider");
     const home = path.join(work, "home"), instanceId = "several-people", codexHome = path.join(work, "codex-home");
     for (const dir of [providerDir, codexHome]) mkdirSync(dir, { recursive: true });
-    const command = file("codex"), keyCheck = path.join(work, "key-check.mjs"), appUrl = await startApp(), port = await freePort();
+    const command = file("codex"), keyCheck = path.join(work, "key-check.mjs"), port = await freePort();
+    appUrl = await startApp();
     writeFileSync(command, `#!${process.execPath}\nconst dir = ${JSON.stringify(providerDir)};\n${PROVIDER}`);
     chmodSync(command, 0o755);
     writeFileSync(keyCheck, KEY_CHECK);
@@ -183,11 +188,15 @@ describe("several people write on one task while the agent works", () => {
       PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: secret(), PAPERCLIP_TELEMETRY_DISABLED: "1", HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000",
       PAPERCLIP_STOP_CODEX_COMMAND: command, CODEX_HOME: codexHome, PAPERCLIP_RUNNER_BINARY: defaultCapabilityRunnerdBinary(),
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.join(repoRoot, "tests/e2e/fixtures/composer-stop-codex-loader.mjs")} --import=${keyCheck}` };
-    const logFile = openSync(path.join(work, "server.log"), "a");
-    server = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"], { cwd: repoRoot, detached: true, stdio: ["ignore", logFile, logFile], env });
-    const started = server;
-    serverExited = new Promise(resolve => started.once("exit", () => { serverHasExited = true; resolve(); }));
-    await until("the server's health route", async () => { if (serverHasExited) throw new Error("exited"); return (await fetch(`${base}/api/health`)).ok; }, 300_000);
+    start = async (extra = {}) => {
+      const logFile = openSync(path.join(work, "server.log"), "a");
+      const started = server = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"], { cwd: repoRoot, detached: true, stdio: ["ignore", logFile, logFile], env: { ...env, ...extra } });
+      serverHasExited = false;
+      serverExited = new Promise(resolve => started.once("exit", () => { serverHasExited = true; resolve(); }));
+      await until("the server's health route", async () => { if (serverHasExited) throw new Error("exited"); return (await fetch(`${base}/api/health`)).ok; }, 300_000);
+    };
+    // The server is started a second time below, on the same database.
+    await start({ PAPERCLIP_E2E_DATABASE_KEEP: path.join(work, "database") });
 
     const people = [sam, ann, pat];
     for (const person of people) {
@@ -211,38 +220,47 @@ describe("several people write on one task while the agent works", () => {
       await until(`${name}'s setup`, async () => !["paused", "pending_approval"].includes((await sam.req("GET", `/api/agents/${id}`)).status));
       return id as string;
     };
-    // Sam's first agent is his own; the second one works for everybody.
-    colleague = await makeAgent("Colleague"); worker = await makeAgent("Worker");
-    for (const name of ["company", "own"]) {
-      const made = await sam.req("POST", `/api/companies/${companyId}/tools/apps/connect`, { link: `${appUrl}/${name}`, name: `${name} notes`, authMode: "bearer",
-        credentialValues: { "credentials.authorization": `token-of-${name}` }, grantKind: name === "company" ? "organization" : "user" });
-      const entries = [...(made.actions?.readOnly ?? []), ...(made.actions?.canMakeChanges ?? [])].map((entry: { id?: string; catalogEntryId?: string }) => entry.catalogEntryId ?? entry.id);
-      await sam.req("POST", `/api/companies/${companyId}/tools/apps/${made.connectionId}/finish`, { enabledCatalogEntryIds: entries, access: { agentIds: [worker] } });
-    }
+    // Sam's first agent is his own; the others work for everybody.
+    colleague = await makeAgent("Colleague"); worker = await makeAgent("Worker"); helper = await makeAgent("Helper");
+    await connect(sam, "company", "organization");
+    await connect(sam, "own", "user");
   }, 900_000);
 
-  afterAll(async () => {
-    const signal = (name: NodeJS.Signals) => { try { process.kill(-server!.pid!, name); } catch { /* the group is gone */ } };
+  async function connect(person: Person, name: string, grantKind: "organization" | "user") {
+    const made = await person.req("POST", `/api/companies/${companyId}/tools/apps/connect`, { link: `${appUrl}/${name}`, name: `${name} notes`, authMode: "bearer",
+      credentialValues: { "credentials.authorization": `token-of-${name}` }, grantKind });
+    const entries = [...(made.actions?.readOnly ?? []), ...(made.actions?.canMakeChanges ?? [])].map((entry: { id?: string; catalogEntryId?: string }) => entry.catalogEntryId ?? entry.id);
+    await person.req("POST", `/api/companies/${companyId}/tools/apps/${made.connectionId}/finish`, { enabledCatalogEntryIds: entries, access: { agentIds: [worker] } });
+  }
+
+  async function stop() {
+    // The server closes its database in order, so only the server hears SIGTERM, and not the whole group.
+    const signal = (name: NodeJS.Signals) => { try { process.kill(name === "SIGTERM" ? server!.pid! : -server!.pid!, name); } catch { /* it is gone */ } };
     const exitedWithin = (ms: number) => new Promise<boolean>(resolve => { const bound = setTimeout(() => resolve(serverHasExited), ms); void serverExited.then(() => { clearTimeout(bound); resolve(true); }); });
+    if (server?.pid && !serverHasExited) { signal("SIGTERM"); if (!await exitedWithin(60_000)) { signal("SIGKILL"); await exitedWithin(30_000); } }
+  }
+
+  afterAll(async () => {
     app?.close();
-    try { if (server?.pid && !serverHasExited) { signal("SIGTERM"); if (!await exitedWithin(60_000)) { signal("SIGKILL"); await exitedWithin(30_000); } } }
+    try { await stop(); }
     finally { if (work) { try { execFileSync("chmod", ["-R", "u+rwX", work]); } finally { rmSync(work, { recursive: true, force: true }); } } }
   }, 120_000);
 
   // A case that fails leaves no turn at work.
   afterEach(async () => { if (work) { writeFileSync(file("release"), ""); await new Promise(resolve => setTimeout(resolve, 1_000)); } });
 
-  /** A task of `person` whose turn is at work, after it has read `note` if one is named. */
-  async function task(person: Person, note?: "own_note" | "company_note", agent = worker) {
+  /** A task of `person` whose turn is at work, after it has read `note` if one is named. It reads `steered` once a message has come in. */
+  async function task(person: Person, note?: "own_note" | "company_note" | "ann_note", agent = worker, steered?: "own_note" | "ann_note") {
     rmSync(file("release"), { force: true });
     writeFileSync(file("action.json"), JSON.stringify({ read: note, hold: true }));
+    // The server hands back an open task with the same title, so each one has its own.
     const mark = model().length, seen = () => model().slice(mark);
-    const { id } = await person.req("POST", `/api/companies/${companyId}/issues`, { title: "Example task", description: "An example task that several people share.", assigneeAgentId: agent, status: "todo" });
+    const { id } = await person.req("POST", `/api/companies/${companyId}/issues`, { title: `Example task ${randomBytes(4).toString("hex")}`, description: "An example task that several people share.", assigneeAgentId: agent, status: "todo" });
     await until("the turn at work", async () => seen().some(entry => entry.kind === "holding"), 90_000).catch(async error => {
       const rows = await sam.req<Array<{ runId: string }>>("GET", `/api/issues/${id}/runs`);
       throw new Error(`${error.message}: ${JSON.stringify((await Promise.all(rows.map(run => sam.req("GET", `/api/heartbeat-runs/${run.runId}`)))).map(run => [run.status, run.errorCode, run.error]))}`);
     });
-    writeFileSync(file("action.json"), "{}");
+    writeFileSync(file("action.json"), JSON.stringify({ steered }));
     const runs = async () => (await sam.req<Array<{ runId: string; status: string }>>("GET", `/api/issues/${id}/runs`)).reverse();
     const heard = (kind: string, words: string) => seen().filter(entry => entry.kind === kind && entry.text.includes(words)).length;
     return { id: id as string, runs, seen, heard,
@@ -338,4 +356,66 @@ describe("several people write on one task while the agent works", () => {
     expect(runs[1]!.person).toBe("pat");
     expect([t.heard("steer", "A question of Pat."), t.heard("turn", "A question of Pat.")]).toEqual([0, 1]);
   }, 400_000);
+
+  /** One run, and the message of `who` was heard in it, once. */
+  async function goesIn(t: Awaited<ReturnType<typeof task>>, who: Person, words: string) {
+    const id = await t.write(who, words);
+    await t.joins(words);
+    const runs = await t.ends(1);
+    expect(runs.map(run => run.status)).toEqual(["succeeded"]);
+    expect([t.heard("steer", words), t.heard("turn", words)]).toEqual([1, 0]);
+    expect((await t.queue(who)).entries.some(entry => entry.comment.id === id)).toBe(false);
+  }
+
+  describe("with Sam and Ann on the server's list", () => {
+    beforeAll(async () => {
+      if (!existsSync(defaultCapabilityRunnerdBinary())) return;
+      // Ann has a sign-in of her own now.
+      await connect(ann, "ann", "user");
+      await stop();
+      await start({ PAPERCLIP_E2E_DATABASE_FROM: path.join(work, "database"), PAPERCLIP_JOINED_TURN_USER_IDS: `${sam.id}, ${ann.id}` });
+    }, 600_000);
+
+    realProcessIt("takes Ann's message into a turn that has read with Sam's sign-in", async () => {
+      await goesIn(await task(sam, "own_note"), ann, "A question of Ann.");
+    }, 400_000);
+
+    realProcessIt("takes Sam's message into a turn that has read with Ann's sign-in", async () => {
+      await goesIn(await task(ann, "ann_note"), sam, "A question of Sam.");
+    }, 400_000);
+
+    realProcessIt("lets Pat wait, who isn't on the list, and Ann write into the turn past that message", async () => {
+      const t = await task(sam);
+      await t.waits(pat, await t.write(pat, "A question of Pat."));
+      await t.write(ann, "A question of Ann.");
+      await t.joins("A question of Ann.");
+      const runs = await t.ends(2);
+      // A run stands in the name of whoever wrote into it last.
+      expect(runs.map(run => [run.person, run.status])).toEqual([["ann", "succeeded"], ["pat", "succeeded"]]);
+      expect([t.heard("steer", "A question of Pat."), t.heard("turn", "A question of Pat."), t.heard("steer", "A question of Ann.")]).toEqual([0, 1, 1]);
+      expect(runs[1]!.session).not.toBe(runs[0]!.session);
+    }, 400_000);
+
+    realProcessIt("takes a message of Ann's agent into Sam's turn", async () => {
+      const theirs = await task(ann, undefined, helper);
+      expect((await theirs.ends(1)).map(run => run.person)).toEqual(["ann"]);
+      const t = await task(sam, "own_note");
+      const { token } = await sam.req("POST", `/api/agents/${helper}/keys`, { name: "Example key" });
+      const res = await fetch(`${base}/api/issues/${t.id}/comments`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}`,
+        "x-paperclip-run-id": (await theirs.runs())[0]!.runId }, body: JSON.stringify({ body: "A note of Ann's agent." }) });
+      expect(res.status, await res.text()).toBe(201);
+      await t.joins("A note of Ann's agent.");
+      expect(await t.ends(1)).toHaveLength(1);
+    }, 400_000);
+
+    realProcessIt("uses only the sign-in of whoever wrote into the turn last, as for any message that joins one", async () => {
+      for (const [note, opens] of [["ann_note", true], ["own_note", false]] as const) {
+        const t = await task(sam, undefined, worker, note), tries = () => t.seen().filter(entry => entry.kind === "note" || entry.kind === "no such tool");
+        await t.write(ann, "A question of Ann.");
+        await until("the agent's try", async () => tries().length === 1, 60_000);
+        expect(/MARK-/.test(tries()[0]!.text ?? ""), note).toBe(opens);
+        await t.ends(1);
+      }
+    }, 400_000);
+  });
 });
