@@ -1,7 +1,7 @@
 name: Fast flows
 
 # What people do in the app, in a real browser against the real server: every flow in tests/fast-flows, with every role and window
-# size. One machine builds the app and starts it once; up to 50 workers on a pull request or 150 on a landing take shares
+# size. One machine builds the app and starts it once; up to 50 workers take shares
 # before the time is taken; the last one gives the verdict. For now it only reports: no merge waits for it.
 
 # Keep this report outside Count start: its reader must not count a red here as a suite failure.
@@ -64,7 +64,9 @@ jobs:
             [[ "$result" == success || "$result" == failure ]] || break
             verdict="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" | jq -r '
               def finished: .status == "completed" and (.conclusion == "success" or .conclusion == "failure");
-              .[].jobs[] | select(.name == "Fast flows" and finished)
+              # A missing package left no verdict to reuse on this head.
+              select(all(.[].jobs[].steps[]?; .name != "Record an undelivered package" or .conclusion != "failure"))
+              | .[].jobs[] | select(.name == "Fast flows" and finished)
               | select(any(.steps[]?; finished and (.name == "Score flow results" or (.name | contains("tests/fast-flows/kit/sum.ts")))))
               | "[\(.conclusion)](\(.html_url))"')"
             if [[ -n "$verdict" ]]; then
@@ -132,7 +134,7 @@ jobs:
         id: make
         working-directory: tests/fast-flows
         run: |
-          node run.ts make "$STATE" --machines ${{ github.event_name == 'pull_request' && 50 || 150 }} --workers 2
+          node run.ts make "$STATE" --machines 50 --workers 2
           node -e '
             const plan = require(process.argv[1]);
             console.log("run=" + plan.run);
@@ -159,7 +161,7 @@ jobs:
     timeout-minutes: 8
     strategy:
       fail-fast: false
-      max-parallel: ${{ github.event_name == 'pull_request' && 50 || 150 }}
+      max-parallel: 50
       matrix:
         share: ${{ fromJSON(needs.prepare.outputs.shares) }}
     steps:
@@ -167,7 +169,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      # a machine that doesn't get the package in time tries once more: that is no flow's fault
+      # Only the package transfer can repeat. Never unpack a partial file from an earlier attempt.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         id: package
         timeout-minutes: 1
@@ -176,13 +178,48 @@ jobs:
           name: package
           path: ${{ runner.temp }}/package
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        if: steps.package.outcome != 'success'
-        timeout-minutes: 2
+        id: again
+        if: steps.package.outcome == 'failure'
+        timeout-minutes: 1
+        continue-on-error: true
         with:
           name: package
           path: ${{ runner.temp }}/again
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        id: third
+        if: steps.again.outcome == 'failure'
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          name: package
+          path: ${{ runner.temp }}/third
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        id: fourth
+        if: steps.third.outcome == 'failure'
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          name: package
+          path: ${{ runner.temp }}/fourth
+      - name: Record an undelivered package
+        if: steps.fourth.outcome == 'failure'
+        env:
+          SHARE: ${{ matrix.share }}
+          RUN: ${{ needs.prepare.outputs.run }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          printf '{"run":"%s","shares":[%s],"notRun":"package","results":[]}\n' "$RUN" "$SHARE" > "$RUNNER_TEMP/results/share-$SHARE.result.json"
+          echo "Share $SHARE: not run, GitHub didn't deliver the package." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
       - name: Unpack
-        run: zstd -dc -T0 "$(ls "$RUNNER_TEMP"/again/package.tar.zst "$RUNNER_TEMP"/package/package.tar.zst 2>/dev/null | head -1)" | tar -x -C /
+        env:
+          PACKAGE_DIR: >-
+            ${{ steps.package.outcome == 'success' && 'package' ||
+                steps.again.outcome == 'success' && 'again' ||
+                steps.third.outcome == 'success' && 'third' ||
+                steps.fourth.outcome == 'success' && 'fourth' }}
+        shell: bash
+        run: zstd -dc -T0 "$RUNNER_TEMP/$PACKAGE_DIR/package.tar.zst" | tar -x -C /
       - name: The flows
         working-directory: tests/fast-flows
         run: node run.ts share "$STATE" "$RUNNER_TEMP/results" --run "${{ needs.prepare.outputs.run }}" --share "${{ matrix.share }}" --measure
