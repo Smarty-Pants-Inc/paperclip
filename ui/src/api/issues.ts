@@ -577,7 +577,8 @@ export const issuesApi = {
           note?: string | null;
         } | null;
       } | null;
-    }>(`/issues/${id}/tree-control/state`),
+      // A read after a change must not be handed the answer of an older request that is still open.
+    }>(`/issues/${id}/tree-control/state`, { fresh: true }),
   releaseTreeHold: (id: string, holdId: string, data: ReleaseIssueTreeHold) =>
     api.post<ReleaseIssueTreeHoldResponse>(
       `/issues/${id}/tree-holds/${holdId}/release`,
@@ -839,8 +840,10 @@ export const issuesApi = {
       `/issues/${id}/documents${options?.includeSystem ? "?includeSystem=true" : ""}`,
     ),
   getDocument: (id: string, key: string) =>
+    // A read after a change must not be handed the answer of an older request that is still open.
     api.get<IssueDocument>(
       `/issues/${id}/documents/${encodeURIComponent(key)}`,
+      { fresh: true },
     ),
   upsertDocument: (id: string, key: string, data: UpsertIssueDocument) =>
     api.put<IssueDocument>(
@@ -873,7 +876,8 @@ export const issuesApi = {
       `/issues/${id}/documents/${encodeURIComponent(key)}`,
     ),
   listAttachments: (id: string) =>
-    api.get<IssueAttachment[]>(`/issues/${id}/attachments`),
+    // A read after a change must not be handed the answer of an older request that is still open.
+    api.get<IssueAttachment[]>(`/issues/${id}/attachments`, { fresh: true }),
   uploadAttachment: (
     companyId: string,
     issueId: string,

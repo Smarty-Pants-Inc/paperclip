@@ -2,6 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { classifyError } from "@/api/errors";
 import { hasUnverifiedSession } from "@/lib/cached-session";
+import { readNoChatAgain } from "@/lib/chat-read-gap.fork";
 import { refKey } from "@/lib/issue-alias-cache";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS, type IssueChatBootstrapEntry } from "@/lib/issueChatBootstrapCache";
@@ -223,6 +224,8 @@ export function consumeGlobalEarlyAgentChatBootstrap(
       (existingDetail.data === undefined && !existingDetail.isInvalidated)
     ) {
       queryClient.setQueryData<Issue | null>(detailKey, chat);
+      // This answer was asked for before the live line: when that is already open, ask again.
+      if (!chat) readNoChatAgain(queryClient, detailKey);
     }
     return raw;
   }, (error) => {

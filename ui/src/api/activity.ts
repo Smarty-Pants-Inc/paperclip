@@ -119,10 +119,9 @@ export const activityApi = {
     options
       ? api.get<ActivityEvent[]>(`/issues/${issueId}/activity`, options)
       : api.get<ActivityEvent[]>(`/issues/${issueId}/activity`),
+  // A read after a change must not be handed the answer of an older request that is still open.
   recentRunsForIssue: (issueId: string, options?: RequestOptions) =>
-    options
-      ? api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`, options)
-      : api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`),
+    api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`, { ...options, fresh: true }),
   runsForIssue: (issueId: string, options?: RequestOptions) =>
     options
       ? api.get<RunForIssue[]>(`/issues/${issueId}/runs`, options)

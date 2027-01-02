@@ -147,6 +147,7 @@ import {
   startIssueChatBootstrap,
 } from "../lib/issue-chat-bootstrap";
 import { hasFreshIssueChatFirstFrame, ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
+import { chatPictureShown } from "../lib/chat-read-gap.fork";
 import { recordTaskOpen } from "../lib/persisted-query-cache";
 import {
   heartbeatsApi,
@@ -4252,6 +4253,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => window.clearTimeout(timer);
   }, [issueId, contentPaintedAt]);
   const postPaintReady = !taskChatShellEnabled || contentPaintedAt !== null || postPaintFallbackReady;
+  useEffect(() => postPaintReady ? chatPictureShown(queryClient) : undefined, [postPaintReady, issueId, queryClient]);
   // Restored task content stays held until the session is verified (see the hold below).
   // The person has not seen a task held that way, so it is marked read only once its
   // content is painted: the time-based fallback also runs while the content is hidden.

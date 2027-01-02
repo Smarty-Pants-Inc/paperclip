@@ -23,6 +23,7 @@ import {
   refKey,
   resolveCanonicalIssueId,
 } from "@/lib/issue-alias-cache";
+import { isOldAnswer, withoutEndedRuns } from "@/lib/chat-read-gap.fork";
 import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
@@ -75,7 +76,7 @@ type Owner = { account: string | null | undefined; revoked: boolean };
  * `batched` marks a part of a request for several tasks: it settles only when
  * the slowest of them has been read.
  */
-type Entry = { promise: Promise<ChatBootstrapItem | undefined>; owner: Owner; startedAt: number; settledAt?: number; batched: boolean };
+type Entry = { promise: Promise<ChatBootstrapItem | undefined>; owner: Owner; askedAt: number; settledAt?: number; batched: boolean };
 const entries = new Map<string, Entry>();
 
 export { resolveCanonicalIssueId };
@@ -149,10 +150,10 @@ function forget(entry: Entry) {
  * same task twice, even while a request is in flight. Expired entries are
  * dropped, so answers do not stay in memory.
  */
-function track(queryClient: QueryClient, refs: readonly string[], owner: Owner, startedAt: number, promise: Promise<ChatBootstrapItem | undefined>, batched = false) {
+function track(queryClient: QueryClient, refs: readonly string[], owner: Owner, askedAt: number, promise: Promise<ChatBootstrapItem | undefined>, batched = false) {
   const now = Date.now();
   for (const [key, entry] of entries) if (isExpired(entry, now)) entries.delete(key);
-  const entry: Entry = { startedAt, owner, promise, batched };
+  const entry: Entry = { askedAt, owner, promise, batched };
   for (const ref of refs) entries.set(refKey(ref), entry);
   void promise.then((item) => {
     entry.settledAt = Date.now();
@@ -178,6 +179,7 @@ function startChunk(
 ) {
   const refs = wanted.map((target) => target.ref);
   const requestedAt = Date.now();
+  const askedAt = performance.now();
   const owner = newOwner(queryClient);
   // A synchronous throw (bad input) is only a missed preload as well.
   const request = Promise.resolve().then(() => issuesApi.chatBootstrap(companyId, refs)).then((response) => {
@@ -186,7 +188,7 @@ function startChunk(
     if (!ownerMatches(owner, sessionAccount(queryClient))) return byRef;
     const seededAt = Date.now();
     for (const item of response.items) {
-      if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt })) continue;
+      if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt, askedAt })) continue;
       byRef.set(refKey(item.ref), item);
       const aliases = [item.ref, item.issue.id, item.issue.identifier].filter((ref): ref is string => !!ref);
       rememberBackgroundPreload(queryClient, aliases, seededAt);
@@ -194,7 +196,7 @@ function startChunk(
     return byRef;
   });
   for (const target of wanted) {
-    track(queryClient, target.refs, owner, requestedAt, request.then((byRef) => byRef.get(refKey(target.ref)), () => undefined), wanted.length > 1);
+    track(queryClient, target.refs, owner, askedAt, request.then((byRef) => byRef.get(refKey(target.ref)), () => undefined), wanted.length > 1);
   }
   return request.then(() => undefined, () => undefined);
 }
@@ -508,7 +510,7 @@ function seedAndTrackEarlyIssueBootstrap(
   if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt: startedAt })) return false;
   const aliases = [item.ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
   rememberBackgroundPreload(queryClient, aliases, Date.now(), userId);
-  track(queryClient, aliases, owner, startedAt, Promise.resolve(item));
+  track(queryClient, aliases, owner, 0, Promise.resolve(item));
   return true;
 }
 
@@ -565,7 +567,7 @@ export function registerEarlyAgentChatBootstrapAliases(
     queryClient,
     validAliases,
     owner,
-    early.startedAt,
+    0,
     early.promise.then((payload) => {
       const item = payload?.bootstrap;
       if (!item?.issue) return undefined;
@@ -591,7 +593,7 @@ function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | n
   // A page that took this long to start reads the task itself.
   if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return false;
   const owner = newOwner(queryClient);
-  track(queryClient, [ref], owner, startedAt, early.promise.then((item) => {
+  track(queryClient, [ref], owner, 0, early.promise.then((item) => {
     // The answer belongs to the account that loaded the page.
     if (!item?.issue || !ownerMatches(owner, sessionAccount(queryClient))) return undefined;
     // The route's task is the one the page opens; a known company must match it.
@@ -629,11 +631,12 @@ export function adoptHardLoadChatBootstrap(queryClient: QueryClient) {
  */
 function startSingle(queryClient: QueryClient, ref: string, refs: readonly string[] = [ref]) {
   const requestedAt = Date.now();
+  const askedAt = performance.now();
   const owner = newOwner(queryClient);
   const path = `/issues/${encodeURIComponent(ref)}/chat-bootstrap`;
-  track(queryClient, refs, owner, requestedAt, Promise.resolve().then(() => api.get<ChatBootstrapItem>(path, { cache: "no-store" })).then((item) => {
+  track(queryClient, refs, owner, askedAt, Promise.resolve().then(() => api.get<ChatBootstrapItem>(path, { cache: "no-store" })).then((item) => {
     if (!item?.issue || !ownerMatches(owner, sessionAccount(queryClient))) return undefined;
-    if (!seedIssueChatBootstrap(queryClient, item, { companyId: item.issue.companyId, requestedAt })) return undefined;
+    if (!seedIssueChatBootstrap(queryClient, item, { companyId: item.issue.companyId, requestedAt, askedAt })) return undefined;
     rememberBackgroundPreload(queryClient, [ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r), Date.now());
     return item;
   }, () => undefined));
@@ -790,13 +793,14 @@ function coalesceFallbackRead<T>(
       subscribers: 0,
       keys: [...lookupKeys],
     };
+    const askedAt = performance.now();
     let rawPromise: Promise<T>;
     try {
       rawPromise = read({ signal: controller.signal });
     } catch (error) {
       rawPromise = Promise.reject(error);
     }
-    const promise = rawPromise.finally(() => cleanupEntry(created));
+    const promise = rawPromise.then((answer) => withoutEndedRuns(queryClient, answer, askedAt)).finally(() => cleanupEntry(created));
     // Prevent unhandled rejection when all subscribers abort before the underlying promise settles.
     void promise.catch(() => undefined);
     created.promise = promise;
@@ -943,14 +947,17 @@ export async function readFromIssueChatBootstrap<T>(
   }
   // Only share an answer that is still loading or a moment old.
   if (entry && (entry.settledAt === undefined || Date.now() - entry.settledAt < SHARE_WINDOW_MS)) {
+    const wasIn = entry.settledAt !== undefined;
     const answer = await awaitBootstrapEntry(entry.promise, options?.signal);
     if (answer === "stalled") {
       // Later reads (and Retry) go to the server instead of the stuck request.
       forget(entry);
       return invokeFallbackRead(queryClient, key, ref, read, options?.signal);
     }
-    const item = answer;
-    const value = item ? pick(item) : undefined;
+    // One that was already in can be older than the line or the last change: the page has not seen it, so read anew.
+    // One still on its way is shared, and read again when it arrives (`readChatAgainIfOld`).
+    const item = answer && !(wasIn && isOldAnswer(queryClient, [answer.ref, answer.issue.id], entry.askedAt)) ? answer : undefined;
+    const value = item ? withoutEndedRuns(queryClient, pick(item), entry.askedAt) : undefined;
     if (value !== undefined) return value;
   }
   return invokeFallbackRead(queryClient, key, ref, read, options?.signal);

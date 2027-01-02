@@ -59,6 +59,7 @@ import {
   type InfiniteData,
   type Query,
   type QueryClient,
+  type QueryKey,
 } from "@tanstack/react-query";
 import {
   AMBIENT_INVALIDATION_SPACING_MS,
@@ -103,6 +104,7 @@ import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
+import { noteChatChange, readChatsAgainAfterOpen } from "../lib/chat-read-gap.fork";
 import { invalidateAfterInFlightRead, readAgainAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
 
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
@@ -865,6 +867,18 @@ function invalidateCachedQueriesOnly(
   }
 }
 
+/**
+ * Ours. A task that is opened a moment later must not show a run that is over. Only the run is taken out: `setQueryData`
+ * would make this a new answer, and a saved one could then no longer be replaced by the task's next first answer.
+ */
+function dropEndedRunOffScreen(queryClient: QueryClient, issueRef: string, runId: string) {
+  const cache = queryClient.getQueryCache();
+  const live = cache.find<LiveRunForIssue[]>({ queryKey: queryKeys.issues.liveRuns(issueRef) });
+  const active = cache.find<ActiveRunForIssue | null>({ queryKey: queryKeys.issues.activeRun(issueRef) });
+  if (live?.state.data?.some((run) => run.id === runId)) live.setState({ data: removeLiveRunById(live.state.data, runId) });
+  if (active?.state.data?.id === runId) active.setState({ data: null });
+}
+
 function markNonVisibleIssueRunQueriesStale(
   queryClient: QueryClient,
   companyId: string,
@@ -938,6 +952,7 @@ function markNonVisibleIssueRunQueriesStale(
   }
 
   for (const issueRef of refs) {
+    if (runId && status && TERMINAL_RUN_STATUSES.has(status)) dropEndedRunOffScreen(queryClient, issueRef, runId);
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.detail(issueRef));
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.runs(issueRef));
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.liveRuns(issueRef));
@@ -972,11 +987,33 @@ function hasPatchKey<K extends keyof RunLiveStatusPatch>(
   return Object.prototype.hasOwnProperty.call(patch, key);
 }
 
+const RUN_ACTIVITY_TIME_RESOLUTION_MS = 5_000;
+
+function isRecentTimestampOnlyPatch(
+  run: ActiveRunForIssue | LiveRunForIssue,
+  patch: RunLiveStatusPatch,
+): boolean {
+  if (
+    (hasPatchKey(patch, "message") && patch.message !== run.currentStatusMessage) ||
+    (hasPatchKey(patch, "currentToolName") && patch.currentToolName !== run.currentToolName) ||
+    (hasPatchKey(patch, "lastAssistantSnippet") && patch.lastAssistantSnippet !== run.lastAssistantSnippet) ||
+    (hasPatchKey(patch, "startupStage") && patch.startupStage !== run.startupStage) ||
+    (hasPatchKey(patch, "startupSessionResumed") && patch.startupSessionResumed !== run.startupSessionResumed)
+  ) {
+    return false;
+  }
+  if (!hasPatchKey(patch, "lastEventAt")) return !hasPatchKey(patch, "updatedAt");
+  if (!run.lastEventAt || !patch.lastEventAt) return run.lastEventAt === patch.lastEventAt;
+  const elapsed = new Date(patch.lastEventAt).getTime() - new Date(run.lastEventAt).getTime();
+  return elapsed < RUN_ACTIVITY_TIME_RESOLUTION_MS;
+}
+
 function applyRunLiveStatusPatch<T extends ActiveRunForIssue | LiveRunForIssue>(
   run: T,
   patch: RunLiveStatusPatch,
 ): T {
   if (run.id !== patch.runId) return run;
+  if (isRecentTimestampOnlyPatch(run, patch)) return run;
   return {
     ...run,
     ...(hasPatchKey(patch, "message")
@@ -1010,9 +1047,9 @@ function applyRunLiveStatusPatchToArray<T extends LiveRunForIssue>(
   if (!runs) return runs;
   let changed = false;
   const nextRuns = runs.map((run) => {
-    if (run.id !== patch.runId) return run;
-    changed = true;
-    return applyRunLiveStatusPatch(run, patch);
+    const next = applyRunLiveStatusPatch(run, patch);
+    if (next !== run) changed = true;
+    return next;
   });
   return changed ? nextRuns : runs;
 }
@@ -1076,15 +1113,15 @@ function applyRunLiveStatusPatchToCaches(
   patch: RunLiveStatusPatch,
   options?: VisibleRouteOptions,
 ): boolean {
-  let changed = false;
-  queryClient.setQueryData(
-    queryKeys.liveRuns(companyId),
-    (current: LiveRunForIssue[] | undefined) => {
-      const nextRuns = applyRunLiveStatusPatchToArray(current, patch);
-      if (nextRuns !== current) changed = true;
-      return nextRuns;
-    },
-  );
+  let tracked = false;
+  const patchRuns = (queryKey: QueryKey) => {
+    const current = queryClient.getQueryData<LiveRunForIssue[]>(queryKey);
+    if (!current?.some((run) => run.id === patch.runId)) return;
+    tracked = true;
+    const next = applyRunLiveStatusPatchToArray(current, patch);
+    if (next !== current) queryClient.setQueryData(queryKey, next);
+  };
+  patchRuns(queryKeys.liveRuns(companyId));
 
   const issueRefs = new Set<string>();
   if (patch.issueId) {
@@ -1115,25 +1152,17 @@ function applyRunLiveStatusPatchToCaches(
   }
 
   for (const issueRef of issueRefs) {
-    queryClient.setQueryData(
-      queryKeys.issues.activeRun(issueRef),
-      (current: ActiveRunForIssue | null | undefined) => {
-        if (!current || current.id !== patch.runId) return current;
-        changed = true;
-        return applyRunLiveStatusPatch(current, patch);
-      },
-    );
-    queryClient.setQueryData(
-      queryKeys.issues.liveRuns(issueRef),
-      (current: LiveRunForIssue[] | undefined) => {
-        const nextRuns = applyRunLiveStatusPatchToArray(current, patch);
-        if (nextRuns !== current) changed = true;
-        return nextRuns;
-      },
-    );
+    const activeRunKey = queryKeys.issues.activeRun(issueRef);
+    const activeRun = queryClient.getQueryData<ActiveRunForIssue | null>(activeRunKey);
+    if (activeRun?.id === patch.runId) {
+      tracked = true;
+      const next = applyRunLiveStatusPatch(activeRun, patch);
+      if (next !== activeRun) queryClient.setQueryData(activeRunKey, next);
+    }
+    patchRuns(queryKeys.issues.liveRuns(issueRef));
   }
 
-  return changed;
+  return tracked;
 }
 
 function shouldSuppressAgentStatusToastForVisibleIssue(
@@ -3772,6 +3801,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       const recoverQueries = createLiveQueryRecovery(queryClient,
         () => !closed && recoveryActive && socket === nextSocket,
         { predicate: isLiveReconciledQuery });
+      // The server dropped events and says to start over: the chat reads that are not on the page missed them too.
+      // Keep this order: the other way round, the reads that the recovery starts on the page count as under way for
+      // the chat reads, and each is made twice.
+      const startOver = () => { readChatsAgainAfterOpen(queryClient); recoverQueries(); };
 
       nextSocket.onopen = () => {
         if (closed || socket !== nextSocket) {
@@ -3811,6 +3844,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             readAgainAfterInFlightRead(queryClient, query);
           }
         }
+        readChatsAgainAfterOpen(queryClient);
         void queryClient.invalidateQueries({ type: "active", predicate: reconcile }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };
@@ -3822,7 +3856,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
         try {
           const parsed = JSON.parse(raw) as LiveEvent;
-          if (transcripts.receive(parsed, recoverQueries)) {
+          noteChatChange(queryClient, parsed);
+          if (transcripts.receive(parsed, startOver)) {
             return;
           }
           // Ours (group 13): a hidden page keeps reading live events, so a returning reader does not see stale chat.
