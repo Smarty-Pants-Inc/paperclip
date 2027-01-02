@@ -577,21 +577,22 @@ exec "${realGit}" "$@"
     await fs.mkdir(source); await repository(source); await git(source, "config", "uploadpack.allowFilter", "true");
     await fs.writeFile(path.join(source, "looked-at"), "the same"); await git(source, "add", "."); await git(source, "commit", "--quiet", "-m", "One more");
     await fs.writeFile(helper, remoteWorkspaceArchiveScript());
-    // As above: the second status comes after the copy, the third once the archive is written.
+    // As above: the second status comes after the copy, the third once the archive is written. The common folder is the last thing
+    // that the capture asks for before it copies the index.
     await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
-case "$*" in *"-C $ROOT status "*) echo asked >> "$STATE/asked"; [ "$(wc -l < "$STATE/asked")" != "$AT" ] || sh -c "$CHANGE" >/dev/null || exit 99 ;; esac
+case "$*" in *"-C $ROOT rev-parse "*"--git-common-dir") sh -c "$EARLY" >/dev/null || exit 99 ;; *"-C $ROOT status "*) echo asked >> "$STATE/asked"; [ "$(wc -l < "$STATE/asked")" != "$AT" ] || sh -c "$CHANGE" >/dev/null || exit 99 ;; esac
 exec "${realGit}" "$@"
 `, { mode: 0o755 });
     for (const how of ["--no-tags", "--filter=blob:none"]) {
       const root = path.join(directory, randomUUID()), index = path.join(root, ".git/index");
       await git(directory, "clone", "--quiet", how, `file://${source}`, root); await git(root, "remote", "set-url", "origin", "https://github.com/example/example.git");
-      const capture = async (at: number, change: string) => {
+      const capture = async (at: number, change: string, early = "true") => {
         const state = await fs.mkdtemp(path.join(directory, "state-"));
         // The index doesn't know this time yet. Whoever asks for the status without giving up the lock writes it down.
         await fs.utimes(path.join(root, "looked-at"), 1_000_000_000 + at, 1_000_000_000 + at);
         const before = await fs.readFile(index);
         const outcome = await exec(process.execPath, [helper, "capture", root, path.join(state, "archive.pcws")], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: state,
-          ROOT: root, STATE: state, AT: String(at), CHANGE: change } }).then(() => "saved", (error: { stderr: string }) => error.stderr);
+          ROOT: root, STATE: state, AT: String(at), CHANGE: change, EARLY: early } }).then(() => "saved", (error: { stderr: string }) => error.stderr);
         return { outcome, written: !(await fs.readFile(index)).equals(before) };
       };
       for (const [at, check] of [[2, "git_copy"], [3, "git_recheck"]] as const) {
@@ -602,6 +603,9 @@ exec "${realGit}" "$@"
           .toEqual({ outcome: `remote_workspace_archive_changed: check=${check} key=signature`, written: true });
         await git(root, "update-index", "--no-assume-unchanged", "looked-at"); await git(root, "reset", "--quiet");
       }
+      // Staged just before the index is copied, and taken back before the next look: the save would hold what was never to stay.
+      expect(await capture(2, `"${realGit}" -C "$ROOT" reset --quiet`, `"${realGit}" -C "$ROOT" rm --quiet --cached looked-at`), how)
+        .toEqual({ outcome: "remote_workspace_archive_changed: check=git_copy key=signature", written: true });
     }
   }, 120_000);
 

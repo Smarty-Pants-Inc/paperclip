@@ -940,6 +940,12 @@ export async function workspaceArchive(input: {
       const repositories = repositoryOrder = [...new Set(directories)];
       const gitSignatures = new Map<string, Awaited<ReturnType<typeof signature>>>(), checkedBefore = new Set<string>();
       const copiedObjects = new Map<string, Map<string, string | null>>();
+      // An agent's editor or a program of the sandbox asks for the status at any moment, and Git then writes down the new times of
+      // the files that it looked at. So an index counts by what it says, as in gitIndexDigest, and byte for byte only where that
+      // can't be told.
+      const indexSays = (file: string, format: string) => fs.readFile(file)
+        .then(bytes => gitIndexDigest(bytes, format) ?? crypto.createHash("sha256").update(bytes).digest("hex"),
+          (error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error));
       const signature = async (repo: string, settings?: Awaited<ReturnType<typeof portableGitSettings>>) => {
         const fence = await assertGitSourceFence(repo);
         const operation = await assertGitOperationComplete(repo);
@@ -958,17 +964,13 @@ export async function workspaceArchive(input: {
           git(repo, ["symbolic-ref", "-q", "HEAD"]).catch(() => git(repo, ["rev-parse", "HEAD"])),
         ]);
         const partial = config.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
-        const [indexSays, stored] = await Promise.all([
-          // An agent's editor or a program of the sandbox asks for the status at any moment, and Git then writes down the new
-          // times of the files that it looked at. So the index counts by what it says, as in gitIndexDigest, and byte for byte
-          // only where that can't be told.
-          fs.readFile(index).then(bytes => gitIndexDigest(bytes, format) ?? crypto.createHash("sha256").update(bytes).digest("hex"),
-            (error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error)),
+        const [says, stored] = await Promise.all([
+          indexSays(index, format),
           shallow || partial ? gitObjectFiles(repo) : Promise.resolve(null),
         ]);
         const objectFiles = stored?.files.map(file => [file.path, file.identity]) ?? null;
-        return { state: JSON.stringify([statusOut, refsOut, headOut, indexSays, config, shallow, sparse, objectFiles, operation, fence]),
-          objects: stored?.objects ?? "", places: new Map(stored?.files.map(file => [file.path, file.place])) };
+        return { state: JSON.stringify([statusOut, refsOut, headOut, says, config, shallow, sparse, objectFiles, operation, fence]),
+          index: { says, format }, objects: stored?.objects ?? "", places: new Map(stored?.files.map(file => [file.path, file.place])) };
       };
       // Git gives a pack or an object a new time without changing it: to compare a sparse index with a file outside the chosen
       // folders, even `git status` makes all folder lists again, and those that are there count as used. The signature runs that
@@ -1014,6 +1016,9 @@ export async function workspaceArchive(input: {
         for (const name of ["HEAD", "index", "ORIG_HEAD", "MERGE_HEAD", "MERGE_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
           await fs.copyFile(path.join(sourceGit, name), path.join(destination, name)).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
         }
+        // What somebody stages and takes back before the next look shows in neither look, but the copy could hold it.
+        const looked = gitSignatures.get(relative)?.index;
+        if (looked && await indexSays(path.join(destination, "index"), looked.format) !== looked.says) failChanged("git_copy", "signature", relative);
         for (const name of ["REBASE_HEAD", "MERGE_MODE", "AUTO_MERGE"]) await copyGitFile(path.join(sourceGit, name), path.join(destination, name));
         for (const directory of new Set([sourceGit, sourceCommon])) {
           for (const name of await fs.readdir(directory)) if (/^sharedindex\.[a-f0-9]+$/.test(name)) await fs.copyFile(path.join(directory, name), path.join(destination, name));
