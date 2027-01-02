@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
-import { agents, agentWakeupRequests, assets, authUsers, companyMemberships, issueAttachments, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, assets, authUsers, companyMemberships, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -24,8 +24,9 @@ describeEmbeddedPostgres("a message that a failed start saved, before its author
   const open = piConversationFixture();
   afterEach(() => { delete process.env[FILES_IN_AN_OPENING]; delete process.env[MESSAGES_IN_AN_OPENING]; });
 
-  async function task() {
-    const t = await open(), colleague = randomUUID();
+  /** `folder`: the task keeps one folder for all its runs. */
+  async function task(folder = false) {
+    const t = await open(undefined, folder), colleague = randomUUID();
     await t.db.insert(authUsers).values({ id: colleague, name: "Colleague", email: `${colleague}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: colleague, principalType: "user", status: "active", membershipRole: "admin" });
     async function write(person: string, body: string, files = 0) {
@@ -512,14 +513,35 @@ describeEmbeddedPostgres("a message that a failed start saved, before its author
     expect(await t.waiting()).toEqual([]);
   }, 240_000);
 
-  realProcessIt("is saved for each of two persons whose messages a run hands back that gave up waiting for another", async () => {
-    const t = await task();
-    t.edits.holdClaim = true;
-    await both(t, "the author first", SAVED)();
-    const run = await t.last();
-    await t.db.update(agentWakeupRequests).set({ status: "claimed" }).where(and(eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "queued")));
+  realProcessIt("has a turn of its author's, too, when a run that gave up waiting for another hands back the messages of two persons", async () => {
+    const t = await task(true);
+    await t.beforeItBegins(both(t, "the author first", SAVED));
+    const run = await t.last(), since = new Date(Date.now() - 20 * 60_000);
+    await t.db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: since }).where(and(eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "queued")));
+    await t.db.update(heartbeatRuns).set({ status: "running", startedAt: since, updatedAt: since }).where(eq(heartbeatRuns.id, run.id));
     await t.db.transaction(tx => handBackRefusedWaiterMessages(tx as never, { run, issueId: t.issueId }));
     expect((await t.waiting()).toSorted()).toEqual([t.owner, t.colleague].toSorted());
-    await t.heartbeat.cancelRun(run.id, "It gave up waiting");
+    // No server works on that run any more, so its end releases the task. The first turn closes the task, and the other person's still comes.
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.serverStartsAgain();
+    expect((await t.heard(SAVED, COLLEAGUE)).toSorted((a, b) => Number(b.includes(SAVED)) - Number(a.includes(SAVED)))).toEqual([[SAVED], [COLLEAGUE]]);
+    expect((await t.turnsOf()).toSorted()).toEqual([t.owner, t.colleague].toSorted());
+    expect(await t.waiting()).toEqual([]);
+  }, 240_000);
+
+  realProcessIt.each(MEANWHILE)("stays in the turn that begins after a pause, when %s before that one begins", async (_, writers) => {
+    const t = await task();
+    await t.beforeItBegins(() => t.write(t.owner, SAVED));
+    await t.db.update(agents).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(agents.id, t.agentId));
+    await t.heartbeat.cancelActiveForAgent(t.agentId);
+    t.edits.holdClaim = true;
+    await t.db.update(agents).set({ status: "idle", pauseReason: null, pausedAt: null }).where(eq(agents.id, t.agentId));
+    await t.heartbeat.resumeDeferredExecutionReceipts({});
+    expect(await t.last()).toMatchObject({ status: "queued", responsibleUserId: t.owner });
+    await meanwhile(t, writers);
+    t.edits.holdClaim = false;
+    await t.settle();
+    expect(await t.heard(SAVED, NEWER, LATER)).toEqual([own(writers), [LATER]]);
+    expect(await t.waiting()).toEqual([]);
   }, 240_000);
 });

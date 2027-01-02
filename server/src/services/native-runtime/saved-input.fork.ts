@@ -34,14 +34,15 @@ export async function repeatsUnheardInput(db: Pick<Db, "select">, run: { company
 }
 
 /** Whether this task still owes anybody a turn of his own with such a message: one that waits, or one that the run in line brings (`inLine`), which
- * has not begun. An outside chat has its own Retry, and a chat has one person. */
-export async function savedInputWaits(db: Pick<Db, "select">, scope: Task, inLine: string): Promise<boolean> {
+ * has not begun. "brought": only that run does, and its own history doesn't know what waits behind it (crash-start-waiting.fork.ts). An outside chat
+ * has its own Retry, and a chat has one person. */
+export async function savedInputWaits(db: Pick<Db, "select">, scope: Task, inLine: string): Promise<boolean | "brought"> {
   const wakes = await db.select({ payload: agentWakeupRequests.payload, idempotencyKey: agentWakeupRequests.idempotencyKey, runId: agentWakeupRequests.runId })
     .from(agentWakeupRequests).innerJoin(issues, and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId), isNull(issues.conversationAgentId), ne(issues.originKind, "chat_channel")))
     .where(and(or(waitingRequests(scope), and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.runId, inLine))),
       eq(agentWakeupRequests.requestedByActorType, "user")));
   // What a pause gave back has a place of its own while it waits. In the run that brings it again it is its author's like the rest.
-  return wakes.some(wake => holdsSavedInput(wake) || wake.runId === inLine && wake.idempotencyKey?.startsWith("continuous-unanswered:"));
+  return wakes.some(holdsSavedInput) || wakes.some(wake => wake.runId === inLine && wake.idempotencyKey?.startsWith("continuous-unanswered:")) && "brought";
 }
 
 /** Gives each person's messages a waiting request of their own. Persons can share one that was saved before anything had failed: they wrote while
@@ -65,7 +66,7 @@ export async function separatePersons(tx: Pick<Db, "select" | "insert" | "update
     if (!keeper || persons.length < 2 || !persons.includes(keeper)) continue;
     const now = new Date(), of = (person: string) => ids.filter(id => written.get(id)?.author === person);
     await tx.update(agentWakeupRequests).set({ updatedAt: now,
-      payload: withMessages(wake.payload, ids.filter(id => (written.get(id)?.author ?? keeper) === keeper)) }).where(eq(agentWakeupRequests.id, wake.id));
+      payload: withMessages(ofOnePerson(wake.payload), ids.filter(id => (written.get(id)?.author ?? keeper) === keeper)) }).where(eq(agentWakeupRequests.id, wake.id));
     for (const person of persons.filter(person => person !== keeper)) {
       const own = of(person), since = written.get(own[0]!)!.at;
       const [copy] = await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: scope.agentId, source: wake.source, triggerDetail: wake.triggerDetail,
@@ -89,8 +90,16 @@ function withMessages(payload: Record<string, unknown> | null, ids: string[]): R
   return withQueuedCommentIdsInWakePayload(noted ? { ...payload, queuedSteeringReservations: Object.fromEntries(Object.entries(record(noted)).filter(([id]) => ids.includes(id))) } : payload, ids);
 }
 
+/** The payload without the rule for what a run handed back unsent. That one asks for a task that is still open. Of two persons the first one's turn can
+ * close the task, and the other one's message must still come: it waits like any other. */
+function ofOnePerson(payload: Record<string, unknown> | null): Record<string, unknown> {
+  const { handedBackInput: _handedBack, ...own } = payload ?? {};
+  return own;
+}
+
 /** A request's payload without the report of a child task that came with it: that report stays with the request itself. */
-function messagesOnly(payload: Record<string, unknown> | null): Record<string, unknown> {
+function messagesOnly(input: Record<string, unknown> | null): Record<string, unknown> {
+  const payload = ofOnePerson(input);
   const { completedChildIssueId: _child, nativeChildCompletionDecisionId: _decision, childIssueIds: _ids, childIssueSummaries: _summaries, childIssueSummaryTruncated: _cut,
     wakeReasons: _reasons, ...context } = record(payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
   return { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: { ...context, source: "issue.comment",

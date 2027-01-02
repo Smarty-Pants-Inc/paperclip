@@ -8017,9 +8017,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // that has not begun, whoever wrote first, nor a request of somebody else: a run is for the author of its last message, and brings them
             // all (saved-input.fork.ts).
             const ownTurns = Boolean(replyUser) && !isConversation(issue) && issue.originKind !== "chat_channel";
-            const repeatsUnheard = ownTurns && await repeatsUnheardInput(tx as unknown as Db, holder);
-            const onePersonEach = repeatsUnheard
-              || ownTurns && await savedInputWaits(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, agentId }, holder.id);
+            const savedInput = ownTurns && (await repeatsUnheardInput(tx as unknown as Db, holder) ? "brought"
+              : await savedInputWaits(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, agentId }, holder.id));
+            const onePersonEach = savedInput !== false;
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -8077,7 +8077,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (admission.kind === "deferred") {
               if (replyUser) await recheckDeferredQuota(onePersonEach);
               // What waits behind it is no history of it either: shown there, it would count as delivered, and its author had no turn.
-              if (repeatsUnheard && holder.responsibleUserId !== replyUser) await tx.update(heartbeatRuns)
+              if (savedInput === "brought" && holder.responsibleUserId !== replyUser) await tx.update(heartbeatRuns)
                 .set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"leavesWaitingMessages":true}'::jsonb` })
                 .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.id, holder.id), inArray(heartbeatRuns.status, ["queued", "scheduled_retry"])));
               onReceiptSaved?.();
