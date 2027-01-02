@@ -103,6 +103,7 @@ import {
   updateAgentPermissionGrantSchema,
   updateAgentInteractionPermissionsSchema,
   agentInteractionPermissionsSchema,
+  agentInteractionRestrictionsSchema,
   addAgentProjectAccessSchema,
   updateAgentInstructionsPathSchema,
   updateAgentInstructionsBundleSchema,
@@ -4559,7 +4560,7 @@ registry.registerPath({
 
 const agentInteractionPermissionsResponse = z.object({
   agentId: z.string().uuid(), companyId: z.string().uuid(), overrides: agentInteractionPermissionsSchema,
-  effective: agentInteractionPermissionsSchema.required(),
+  effective: agentInteractionRestrictionsSchema.required(),
 });
 registry.registerPath({
   method: "get", path: "/api/agents/{id}/interaction-permissions", tags: ["agents"],
@@ -4571,7 +4572,7 @@ registry.registerPath({
 registry.registerPath({
   method: "patch", path: "/api/agents/{id}/interaction-permissions", tags: ["agents"],
   summary: "Set individual agent interaction restrictions",
-  description: "Human permission managers only: requires user authentication and users:manage_permissions. A partial map sets true/false; null removes the override. Missing values preserve existing behavior. Does not change grants or start work. Every change is audited atomically.",
+  description: "Human permission managers only: requires user authentication and users:manage_permissions. A partial map sets true/false; null removes the override. quarantinedResultReaderAgentIds names the agents that may read this low-trust agent's quarantined result documents; the list replaces the saved one. Missing values preserve existing behavior. Does not change grants or start work. Every change is audited atomically.",
   request: { params: z.object({ id: z.string().uuid() }), body: jsonBody(updateAgentInteractionPermissionsSchema) },
   responses: { 200: r.ok(agentInteractionPermissionsResponse), 400: r.badRequest, 401: r.unauthorized,
     403: r.forbidden, 404: r.notFound, 409: r.conflict },

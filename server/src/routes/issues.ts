@@ -537,6 +537,7 @@ import {
   sanitizeQuarantinedWorkProductForHigherTrust,
   stripLowTrustExecutionPolicyForPromotion,
 } from "../services/source-trust.js";
+import { isNamedQuarantinedResultReader } from "../services/quarantined-result-readers.fork.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
   resolveCoreTrustPreset,
@@ -13337,7 +13338,7 @@ export function issueRoutes(
     }
     const redactLowTrust =
       req.actor.type === "agent" && isLowTrustQuarantined(rawDoc.sourceTrust)
-        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
+        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req)) && !(await isNamedQuarantinedResultReader(db, req.actor, issue, rawDoc))
         : false;
     const doc = redactLowTrust ? sanitizeQuarantinedDocumentForHigherTrust(rawDoc) : rawDoc;
     if (!shouldIncludeDocumentAnnotations(req)) {
