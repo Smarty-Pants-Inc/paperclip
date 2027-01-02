@@ -515,7 +515,7 @@ export async function deliverReconciledExecutions(
       .from(issueRecoveryActions)
       .leftJoin(sourceRun, and(
         eq(sourceRun.companyId, issueRecoveryActions.companyId),
-        sql`${sourceRun.id}::text = ${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}'`,
+        eq(sourceRun.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}'`)),
       ))
       .where(
         and(
