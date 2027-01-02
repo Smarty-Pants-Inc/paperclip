@@ -766,12 +766,16 @@ const RUN_ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked f
  * masked in each string before it is cut, so a value passed back as a later call's argument is stored masked; hashes
  * and sizes are unchanged. The summary is withheld when the values cannot be read. A masked summary is never replayed
  * as complete arguments (its redactedFields say so). */
-async function runMaskedRedaction(db: Db, companyId: string, runId: string | null, args: unknown, decided: RedactionResult): Promise<RedactionResult> {
+async function runMaskedRedaction(db: Db, companyId: string, runId: string | null, args: unknown, decided: RedactionResult,
+  captureRunMask?: (mask: (text: string) => string) => void): Promise<RedactionResult> {
   if (!runId) return summarizeAndRedact(args ?? {}, true, undefined, true);
   try {
     const redactRun = await createRunSecretRedactionRegistry(db).registeredValuesRedactorForRun(companyId, runId);
-    return summarizeAndRedact(args ?? {}, true, (text) => redactRun(text), true);
+    const redaction = summarizeAndRedact(args ?? {}, true, (text) => redactRun(text), true);
+    captureRunMask?.((text) => redactRun(text));
+    return redaction;
   } catch {
+    captureRunMask?.(() => RUN_ARGUMENTS_WITHHELD);
     const redactedFields = [...decided.redactionPlan.redactedFields, RUN_SECRET_MASKED];
     return { summary: { ...decided.summary, summary: RUN_ARGUMENTS_WITHHELD, redactedFields }, redactionPlan: { redactedFieldCount: redactedFields.length, redactedFields },
       plainSha256: decided.plainSha256 };
@@ -3330,10 +3334,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     accessDecision: ToolAccessDecision,
     eventType: ToolAuditEventType = "policy_decision",
     decidedContext?: DecidedToolAccessContext,
+    /** Gets the mask for the run's registered values as this audit read them, for the call's events that follow it. */
+    captureRunMask?: (mask: (text: string) => string) => void,
   ) {
     const loaded = await decidedOrLoadedContext(input, decidedContext);
     const redaction = await runMaskedRedaction(db as Db, input.companyId,
-      loaded.ok ? loaded.ctx.heartbeatRunId : input.runContext?.heartbeatRunId ?? null, input.request.arguments, loaded.redaction);
+      loaded.ok ? loaded.ctx.heartbeatRunId : input.runContext?.heartbeatRunId ?? null, input.request.arguments, loaded.redaction, captureRunMask);
     const ctx = loaded.ok ? loaded.ctx : {
       companyId: input.companyId,
       actorType: input.actor.actorType,

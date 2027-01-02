@@ -12367,15 +12367,24 @@ export function createToolGatewayService(
    *  call's events and their activity-log copies show: the text of the call's invocation as it is stored, and no more.
    *  `forOwnRecord` is that text for a call whose invocation the gateway stores itself, for the invocation too. */
   async function validateToolArguments(session: { companyId: string; runId?: string | null }, value: unknown) {
-    const maskSummary = await runValuesSummaryMask(session);
-    const validation = await validateToolContent({
-      maskSummary, value, direction: "arguments", sensitiveMode: "redact", promptInjectionMode: "ignore",
-    });
+    return (await checkToolArguments(value)).masked(await runValuesSummaryMask(session));
+  }
+
+  /** The same without a read of the run's values: its caller gives the mask when it writes the texts, from its newest read. */
+  async function checkToolArguments(value: unknown) {
+    const validation = await validateToolContent({ value, direction: "arguments", sensitiveMode: "redact", promptInjectionMode: "ignore" });
     return {
-      ...validation,
-      forOwnRecord: () => eventArgumentsSummary(validation.summary, invocationArgumentsSummary(value, validation.summary, maskSummary)),
-      forEvents: (invocation: Pick<typeof toolInvocations.$inferSelect, "argumentsSummary">) =>
-        eventArgumentsSummary(validation.summary, invocation.argumentsSummary),
+      value: validation.value,
+      masked: (maskSummary: ((text: string) => string) | undefined) => {
+        const summary = maskSummary ? summarizeToolValue(validation.auditValue, maskSummary) : validation.summary;
+        return {
+          ...validation,
+          summary,
+          forOwnRecord: () => eventArgumentsSummary(summary, invocationArgumentsSummary(value, summary, maskSummary)),
+          forEvents: (invocation: Pick<typeof toolInvocations.$inferSelect, "argumentsSummary">) =>
+            eventArgumentsSummary(summary, invocation.argumentsSummary),
+        };
+      },
     };
   }
 
@@ -16507,12 +16516,14 @@ export function createToolGatewayService(
         governedRemote = governed.remote;
       }
 
-      const argumentValidation = await validateToolArguments(session, requestedParameters);
+      const argumentCheck = await checkToolArguments(requestedParameters);
       let recoveredGitHubPublication: { content: string; data: unknown } | undefined;
       /** A keyed retry collecting its provider task (MCP Tasks); it may only attach to that task. */
       let retryingMcpTaskRecordId: string | null = null;
       let effectiveParameters: unknown = requestedParameters;
       let effectiveArgumentsSummary: ReturnType<typeof summarizeToolValue>;
+      /** This call recorded its own invocation, so no earlier attempt can have left a provider task under it. */
+      let firstAttempt = false;
 
       if (session.runId && session.issueId && tool.connectionId && tool.risk !== "read") {
         const unresolved = await unresolvedRecoveryToolInvocation(db, {
@@ -17014,8 +17025,12 @@ export function createToolGatewayService(
             decidedContext: decided.context,
           },
         );
-        await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
+        // The call's events and its approval card mask what the audit's read found: nothing registered before it is missed.
+        let runMask: ((text: string) => string) | undefined;
+        await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context, (mask) => { runMask = mask; });
+        const argumentValidation = argumentCheck.masked(runMask ?? await runValuesSummaryMask(session));
         invocationId = recorded.invocation.id;
+        firstAttempt = !recorded.replayed;
         effectiveArgumentsSummary = argumentValidation.forEvents(recorded.invocation);
         if (recorded.replayed && input.runTarget) {
           if (!accessDecision.allowed) {
@@ -17327,7 +17342,8 @@ export function createToolGatewayService(
           })
           .where(eq(toolInvocations.id, invocationId));
         // A provider task's result is now recorded; only now is it delivered.
-        await markMcpTaskDelivered(session.companyId, invocationId);
+        // waitForMcpTask notes the task on the execution: a first attempt without one has none to mark.
+        if (!firstAttempt || connectedMcpExecution?.execution?.task) await markMcpTaskDelivered(session.companyId, invocationId);
         if (input.approvedActionRequestId) {
           const actionRequestId = input.approvedActionRequestId;
           const [executedRequest] = await writeToolReviewChange(db, session.companyId, tx => tx
@@ -17412,7 +17428,7 @@ export function createToolGatewayService(
             session,
             tool,
             invocationId,
-            toolInput: argumentValidation.value,
+            toolInput: argumentCheck.value,
             result: resultValidation.auditValue,
             resultMeta: await redactedMcpResultMeta(connectedMcpExecution.result),
           });

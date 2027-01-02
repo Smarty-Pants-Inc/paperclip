@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, companySecretVersions, createDb, heartbeatRuns, issues, toolAccessAuditEvents, toolCallEvents, toolInvocations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -644,6 +644,47 @@ describe.skipIf(!support.supported)("the tool gateway's audit of refused and fai
   });
 
   // The other way round: a credential inside a link was masked in the event, and stood in the invocation of the same call.
+  it("a value registered as a call's invocation is stored is masked in every record after it, and withheld when the values cannot be read", async () => {
+    const f = await fixture();
+    const secret = await server.api("POST", `/companies/${f.companyId}/secrets`, { name: "Made-up note key", value: REGISTERED });
+    expect(secret.status, JSON.stringify(secret.body)).toBe(201);
+    const [version] = await db.select().from(companySecretVersions).where(eq(companySecretVersions.secretId, secret.body.id as string));
+    const entry = { fingerprintSha256: createHash("sha256").update(REGISTERED).digest("hex"), material: version!.material };
+    const words = `read ${REGISTERED} now`;
+    /** Calls the tool; the run's context gets `context` as the invocation is inserted. Its invocation, and all rows written after it. */
+    async function callWith(upstream: string, status: number, context: unknown) {
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId } }).where(eq(heartbeatRuns.id, f.runId));
+      await db.execute(sql.raw(`create or replace function register_late() returns trigger language plpgsql as $late$ begin
+        update heartbeat_runs set context_snapshot = context_snapshot || $json$${JSON.stringify(context)}$json$::jsonb where id = '${f.runId}';
+        return new; end $late$`));
+      await db.execute(sql`create trigger register_late after insert on tool_invocations for each row execute function register_late()`);
+      try {
+        const since = new Date();
+        const called = await f.call(upstream, { noteId: words });
+        expect(called.status, JSON.stringify(called.body)).toBe(status);
+        const [invocation] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.runId, f.runId), eq(toolInvocations.toolName, f.gatewayName(upstream))))
+          .orderBy(sql`${toolInvocations.createdAt} desc`).limit(1);
+        const rows = await Promise.all(["tool_access_audit_events", "tool_call_events", "activity_log"].map(async (table) => [table, [...await db.execute<{ row: string }>(
+          sql`select to_jsonb(t)::text as row from ${sql.identifier(table)} t where company_id = ${f.companyId} and created_at >= ${since.toISOString()}::timestamptz`)].map((item) => item.row)] as const));
+        return { shown: invocation!.argumentsSummary!.summary, rows };
+      } finally {
+        await db.execute(sql`drop trigger register_late on tool_invocations`);
+      }
+    }
+    for (const [upstream, status] of OUTCOMES) for (const [name, context] of [
+      ["a tool's value", { paperclipSecretRedactions: [entry] }], ["an output secret", { paperclipOutputSecretRedactions: [entry] }],
+      ["unreadable values", { paperclipSecretRedactions: [{ ...entry, material: { scheme: "unreadable" } }] }],
+    ] as const) {
+      const { shown, rows } = await callWith(upstream, status, context);
+      // Stored before the value was registered: this shows that it came between the two reads.
+      expect(shown, `${upstream}, ${name}`).toContain(REGISTERED);
+      for (const [table, found] of rows) {
+        expect(found.length, `${upstream}, ${name}: ${table}`).toBeGreaterThan(0);
+        expect.soft(found.filter((row) => row.includes(REGISTERED)).length, `${upstream}, ${name}: rows of ${table} that show it`).toBe(0);
+      }
+    }
+  });
+
   it("a call's invocation masks a credential in a link as the call's event does", async () => {
     const f = await fixture();
     const called = await f.call("note_read", { link: "https://notes.example/shared?access_token=made-up-0002-DeltaEcho", noteId: "n-1" });

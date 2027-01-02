@@ -27,6 +27,8 @@ const REGISTRY_KEY = "paperclipSecretRedactions";
 const OUTPUT_SECRET_KEY = "paperclipOutputSecretRedactions";
 // Project only the registry: run contexts can contain megabytes of prompt data.
 const registrySnapshot = sql`jsonb_build_object('paperclipSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions')`;
+const bothRegistriesSnapshot = sql`jsonb_build_object('paperclipSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions',
+  'paperclipOutputSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipOutputSecretRedactions')`;
 // Only runs with registered values belong to issue redaction history. Ordinary
 // chat turns must not consume the chat-list preview's bounded run budget.
 const hasRegisteredSecretRedactions = sql<boolean>`case
@@ -535,12 +537,13 @@ export function createRunSecretRedactionRegistry(db: Db) {
     return values.sort((left, right) => right.length - left.length);
   }
 
+  /** Both registries of the run from one read. Nothing is kept: every check reads again. */
   async function registeredRunValues(companyId: string, runId: string) {
-    const rows = await db.select({ contextSnapshot: registrySnapshot })
+    const rows = await db.select({ contextSnapshot: bothRegistriesSnapshot })
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-    const [toolValues, outputValues] = await Promise.all([valuesForRuns(rows), createRunOutputSecretStore(db).valuesForRun(companyId, runId)]);
-    return [...new Set([...toolValues, ...outputValues])].sort((left, right) => right.length - left.length);
+    const entries = rows.flatMap((row) => [REGISTRY_KEY, OUTPUT_SECRET_KEY].flatMap((key) => registryEntries(row.contextSnapshot, key)));
+    return [...new Set(await Promise.all(entries.map(resolveEntries())))].sort((left, right) => right.length - left.length);
   }
 
   async function valuesForRun(companyId: string, runId: string, viewerUserId: string | null) {
