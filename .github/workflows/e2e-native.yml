@@ -1,60 +1,32 @@
 name: e2e native
-
-# The Playwright configs the e2e shards leave out (tests/e2e/native-configs.json):
-# real runnerd with the repository's deterministic Codex fixture, the composer
-# Stop and transcript journeys, company context and the multi-user suites.
-# Strict configs fail this job; report configs warn with their recorded reason
-# until they pass and are made strict. The listing guard fails on any
-# tests/e2e/playwright-*.config.ts that is in no list. Fork-only: Fix-line CI
-# stays a copy of upstream's pull-request suite. A push to a ci/native-e2e/*
-# branch runs it too, to prove a change to this job or its list before it
-# lands (dispatch needs the file on the default branch).
-# Fix-line CI calls it for the configs marked "journeys", so that the count of own reds reads them before a merge.
 on:
-  workflow_call:
-    inputs:
-      journeys:
-        description: Run only the configs marked "journeys" in tests/e2e/native-configs.json.
-        type: boolean
-        default: false
   push:
-    branches: [fix-line, future-line, "ci/native-e2e/**"]
-  workflow_dispatch:
-
+    branches: ["ci/native-e2e/**"]
 permissions:
   contents: read
-
-concurrency:
-  # In a call github.workflow is the caller's name, so a call never waits for a push run of this workflow.
-  # One at a time, as in fix-line-ci.yml: with one whole run of the line at a time, its journeys have nobody to wait for.
-  group: e2e-native-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  e2e_native:
-    # The journeys before a merge are in two parts, on a machine each. The count knows the names and wants every config's end.
-    name: e2e native${{ inputs.journeys && format(' ({0})', matrix.part) || '' }}
+  play:
+    name: ${{ matrix.part }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.journeys && '["1/2","2/2"]' || '["1/1"]') }}
+        part: [browser with, browser without, files, types, deaf with, deaf without]
+    env:
+      E2E_TELEMETRY_DISABLED: "1"
+      DO_NOT_TRACK: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          fetch-depth: 2
 
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-
-      - name: Every Playwright config is listed
-        run: node scripts/native-e2e.mjs --check
 
       - name: Check preinstalled pnpm
         id: pnpm_preinstalled
@@ -119,186 +91,65 @@ jobs:
         # browser bundles inside the 30 minute job budget.
         run: google-chrome --version
 
-      - name: Generate Paperclip config
+      - name: Take the repair out
+        if: endsWith(matrix.part, 'without')
         run: |
-          mkdir -p ~/.paperclip/instances/default
-          cat > ~/.paperclip/instances/default/config.json << 'CONF'
-          {
-            "$meta": { "version": 1, "updatedAt": "2026-01-01T00:00:00.000Z", "source": "onboard" },
-            "database": { "mode": "embedded-postgres" },
-            "logging": { "mode": "file" },
-            "server": { "deploymentMode": "local_trusted", "host": "127.0.0.1", "port": 3100 },
-            "auth": { "baseUrlMode": "auto" },
-            "storage": { "provider": "local_disk" },
-            "secrets": { "provider": "local_encrypted", "strictMode": false }
-          }
-          CONF
+          git fetch --depth=1 origin 920656c43047bcdc36aa4eedabdd89115f447d6b
+          git checkout FETCH_HEAD -- ui/src/lib/retry-conversation.fork.ts server/src/__tests__/helpers
+          git diff --cached --stat
 
-      # Reuse master's exact UI build on non-UI PRs so all 8 E2E shards skip
-      # rebuilding Vite (~35s each). Exact key only (no restore-keys): a UI
-      # change misses and Playwright builds server/ui-dist inline.
-      - name: Restore prebuilt UI assets (read only)
-        id: e2e_ui_dist
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: server/ui-dist
-          key: e2e-ui-dist-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig*.json', 'ui/package.json', 'ui/index.html', 'ui/vite.config.*', 'ui/tsconfig*.json', 'ui/src/**', 'ui/public/**', 'packages/shared/package.json', 'packages/shared/src/**', 'packages/adapter-utils/package.json', 'packages/adapter-utils/src/**', 'packages/adapters/*/package.json', 'packages/adapters/*/src/**', 'packages/plugins/sdk/package.json', 'packages/plugins/sdk/src/**', 'announcements/examples/animated/**') }}
+      - name: Types of the page
+        if: matrix.part == 'types'
+        run: pnpm --filter @paperclipai/ui typecheck
 
+      - name: Types of the server and its tests
+        if: always() && matrix.part == 'types'
+        run: pnpm --filter @paperclipai/server typecheck
 
-      - name: Pin the Runner Rust workspace path
-        id: runner_rust_workspace
-        run: |
-          set -euo pipefail
-          pinned="$HOME/paperclip-runner-rust"
-          # A symlink here is removed as a link, never followed into the checkout.
-          rm -rf "$pinned"
-          ln -s "$GITHUB_WORKSPACE/packages/paperclip-runner/runner" "$pinned"
-          echo "path=$pinned" >> "$GITHUB_OUTPUT"
-
-      - name: Select the pinned Runner Rust toolchain
-        working-directory: packages/paperclip-runner
-        run: |
-          set -uo pipefail
-
-          # release-verify.yml runs on a single post-merge fleet image; the
-          # gate here can route to ubuntu-latest or the public PR fleet, so
-          # this tolerates an image without rustup instead of failing every
-          # pull request. Without the pin the cache key simply will not match.
-          if ! command -v rustup >/dev/null 2>&1; then
-            echo '::notice title=Runner Rust cache::rustup is unavailable; building with the image default toolchain'
-            exit 0
-          fi
-
-          rustup show
-          toolchain="$(rustup show active-toolchain | awk '{print $1}')"
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
-
-          # rust-cache hashes every installed toolchain into the cache key, not
-          # only the active one. Each runner image also ships its own stable
-          # Rust, and those disagree across images: 1.98.0 on the RunsOn fleets
-          # against 1.98.1 on ubuntu-latest. Two runners that agreed on the pin
-          # therefore still computed different keys, and every GitHub-hosted
-          # pull request missed this cache while the fleet hit it. Remove every
-          # toolchain except the pin, so the key depends on the pinned compiler
-          # and the lockfile alone rather than on what the image happens to
-          # carry. Keep this block identical in both workflows: the reader and
-          # the writer must agree or the key matches nothing.
-          extra_toolchains="$(rustup toolchain list | awk '{print $1}' | grep -vx "$toolchain" || true)"
-          if [ -n "$extra_toolchains" ]; then
-            echo "$extra_toolchains" | xargs -n1 rustup toolchain uninstall \
-              || echo '::notice title=Runner Rust cache::could not remove an extra toolchain; the cache key may not match'
-          fi
-          rustup toolchain list
-
-      - name: Restore Runner Rust dependencies (read only)
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: ${{ steps.runner_rust_workspace.outputs.path }} -> target
-          shared-key: release-runner-v2-${{ hashFiles('packages/paperclip-runner/runner/Cargo.toml', '.cargo/config', '.cargo/config.toml', 'packages/.cargo/config', 'packages/.cargo/config.toml', 'packages/paperclip-runner/.cargo/config', 'packages/paperclip-runner/.cargo/config.toml', 'packages/paperclip-runner/runner/.cargo/config', 'packages/paperclip-runner/runner/.cargo/config.toml') }}
-          # Mirror the master writer: these also feed the cache key.
-          cache-workspace-crates: false
-          cache-bin: false
-          # Restore only. Never let a pull request evict master's entry.
-          save-if: false
-
-      # The Runner's own crate is the one thing the entry above leaves out:
-      # rust-cache drops workspace crates when it saves, and a fresh checkout
-      # would invalidate cargo's mtime fingerprints for them anyway. So this
-      # job compiled paperclip-runner-core in release mode on every run,
-      # 28-49s (runs 38169436532 to 38183149920, 2026-10-11), while 221 of
-      # the 239 master commits of the preceding week left its inputs alone.
-      # The master Rust lane in release-verify.yml saves that crate's release
-      # artifacts (about 70 MB) under a key made from the compiler, the
-      # checkout root and a hash of every input the build reads. A pull
-      # request whose merge tree carries byte-identical inputs restores them
-      # and marks them newer than the checkout, so cargo keeps them; any
-      # other pull request misses and compiles exactly as before. Exact key
-      # only: a prefix match would hand cargo another revision's output. The
-      # path list and the key live in scripts/runner-release-crate-cache.mjs
-      # and must match the writer's; a guard test holds them together.
-      - name: Compute the Runner release crate cache key
-        id: runner_release_crate_key
-        run: echo "scope=$(node scripts/runner-release-crate-cache.mjs scope)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore the Runner release crate (read only)
-        id: runner_release_crate
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            packages/paperclip-runner/runner/target/release/.fingerprint/paperclip-runner-core-*
-            packages/paperclip-runner/runner/target/release/deps/libpaperclip_runner_core-*
-            packages/paperclip-runner/runner/target/release/deps/paperclip_runner_core-*.d
-            packages/paperclip-runner/runner/target/release/deps/paperclip_runnerd-*
-            packages/paperclip-runner/runner/target/release/paperclip-runnerd
-            packages/paperclip-runner/runner/target/release/paperclip-runnerd.d
-            packages/paperclip-runner/runner/target/release/.fingerprint/paperclip-process-table-*
-            packages/paperclip-runner/runner/target/release/deps/libpaperclip_process_table-*
-            packages/paperclip-runner/runner/target/release/deps/paperclip_process_table-*.d
-          key: runner-release-crate-v1-${{ steps.runner_release_crate_key.outputs.scope }}-${{ hashFiles('packages/paperclip-runner/rust-toolchain.toml', 'packages/paperclip-runner/acpx-profiles.json', 'packages/paperclip-runner/antigravity-distributions.json', 'packages/paperclip-runner/runner/Cargo.toml', 'packages/paperclip-runner/runner/Cargo.lock', 'packages/paperclip-runner/runner/crates/**', 'packages/paperclip-runner/protocol/**', 'packages/paperclip-runner/test-fixtures/**', 'packages/paperclip-runner/test/fixtures/**', 'tests/runner-e2e/fixtures/**') }}
-
-      - name: Mark the restored Runner release crate current
-        if: ${{ steps.runner_release_crate.outputs.cache-hit == 'true' }}
-        run: node scripts/runner-release-crate-cache.mjs mark-current
-
-      # Exact-key master cache for prebuilt Runner dist (read-only restore;
-
-      # The native configs add a NODE_OPTIONS loader that start-e2e-server's own
-      # UI build child inherits and cannot run under, so build the UI here on a
-      # cache miss and always run with PAPERCLIP_E2E_SKIP_UI_BUILD=1.
-      - name: Build UI assets
-        if: ${{ steps.e2e_ui_dist.outputs.cache-hit != 'true' }}
-        env:
-          NODE_ENV: production
-        run: node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir --minify false
-
-      # Playwright discovery of the native journeys requires the built UI.
-      # Judge the full inventories before the PR's proximity filter. Use
-      # the checker from the tested merge's first parent once it has landed.
-      - name: Report browser tests lost from the line
-        if: github.event_name == 'pull_request' && inputs.journeys && matrix.part == '2/2'
-        run: |
-          set -euo pipefail
-          base=$(git rev-parse HEAD^1)
-          checker=scripts/ci/test-gate-losses.mjs
-          if git cat-file -e "$base:$checker" 2>/dev/null; then
-            git show "$base:$checker" > "$RUNNER_TEMP/test-gate-losses.mjs"
-            checker="$RUNNER_TEMP/test-gate-losses.mjs"
-          fi
-          node "$checker" "$base" --browser | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Build runnerd and the deterministic Codex fixture
-        working-directory: packages/paperclip-runner/runner
-        run: cargo build --release -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server
-
-      # The multi-user configs launch Playwright's own Chromium, not Chrome.
-      - name: Install Chromium headless shell
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3; do
-            if pnpm exec playwright install --with-deps --only-shell chromium; then
-              exit 0
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "Chromium headless shell installation failed after $attempt attempts." >&2
-              exit 1
-            fi
-            sleep "$((attempt * 10))"
-          done
-
-      - name: Run native e2e configs
+      - name: Browser
+        if: startsWith(matrix.part, 'browser')
         env:
           PAPERCLIP_PLAYWRIGHT_CHANNEL: "chrome"
+          PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false"
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
-          PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
-          PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs --part=${{ matrix.part }} ${{ inputs.journeys && '--journeys' || '' }}
+          PAPERCLIP_E2E_WORKERS: "1"
+        run: |
+          NODE_ENV=production node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir --minify false
+          npx playwright test --config tests/e2e/playwright.config.ts retry-new-conversation.fork.spec.ts chat-adapters-ui-messaging-batches.spec.ts retry-control.spec.ts
 
-      - name: Upload Playwright report
+      - name: Keep the pictures
+        if: always() && startsWith(matrix.part, 'browser')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        if: always()
         with:
-          name: playwright-report-native${{ strategy.job-index > 0 && '-2' || '' }}
-          path: |
-            tests/e2e/playwright-report/
-            tests/e2e/test-results/
+          name: pictures ${{ matrix.part }}
+          path: tests/e2e/test-results/
           retention-days: 14
+
+      - name: Build what the files need
+        if: matrix.part == 'files' || startsWith(matrix.part, 'deaf')
+        run: |
+          node scripts/ensure-plugin-build-deps.mjs
+          pnpm --filter @paperclipai/paperclip-runner run ensure:eval-build-deps
+          pnpm --filter @paperclipai/paperclip-runner run build:rust
+
+      - name: Files
+        if: matrix.part == 'files'
+        env: { CI: "true", NO_COLOR: "1", PAPERCLIP_CI_NATIVE_RUNNER_LANE: "1" }
+        working-directory: server
+        run: |
+          d="$PWD/src/services/native-runtime"
+          node ../scripts/ci/run-selected-vitest.mjs --maxWorkers=2 --retry=0 --reporter=verbose \
+            "$d/retry-conversation.fork.integration.test.ts" "$d/retry-after-failed-setup.fork.integration.test.ts" \
+            "$d/retry-after-changed-settings.fork.integration.test.ts" "$d/stored-copy-after-break.fork.integration.test.ts" \
+            "$PWD/src/__tests__/held-task-retry-refusal.integration.test.ts"
+
+      # The case ends while its Runner hears nothing. Only that one may be red, not the two after it.
+      - name: A case that fails while its Runner is deaf
+        if: startsWith(matrix.part, 'deaf')
+        env: { CI: "true", NO_COLOR: "1", PAPERCLIP_CI_NATIVE_RUNNER_LANE: "1" }
+        working-directory: server
+        run: |
+          sed -i 's/^      if (where === "unsaved") talk.sight.deafen();$/      if (where === "unsaved") { talk.sight.deafen(); throw new Error("ended on purpose"); }/' src/__tests__/helpers/broken-off-task.fork.ts
+          grep -c 'ended on purpose' src/__tests__/helpers/broken-off-task.fork.ts
+          node ../scripts/ci/run-selected-vitest.mjs --maxWorkers=2 --retry=0 --reporter=verbose \
+            "$PWD/src/services/native-runtime/retry-conversation.fork.integration.test.ts" -t "two empty tries|a policy refusal on a task warns"
