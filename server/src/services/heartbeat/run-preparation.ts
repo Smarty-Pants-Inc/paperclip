@@ -101,6 +101,7 @@ import {
 } from "../native-runtime/external-chat-question-response.js";
 import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
 import { previousRunnerLoss } from "../native-runtime/native-runner-lost.js";
+import { savedInputWithoutRoom } from "../native-runtime/saved-input.fork.js";
 import { finishedCallsOfRefusedTurns } from "../native-runtime/native-provider-failure-evidence.js";
 import {
   secretService,
@@ -2793,9 +2794,16 @@ export async function buildPaperclipWakePayload(input: {
       ? redactQuarantinedBodyForHigherTrust(continuationSummary)
       : continuationSummary;
   const carriedFirst = new Set(extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: input.contextSnapshot.carriedQuestionCommentIds }));
+  // Fork (c8abfb0a): a failed start's parked messages open the turn that runs. On a task they and the person's own newer ones are given room
+  // first, oldest first, and one that finds none is not this turn's at all: it is neither shown nor named (saved-input.fork.ts).
+  const parkedTakenByRun = parseObject(input.contextSnapshot.parkedInputTaken);
+  const parkedTaken = input.runId && parkedTakenByRun.runId === input.runId
+    ? extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: parkedTakenByRun.commentIds }) : [];
+  const own = parkedTakenByRun.runId === input.runId ? extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: parkedTakenByRun.own }) : [];
+  const savedFirst = new Set(conversationMode ? [] : commentIds.filter(id => parkedTaken.includes(id) || own.includes(id)));
   const wakeOrder = [...commentIds], wakePlace = (id: unknown) => wakeOrder.indexOf(String(id));
-  const budgetRank = (id: string) => id === wakeOrder.at(-1) ? 2 : Number(carriedFirst.has(id));
-  if (carriedFirst.size) commentIds.sort((a, b) => budgetRank(a) - budgetRank(b));
+  const budgetRank = (id: string) => savedFirst.has(id) ? 3 : id === wakeOrder.at(-1) ? 2 : Number(carriedFirst.has(id));
+  if (carriedFirst.size || savedFirst.size) commentIds.sort((a, b) => budgetRank(a) - budgetRank(b) || (savedFirst.has(a) ? wakePlace(b) - wakePlace(a) : 0));
   const inlineSource = (row: (typeof commentRows)[number]) => {
     if (row.deletedAt) return "";
     const safeBody = input.exposeLowTrustRaw ? row.body : sanitizeQuarantinedCommentForHigherTrust(row).body;
@@ -2825,6 +2833,7 @@ export async function buildPaperclipWakePayload(input: {
       ? Math.max(Math.min(maxCommentChars, remainingBodyChars), remainingBodyChars - carriedRoom)
       : Math.max(0, Math.min(maxCommentChars, remainingBodyChars));
     if (selectedComments.length >= maxComments || allowedBodyChars <= 0) {
+      if (savedFirst.has(row.id)) continue;
       truncated = true;
       cutExistingIds.push(row.id);
       continue;
@@ -2865,7 +2874,7 @@ export async function buildPaperclipWakePayload(input: {
     excerpt.bind(selected, "body");
     selectedComments.push(selected);
   }
-  if (carriedFirst.size) {
+  if (carriedFirst.size || savedFirst.size) {
     commentIds.splice(0, commentIds.length, ...wakeOrder);
     selectedComments.sort((a, b) => wakePlace(b.id) - wakePlace(a.id));
     cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
@@ -2877,7 +2886,7 @@ export async function buildPaperclipWakePayload(input: {
     .reverse()
     .slice(0, MAX_WAKE_CUT_COMMENT_IDS);
 
-  const attachmentCommentIds = comments.flatMap((comment) =>
+  let attachmentCommentIds = comments.flatMap((comment) =>
     typeof comment.id === "string" &&
     comment.deletedAt === null &&
     (input.exposeLowTrustRaw ||
@@ -2885,10 +2894,9 @@ export async function buildPaperclipWakePayload(input: {
       ? [comment.id]
       : [],
   );
-  const [readByEarlierTurn, attachmentRowsDesc, annotationDeltas] = await Promise.all([
-    readByEarlierTurnPromise,
+  const readAttachments = async (attachmentCommentIds: string[]) =>
     !issueId || attachmentCommentIds.length === 0
-      ? Promise.resolve([])
+      ? []
       : input.db
           .select({
             id: issueAttachments.id,
@@ -2913,7 +2921,10 @@ export async function buildPaperclipWakePayload(input: {
             ),
           )
           .orderBy(desc(issueAttachments.createdAt), desc(issueAttachments.id))
-          .limit(maxAttachments + 1),
+          .limit(maxAttachments + 1);
+  const [readByEarlierTurn, firstAttachmentRows, annotationDeltas] = await Promise.all([
+    readByEarlierTurnPromise,
+    readAttachments(attachmentCommentIds),
     annotationCommentId && issueId
       ? input.db
           .select({
@@ -3005,7 +3016,18 @@ export async function buildPaperclipWakePayload(input: {
       comment.readByEarlierTurn = true;
     }
   }
-  let cutAttachmentCount = 0;
+  let cutAttachmentCount = 0, attachmentRowsDesc = firstAttachmentRows;
+  if (issueId && input.runId && input.agentId && savedFirst.size && attachmentRowsDesc.length > maxAttachments) {
+    const joined = extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: parkedTakenByRun.inputAdded });
+    const without = await savedInputWithoutRoom(input.db, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId,
+      commentIds: attachmentCommentIds, saved: comments.map(({ id }) => String(id)).filter(id => savedFirst.has(id)), maxFiles: maxAttachments,
+      asked: own.length > 0 || typeof input.contextSnapshot.taskRetryRequestId === "string" || parkedTaken.some(id => !joined.includes(id)) });
+    if (without.length) {
+      comments.splice(0, comments.length, ...comments.filter(({ id }) => !without.includes(String(id))));
+      attachmentCommentIds = attachmentCommentIds.filter(id => !without.includes(id));
+      attachmentRowsDesc = await readAttachments(attachmentCommentIds);
+    }
+  }
   if (issueId && attachmentRowsDesc.length > maxAttachments) {
     truncated = true;
     const counted = await input.db
@@ -3059,12 +3081,8 @@ export async function buildPaperclipWakePayload(input: {
     const attachments = attachmentsByCommentId.get(comment.id);
     if (attachments?.length) comment.attachments = attachments;
   }
-  // Fork (c8abfb0a): a failed start's parked messages open the turn that runs.
-  const parkedTakenByRun = parseObject(input.contextSnapshot.parkedInputTaken);
-  const parkedTaken = input.runId && parkedTakenByRun.runId === input.runId
-    ? extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: parkedTakenByRun.commentIds }) : [];
-  const parkedHeld = comments.map(({ id }) => String(id)).filter(id => parkedTaken.includes(id));
-  const parkedFiles = issueId && cutAttachmentCount && parkedHeld.some(id => attachmentCommentIds.includes(id))
+  const parkedHeld = comments.map(({ id }) => String(id)).filter(id => savedFirst.size ? savedFirst.has(id) : parkedTaken.includes(id));
+  const parkedFiles = issueId && cutAttachmentCount && !savedFirst.size && parkedHeld.some(id => attachmentCommentIds.includes(id))
     ? new Map((await input.db.select({ id: issueAttachments.issueCommentId, count: sql<number>`count(*)::int` }).from(issueAttachments)
       .innerJoin(assets, and(eq(issueAttachments.assetId, assets.id), eq(assets.companyId, input.companyId)))
       .where(and(eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueId, issueId),
@@ -3074,11 +3092,11 @@ export async function buildPaperclipWakePayload(input: {
   let parkedRoom = 48_000;
   for (const comment of comments) {
     const row = parkedHeld.includes(String(comment.id)) && !parkedWithheld.includes(String(comment.id)) ? commentsById.get(String(comment.id)) : undefined;
-    if (!row) continue;
+    if (!row || row.deletedAt) continue;
     const source = (input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body;
     const full = maskForProvider(source);
     const limit = Math.min(16_000, parkedRoom);
-    if (full.length > limit && limit < 16_000) {
+    if (full.length > limit && limit < 16_000 || savedFirst.size && parkedWithheld.length) {
       parkedWithheld.push(row.id);
       continue;
     }
@@ -3092,13 +3110,17 @@ export async function buildPaperclipWakePayload(input: {
     parkedRoom -= Math.min(full.length, limit);
   }
   if (parkedWithheld.length) {
-    truncated = true;
     comments.splice(0, comments.length, ...comments.filter(({ id }) => !parkedWithheld.includes(String(id))));
-    cutExistingIds.push(...parkedWithheld);
-    cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
+    if (!savedFirst.size) {
+      truncated = true;
+      cutExistingIds.push(...parkedWithheld);
+      cutExistingIds.sort((a, b) => wakePlace(b) - wakePlace(a));
+    }
   }
-  const parkedWhole = parkedHeld.filter(id => !parkedWithheld.includes(id));
-  if (parkedTaken.length) input.onParkedInputOpening?.({ commentIds: parkedWhole, withheldCommentIds: parkedWithheld,
+  const leftOut = new Set([...savedFirst].filter(id => !parkedHeld.includes(id) || parkedWithheld.includes(id)));
+  const parkedWhole = parkedHeld.filter(id => parkedTaken.includes(id) && !parkedWithheld.includes(id));
+  const askedIds = commentIds.filter(id => !leftOut.has(id));
+  if (parkedTaken.length || savedFirst.size) input.onParkedInputOpening?.({ commentIds: parkedWhole, withheldCommentIds: savedFirst.size ? [...leftOut] : parkedWithheld,
     bodySha256: Object.fromEntries(parkedWhole.flatMap(id => commentsById.has(id)
       ? [[id, createHash("sha256").update(commentsById.get(id)!.body, "utf8").digest("hex")]] : [])) });
 
@@ -3379,8 +3401,8 @@ export async function buildPaperclipWakePayload(input: {
           updatedAt: safeContinuationSummary.updatedAt.toISOString(),
         }
       : null,
-    commentIds,
-    latestCommentId: commentIds[commentIds.length - 1] ?? null,
+    commentIds: askedIds,
+    latestCommentId: askedIds[askedIds.length - 1] ?? null,
     ...(comments.some(({ id }) => carriedFirst.has(String(id)))
       ? { carriedCommentIds: comments.map(({ id }) => String(id)).filter((id) => carriedFirst.has(id)) } : {}),
     comments,
@@ -3388,12 +3410,12 @@ export async function buildPaperclipWakePayload(input: {
     planReviewContext,
     documentReviewContext,
     commentWindow: {
-      requestedCount: commentIds.length,
+      requestedCount: askedIds.length,
       includedCount: comments.length,
       missingCount: missingCommentCount,
       cutCount,
       cutCommentIds,
-      ...(parkedWithheld.length ? { cutCount: cutExistingIds.length,
+      ...(parkedWithheld.length && !savedFirst.size ? { cutCount: cutExistingIds.length,
         cutCommentIds: cutExistingIds.slice().reverse().slice(0, MAX_WAKE_CUT_COMMENT_IDS) } : {}),
       cutAttachmentCount,
     },

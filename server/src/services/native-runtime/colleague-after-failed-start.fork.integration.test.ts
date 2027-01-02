@@ -1,4 +1,5 @@
-// Fork: a colleague's turn can finish on either side of the automatic addition of a saved message.
+// Fork: a colleague's turn can finish on either side of the server's look for messages to add to it. A saved message is none of them: it waits
+// for its author's own turn, which follows (saved-input.fork.ts).
 // Real board routes, queue, worker, Runner and PostgreSQL; only the sandbox and model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -71,7 +72,7 @@ describeEmbeddedPostgres("a colleague after a failed start", () => {
     return { id, failed };
   }
 
-  for (const action of ["Retry", "message"]) boxIt.each(["before", "after"])(`${action} finishes %s the addition`, async order => {
+  for (const action of ["Retry", "message"]) boxIt.each(["before", "after"])(`${action} finishes %s the look for additions`, async order => {
     const colleague = await anotherWriter();
     const { id, failed } = await failStart();
 
@@ -89,9 +90,7 @@ describeEmbeddedPostgres("a colleague after a failed start", () => {
     expect(await t.steers()).toEqual([]);
     if (order === "after") {
       await add();
-      await expect.poll(async () => (await t.runs())[1]?.resultJson?.queuedSteeringAcknowledgements,
-        { timeout: 30_000 }).toMatchObject({ [id]: { status: "acknowledged" } });
-      expect(await t.steeredText()).toContain(saved);
+      expect(await t.steers()).toEqual([]);
     }
     await t.release("answer");
     await expect.poll(async () => (await t.drain()).some(run => ["queued", "running", "scheduled_retry"].includes(run.status)),
@@ -102,20 +101,14 @@ describeEmbeddedPostgres("a colleague after a failed start", () => {
     }
     const runs = (await t.runs()).slice(1);
     expect(await waiting()).toEqual([]);
-    if (action === "Retry") {
-      expect(runs[0]!.contextSnapshot?.executionContinuation).toMatchObject({ objectiveSource: { kind: "comment", id } });
-      expect(runs[0]!.runnerProfileJson?.nativeDeliveredContinuationMessages).toHaveProperty(id);
-    }
-    // Retry has the original request as its objective. A colleague's new message has it only as history:
-    // unless the running turn took the addition, the author is still owed a turn.
-    const owesTurn = action === "message" && order === "before";
-    expect(runs.map(run => run.status)).toEqual(owesTurn ? ["succeeded", "succeeded"] : ["succeeded"]);
-    expect((await t.turns())[0]!.text).toContain(action === "Retry" ? saved : next);
-    if (owesTurn) {
-      expect(runs[1]!.responsibleUserId).toBe(t.owner);
-      expect(runs[1]!.contextSnapshot?.wakeCommentIds).toContain(id);
-      expect((await t.turns())[1]!.text).toContain(saved);
-    }
+    // Neither a colleague's Retry nor his message takes the author's words, not as history either. The author is owed a turn of his own.
+    expect(runs.map(run => [run.status, run.responsibleUserId])).toEqual([["succeeded", colleague], ["succeeded", t.owner]]);
+    const turns = (await t.turns()).map(turn => turn.text!);
+    expect(turns).toHaveLength(2);
+    expect(turns[0]).not.toContain(saved);
+    if (action === "message") expect(turns[0]).toContain(next);
+    expect(runs[1]!.contextSnapshot?.wakeCommentIds).toContain(id);
+    expect(turns[1]).toContain(saved);
   }, 240_000);
 
   const countdown = (on: boolean) => instanceSettingsService(t.db).updateExperimental({ enableQueuedMessageSteerCountdown: on });

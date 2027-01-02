@@ -2,11 +2,13 @@
 // person reads it there. A new conversation gets such history handed over; one that goes on does not, and in a chat nothing else
 // names it. So the first turn after going back gets exactly that part, with the same masking, trust and limits.
 import { and, desc, eq, inArray, lt } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { lastSavedTurnNotice, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { historyExclusions } from "./crash-start-waiting.fork.js";
 import { buildNativeSessionHandoff } from "./native-session-handoff.js";
+import { leftOutOfOpening } from "./saved-input.fork.js";
 import { stoppedStartDidNothing } from "./stopped-start-proof.fork.js";
 
 const messagesOf = (context: Record<string, unknown> | null) => context ? [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId])]
@@ -51,9 +53,15 @@ export async function missingTurnsHandoff(db: Db, { companyId, runId }: { compan
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   const missing = run?.issueId && pin.missingRunIds.length ? await db.select({ context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), inArray(heartbeatRuns.id, pin.missingRunIds))) : [];
+  // A task's message that waits for its own turn is in no turn that is missing.
+  const [task] = run?.issueId && missing.length ? await db.select({ chat: issues.conversationAgentId, origin: issues.originKind }).from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, run.issueId))) : [];
+  const waiting = run?.issueId && task && !task.chat ? (await historyExclusions(db, { companyId, issueId: run.issueId, agentId: run.agentId, runId,
+    leavesWaitingMessages: run.context?.leavesWaitingMessages === true, ownTurns: task.origin !== "chat_channel", taken: run.context?.parkedInputTaken,
+    leftOut: leftOutOfOpening({ id: runId, contextSnapshot: run.context }) })).waiting : undefined;
   const said = run?.issueId && missing.length ? await buildNativeSessionHandoff({ db, companyId: run.companyId, issueId: run.issueId, agentId: run.agentId, before: run.createdAt,
     // The messages of this run are in its own text.
-    excludeCommentIds: messagesOf(run.context),
+    excludeCommentIds: [...messagesOf(run.context), ...waiting ?? []],
     // The same end as in the hand-over of a new conversation (heartbeat/session-preparation.ts).
     throughCommentId: await replayThrough(run.context ?? {}),
     missing: { runIds: pin.missingRunIds, unfinished: pin.ended !== undefined, commentIds: missing.flatMap(turn => messagesOf(turn.context)),

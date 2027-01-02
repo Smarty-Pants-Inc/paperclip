@@ -6,6 +6,7 @@ import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
+import { leftOutOfOpening, leftOutOfOpeningSql } from "./native-runtime/saved-input.fork.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received";
@@ -57,7 +58,7 @@ async function undeliveredCommentIds(
   if (others.length) for (const id of await alsoOwed!(others)) valid.add(id);
   if (valid.size === 0) return [];
   const validIdsCsv = [...valid].join(",");
-  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
+  const previous = await db.execute<{ id: string; wakeCommentId: string | null; wakeCommentIds: unknown; parked: unknown }>(sql`
     with candidate_runs as materialized (
       select
         id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
@@ -73,8 +74,11 @@ async function undeliveredCommentIds(
         and (context_snapshot->'wakeCommentIds') ?| string_to_array(${validIdsCsv}, ',')
     )
     select
+      ${heartbeatRuns.id}::text as "id",
       ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' as "wakeCommentId",
-      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds"
+      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds",
+      jsonb_build_object('parkedInputTaken', ${heartbeatRuns.contextSnapshot}->'parkedInputTaken',
+        'parkedInputOpening', ${heartbeatRuns.contextSnapshot}->'parkedInputOpening') as "parked"
     from candidate_runs as heartbeat_runs
     where ${heartbeatRuns.companyId} = ${companyId}::uuid
       and ${heartbeatRuns.agentId} = ${agentId}::uuid
@@ -97,9 +101,11 @@ async function undeliveredCommentIds(
           and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)
   `);
   for (const row of previous) {
-    if (typeof row.wakeCommentId === "string") valid.delete(row.wakeCommentId);
+    // Fork: a run names what its opening had no room for as well.
+    const leftOut = leftOutOfOpening({ id: row.id, contextSnapshot: row.parked });
+    if (typeof row.wakeCommentId === "string" && !leftOut.includes(row.wakeCommentId)) valid.delete(row.wakeCommentId);
     if (Array.isArray(row.wakeCommentIds)) {
-      for (const id of row.wakeCommentIds) if (typeof id === "string") valid.delete(id);
+      for (const id of row.wakeCommentIds) if (typeof id === "string" && !leftOut.includes(id)) valid.delete(id);
     }
   }
   if (valid.size === 0) return [];
@@ -140,6 +146,8 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
         and delivered_run.status = 'succeeded'
         and ${canDeliverOutsideOpeningSql(sql`delivered_run.context_snapshot`)}
         and not coalesce(delivered_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
+        /* Fork: a saved message that its opening had no room for is still owed, wherever else the run names it. */
+        and not ${leftOutOfOpeningSql(sql`delivered_run`, sql`${issueComments.id}`)}
         and (delivered_run.native_issue_id = ${issueId} or delivered_run.context_snapshot->>'issueId' = ${issueId})
         and delivered_run.started_at > ${issueComments.createdAt}
         and delivered_run.started_at >= ${issueComments.updatedAt}

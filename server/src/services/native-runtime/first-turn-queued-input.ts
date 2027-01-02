@@ -12,6 +12,7 @@ import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.j
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
+import { leftOutOfOpening, savedInputStaysBehind } from "./saved-input.fork.js";
 
 /**
  * Queued input for a run's first provider turn.
@@ -400,7 +401,7 @@ export async function claimFirstTurnQueuedInputInTransaction(
     // Interrupt and this seal serialize instead of deadlocking.
     const [issue] = await tx.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, executionRunId: issues.executionRunId,
       assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
-      conversationSessionGeneration: issues.conversationSessionGeneration })
+      conversationSessionGeneration: issues.conversationSessionGeneration, originKind: issues.originKind })
       .from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update").limit(1);
     const wakes = !issue ? [] : await tx.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.agentId, binding.agentId),
@@ -427,7 +428,9 @@ export async function claimFirstTurnQueuedInputInTransaction(
       return renderFirstTurnQueuedInput(await redact(messages));
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
-    const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
+    // Fork: nor does a person's message on a task while an older saved one of his is not in this opening.
+    const waitsItsTurn = Boolean(issue) && !issue!.conversationAgentId && issue!.originKind !== "chat_channel" && (leftOutOfOpening(run).length > 0 || savedInputStaysBehind(run, wakes));
+    const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run) && !waitsItsTurn;
     const awaitingAdoption = usersWithStopHeldAnswers(wakes);
     const joining = !ownsIssue || !chatJoinHasOneMessage(issue, wakes) ? [] : wakes.filter(wake => joinsFirstTurn(wake, run, issue, awaitingAdoption));
     const ownInput = new Set([
@@ -436,7 +439,7 @@ export async function claimFirstTurnQueuedInputInTransaction(
     ]);
     const bodySha256 = parkedInputBodySha256(run);
     const stillParked = new Set(wakes.filter(wake => wake.runId === null && record(wake.payload).preDispatchInputOnly === true &&
-      wake.idempotencyKey === `continuous-unanswered:${String(record(wake.payload).preDispatchSourceRunId)}`)
+      wake.idempotencyKey?.startsWith(`continuous-unanswered:${String(record(wake.payload).preDispatchSourceRunId)}`))
       .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
     if (opening.length) {
       const current = await tx.select({ id: issueComments.id, body: issueComments.body, deletedAt: issueComments.deletedAt })

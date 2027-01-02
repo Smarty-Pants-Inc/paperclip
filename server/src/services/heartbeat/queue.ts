@@ -214,7 +214,8 @@ import {
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
-import { answerCameBack, liftBlockForReturnedAnswer, messageAfterStoppedFallKeepsConversation, returnedMessageKeepsConversation, returnedMessageMayStart, mayStartAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
+import { repeatsUnheardInput, savedInputWaits, separatePersons } from "../native-runtime/saved-input.fork.js";
+import { answerCameBack, keepsInputOfOnePerson, liftBlockForReturnedAnswer, messageAfterStoppedFallKeepsConversation, returnedMessageKeepsConversation, returnedMessageMayStart, mayStartAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
@@ -7972,9 +7973,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // post-commit reply hook cannot see the holder. Make that exact
             // retry due in the transaction that saves the deferred input.
             const holder = activeExecutionRun;
-            const recheckDeferredQuota = async () => {
-              if (holder.status !== "scheduled_retry" || holder.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON ||
-                  holder.resultJson?.quotaInputHeld !== true || holder.agentId !== agentId || issue.assigneeAgentId !== agentId ||
+            // Fork: also one that this person's message would have joined, if the run weren't somebody else's (`keptApart`).
+            const recheckDeferredQuota = async (keptApart = false) => {
+              if (holder.status !== "scheduled_retry" || !keptApart && (holder.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON ||
+                  holder.resultJson?.quotaInputHeld !== true) || holder.agentId !== agentId || issue.assigneeAgentId !== agentId ||
                   opts.requestedByActorType !== "user" || !opts.requestedByActorId) return;
               await releaseProviderLimitWaits(tx as unknown as Db, {
                 companyId: issue.companyId, agentId, runId: holder.id, reason: "user_reply",
@@ -8011,6 +8013,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               (wakeCommentId || opts.manualUserWake) && payload?.mutation !== "interaction"
               ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
                 .where(stopHeldAnswersFor(issue.companyId, issue.id, opts.requestedByActorId)).limit(1) : [];
+            // Fork: while anybody's saved message waits for his own turn, or the run in line brings one, nobody's message joins a run of somebody else
+            // that has not begun, whoever wrote first, nor a request of somebody else: a run is for the author of its last message, and brings them
+            // all (saved-input.fork.ts).
+            const ownTurns = Boolean(replyUser) && !isConversation(issue) && issue.originKind !== "chat_channel";
+            const savedInput = ownTurns && (await repeatsUnheardInput(tx as unknown as Db, holder) ? "brought"
+              : await savedInputWaits(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, agentId }, holder.id));
+            const onePersonEach = savedInput !== false;
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -8027,6 +8036,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // The waiting run takes no new input: the wake is saved, never merged into it.
               allowRunCoalescing: isConversation(issue) || pendingResumeHold || needsAdoption || holder.otherQuotaAuthor ||
                 (exactResume && (opts.failedRunId || maintenance || enrichedContextSnapshot.forceFreshSession === true)) ? false : opts.allowRunCoalescing,
+              anotherPersonsRun: onePersonEach && holder.responsibleUserId !== replyUser,
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,
@@ -8042,6 +8052,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // A run holding one person's input, or leaving messages for their own turns after a crash:
               // keep the same author boundary here as when fresh-issue-run takes the waiting messages.
               onePersonAuthorId: replyUser && (keepsInputToOnePerson(agent) || holder.contextSnapshot?.leavesWaitingMessages === true
+                || onePersonEach
                 || (holder.resultJson as { quotaInputHeld?: unknown } | null)?.quotaInputHeld === true) ? replyUser : null,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
@@ -8064,7 +8075,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               };
             }
             if (admission.kind === "deferred") {
-              if (replyUser) await recheckDeferredQuota();
+              if (replyUser) await recheckDeferredQuota(onePersonEach);
+              // What waits behind it is no history of it either: shown there, it would count as delivered, and its author had no turn.
+              if (savedInput === "brought" && holder.responsibleUserId !== replyUser) await tx.update(heartbeatRuns)
+                .set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"leavesWaitingMessages":true}'::jsonb` })
+                .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.id, holder.id), inArray(heartbeatRuns.status, ["queued", "scheduled_retry"])));
               onReceiptSaved?.();
               return { kind: "deferred" as const, admitted: true };
             }
@@ -8518,7 +8533,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             : workspaceWait ? { ...enrichedContextSnapshot, ...workspaceWaitContext(workspaceWait) } : enrichedContextSnapshot;
           // Fork: messages stay saved until a turn takes them, so none is lost when this start falls too.
           const leavesWaitingMessages = Boolean(keptCrash && reconciledSourceRunId) && opts.requestedByActorType !== "user";
-          if (leavesWaitingMessages) Object.assign(runContext, { leavesWaitingMessages });
+          if (leavesWaitingMessages) {
+            Object.assign(runContext, { leavesWaitingMessages });
+            // This run brings what the fallen start carried for one person. What it carried for others waits for turns of their own. So does what
+            // persons wrote while it was at work, who can share one waiting request.
+            if (!isConversation(issue) && issue.originKind !== "chat_channel") {
+              const brought = queuedCommentIdsFromRunContext(runContext), kept = brought.length < 2 ? brought : await keepsInputOfOnePerson(tx as unknown as Db,
+                { id: reconciledSourceRunId!, companyId: agent.companyId, issueId: issue.id }, await resolveQueuedResponsibleUserId(issue, tx), brought, new Date());
+              if (kept.length < brought.length) {
+                Object.assign(runContext, withQueuedCommentIdsInRunContext(runContext, kept));
+                payload = withQueuedCommentIdsInWakePayload(payload, kept);
+              }
+              await separatePersons(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, agentId }, { always: true });
+            }
+          }
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -8545,6 +8573,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             oneAuthorInput: keepsInputToOnePerson(agent),
             interruptedFollowupCommentId,
             leavesWaitingMessages,
+            givesOwnTurns: !isConversation(issue) && issue.originKind !== "chat_channel",
             failedChatRetryReceiptId: failedChatRetry ? opts.taskRetryRequestId : undefined,
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),
             conversationResetCommentId: recovery.conversationResetCommentId,

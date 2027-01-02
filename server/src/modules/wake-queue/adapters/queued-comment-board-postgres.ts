@@ -18,6 +18,8 @@ import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeS
   automaticSteeringSends, type AutomaticSteeringSend, type NativeSteeringCommand,
   type SteeringAuthority, waitsAfterStop } from "../../../services/native-runtime/native-steering-delivery.js";
 import { nativeCommandOwnerLiveCondition, readActiveNativeTurn, type NativeCommandOwner } from "../../../services/native-runtime/native-command-delivery.js";
+import { leftOutOfOpening, opensWithSavedInput, savedInputStaysBehind } from "../../../services/native-runtime/saved-input.fork.js";
+import { holdsSavedInput } from "../../../lib/queued-comment-context.js";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
 import {
   deliverSteeredMessage,
@@ -243,9 +245,9 @@ async function findQueuedCommentWake(
 }
 
 type AutomaticSteeringRun = Pick<IssueQueueRun, "id" | "companyId" | "driverKind" | "agentId" | "status" | "runtimeMode" | "contextSnapshot" | "runnerProfileJson" | "resultJson"
-  | "runnerInstanceId" | "nativeSessionId" | "createdAt">;
+  | "runnerInstanceId" | "nativeSessionId" | "createdAt" | "responsibleUserId">;
 type AutomaticSteeringIssue = Pick<IssueRow, "id" | "companyId" | "assigneeAgentId" | "executionRunId" | "status"> &
-  Partial<Pick<IssueRow, "conversationAgentId">>;
+  Partial<Pick<IssueRow, "conversationAgentId" | "originKind">>;
 
 /**
  * One rule, read by every gate: an Agent Chat's saved card answer goes as the chat's next turn, never into a working reply. Its receipt is the card, not a stored comment, so a second final that names
@@ -513,6 +515,19 @@ export async function findAutomaticSteeringHead(
   const files = issue.conversationAgentId
     ? await fileCommentIds(executor, issue, wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))
     : null;
+  // Fork: on a task, what a failed or crashed start left saved goes to its author's own turn, and nothing newer of his goes before it. So nothing
+  // of his joins a turn that works for somebody else, nor his own turn when its opening doesn't bring all he had saved. And a turn that opens
+  // with a saved message stays its author's: a message that joins a turn makes it a turn for its writer (run-identity.ts), so somebody else's
+  // waits for a turn of its own. A person's Steer is his to press.
+  // An outside chat's task has its own Retry: no opening takes what is saved there (claimed-run-prefetch.ts), so it keeps its steer.
+  const inOrder = new Set<string>(), itsPerson = activeRun.responsibleUserId, ownTurns = mode === "automatic" && !issue.conversationAgentId && issue.originKind !== "chat_channel";
+  if (ownTurns) {
+    for (const wake of wakes) if (wake.requestedByActorType === "user" && wake.requestedByActorId && wake.requestedByActorId !== itsPerson && holdsSavedInput(wake))
+      inOrder.add(wake.requestedByActorId);
+    if (itsPerson && (leftOutOfOpening(activeRun).length || savedInputStaysBehind(activeRun, wakes))) inOrder.add(itsPerson);
+  }
+  const staysItsPersons = ownTurns && opensWithSavedInput(activeRun);
+  const waitsForOwnTurn = (person: string | null) => Boolean(person) && (inOrder.has(person!) || staysItsPersons && person !== itsPerson);
   const steerAnswers = includeAnswers;
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
@@ -524,7 +539,7 @@ export async function findAutomaticSteeringHead(
       if (id && !claimed.has(id) && !skip?.has(id)) {
         const disposition = await automaticAnswerDisposition(executor, issue, activeRun, wake, id, receiver);
         if (disposition === unresolvedAnswerReservation) return null;
-        if (disposition) return { queueId: wake.id, commentId: id, answeredByUserId: disposition };
+        if (disposition && !waitsForOwnTurn(disposition)) return { queueId: wake.id, commentId: id, answeredByUserId: disposition };
       }
       continue;
     }
@@ -543,7 +558,7 @@ export async function findAutomaticSteeringHead(
     // Pause's marks. A chat message saved after the run was created IS steered into its first turn (the hold until
     // the run's first reply is removed): the steered text carries a note that names the opening still unanswered
     // (queued-comment-steering.ts), and a run that holds is not steered into (heldFromRun).
-    // A Pause still blocks the queue. Unmarked parked input left out of this
+    // A Pause still blocks the queue. Unmarked parked input left out of a chat
     // run's opening has no such route (the drain skips it), so it keeps its steer; parked input never holds the queue.
     const parked = wake.payload?.preDispatchInputOnly === true;
     // Parked input from before a person's /new is not this session's: skipped, never holding newer work.
@@ -572,6 +587,7 @@ export async function findAutomaticSteeringHead(
       if (answerWaits && comment.authorAgentId) continue;
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       if (parkedCurrent && !parkedCurrent.has(comment.id)) continue;
+      if (waitsForOwnTurn(comment.authorUserId)) continue;
       const intent = comment.chatDeliveryIntent;
       if (intent?.mode === "interrupt") continue;
       if (intent?.mode === "queue" && comment.id !== target &&

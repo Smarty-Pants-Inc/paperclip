@@ -2,6 +2,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import {
   CRASH_START_WAIT,
   DEFERRED_WAKE_CONTEXT_KEY,
+  holdsSavedInput,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInRunContext,
@@ -43,6 +44,8 @@ type DeferredCommentCandidate = {
   idempotencyKey: string | null;
   payload: Record<string, unknown> | null;
   requestedByActorType?: string | null;
+  /** Fork: whose messages it holds, when the task has a saved one. A person's message can have joined a request that somebody else's work made. */
+  authors?: string[];
 };
 
 export type AnswerContinuation = { userId: string; commentId?: string; retryId?: string };
@@ -95,6 +98,8 @@ type FreshIssueRunInput = {
   /** Fork: the server's own start after a crash. It leaves the persons' messages that wait where they are: they are saved until
    * a turn takes them, so none is lost when this start falls too. */
   leavesWaitingMessages?: boolean;
+  /** Fork: a task where a message that a failed start saved waits for its author's own turn: no chat, no outside chat. */
+  givesOwnTurns?: boolean;
   /** The new comment that won admission over an interrupted, ordered batch. */
   interruptedFollowupCommentId?: string;
   failedChatRetryReceiptId?: string;
@@ -240,14 +245,20 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // author's own Send or Continue, which brings the answer too.
     const bringsNoHeldAnswer = (wake: DeferredCommentCandidate) => !wake.requestedByActorId || !awaitingAdoption.has(wake.requestedByActorId) ||
       (wake.requestedByActorId === continuation?.userId && !continuation.retryId);
+    // Fork: what a failed start left saved opens a turn of its author, before anything newer of his (services/native-runtime/saved-input.fork.ts).
+    // While any such message waits, a new run is for one person and takes along nobody else's. A request that it was asked to send is that person's.
+    const onePerson = input.givesOwnTurns && !onlyAuthorId && candidates.some(holdsSavedInput) ? { id: await input.resolveResponsibleUserId() } : null;
+    const personsOf = (wake: DeferredCommentCandidate) => [...userOf(wake) ? [userOf(wake)] : [], ...wake.authors ?? []];
     const adopted = candidates.filter((wake) => wake.id !== savedId && !isPersonStopHeldAnswer(wake.payload) && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
       wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) && bringsNoHeldAnswer(wake) &&
+        (!onePerson || personsOf(wake).every(person => person === onePerson.id)) &&
         !(input.leavesWaitingMessages && wake.requestedByActorType === "user") &&
         (!onlyAuthorId || afterCrash && wake.requestedByActorType !== "user" || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
       // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
       // own turn. System and agent wakes are unchanged.
-      .filter(wake => !onlyAuthorId || wake.requestedByActorType !== "user" || wake.requestedByActorId === onlyAuthorId);
+      .filter(wake => !onlyAuthorId || (wake.requestedByActorType !== "user" ? !afterCrash || (wake.authors ?? []).every(author => author === onlyAuthorId)
+        : wake.requestedByActorId === onlyAuthorId));
     // Validate precisely the receipts that will be consumed, under the same
     // issue lock and before saving the new run's primary receipt.
     if (adopted.length && input.authorizeAdoption && !await input.authorizeAdoption(adopted)) return undefined;

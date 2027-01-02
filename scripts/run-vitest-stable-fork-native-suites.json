@@ -173,6 +173,8 @@
   "server/src/services/native-runtime/stopped-start-after-stopped-turn.fork.integration.test.ts",
   "server/src/services/native-runtime/stopped-start-save.fork.integration.test.ts",
   "server/src/services/native-runtime/message-after-failed-start.fork.integration.test.ts",
+  "server/src/services/native-runtime/saved-message-heard-once.fork.integration.test.ts",
+  "server/src/services/native-runtime/saved-message-own-turn.fork.integration.test.ts",
   "server/src/services/native-runtime/colleague-after-failed-start.fork.integration.test.ts",
   "server/src/services/native-runtime/card-answer-after-older-save.fork.integration.test.ts",
   "server/src/services/native-runtime/next-turn-after-card.fork.integration.test.ts",
