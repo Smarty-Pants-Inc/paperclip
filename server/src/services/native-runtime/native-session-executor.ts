@@ -29956,9 +29956,10 @@ async function createRunnerdBackendWithinSessionClaim(
         return;
       }
       // Fork: this start went back behind a cut turn and never opened the conversation. Its Runner's state doesn't fit the journal that the
-      // next start goes on from, and holds nothing newer. The save that it had chosen stays the one to open. Any other start that falls or
+      // next start goes on from, and holds nothing newer. The save that it had chosen stays the one to open, also when this start was in
+      // another sandbox than the cut turn. Any other start that falls or
       // is stopped saves its own copy, as always: that one can hold the last turn when its save doesn't, or be whole when the save is damaged.
-      if (keepsSavedIdleTurn && openingSaved && opensSameSandboxSave(await readLastSavedTurnPin(input.db, input.execution.binding))) {
+      if (keepsSavedIdleTurn && openingSaved && opensTheSaveInstead(await readLastSavedTurnPin(input.db, input.execution.binding))) {
         await runCtx.onLog?.("stdout", "[paperclip-runner] Kept the saved conversation: this start did not open it.\n");
         return;
       }
