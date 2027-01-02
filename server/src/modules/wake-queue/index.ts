@@ -4,6 +4,7 @@ import {
   createIssueWakePreflightReader,
   createPostgresIssueWakeAdmission,
   createPostgresWakeQueueAdapter,
+  canRecheckDeferredTask,
   FreshIssueAdmissionRollbackError,
   type IssueAdmissionDbTransaction,
   type IssueAdmissionRow,
@@ -119,6 +120,16 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
         throw forbidden(`Only the conversation owner can ${outcome.action} a chat run`);
       }
       return outcome;
+    },
+    async recheckDeferredTask(input: { companyId: string; issueId: string; runId: string; settledRecoveryHoldId?: string }) {
+      if (!await canRecheckDeferredTask(db, input)) return null;
+      // Never decide admission from the unlocked read. A continuation can
+      // supersede even an uncommitted failure while we wait for the task.
+      // Do not claim to have settled a steer that raced the read.
+      const { postCommitEffects } = await releaseIssue({
+        ...input, now: new Date(), suppressImmediateRecovery: true, resumeStrandedQueue: true,
+      });
+      return postCommitEffects;
     },
     releaseIssueExecution: async (input: Parameters<ReturnType<typeof createReleaseIssueExecution>>[0]) => {
       // Even a pass that has to wait for the writer leaves a durable obligation. This also covers

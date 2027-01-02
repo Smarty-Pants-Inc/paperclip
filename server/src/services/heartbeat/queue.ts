@@ -884,7 +884,8 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
     & Partial<Pick<ReturnType<typeof budgetService>, "recordRunAttempt" | "markRunAttemptPreLeaseFailed">>;
   instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "getExperimental">;
   runDispatch: Pick<ReturnType<typeof createRunDispatch>, "cancelStaleQueuedRun">;
-  wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "preflightIssueWake" | "admitIssueWake">;
+  wakeQueue: Pick<ReturnType<typeof createWakeQueue>, "preflightIssueWake" | "admitIssueWake">
+    & Partial<Pick<ReturnType<typeof createWakeQueue>, "recheckDeferredTask">>;
   activeRunExecutions: Set<string>;
   activeRunExecutionPromises: Set<Promise<void>>;
   activeWakeupPromises: Set<Promise<unknown>>;
@@ -3310,6 +3311,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return cancelled;
   }
 
+  async function revisitDeferredTask(run: Pick<HeartbeatRun, "id" | "companyId">, issueId: string, settledRecoveryHoldId?: string) {
+    const effects = await wakeQueue.recheckDeferredTask?.({
+      companyId: run.companyId, runId: run.id, issueId, settledRecoveryHoldId,
+    });
+    if (effects) return applyWakeQueuePostCommitEffects(effects);
+    await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true, resumeStrandedQueue: true,
+      ...(settledRecoveryHoldId ? { settledRecoveryHoldId } : {}) });
+  }
+
   async function resumeDeferredExecutionReceipts(scope: DeferredReceiptRecoveryOptions = {}) {
     if ((await getSchedulingSuppression()).suppressed) return;
     // Do not depend on finding a deferred receipt, or on the marked turn still being the newest.
@@ -3720,7 +3730,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
         }
       }
-      await releaseIssueExecutionAndPromote(latest, { suppressImmediateRecovery: true, resumeStrandedQueue: true }).then(() => {
+      await revisitDeferredTask(latest, issueIdStr).then(() => {
         if (latest.runtimeMode === "native") releasedNativeSources.add(releaseSource);
       }).catch(err => {
         scope.onError?.(err);
@@ -3823,8 +3833,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Each pass visits the least recently tried saved wake first, as the stranded-queue drain does.
           await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, wake.id),
             eq(agentWakeupRequests.status, "deferred_issue_execution")));
-          await releaseIssueExecutionAndPromote({ id: holdRunId, companyId: wake.companyId },
-            { suppressImmediateRecovery: true, resumeStrandedQueue: true, settledRecoveryHoldId: holdId });
+          await revisitDeferredTask({ id: holdRunId, companyId: wake.companyId }, issue.id, holdId);
         }
         // A wake on a done or cancelled task that the drain left (a person's Stop of that run, a pending cleanup, a hold
         // that names no run) is closed out once recovery has really settled, but only when the drain's own rule could

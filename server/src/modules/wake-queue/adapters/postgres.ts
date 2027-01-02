@@ -46,6 +46,7 @@ import { nativeManualAdmissionHoldsExecution } from "../../../services/native-ru
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../../../services/native-runtime/native-recovery-wait-codes.js";
+import { mayHaveFailedBeforeDispatch } from "../../../services/native-runtime/native-predispatch-input.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -1503,6 +1504,55 @@ async function wakesWaitingOnSettledHold(tx: Db, input: { companyId: string; iss
   return owned;
 }
 
+/** One saved request can be checked repeatedly on different controllers. A finished
+ * task turn with nothing to give back only needs queue admission, not completion
+ * processing. This is a current negative proof, not a cached permission to run.
+ * The ordinary locked drain still decides every possible promotion. */
+export async function canRecheckDeferredTask(db: Db, input: {
+  companyId: string; issueId: string; runId: string;
+}): Promise<boolean> {
+  const { companyId, issueId, runId } = input;
+  const [source] = await db.execute<{
+    status: string; errorCode: string | null; pi: boolean | null;
+    resultJson: Record<string, unknown> | null;
+  }>(sql`
+    select r.status, r.error_code as "errorCode", a.adapter_config->>'provider' = 'pi_rpc' as pi,
+      case when r.status = 'failed' then jsonb_build_object(
+        'executionRecovery', r.result_json->'executionRecovery',
+        'nativePreDispatchFailure', r.result_json->'nativePreDispatchFailure') end as "resultJson"
+    from heartbeat_runs r
+    join issues i on i.company_id = r.company_id and i.id = r.native_issue_id
+    join agents a on a.company_id = r.company_id and a.id = r.agent_id
+    where r.company_id = ${companyId} and r.id = ${runId} and i.id = ${issueId}
+      and r.runtime_mode = 'native' and r.finished_at is not null and (r.issue_id is null or r.issue_id = i.id)
+      and r.status in ('succeeded','failed','cancelled','interrupted','timed_out')
+      and coalesce(r.context_snapshot->>'issueId', i.id::text) = i.id::text
+      and coalesce(r.context_snapshot->>'taskId', i.id::text) = i.id::text
+      and r.context_snapshot->>'wakeReason' is distinct from 'chat_task_completed'
+      and i.conversation_agent_id is null and i.origin_kind <> 'chat_channel'
+      and not exists (select 1 from chat_task_handoffs h where h.company_id = i.company_id and h.conversation_id = i.id)
+      and not exists (select 1 from issues locked where locked.company_id = r.company_id
+        and (locked.execution_run_id = r.id or locked.checkout_run_id = r.id))
+      and not coalesce(r.result_json ?| array['steeredWakeReleasePending','queuedSteeringAcknowledgements',
+        'freshContinuationSupersededAt'], false)
+      and not coalesce(r.context_snapshot ? 'firstTurnQueuedInput', false)
+      -- Even a card of an earlier turn can give back input here.
+      and not exists (select 1 from issue_thread_interactions card
+        where card.company_id = i.company_id and card.issue_id = i.id and card.source_run_id is not null
+          and card.kind in ('ask_user_questions','request_confirmation','request_checkbox_confirmation')
+          and (card.status <> 'pending' or card.dismissed_at is not null)
+          and exists (select 1 from heartbeat_runs own where own.company_id = card.company_id
+            and own.id = card.source_run_id and own.result_json ? 'cardHolds'))
+      and not exists (select 1 from agent_wakeup_requests w where w.company_id = r.company_id
+        and w.status = 'deferred_issue_execution' and w.payload->>'issueId' = i.id::text
+        and w.payload->'preDispatchInputOnly' = 'true'::jsonb)
+  `);
+  if (!source) return false;
+  if (!source.pi) return true;
+  return source.status !== "cancelled" && (source.status !== "failed" ||
+    (source.errorCode !== "native_provider_model_rejected" && !mayHaveFailedBeforeDispatch({ ...source, runtimeMode: "native" })));
+}
+
 async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, issue: IssueRow, now: Date): Promise<boolean> {
   const applies =
     run.runtimeMode === "native" &&
@@ -2192,9 +2242,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // New messages cannot change that verdict: a resolved hold has its own
         // pass. Never shortcut a replacement, a refused waiter, a cancellation
         // (including an obsolete stall), or a coordinator still able to commit.
-        // Input handback and steer settlement have already run. This probe
-        // grants no admission; the locked checks below still decide all work.
-        if (input.resumeStrandedQueue && !input.settledRecoveryHoldId && run.runtimeMode === "native" &&
+        // Only a completed steer release has already waited behind a replacement's
+        // task lock. A queue-only recheck must take the lock and reread the run
+        // below, or it can spend its only wake on the old terminal failure.
+        if (input.steeredWakesReleased && input.resumeStrandedQueue && !input.settledRecoveryHoldId && run.runtimeMode === "native" &&
             run.status === "failed" && run.errorCode !== NATIVE_WARM_OWNER_HANDOVER_TIMEOUT &&
             !agentRunSupersededByFreshContinuation(run) && contextIssueId && run.nativeIssueId === contextIssueId) {
           const [failed] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
