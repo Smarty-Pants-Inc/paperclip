@@ -1820,6 +1820,17 @@ function stampMerge(metadata: unknown): { merges: boolean; set: unknown } {
   return { merges: /coalesce\(/.test(text) && /\|\|/.test(text), set: json ? JSON.parse(json) : undefined };
 }
 
+/** Fork: stands in for the receipt's write. It comes before the launch command goes out. */
+function launchReceipt(execute: { mock: { calls: Array<Array<{ args?: string[] }>> } }) {
+  const receipt = vi.spyOn(runEventWriter, "appendHeartbeatRunEvent").mockImplementation(async (_db, event) => {
+    expect(event.eventType).toBe("native.runner_launch_sent");
+    expect(execute.mock.calls.some(([command]) => command!.args?.[2] === "paperclip-runner-launch")).toBe(false);
+    return { row: { seq: 1 }, disposition: "committed", highestContiguousSourceSeq: 1 } as never;
+  });
+  onTestFinished(() => receipt.mockRestore());
+  return receipt;
+}
+
 function leaseDb(
   boundExecution: NativeExecutionInput = execution,
   coordinatorOverrides: Partial<LeaseCoordinator> = {},
@@ -5173,10 +5184,12 @@ describe("runnerd provider runtime wiring", () => {
       syncIn.mockClear();
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
       expect(syncIn).not.toHaveBeenCalled();
+      const receipt = launchReceipt(remoteExecute);
       const launched = options.runnerProcessLauncher({
         command: "/controller/paperclip-runnerd", args: [], cwd: "/controller", environment: {},
       });
       await expect(launched.completion).rejects.toThrow("fixture_stop_after_launch_staging");
+      expect(receipt).toHaveBeenCalledTimes(1);
       if (homeMode === "isolated") {
         expect(syncIn).toHaveBeenCalledWith([expect.objectContaining({
           files: [expect.objectContaining({ sourcePath: join(home, "skills"), kind: "directory", mode: 0o700 })],
@@ -5589,11 +5602,11 @@ describe("runnerd provider runtime wiring", () => {
       get(target, prop) {
         if (prop === "select") {
           return () => ({
-            from: (table: unknown) => ({
-              where: () => {
+            from: (table: unknown) => {
+              const where = () => {
                 const rows = table === heartbeatRuns
                   ? later ? [{ id: "later-run", issueId: current.binding.issueId, normalizedSessionId: current.session.normalizedSessionId,
-                      runnerInstanceId: "later-codex", launched: true, reported: false }] : []
+                      runnerInstanceId: "later-codex", mayHaveLaunched: true }] : []
                   : table === nativeRunFinalizations
                   ? [{
                       companyId: current.binding.companyId, issueId: current.binding.issueId, runId: priorId,
@@ -5606,8 +5619,9 @@ describe("runnerd provider runtime wiring", () => {
                       }]
                     : [];
                 return Object.assign(Promise.resolve(rows), { limit: async () => rows });
-              },
-            }),
+              };
+              return { where, innerJoin: () => ({ where }) };
+            },
           });
         }
         return target[prop];
@@ -5872,6 +5886,7 @@ describe("runnerd provider runtime wiring", () => {
         runnerProcessLauncher?: (spec: unknown) => { completion: Promise<unknown> };
       };
       await transportOptions.prepareExternalRunnerState?.();
+      const receipt = launchReceipt(execute);
       const handle = transportOptions.runnerProcessLauncher!({
         command: "paperclip-runnerd",
         args: ["--runner-id", targetIdentity.runnerInstanceId],
@@ -5879,6 +5894,7 @@ describe("runnerd provider runtime wiring", () => {
         environment: {},
       });
       await handle.completion;
+      expect(receipt).toHaveBeenCalledTimes(1);
       expect(launchedRunnerId).toBe(targetIdentity.runnerInstanceId);
     },
   );

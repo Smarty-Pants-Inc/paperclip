@@ -5,6 +5,7 @@ import { and, eq, isNotNull } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { recordedBefore } from "../../__tests__/helpers/recorded-before.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { reconcileAbandonedExecutionControl } from "../execution-control-reconciliation.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -50,11 +51,12 @@ describeEmbeddedPostgres("a server killed while its start uploads into the sandb
     };
     void t.say(GO, { refreshTools: true }, other.wakeup).catch(() => undefined);
     await expect.poll(() => killed, { timeout: 60_000, message: "the start was cut off during an upload" }).toBe(true);
-    const [good, cutOff] = (await t.runs()).slice(-2);
+    const [good, cutOff] = (await t.runs()).slice(-2), stillThere = await recordedBefore(t);
     const since = (goodRunId: string, currentRunId: string) => startsSince(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId,
       normalizedSessionId: good!.nativeSessionId!, goodRunId, currentRunId });
-    // After the last good run: nothing but this start, then only a start without a Runner. After the first one: a turn.
-    expect(await Promise.all([since(good!.id, cutOff!.id), since(good!.id, good!.id), since((await t.runs())[0]!.id, cutOff!.id)])).toEqual(["none", "undelivered", "other"]);
+    // After the last good run: nothing but this start. Nobody has ended it yet, so for any other start it may still launch a Runner.
+    // After the first one: a turn.
+    expect(await Promise.all([since(good!.id, cutOff!.id), since(good!.id, good!.id), since((await t.runs())[0]!.id, cutOff!.id)])).toEqual(["none", "other", "other"]);
     // This server's periodic work, a minute later each time. The dead server's hold on the run ends by the clock.
     let minute = 0;
     await expect.poll(async () => {
@@ -82,5 +84,6 @@ describeEmbeddedPostgres("a server killed while its start uploads into the sandb
     expect(await t.runs()).toHaveLength(3);
     expect((await t.runs()).at(-1)!.status).toBe("succeeded");
     if (box === "asleep") expect(t.boxes.size, "the same sandbox").toBe(1);
+    await stillThere();
   }, 400_000);
 });

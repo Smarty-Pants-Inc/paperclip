@@ -969,6 +969,12 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       const path = (await readdir(files, { recursive: true })).find(name => name.endsWith("pi-sessions/model/session.jsonl"));
       return path ? readFile(join(files, path), "utf8") : null;
     })),
+    /** Every conversation's file in each box: a new conversation has one of its own beside the old one's. */
+    allHistories: () => Promise.all(Array.from({ length: made }, async (_, n) => {
+      const files = join(root, `b${n}`, "files");
+      const paths = (await readdir(files, { recursive: true })).filter(name => name.endsWith("pi-sessions/model/session.jsonl"));
+      return Promise.all(paths.sort().map(path => readFile(join(files, path), "utf8")));
+    })),
     /** How often these words reached the model. */
     heard: async (words: string) => (await model()).filter(e => e.event === "turn" && e.text!.includes(words)).length,
     holds: () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)),
