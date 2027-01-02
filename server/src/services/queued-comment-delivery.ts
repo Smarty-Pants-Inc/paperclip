@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { agentDirectionCommentIds } from "./agent-direction.fork.js";
-import { crashInputReturnedSql } from "./native-runtime/crash-input-returned.fork.js";
+import { commentsAlongIds, crashInputReturnedSql } from "./native-runtime/crash-input-returned.fork.js";
 import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   issueThreadInteractions, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
@@ -25,9 +25,10 @@ export async function undeliveredLegacyUserCommentIds(
   if (authorUserId) {
     return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, and(signedInAuthorSql(), eq(issueComments.authorUserId, authorUserId))!);
   }
-  // Fork: a comment by which another agent broke this one's turn off is owed as a person's message is.
-  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql(),
-    others => agentDirectionCommentIds(db, { companyId, issueId, agentId, commentIds: others }));
+  // Fork: a comment by which another agent broke this one's turn off is owed as a person's message is. So is one that went with a person's after a crash.
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql(), async others => [
+    ...await agentDirectionCommentIds(db, { companyId, issueId, agentId, commentIds: others }),
+    ...await commentsAlongIds(db, { companyId, issueId, agentId, commentIds: others })]);
 }
 
 export async function undeliveredPersonCommentIds(

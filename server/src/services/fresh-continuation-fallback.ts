@@ -55,7 +55,7 @@ import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWrit
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
-import { commentGoesFirst, commentsOfFallenOpening, saveCommentsAgain } from "./native-runtime/comment-after-crash.fork.js";
+import { commentGoesFirst, commentsOfFallenOpening, goingWithAPerson, saveCommentsAgain } from "./native-runtime/comment-after-crash.fork.js";
 import { transferRetryAt } from "./native-runtime/transfer-retry-at.fork.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
@@ -1477,6 +1477,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
     ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
   if (hourlyBackoff && !personDelivery) return hourlyBackoff;
+  // Fork: a person's comment passes the limit, and the agents' comments that come back with it get no run of their own there.
+  const comingBack = again && hourlyBackoff ? goingWithAPerson(again, run.responsibleUserId) : again;
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
@@ -1631,7 +1633,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // of its own. Distinguish that decision from the existing lease-only keep.
     ...(restart ? { restartWithoutSavedInput: true } : {}),
     ...(newWork ? { awaitedTasksDone: true } : {}),
-    ...(again ? { commentAgain: again.map(one => one.wakeId) } : {}),
+    ...(comingBack ? { commentAgain: comingBack.map(one => one.wakeId),
+      commentAlong: comingBack.flatMap(one => one.along?.flatMap(other => other.ids) ?? []) } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && (again ? personDelivery : personInput) ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     ...(preTurnWriter && !otherAnswer ? { preTurnWriter } : {}),
@@ -1722,7 +1725,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
   }
-  if (again) await saveCommentsAgain(tx, run, issue.id, primaryId, again, now);
+  if (comingBack) await saveCommentsAgain(tx, run, issue.id, primaryId, comingBack, now);
   // Fork: only the successfully released, unchanged writer can return its
   // stopped box. Do not promote a fenced, replaced or unrecovered source.
   if (!spent && !otherAnswer && signInWriter && retired && retired.authority.location && retired.authority.snapshotId) {
