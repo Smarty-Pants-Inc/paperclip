@@ -8,7 +8,7 @@ import {
   type ObjectJournalIOPriority,
   type ObjectJournalWriter,
 } from "./object-byte-journal.js";
-import { deriveLocalEncryptedInstanceSecret } from "../secrets/local-encrypted-provider.js";
+import { deriveLocalEncryptedInstanceSecret, deriveLocalEncryptedInstanceSecretsForReading } from "../secrets/local-encrypted-provider.js";
 import type { StorageProvider } from "../storage/types.js";
 
 const CHUNK_BYTES = 1024 * 1024;
@@ -70,12 +70,11 @@ export function createProviderTraceObjectStore(
     if (!match) throw new Error("invalid_object_trace_ref");
     return ["native", "rehydration"].map((channel, i) => {
       const root = `${prefix}/segments-v1/${match[1]}/${match[2]}/${match[3]}/${channel}`;
-      const key = Buffer.from(
-        deriveLocalEncryptedInstanceSecret(`provider-trace:${root}`, process.env, {
-          allowCreate: false,
-        }),
-        "base64url",
-      );
+      // Fork: the first key encrypts. The others open what was stored before a change of the master key.
+      const keys = deriveLocalEncryptedInstanceSecretsForReading(`provider-trace:${root}`, { allowCreate: false, retired: true })
+        .map((secret) => Buffer.from(secret, "base64url"));
+      const key = keys[0]!;
+      let opened = 0;
       const aad = Buffer.from(root);
       const journal = createObjectByteJournal({
         provider,
@@ -90,10 +89,21 @@ export function createProviderTraceObjectStore(
         },
         async decode(bytes) {
           if (bytes.length < 28) throw new Error("invalid_encrypted_trace_object");
-          const cipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12));
-          cipher.setAAD(aad);
-          cipher.setAuthTag(bytes.subarray(12, 28));
-          return Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]);
+          let failure: unknown;
+          // Objects of one trace mostly share a key, so the last one that fitted is tried first.
+          for (const index of new Set([opened, ...keys.keys()])) {
+            try {
+              const cipher = createDecipheriv("aes-256-gcm", keys[index]!, bytes.subarray(0, 12));
+              cipher.setAAD(aad);
+              cipher.setAuthTag(bytes.subarray(12, 28));
+              const plain = Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]);
+              opened = index;
+              return plain;
+            } catch (error) {
+              failure ??= error;
+            }
+          }
+          throw failure;
         },
       });
       return { journal, path: i === 0 ? filePath : `${filePath}.rehydration` };

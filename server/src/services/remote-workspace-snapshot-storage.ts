@@ -346,7 +346,10 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
   const publish = async (attempt: UploadAttempt) => {
     const updated = await input.db.transaction(async tx => {
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${input.workspaceId}`);
-      return (await tx.update(executionWorkspaceSnapshots).set({ ...attempt, status: "uploaded", updatedAt: new Date() })
+      // Fork: a change of the secrets master key may have encrypted this attempt's key again since it was read.
+      const [now] = await tx.select({ metadata: executionWorkspaceSnapshots.metadata }).from(executionWorkspaceSnapshots).where(scope(input)).for("update");
+      const recorded = Array.isArray(now?.metadata?.uploads) ? (now.metadata.uploads as UploadAttempt[]).find(upload => upload.objectKey === attempt.objectKey) : undefined;
+      return (await tx.update(executionWorkspaceSnapshots).set({ ...attempt, key: recorded?.key ?? attempt.key, status: "uploaded", updatedAt: new Date() })
         .where(and(scope(input), eq(executionWorkspaceSnapshots.status, "pending"))).returning())[0];
     });
     const winning = updated ?? (await input.db.select().from(executionWorkspaceSnapshots).where(scope(input)))[0];

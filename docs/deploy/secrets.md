@@ -222,7 +222,59 @@ npx paperclipai secrets doctor --company-id <company-id>
 |----------|-------------|
 | `PAPERCLIP_SECRETS_MASTER_KEY` | 32-byte key as base64, hex, or raw string |
 | `PAPERCLIP_SECRETS_MASTER_KEY_FILE` | Custom key file path |
+| `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY` | Keys that only open what they encrypted, separated by commas (base64 or hex). Used while the master key is changed |
 | `PAPERCLIP_SECRETS_STRICT_MODE` | Set to `true` to enforce secret refs |
+
+## Changing the Master Key
+
+You can change the master key while the instance runs. Two keys are in use for that time: one encrypts, and both open.
+
+**Keep the old key for good.** Database backups from before the change open only with it. It is also the way out if
+anything does not open afterwards: put it back in `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY` and restart. Nothing is lost
+while you have both keys.
+
+Each encrypted value names its key by a short fingerprint. A server logs the names of its keys when it starts
+(`Secrets master keys of this server`). It refuses to start without a key that still has data.
+
+**Before you begin:** let no other program of this release write to the database, such as an import of workspaces.
+Settle waiting tool calls if `PAPERCLIP_TOOL_ACTION_SIGNING_SECRET` is not set (see below).
+
+1. **Let every server read the new key.** Put it in `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY` and restart each server.
+   The old key still encrypts. Go on only when every server runs this release and logs the same two names. Look on the
+   machines themselves that no server of an older release is left. An idle one can be invisible in the database.
+2. **Swap the two.** The new key goes in `PAPERCLIP_SECRETS_MASTER_KEY`, the old one in
+   `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY`. Restart the servers one after another.
+3. **Encrypt the older values again.** Run the program with the servers' environment, and the servers' database role in
+   `DATABASE_URL`. It does not begin while a server still encrypts with the old key.
+
+   ```sh
+   node server/dist-runtime/secrets-master-key.mjs count
+   node server/dist-runtime/secrets-master-key.mjs encrypt-again --megabytes-per-second=20
+   ```
+
+   It works in short transactions and prints counts only. You can stop it at any time and start it again. Exit code 3
+   means that values in use were left for later (`leftForLater`): run it again.
+4. **Restart the servers once more, with both keys.** A server that ran during step 3 can still hold an older value in
+   memory and write it back.
+5. **Retire the old key.** Look on the machines again, as in step 1. Then
+   `node server/dist-runtime/secrets-master-key.mjs retire` refuses while a value, a running turn, a moved saved state, a
+   file on a server's disk or a server can still need the old key, and says which. If it finds values again, repeat
+   steps 3 and 4. After it, remove `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY` and restart the servers.
+
+**To go back before step 5,** swap the two settings again and do steps 2 to 5 the other way round. An older release knows
+one key only, so finish the way back first. Run traces that were written in between open only on this release.
+
+**To go back after step 5,** first run `secrets-master-key.mjs accept-key --key=<name of the old key>` with the old key in
+`PAPERCLIP_SECRETS_MASTER_KEY` and the new one in `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY`. Without that, no server starts
+with a retired key as the writing one.
+
+**Waiting tool calls.** Without `PAPERCLIP_TOOL_ACTION_SIGNING_SECRET`, tool calls that wait for approval and tasks at
+outside MCP servers are protected with a secret derived from the master key. A change of the key, and setting this secret
+for the first time, both make the waiting ones invalid. Settle them first.
+
+**A lost key.** If the earlier key is gone for good, what it encrypted can't be opened any more. The server names the
+command that lets it start without that key: `secrets-master-key.mjs accept-key --key=<name of the current key>`. It
+refuses while a running server still has the earlier key.
 
 ## Strict Mode
 

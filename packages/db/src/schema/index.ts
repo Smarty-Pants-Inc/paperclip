@@ -334,6 +334,7 @@ export { toolConnectionContentDeletions } from "./tool_connection_content_deleti
 export { issueConnectionContentDeletions } from "./issue_connection_content_deletions.js";
 export { storedObjectDeletions } from "./stored_object_deletions.js";
 export { googlePendingRevocations } from "./google_pending_revocations.js";
+export { secretsMasterKeys, secretsMasterKeyServers } from "./secrets_master_keys.js";
 export * from "./plugin_connector_legacy_access.js";
 export {
   agentSetupProgress,

@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { resolveDefaultSecretsKeyFilePath } from "../home-paths.js";
@@ -9,7 +9,7 @@ import type {
   SecretProviderValidationResult,
   StoredSecretVersionMaterial,
 } from "./types.js";
-import { badRequest } from "../errors.js";
+import { badRequest, HttpError } from "../errors.js";
 import { SecretProviderClientError } from "./types.js";
 
 interface LocalEncryptedMaterial extends StoredSecretVersionMaterial {
@@ -17,10 +17,12 @@ interface LocalEncryptedMaterial extends StoredSecretVersionMaterial {
   iv: string;
   tag: string;
   ciphertext: string;
+  /** Fork: which master key encrypted this, as masterKeyId() names it. Material from before key changes has none. */
+  keyId?: string;
 }
 
 export type LocalEncryptedKeyEnv = Partial<Record<
-  "PAPERCLIP_SECRETS_MASTER_KEY" | "PAPERCLIP_SECRETS_MASTER_KEY_FILE", string | undefined
+  "PAPERCLIP_SECRETS_MASTER_KEY" | "PAPERCLIP_SECRETS_MASTER_KEY_FILE" | "PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY", string | undefined
 >>;
 
 function resolveMasterKeyFilePath(env: LocalEncryptedKeyEnv = process.env) {
@@ -55,6 +57,47 @@ export function isValidLocalEncryptedMasterKey(raw: string): boolean {
   return decodeMasterKey(raw) !== null;
 }
 
+/** Whether a key is configured or on disk. Says nothing about whether it is valid or the right one. */
+export function localEncryptedMasterKeyPresent(env: LocalEncryptedKeyEnv = process.env): boolean {
+  return Boolean(env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()) || existsSync(resolveMasterKeyFilePath(env));
+}
+
+// Fork: set once by the server's startup (master-key-startup.fork.ts). From then on a missing key is a lost key.
+let keyCreationClosed = false;
+
+/** From here on this process never makes a master key. With `createNow` it first makes the one a new instance needs. */
+export function closeLocalEncryptedMasterKeyCreation(options: { createNow: boolean }): void {
+  try {
+    if (options.createNow) loadOrCreateMasterKey();
+  } finally {
+    keyCreationClosed = true;
+  }
+}
+
+/** Fork: a short name for a master key. It identifies the key and does not reveal it. */
+export function masterKeyId(key: Uint8Array): string {
+  return createHash("sha256").update(key).digest("hex").slice(0, 12);
+}
+
+/** Fork: keys that open what they encrypted and never encrypt anything new, for the time of a key change. */
+function readOnlyMasterKeys(env: LocalEncryptedKeyEnv = process.env): Buffer[] {
+  return (env.PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY ?? "").split(/[\s,]+/).filter(Boolean).map((raw) => {
+    const key = decodeMasterKey(raw);
+    if (!key) throw badRequest("Invalid PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY (expected 32-byte base64 or 64-char hex keys, separated by commas)");
+    return key;
+  });
+}
+
+/** Fork: the key that encrypts comes first, then the read-only ones. */
+function withReadOnlyKeys(masterKey: Buffer, env?: LocalEncryptedKeyEnv): Buffer[] {
+  return [masterKey, ...readOnlyMasterKeys(env).filter((key) => !key.equals(masterKey))];
+}
+
+/** Fork: the names of this server's keys, the one that encrypts first. Never makes a key. */
+export function localEncryptedMasterKeyIds(env: LocalEncryptedKeyEnv = process.env): string[] {
+  return withReadOnlyKeys(loadOrCreateMasterKey(false, env), env).map(masterKeyId);
+}
+
 function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = process.env, options:{readOnly?:boolean}={}): Buffer {
   const envKeyRaw = env.PAPERCLIP_SECRETS_MASTER_KEY;
   if (envKeyRaw && envKeyRaw.trim().length > 0) {
@@ -81,6 +124,11 @@ function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = p
   }
 
   if (!allowCreate||options.readOnly) throw new Error(`Secrets master key file is missing: ${keyPath}`);
+  if (keyCreationClosed) {
+    throw new HttpError(503, "The secrets master key is missing, so this could not be encrypted. This server does not make a new key, because a new "
+      + "one could not open what is already encrypted. Set PAPERCLIP_SECRETS_MASTER_KEY, or put the key file back, with the same key as before.",
+    { code: "secrets_master_key_missing" });
+  }
   const dir = path.dirname(keyPath);
   mkdirSync(dir, { recursive: true });
   const generated = randomBytes(32);
@@ -104,6 +152,39 @@ function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = p
 export function deriveLocalEncryptedInstanceSecret(purpose: string, env: LocalEncryptedKeyEnv = process.env, options: { allowCreate?: boolean;readOnly?:boolean } = {}): string {
   return Buffer.from(hkdfSync("sha256", loadOrCreateMasterKey(options.readOnly?false:options.allowCreate ?? true, env,{readOnly:options.readOnly}), Buffer.alloc(0),
     `paperclip:instance-secret:v1\0${purpose}`, 32)).toString("base64url");
+}
+
+// Fork: HKDF's first half. It leads to every secret derived from a master key and opens nothing the key itself encrypted.
+const derivationRoot = (masterKey: Uint8Array) => createHmac("sha256", Buffer.alloc(32)).update(masterKey).digest();
+const deriveFromRoot = (root: Uint8Array, purpose: string) =>
+  createHmac("sha256", root).update(`paperclip:instance-secret:v1\0${purpose}`).update(Buffer.from([1])).digest("base64url");
+
+/** Fork: the derivation roots of this server's keys, by key name. Kept, encrypted, when a key is retired. */
+export function localEncryptedDerivationRoots(options: { allowCreate?: boolean } = {}): Map<string, Buffer> {
+  return new Map(withReadOnlyKeys(loadOrCreateMasterKey(options.allowCreate ?? false)).map((key) => [masterKeyId(key), derivationRoot(key)]));
+}
+
+let retiredDerivationRoots: Buffer[] = [];
+/** Fork: set at startup. What a retired key's derived secrets encrypted for good, such as run traces, stays readable. */
+export function setRetiredDerivationRoots(roots: Buffer[]): void {
+  retiredDerivationRoots = roots;
+}
+
+/**
+ * Fork: a derived secret as each key of this server gives it, the encrypting key's first. New values use the first one.
+ * A value from before a key change is recognised by one of the others. `retired` adds keys the server no longer has.
+ */
+export function deriveLocalEncryptedInstanceSecretsForReading(purpose: string, options: { allowCreate?: boolean; retired?: boolean } = {}): string[] {
+  const roots = [...localEncryptedDerivationRoots({ allowCreate: options.allowCreate ?? true }).values(), ...(options.retired ? retiredDerivationRoots : [])];
+  return [...new Set(roots.map((root) => deriveFromRoot(root, purpose)))];
+}
+
+/** Fork: the name of the key of this server that opens this material, or null when none does. */
+export function localEncryptedMasterKeyIdOf(material: StoredSecretVersionMaterial, env: LocalEncryptedKeyEnv = process.env): string | null {
+  for (const key of withReadOnlyKeys(loadOrCreateMasterKey(false, env), env)) {
+    try { decryptBytesValue(key, asLocalEncryptedMaterial(material)).fill(0); return masterKeyId(key); } catch { /* another key's */ }
+  }
+  return null;
 }
 
 function enforceKeyFilePermissionsBestEffort(keyPath: string) {
@@ -133,6 +214,11 @@ function prepareManagedVersion(value: string): PreparedSecretVersion {
 }
 
 async function inspectLocalEncryptedHealth(): Promise<SecretProviderHealthCheck> {
+  try {
+    readOnlyMasterKeys();
+  } catch (err) {
+    return { provider: "local_encrypted", status: "error", message: err instanceof Error ? err.message : String(err) };
+  }
   const envKeyRaw = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
   if (envKeyRaw && envKeyRaw.trim().length > 0) {
     if (!decodeMasterKey(envKeyRaw)) {
@@ -156,6 +242,14 @@ async function inspectLocalEncryptedHealth(): Promise<SecretProviderHealthCheck>
   }
 
   const keyPath = resolveMasterKeyFilePath();
+  if (!existsSync(keyPath) && keyCreationClosed) {
+    return {
+      provider: "local_encrypted",
+      status: "error",
+      message: `Secrets master key file is missing: ${keyPath}. Put the same key back; this server does not make a new one.`,
+      details: { keySource: "file", keyFilePath: keyPath },
+    };
+  }
   if (!existsSync(keyPath)) {
     return {
       provider: "local_encrypted",
@@ -229,6 +323,7 @@ function encryptBytesValue(masterKey: Buffer, plain: Buffer): LocalEncryptedMate
   const tag = cipher.getAuthTag();
   return {
     scheme: "local_encrypted_v1",
+    keyId: masterKeyId(masterKey),
     iv: iv.toString("base64"),
     tag: tag.toString("base64"),
     ciphertext: ciphertext.toString("base64"),
@@ -250,7 +345,7 @@ function decryptBytesValue(masterKey: Buffer, material: LocalEncryptedMaterial):
     const final = decipher.final();
     return final.length === 0 ? decrypted : Buffer.concat([decrypted, final]);
   } catch (err) {
-    const keyFingerprint = createHash("sha256").update(masterKey).digest("hex").slice(0, 12);
+    const keyFingerprint = masterKeyId(masterKey);
     throw new Error(
       `Secret decryption failed (master key fingerprint: ${keyFingerprint}). ` +
         `This usually means the master key does not match the key used to encrypt the secret. ` +
@@ -259,8 +354,18 @@ function decryptBytesValue(masterKey: Buffer, material: LocalEncryptedMaterial):
   }
 }
 
-function decryptValue(masterKey: Buffer, material: LocalEncryptedMaterial): string {
-  return decryptBytesValue(masterKey, material).toString("utf8");
+/** Fork: opens material with the key it names. Material without a name is tried with each key; only the right one opens it. */
+function decryptWithKeys(keys: readonly Buffer[], material: LocalEncryptedMaterial): Buffer {
+  const candidates = typeof material.keyId === "string" ? keys.filter((key) => masterKeyId(key) === material.keyId) : keys;
+  if (candidates.length === 0) {
+    throw new Error(`Secret decryption failed. This value was encrypted with the secrets master key ${material.keyId}, which this server does not have. `
+      + "Add that key to PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY.");
+  }
+  let failure: unknown;
+  for (const key of candidates) {
+    try { return decryptBytesValue(key, material); } catch (err) { failure ??= err; }
+  }
+  throw failure;
 }
 
 function asLocalEncryptedMaterial(value: StoredSecretVersionMaterial): LocalEncryptedMaterial {
@@ -291,6 +396,7 @@ function resolveLocalEncryptedValue<T>(operation: () => T): T {
 }
 
 const LOCAL_ENCRYPTED_MASTER_KEY = Symbol("local_encrypted_master_key");
+const LOCAL_ENCRYPTED_READ_ONLY_KEYS = Symbol("local_encrypted_read_only_keys");
 
 /** Reuse one resolved key within a single batch; reload it for the next operation. */
 export function createLocalEncryptedCipher(mode: "read" | "write",options:{readOnly?:boolean}={}) {
@@ -298,8 +404,10 @@ export function createLocalEncryptedCipher(mode: "read" | "write",options:{readO
   const masterKey = mode === "write"
     ? loadOrCreateMasterKey()
     : resolveLocalEncryptedValue(() => loadOrCreateMasterKey(false,process.env,options));
+  const readKeys = resolveLocalEncryptedValue(() => withReadOnlyKeys(masterKey));
   return {
     [LOCAL_ENCRYPTED_MASTER_KEY]: masterKey,
+    [LOCAL_ENCRYPTED_READ_ONLY_KEYS]: readKeys.slice(1),
     encrypt(value: string): StoredSecretVersionMaterial {
       return encryptValue(masterKey, value);
     },
@@ -307,10 +415,10 @@ export function createLocalEncryptedCipher(mode: "read" | "write",options:{readO
       return encryptBytesValue(masterKey, plain);
     },
     decrypt(material: StoredSecretVersionMaterial): string {
-      return resolveLocalEncryptedValue(() => decryptValue(masterKey, asLocalEncryptedMaterial(material)));
+      return resolveLocalEncryptedValue(() => decryptWithKeys(readKeys, asLocalEncryptedMaterial(material)).toString("utf8"));
     },
     decryptBytes(material: StoredSecretVersionMaterial): Buffer {
-      return resolveLocalEncryptedValue(() => decryptBytesValue(masterKey, asLocalEncryptedMaterial(material)));
+      return resolveLocalEncryptedValue(() => decryptWithKeys(readKeys, asLocalEncryptedMaterial(material)));
     },
   };
 }
@@ -325,6 +433,12 @@ export function copyLocalEncryptedCipherKey(
 ): Uint8Array | null {
   const key = (cipher as { [LOCAL_ENCRYPTED_MASTER_KEY]?: Buffer })[LOCAL_ENCRYPTED_MASTER_KEY];
   return key ? new Uint8Array(key) : null;
+}
+
+/** Fork: independent copies of the cipher's read-only keys, for the same worker pools. */
+export function copyLocalEncryptedCipherReadOnlyKeys(cipher: ReturnType<typeof createLocalEncryptedCipher>): Uint8Array[] {
+  const keys = (cipher as { [LOCAL_ENCRYPTED_READ_ONLY_KEYS]?: Buffer[] })[LOCAL_ENCRYPTED_READ_ONLY_KEYS] ?? [];
+  return keys.map((key) => new Uint8Array(key));
 }
 
 export const localEncryptedProvider: SecretProviderModule = {

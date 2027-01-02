@@ -88,4 +88,4 @@ export {
   type ProcessDatabasePoolBudget,
   type ProcessDatabasePoolBudgetSource,
 } from "./pool-budget.js";
-export { databaseStatementCount } from "./statement-count.js";
+export { databaseStatementCount, recordDatabaseStatement } from "./statement-count.js";
