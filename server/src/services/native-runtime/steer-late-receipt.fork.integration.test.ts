@@ -99,7 +99,7 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     await expect.poll(async () => (await read()).queueId, { timeout: 20_000 }).toBeTruthy();
     const { queueId, revision, entries } = await read();
     const pressed = [{ issue: issue!, actor, queueId: queueId!, revision, targetRunId: run.id, commentId: entries[0]!.comment.id }, { userId: person, source: "session" } as never] as const;
-    return { pressed, press: () => createBoardQueuedCommentSteering(t.db)(...pressed)
+    return { pressed, press: (db = t.db) => createBoardQueuedCommentSteering(db)(...pressed)
       .then(() => "steered", error => String(error.code ?? error.details?.code ?? error.message)) };
   }
 
@@ -113,8 +113,11 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     expect([(await t.steers()).length, await steered()]).toEqual([1, [[nameOf(person), "pending"]]]);
     return run;
   }
-  const waiting = async () => (await t.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, t.companyId),
-    eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${t.issueId}`))).length;
+  const deferred = () => t.db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, t.companyId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${t.issueId}`));
+  const waiting = async () => (await deferred()).length;
+  const steeringActivity = () => t.db.select({ actor: activityLog.actorId, details: activityLog.details }).from(activityLog)
+    .where(and(eq(activityLog.companyId, t.companyId), eq(activityLog.entityId, t.issueId), eq(activityLog.action, "issue.queued_comment_steered")));
   const heardOnce = async (run: { id: string }) => {
     expect((await finish()).map(row => [row.id, row.status, nameOf(row.responsibleUserId)])).toEqual([[run.id, "succeeded", "Ben"]]);
     expect(await delivered()).toEqual({ steered: 1, opened: 0 });
@@ -129,18 +132,16 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     await t.release("steer");
     await expect.poll(waiting, { timeout: 20_000 }).toBe(0);
     await heardOnce(run);
-    const activity = await t.db.select({ actor: activityLog.actorId, details: activityLog.details }).from(activityLog)
-      .where(and(eq(activityLog.companyId, t.companyId), eq(activityLog.entityId, t.issueId), eq(activityLog.action, "issue.queued_comment_steered")));
-    expect(activity).toMatchObject([{ actor: t.owner, details: { commentId: comment.id, targetRunId: run.id, duplicate: false } }]);
+    expect(await steeringActivity()).toMatchObject([{ actor: t.owner, details: { commentId: comment.id, targetRunId: run.id, duplicate: false } }]);
   }, 200_000);
 
   boxIt("waits no longer once the model has taken it, also when the press of Steer has given up", async () => {
     const run = await pressGivesUp();
     await t.release("steer");
-    await expect.poll(waiting, { timeout: 15_000 }).toBe(0);
+    await expect.poll(steeringActivity, { timeout: 15_000 })
+      .toMatchObject([{ actor: ben, details: { targetRunId: run.id, duplicate: false } }]);
+    expect(await waiting()).toBe(0);
     expect(await steered()).toEqual([["Ben", "accepted"]]);
-    expect(await t.db.select({ actor: activityLog.actorId, details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, t.companyId),
-      eq(activityLog.entityId, t.issueId), eq(activityLog.action, "issue.queued_comment_steered")))).toMatchObject([{ actor: ben, details: { targetRunId: run.id, duplicate: false } }]);
     await heardOnce(run);
   }, 200_000);
 
@@ -218,36 +219,35 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
   // On servers that share the work the end of the run waits for this: there the press settles it under the lock of the run's owner.
   boxIt("goes on waiting when its press would settle it only after the end of the run", async () => {
     await isChat();
-    const run = await annasTurn(), locker = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
+    const run = await annasTurn();
     await t.hold("steer");
-    await writes(t.owner, WORDS);
-    const said = (await pageOf(t.owner, run)).press();
-    await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
-    // The model has it, and what settles the press hangs at the task. Everybody else's questions are answered.
-    await locker.execute(sql`begin`);
-    await locker.execute(sql`select id from issues where id = ${t.issueId} for update`);
-    await t.release("steer");
-    await expect.poll(async () => (await receipts(run)).length, { timeout: 15_000 }).toBe(1);
-    const hanging = async () => await t.db.execute(sql`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`) as unknown as Array<{ pid: number }>;
-    // The two that follow the receipt: whose run it is now, and the queue.
-    await expect.poll(async () => (await hanging()).length, { timeout: 8_000 }).toBe(2);
-    const hung = await hanging();
-    for (const { pid } of hung) process.kill(pid, "SIGSTOP");
+    const comment = await writes(t.owner, WORDS);
+    const page = await pageOf(t.owner, run);
+    const sender = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
     try {
-      await locker.execute(sql`rollback`);
-      await locker.$client.end();
-      // Nothing of this agent starts after the turn.
-      await t.db.update(agents).set({ status: "paused", pauseReason: "budget", pausedAt: new Date() }).where(eq(agents.id, t.agentId));
-      await t.release("answer");
-      await expect.poll(async () => (await t.runs())[0]!.status, { timeout: 60_000 }).toBe("succeeded");
-      await expect.poll(async () => (await t.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, run.id)))[0]?.status, { timeout: 20_000 }).toBe("completed");
-      expect(await waiting()).toBe(1);
-    } finally { for (const { pid } of hung) process.kill(pid, "SIGCONT"); }
-    expect(await said).toBe("queued_comment_stale_target");
-    // The press looks once more, without waiting for it. Then the agent may work again.
-    await expect.poll(async () => (await steered())[0]?.[1]).toBe("accepted");
-    await settleLateSteers(t.db, { companyId: t.companyId, issueId: t.issueId });
-    expect(await waiting()).toBe(1);
+      const said = page.press(sender);
+      await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
+      // The model has the message. Hold only the sender's connection, before either
+      // receipt transaction can lock the issue. The run uses its own pool.
+      const connection = await sender.$client.reserve();
+      try {
+        await t.release("steer");
+        await expect.poll(async () => (await receipts(run)).length, { timeout: 15_000 }).toBe(1);
+        // Nothing of this agent starts after the turn.
+        await t.db.update(agents).set({ status: "paused", pauseReason: "budget", pausedAt: new Date() }).where(eq(agents.id, t.agentId));
+        await t.release("answer");
+        await expect.poll(async () => (await t.runs())[0]!.status, { timeout: 60_000 }).toBe("succeeded");
+        await expect.poll(async () => (await t.db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, run.id)))[0]?.status, { timeout: 20_000 }).toBe("completed");
+        expect(await waiting()).toBe(1);
+      } finally { connection.release(); }
+      expect(await said).toBe("queued_comment_stale_target");
+      await expect.poll(async () => (await steered())[0]?.[1]).toBe("accepted");
+      await settleLateSteers(t.db, { companyId: t.companyId, issueId: t.issueId });
+      // The completed wake precedes the end-of-run check. It can spend the wake
+      // on a receipt and then restore it because no reply covered the message.
+      await t.heartbeat.drainActiveRunExecutions();
+      expect(await deferred()).toMatchObject([{ payload: { commentId: comment.id } }]);
+    } finally { await sender.$client.end(); }
   }, 200_000);
 
   boxIt.each([["is heard once", false], ["is taken together with the opening of a chat", true]] as const)("%s when the press comes to another server than the one that has the run", async (_name, chat) => {
