@@ -59,6 +59,7 @@ async function play(cur) {
     return end(cur);
   }
   const steers = take(), joined = steers.map((steer) => steer.name);
+  if (mode === "deleted") await ask("/delete"); // the report's text is refused from here on
   if (mode === "pair") { // the message's answer, then each task in a text of its own; the second task is opened again before
     const { tasks } = await ask("/reopen");
     final(1, joined, steers);

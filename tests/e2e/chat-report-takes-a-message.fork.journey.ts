@@ -22,7 +22,7 @@ type Case = { mode: string; three?: boolean; alone?: boolean };
 /** The case being played: what the scripted model asks the journey. */
 let current: {
   mode: string; reportTurns: number; working: () => void; go: Promise<void>; heard: Set<string>;
-  comments: () => Promise<Person[]>; reopen: () => Promise<object | void>; created: () => Promise<void>;
+  comments: () => Promise<Person[]>; reopen: () => Promise<object | void>; created: () => Promise<void>; remove: () => Promise<void>;
   /** Settles when the message that should open the report's turn is saved. */
   opening: Promise<void>; openedWith?: string;
 };
@@ -58,6 +58,7 @@ const journey = createHttpServer(async (request, response) => {
   else if (url.pathname === "/reopen") answer = await current.reopen() ?? {};
   else if (url.pathname === "/second") answer = { wanted: current.mode === "pair" };
   else if (url.pathname === "/created") await current.created();
+  else if (url.pathname === "/delete") await current.remove();
   else if (url.pathname === "/resume") await current.opening;
   response.setHeader("content-type", "application/json");
   response.end(JSON.stringify(answer));
@@ -169,6 +170,7 @@ const CASES: Record<string, Case> = {
   "a message in the opening, two texts": { mode: "two", three: true },
   "a message in the opening, the model forgets the report": { mode: "only", three: true },
   "a message in the opening, one text for both messages and then a note": { mode: "note", three: true },
+  "a message in the opening, the task is deleted and the report's text refused": { mode: "deleted", three: true },
   "the message joins the next try of a failed report": { mode: "fail-two" },
   "a failed report with nobody writing is reported by its repeat": { mode: "fail-alone", alone: true },
 };
@@ -207,6 +209,10 @@ for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one t
           const tasks = mode === "pair" ? await pair() : [];
           await send(api, "patch", `issues/${tasks[1]?.id ?? taskId}`, { status: "todo", assigneeAgentId: null });
           return { tasks: tasks.map(task => task.identifier) };
+        },
+        remove: async () => {
+          const response = await api.delete(`${server.origin}/api/issues/${taskId}`, { headers: { Origin: server.origin } });
+          expect(response.ok(), `delete: ${response.status()} ${await response.text()}`).toBe(true);
         },
         created: async () => { for (const task of await pair()) await send(api, "patch", `issues/${task.id}`, { status: "done" }); } };
       const replies = async () => (await comments()).filter(comment => comment.authorAgentId);
@@ -251,7 +257,7 @@ for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one t
         const history = page.getByTestId("task-chat-history-content");
         // A report whose task was opened again isn't saved, but its turn's text stays on the page beside the message's own
         // answer. There the saved replies are counted instead.
-        const reopened = mode.startsWith("reopen");
+        const reopened = mode.startsWith("reopen") || mode === "deleted";
         const seen = async () => {
           const text = reopened ? await answered() : await history.innerText();
           return expected.map(line => text.split(line).length - 1);
@@ -278,6 +284,8 @@ for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one t
           const report = all.find(reply => reply.body.includes("The ledgers are counted"))!;
           expect(all.find(reply => reply.body.includes("Answer for TWO."))!.createdByRunId).toBe(report.createdByRunId);
         }
+        // The refused text isn't saved, and the messages get their answer from a later turn.
+        if (mode === "deleted") expect(await answered()).not.toContain("The ledgers are counted");
         if (mode === "note") {
           const all = await replies(), notes = all.filter(reply => reply.body === "Those are today's figures.");
           expect(notes.map(note => note.createdByRunId)).toEqual([all.find(reply => reply.body.includes("Answer for TWO."))!.createdByRunId]);

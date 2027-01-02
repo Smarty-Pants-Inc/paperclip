@@ -39,7 +39,7 @@ import { createStorageService } from "../storage/service.js";
 
 type Backend = NonNullable<runs.HeartbeatServiceOptions["nativeSessionBackendFactory"]>;
 type Turn = { run: string; pid: number; opening: string; inbox: { id: string; text: string }[] };
-type Finish = "answer" | "fail" | "cancel" | "first-only" | "two answers" | "message, then report" | "message, then two reports" | "one answer for both, then a note";
+type Finish = "answer" | "fail" | "cancel" | "first-only" | "two answers" | "message, then report" | "message, then two reports";
 const shared = crossProcessWorkEnabled();
 const service = runs.heartbeatService;
 
@@ -93,19 +93,9 @@ function provider(db: Db, play: (turn: Turn, ending: () => void, cancelled: Prom
           if (finish === "message, then two reports") {
             yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
               text: "The planter is 30 cm wide.", answers: inbox.map(m => m.id) }, `${turnId}:final:b0`);
-            const reported = (row?.context?.chatCompletionUpdates as { identifier: string }[]).map(update => update.identifier).sort();
-            for (const [index, task] of reported.entries()) yield event("item.completed", { kind: "agentMessage",
+            for (const [index, task] of ["GRD-17", "GRD-19"].entries()) yield event("item.completed", { kind: "agentMessage",
               channel: "final", providerPhase: "final_answer", text: `Counted: [${task}](/GRD/issues/${task}).`, answers: [] },
               `${turnId}:final:b${index + 1}`);
-            yield event("turn.completed", { status: "completed" });
-            return;
-          }
-          // One text answers the opening and the joined message but names the joined one only, then a note names nothing.
-          if (finish === "one answer for both, then a note") {
-            yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
-              text: "The bench is oak. The planter is 30 cm wide.", answers: inbox.map(m => m.id) }, `${turnId}:final:b0`);
-            yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
-              text: "Those are today's figures.", answers: [] }, `${turnId}:final:b1`);
             yield event("turn.completed", { status: "completed" });
             return;
           }
@@ -365,32 +355,27 @@ if (process.argv[2] === "--report-server") {
       expect([row!.status, linked?.body]).toEqual(["delivered", "Counted: [GRD-7](/GRD/issues/GRD-7)."]);
     }, 120_000);
 
-    it.each(["answer", "one answer for both, then a note"] as const)("a report turn whose reply is '%s', without the task, leaves only the report owed", async reply => {
-      const taskId = randomUUID(), delivery = randomUUID(), next = hold(0);
-      let opening: string | undefined;
-      // The message comes while the report's turn opens its session, so that this turn always begins with it.
-      const plain = backend;
-      backend = execution => { const session = plain(execution); return { ...session, openSession: async input => {
-        opening ??= await send(words[1]!); return session.openSession(input); } }; };
-      await db.insert(issues).values({ id: taskId, companyId, identifier: reply === "answer" ? "GRD-8" : "GRD-9", title: "Garden task", status: "done", assigneeAgentId: agentId });
+    it("a report turn that answers its opening and a joined text, but not the task, leaves only the report owed", async () => {
+      const taskId = randomUUID(), delivery = randomUUID(), first = await ending(), next = hold(1);
+      await db.insert(issues).values({ id: taskId, companyId, identifier: "GRD-8", title: "Garden task", status: "done", assigneeAgentId: agentId });
       await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
       await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
-      await start();
       await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(delivery);
-      const report = await turn(0);
+      const opening = await send(words[1]!);
+      first();
+      const report = await turn(1);
       await send(words[2]!); await look();
       expect(inputs(report)).toEqual([words[1], words[2]]);
-      next(reply);
+      next();
       // The opening is answered by this reply too: it isn't asked a second time.
-      expect(await settled()).toEqual([[words[1], words[2]]]);
+      expect((await settled()).slice(1)).toEqual([[words[1], words[2]]]);
       expect((await conversationOwedInputs(db, companyId, [issueId])).has(issueId)).toBe(false);
-      expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [opening!] })).toEqual(new Set([opening]));
+      expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [opening] })).toEqual(new Set([opening]));
       const [owed] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, delivery));
       expect(owed!.status).not.toBe("delivered");
     }, 120_000);
 
-    it.each(["the task is opened again", "the report's text is refused"])("a message in a report's turn is answered once when %s", async why => {
-      const refused = why === "the report's text is refused";
+    it("a report whose task is opened again answers the message that joined it, and holds no later turn", async () => {
       const taskId = randomUUID(), delivery = randomUUID(), finish = hold(0);
       await db.insert(issues).values({ id: taskId, companyId, title: "Garden task", status: "done", assigneeAgentId: agentId });
       await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
@@ -400,37 +385,33 @@ if (process.argv[2] === "--report-server") {
       const report = await turn(0);
       await send(words[0]!); await look();
       expect(inputs(report)).toEqual(["", words[0]]);
-      // A delivery that was given up refuses the turn's text. A task that was opened again doesn't: its report is still posted.
-      if (refused) await db.update(chatCompletionDeliveries).set({ status: "exhausted" }).where(eq(chatCompletionDeliveries.id, delivery));
-      else await issueService(db).update(taskId, { status: "todo" });
+      // The report's text is refused from here on: the turn never gets a saved answer of its own.
+      await issueService(db).update(taskId, { status: "todo" });
       finish();
-      expect(await settled()).toEqual(refused ? [["", words[0]], [words[0]]] : [["", words[0]]]);
-      expect(await posted(report)).toEqual(refused ? [] : ["Garden reply."]);
-      // Under the posted report stands the line that its task is open again.
-      if (!refused) expect((await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)).orderBy(issueComments.createdAt))
-        .map(comment => comment.authorType)).toEqual(["user", "agent", "system"]);
+      // On this line the reply is posted all the same, with a line under it that the task is open again. So the message is answered.
+      expect(await settled()).toEqual([["", words[0]]]);
+      expect((await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)).orderBy(issueComments.createdAt)).map(comment => comment.authorType))
+        .toEqual(["user", "agent", "system"]);
       // The recovery worker's later pass over that turn, as it can come right after the message was given back.
       await ensureSteeredWakeRelease(db, { companyId, runId: report.run });
       await owner!.heartbeat.resumeDeferredExecutionReceipts({ companyId });
       expect(await steeredReleaseHoldsChat(db, companyId, issueId)).toBe(false);
     }, 120_000);
 
-    it.each([false, true])("two finished tasks, each reported in a text of its own, are each settled by that text (the second task is opened again: %s)", async reopened => {
-      const finish = hold(0), reports: string[] = [], tasks: string[] = [];
-      const [one, two] = reopened ? ["GRD-27", "GRD-29"] : ["GRD-17", "GRD-19"];
-      for (const identifier of [one, two]) {
+    it("two finished tasks, each reported in a text of its own, are each settled by that text", async () => {
+      const finish = hold(0), reports: string[] = [];
+      for (const identifier of ["GRD-17", "GRD-19"]) {
         const taskId = randomUUID(), delivery = randomUUID();
         await db.insert(issues).values({ id: taskId, companyId, identifier, title: "Garden task", status: "done", assigneeAgentId: agentId });
         await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
         await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
-        reports.push(delivery); tasks.push(taskId);
+        reports.push(delivery);
       }
       await start();
       await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(reports[0]!);
       const report = await turn(0);
       await send(words[0]!); await look();
       expect(inputs(report)).toEqual(["", words[0]]);
-      if (reopened) await issueService(db).update(tasks[1]!, { status: "todo" });
       finish("message, then two reports");
       expect(await settled()).toEqual([["", words[0]]]);
       const rows = await db.select({ status: chatCompletionDeliveries.status, body: issueComments.body }).from(chatCompletionDeliveries)
@@ -438,11 +419,8 @@ if (process.argv[2] === "--report-server") {
         .where(inArray(chatCompletionDeliveries.id, reports));
       // Both delivered, each by the text that links its task: neither is sent a second time.
       expect(rows.sort((a, b) => String(a.body).localeCompare(String(b.body)))).toEqual([
-        { status: "delivered", body: `Counted: [${one}](/GRD/issues/${one}).` },
-        { status: reopened ? "superseded" : "delivered", body: `Counted: [${two}](/GRD/issues/${two}).` }]);
-      // The line stands once, under the second report, and names only the task that was opened again.
-      const lines = (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system")))).map(line => line.body);
-      expect(lines).toEqual(reopened ? [`[${two}](/issues/${two}) has been opened again since.`] : []);
+        { status: "delivered", body: "Counted: [GRD-17](/GRD/issues/GRD-17)." },
+        { status: "delivered", body: "Counted: [GRD-19](/GRD/issues/GRD-19)." }]);
     }, 120_000);
 
     it.each(["first", "second", "twice"])("answer now: %s", async choice => {
