@@ -173,6 +173,8 @@ const say = frame => {
   if (holds && frame.method === "item/completed" && frame.params.item.type === "agentMessage") frame.params.item.phase = "final_answer";
   if (holds && frame.method === "turn/completed") frame.params.turn.status = "completed";
   if (frame.method === "turn/completed" && frame.params?.turn?.status !== "interrupted") {
+    if (existsSync(shared + "/closing")) process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: thread, turnId: frame.params.turn.id,
+      item: { id: "closing-" + randomUUID(), type: "agentMessage", phase: "final_answer", status: "completed", text: readFileSync(shared + "/closing", "utf8") } } }) + "\\n");
     write({ type: "message", message: { role: "assistant", content: stopped ? "Stopped." : "Checked." } });
     stopped = false;
     // With a history store Pi leaves beside the conversation where it is sealed.
@@ -640,6 +642,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     handsBack?: boolean;
     /** Commands run as an ordinary user: a file that its owner closed can't be read. */
     ordinaryUser?: boolean;
+    /** The model reports that its turn is over and what the task waits for: a message, or the check that is booked on it. */
+    waits?: "a message" | "a check";
+    /** The report also asks a person for a review. */
+    asksReview?: boolean;
     /** A stop is over when this is. */
     stop?: () => Promise<void> } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
@@ -715,12 +721,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
     // In one step: the model reads this file while the server goes on calling the box, and must never find it half written.
     const next = join(shared, `result-${randomUUID()}.json`), blocked = provider.result?.reportedWorkDisposition === "blocked";
-    await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: options.awaitReview ? "needs_review" : "done",
+    const { waits } = provider;
+    await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: waits ? "yielded" : options.awaitReview ? "needs_review" : "done",
       summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: !blocked,
         criteria: criteria.map(c => ({ criterionId: c.id, status: blocked ? "not_satisfied" : "satisfied", evidenceRefs: [] })),
         remainingWork: blocked ? [{ description: "What comes after the wait.", blocksCompletion: true }] : [] },
-      evidence: [], verification: [], artifacts: [], attentionRequests: options.awaitReview
-        ? [{ kind: "review", ownerClass: "human", summary: "Please review the monthly totals." }] : [], ...provider.result }));
+      evidence: [], verification: [], artifacts: [], attentionRequests: provider.asksReview ? [{ kind: "review", summary: "Please look at May.", ownerClass: "human" }] : options.awaitReview
+        ? [{ kind: "review", ownerClass: "human", summary: "Please review the monthly totals." }] : [],
+      ...(waits ? { continuation: { kind: waits === "a check" ? "monitor" : "response_wake", idempotencyKey: `waits-${contract.id}`, summary: "Goes on later." } } : {}), ...provider.result }));
     await rename(next, join(shared, "result.json"));
   }
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
@@ -958,6 +966,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: successor }));
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
+    /** Every turn from now on ends with this message; null: with its report alone, as before. */
+    closeWith: (text: string | null) => text === null ? rm(join(shared, "closing"), { force: true }) : writeFile(join(shared, "closing"), text),
     /** Another task of the same agent: from now on a person writes there. */
     workOn: (other: string) => { task = other; },
     /** The next turn runs into the tool-call limit. */
