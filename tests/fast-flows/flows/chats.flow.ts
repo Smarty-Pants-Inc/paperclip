@@ -134,7 +134,9 @@ const asks: Steps = async (x) => {
 const answers: Steps = async (x) => {
   await x.go(`/chats/${x.agent.id}`);
   await step(x, 'the question is there', () => waitsForAnswer(x));
-  await step(x, 'answered', async () => { await x.main.getByRole('radio', { name: 'Book club' }).first().click(); await button(x.main, NAME.submit).click(); await x.see(/Clarification received/); await expect(button(x.main, NAME.submit)).toHaveCount(0); });
+  const book = x.main.getByRole('radio', { name: 'Book club' }).first();
+  await step(x, 'chosen', async () => { await book.click(); await expect(book).toBeChecked(); await expect(button(x.main, NAME.submit)).toBeEnabled(); });
+  await step(x, 'answered', async () => { await button(x.main, NAME.submit).click(); await x.see(/Clarification received/); await expect(button(x.main, NAME.submit)).toHaveCount(0); });
   expect((await cards(x)).map((i: any) => [i.status, i.result.answers[0].optionIds])).toEqual([['answered', ['book']]]);
 };
 // an operator may not write to somebody else's agent, but has one of their own
