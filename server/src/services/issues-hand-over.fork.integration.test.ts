@@ -659,7 +659,10 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
   }, 90_000);
 
   // The question came out of a comment, so the answer's request names that comment too. Pause and Resume go through their route and worker.
-  it.each([1, 2, 3])("without a hand-over Mara's answer to the paused clerk is heard once, with %i pauses before he begins", async times => {
+  // "Sent" is the page's button on the saved answer, pressed in the first pause: the press is saved, and the clerk begins after the Resume.
+  it.each([["Mara's answer", MARA, null, 1], ["Mara's answer", MARA, null, 2], ["Mara's answer", MARA, null, 3], ["Mara's answer, sent by herself,", MARA, MARA, 2],
+    ["Mara's answer, sent by herself,", MARA, MARA, 3], ["Cleo's answer, sent by Ben,", CLEO, BEN, 2], ["Mara's answer, sent and then stopped by herself,", MARA, MARA, 2, true],
+  ] as Array<[string, string, string | null, number, boolean?]>)("without a hand-over %s to the paused clerk is heard once (given by %s, sent by %s), with %i pauses before he begins", async (_what, by, sender, times, stopped = false) => {
     const s = await scene(), outbox = questionResponseDeliveryService(s.db, { heartbeat: s.beat }), worker = configureAgentLifecycle(s.db, createLifecycleDriver(s.db, createPluginWorkerManager()));
     const actor = { type: "board", userId: MARA, companyIds: [s.company], source: "session", isInstanceAdmin: true };
     const app = express().use(express.json(), (req, _res, next) => { Object.assign(req, { actor }); next(); }).use("/api", agentRoutes(s.db), errorHandler);
@@ -668,24 +671,41 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       expect(answer.status, JSON.stringify(answer.body)).toBe(200);
       await worker.process(s.clerk);
     };
+    const saved = async (who: string) => (await request(harness.app(s.company, who)).get(`/api/issues/${s.task}/queued-comments`)).body;
+    const resumed = async () => {
+      await press("resume");
+      await s.db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '120 seconds'` }).where(eq(agentWakeupRequests.status, "deferred_issue_execution"));
+      await s.beat.resumeDeferredExecutionReceipts({ companyId: s.company });
+      await outbox.sweepPending();
+    };
     try {
       await s.free(s.clerk);
       closeProcessRunAdmission(); // No turn begins between the pauses.
       let card = "";
       for (let n = 0; n < times; n += 1) {
         await press("pause");
-        card ||= await answers(s);
-        await press("resume");
-        await s.db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '120 seconds'` }).where(eq(agentWakeupRequests.status, "deferred_issue_execution"));
-        await s.beat.resumeDeferredExecutionReceipts({ companyId: s.company });
-        await outbox.sweepPending();
+        card ||= await answers(s, "ask_user_questions", by);
+        const queue = await saved(by);
+        expect(queue.entries.map((entry: { source: { interactionId?: string } }) => entry.source.interactionId), "the page shows the answer as waiting").toEqual([card]);
+        if (sender && !n) await request(harness.app(s.company, sender)).post(`/api/issues/${s.task}/queued-comments/interrupt`).send({ queueId: queue.queueId, revision: queue.revision });
+        await resumed();
         expect((await s.waiting(s.clerk))[0]).toBe(1);
+      }
+      if (stopped) {
+        const [line] = (await s.runs()).filter(run => run.status === "queued");
+        expect((await request(app).post(`/api/heartbeat-runs/${line!.id}/cancel`).send({})).status).toBe(200);
+        await press("pause");
+        await resumed();
+        expect((await s.waiting(s.clerk))[0], "nothing starts by itself after a Stop").toBe(0);
+        expect((await saved(by)).entries).toHaveLength(1);
+        return;
       }
       resetProcessRunAdmissionForTests();
       await settled(s);
       await outbox.sweepPending();
       await settled(s);
       expect(await s.turns()).toEqual([["clerk"], ["clerk", card]]);
+      expect((await s.begun()).at(-1)!.responsibleUserId).toBe(by);
     } finally {
       resetProcessRunAdmissionForTests();
       await worker.stop();

@@ -270,19 +270,25 @@ export async function savePauseMessages(tx: Db, agentIds: string[]) {
   // the agent, so its wake waits again, as a person's message still queued at the pause does. Cancelled after this pause began, on a task the
   // agent is assigned, and its run never started. The Pause route stops the same runs beside this pass, and a run's stop commits before its
   // wake's: a wake still queued on its cancelled run is saved here too (the late half of that stop then leaves it: answerLeftItsRun, person-own-wake.ts).
-  const answerStoppedBeforeItsRun = and(inArray(agentWakeupRequests.agentId, agentIds), inArray(agentWakeupRequests.status, ["queued", "cancelled"]),
+  // An answer that a person sent out of the queue has a run with a wake of its own; the answer's wake only names that run ("coalesced"), and was
+  // finished when the run was made: there the run's own end counts. A run that a person stopped is none of these: their Stop holds the answer.
+  const sentAnswer = sql`(${agentWakeupRequests.status} = 'coalesced' and ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null)`;
+  const answerStoppedBeforeItsRun = and(inArray(agentWakeupRequests.agentId, agentIds), or(inArray(agentWakeupRequests.status, ["queued", "cancelled"]), sentAnswer),
     sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%'`, eq(agentWakeupRequests.requestedByActorType, "user"),
     sql`exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${agentWakeupRequests.companyId} and stopped.id = ${agentWakeupRequests.runId}
       and stopped.status = 'cancelled' and stopped.started_at is null
+      and stopped.result_json->>'cancelledByUserId' is null
       and exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId} and ${agents.pausedAt} is not null
-        and coalesce(${agentWakeupRequests.finishedAt}, stopped.finished_at) >= ${agents.pausedAt}))`,
+        and case when ${sentAnswer} then stopped.finished_at else coalesce(${agentWakeupRequests.finishedAt}, stopped.finished_at) end >= ${agents.pausedAt}))`,
     sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
       and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
       and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);
   // Waiting again (queued, no run), it is saved below as a person's waiting message is.
   await tx.update(agentWakeupRequests).set({ status: "queued", runId: null, finishedAt: null, error: null, updatedAt: new Date(),
     // The wait of an earlier pause is over; kept, it would count as saved already and this pause would cancel the answer.
-    payload: sql`${agentWakeupRequests.payload} - 'executionWait'` })
+    // A "send now" ends with the run it had made: the answer waits like one that wasn't sent, for a run on the access of whoever gave it.
+    payload: sql`case when ${sentAnswer} then (${agentWakeupRequests.payload} - 'executionWait' - 'queuedCommentInterrupt') || '{"manualUserWake":true}'::jsonb
+      else ${agentWakeupRequests.payload} - 'executionWait' end` })
     .where(and(answerStoppedBeforeItsRun, or(ordinaryCompanyPauseSql, otherTemporaryPauseSql)));
   const rows = await tx.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
     .from(agentWakeupRequests).where(or(owedBy(ordinaryCompanyPauseSql), owedBy(otherTemporaryPauseSql)))
