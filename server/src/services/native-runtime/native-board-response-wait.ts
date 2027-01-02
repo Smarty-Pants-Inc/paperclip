@@ -2,6 +2,7 @@ import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHos
 import { redactCurrentUserText } from "../../log-redaction.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { redactNativeReplyText } from "../../redaction.js";
+import { withoutRefusedMentions } from "../agent-interaction-policy.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
 import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
@@ -22,10 +23,12 @@ import {
   statusDecisionEffects,
   type Db,
 } from "@paperclipai/db";
+import { extractAgentMentionIds } from "@paperclipai/shared";
 import { acceptedFirstTurnCommentIdsSql, acceptedResultCitesCommentSql, readAndCitedCommentSql } from "../queued-comment-delivery.js";
 import { nativeSha256 } from "./canonical.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { acknowledgedSteering } from "./native-steered-chat-replies.js";
+import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./status-arbiter.js";
 import { isConversation } from "../agent-conversations.js";
 import { completedPlanProposalIds, findHeartbeatRunCompletionComment, readCompletedAssistantMessageCandidate, resolveHeartbeatRunResponse, selectHeartbeatRunFinalAgentMessage } from "../heartbeat-run-summary.js";
 
@@ -788,9 +791,17 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
  * earlier card, an approval or a newer message was in the way, the decision posted nothing. Then the same rule holds
  * here: the final and the summary, each left out only when a reply on the task shows it as a whole. That is a comment of
  * this run, or of an earlier run that got the same message. Any other comment of this run does not stand for the answer.
- * With nothing left the run adds nothing, like any other yielded wait. */
+ * With nothing left the run adds nothing, like any other yielded wait.
+ * A mention that an agent's switch refuses is the plain name in every such answer, as in the one that the decision posted.
+ * The task's page pairs that comment with the run's final message by the event recorded here. */
 export async function resolveRunResponse(db: Db, binding: Binding, reasonCode: unknown,
   input: Parameters<typeof resolveHeartbeatRunResponse>[0]): Promise<ReturnType<typeof resolveHeartbeatRunResponse>> {
+  const postable = async (texts: string[]) => texts.some(text => extractAgentMentionIds(text).length)
+    ? await withoutRefusedMentions(db, { companyId: binding.companyId, issueId: binding.issueId, actorAgentId: binding.agentId }, texts) ?? texts : texts;
+  if (input.finalAgentMessage && (input.boardResponseTurnFinished || reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON)) {
+    const [text] = await postable([input.finalAgentMessage.text]);
+    input = { ...input, finalAgentMessage: { ...input.finalAgentMessage, text: text! } };
+  }
   const resolved = resolveHeartbeatRunResponse(input);
   if (!input.boardResponseTurnFinished) return resolved;
   const nothing = () => resolved.decision.commentAction === "create"
@@ -800,8 +811,9 @@ export async function resolveRunResponse(db: Db, binding: Binding, reasonCode: u
   const alone = { ...input, existingComment: null, runComments: null };
   const answer = resolveHeartbeatRunResponse(alone), closing = resolveHeartbeatRunResponse({ ...alone, finalAgentMessage: null });
   if (answer.decision.commentAction !== "create" || !answer.sourceText) return resolved;
+  const [answerText, closingText] = await postable([answer.sourceText, closing.sourceText ?? ""]) as [string, string];
   const parts = answer.decision.chosenSource === "final_agent_message" && closing.decision.chosenSource === "semantic_result_summary" &&
-    closing.sourceText ? closingParts(answer.sourceText, closing.sourceText) : [answer.sourceText];
+    closingText ? closingParts(answerText, closingText) : [answerText];
   const origin = await readNativeBoardResponseWaitOrigin(db, binding);
   const missing = await missingParts(db, binding, [
     { comments: await ownComments(db, binding), resultJson: input.resultJson ?? null },

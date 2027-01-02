@@ -7,7 +7,7 @@ import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
-import { assertAgentInteraction } from "../agent-interaction-policy.js";
+import { assertAgentInteraction, withoutRefusedMentions } from "../agent-interaction-policy.js";
 import { forbidden, HttpError } from "../../errors.js";
 import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_DELIVERY_DENIED, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
@@ -2683,9 +2683,15 @@ export async function commitNativeStatusDecision(input: {
           throw error;
         }
       }
-      const text = reply && await unpostedBoardReply(db, binding, reply);
+      // A mention that an agent's switch refuses would take the whole decision along, the wait too, and the agent would go
+      // on without the person's answer. Post it as the plain name, and compare it so: the agent may have posted that itself.
+      const author = { companyId: input.companyId, issueId: input.issueId, actorAgentId: binding.agentId, lock: true };
+      const parts = reply && await withoutRefusedMentions(db, author, reply.parts);
+      const text = reply && parts && await unpostedBoardReply(db, binding, { ...reply, parts });
+      // The very text that addComment checks: joining the parts must not bring a refusal back.
+      const body = text && (await withoutRefusedMentions(db, author, [text]))?.[0];
       // Commit with the wait, without granting chat presentation authority.
-      if (text) await issueService(db).addComment(input.issueId, text, { agentId: binding.agentId, runId: input.runId }, undefined, tx);
+      if (body) await issueService(db).addComment(input.issueId, body, { agentId: binding.agentId, runId: input.runId }, undefined, tx);
     }
 
     if (input.decision.statusAction === "done" && issue.status !== "done" &&

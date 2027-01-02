@@ -222,7 +222,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active",
       membershipRole: "owner" });
-    await db.update(agents).set({ status: "idle", adapterConfig: { provider: "codex" } }).where(eq(agents.id, agentId));
+    await db.update(agents).set({ status: "idle", permissions: {}, adapterConfig: { provider: "codex" } }).where(eq(agents.id, agentId));
     await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true });
     heartbeat = heartbeatService(db, { nativeSessionBackendFactory: backend() });
   });
@@ -1540,4 +1540,96 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     expect(await outcome(runId)).toMatchObject({ status: "cancelled", replies: [] });
     expect(await agentReplies(otherIssue!.id)).toEqual([]);
   }, 60_000);
+
+  // A switch on either agent can forbid a mention. The question and its wait must stand all the same, and the person must
+  // see the question. A refused mention stands there as the plain name; its link would let the named agent read the task.
+  async function addAgent(name: string, interactions: Record<string, boolean> = {}) {
+    const [agent] = await db.insert(agents).values({ companyId, name, role: "engineer", status: "paused", adapterType: "process",
+      adapterConfig: {}, runtimeConfig: {}, permissions: { interactions } }).returning();
+    return { id: agent!.id, link: `[@${name}](agent://${agent!.id})` };
+  }
+  const forbidMentions = () => db.update(agents).set({ permissions: { interactions: { canMentionAgents: false } } }).where(eq(agents.id, agentId));
+
+  /** The run that gets the person's message: started by it, a Retry with the saved message, or the attempt after a failed turn. */
+  const answering = {
+    "its own wake": async (issueId: string) => (await wake(issueId, await write(issueId)))!.id,
+    "a Retry": async (issueId: string) => pressRetry(issueId, (await savedMessage(issueId)).failedRunId),
+    "a later attempt": async (issueId: string) => {
+      failures = ["error"];
+      await wake(issueId, await write(issueId));
+      await quiet();
+      return (await latestRun(issueId)).id;
+    },
+  };
+  /** The wait stands: the decision is applied, and nothing goes on without the person. */
+  async function expectWait(issueId: string, runId: string, by: string, replies: string[]) {
+    await quiet();
+    await heartbeat.reconcileStrandedAssignedIssues();
+    await quiet();
+    expect(await outcome(runId)).toEqual({ ...(by === "its own wake" ? shown : answered), replies });
+    expect((await latestRun(issueId)).id).toBe(runId);
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "in_progress", assigneeAgentId: agentId });
+  }
+
+  /** The task's page shows the comment in place of the run's final message. It pairs the two by this record. */
+  async function expectOnPage(runId: string) {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [comment] = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, runId));
+    expect(run!.resultJson?.presentationDecision).toMatchObject({ commentId: comment!.id, sourceEventId: expect.any(String) });
+  }
+
+  it.each(Object.entries(answering).flatMap(([by, start]) => (["the asking agent may mention nobody", "the named agent takes no mentions"] as const)
+    .map(refusal => ({ by, start, refusal }))))(
+    "keeps the question and its wait when it names a refused agent ($by, $refusal)", async ({ by, start, refusal }) => {
+      const issueId = await task();
+      const other = await addAgent("Other", refusal.startsWith("the named") ? { canReceiveMentionsFromAgents: false } : {});
+      if (refusal.startsWith("the asking")) await forbidMentions();
+      final = `The log ends before the mail. Ask ${other.link}?`;
+      summary = `Shall I send it again, or shall ${other.link} do it?`;
+      const runId = await start(issueId);
+      await expectWait(issueId, runId, by, ["The log ends before the mail. Ask @Other?\n\nShall I send it again, or shall @Other do it?"]);
+      await expectOnPage(runId);
+    }, 60_000);
+
+  it.each(Object.entries(inTheWay).flatMap(([what, { decision, hold }]) => ["live", "recovery"].map(path => ({ what, decision, hold, path }))))(
+    "shows a question that names a refused agent when $what is in the way ($path)", async ({ decision, hold, path }) => {
+      const issueId = await task();
+      await hold(issueId);
+      const other = await addAgent("Other", { canReceiveMentionsFromAgents: false });
+      final = `The log ends before the mail. Ask ${other.link}?`;
+      summary = `Shall I send it again, or shall ${other.link} do it?`;
+      const run = await wake(issueId, await write(issueId));
+      await quiet();
+      if (path === "recovery") {
+        // The server stopped right after the decision: nothing of this run is on the task yet.
+        await db.delete(issueComments).where(eq(issueComments.createdByRunId, run!.id));
+        await recoverPresentation(issueId, run!.id);
+      }
+      expect(await outcome(run!.id)).toEqual({ status: "succeeded", phase: "committed", decision,
+        replies: ["The log ends before the mail. Ask @Other?\n\nShall I send it again, or shall @Other do it?"] });
+      await expectOnPage(run!.id);
+    }, 60_000);
+
+  it.each(Object.entries(answering).map(([by, start]) => ({ by, start })))(
+    "keeps the link of an allowed agent beside a refused one ($by)", async ({ by, start }) => {
+      const issueId = await task();
+      const allowed = await addAgent("Ada");
+      const refused = await addAgent("Other", { canReceiveMentionsFromAgents: false });
+      const ask = (ada: string, other: string) => `Shall ${ada}, ${other} or ${ada} send it? I asked ${other} before.`;
+      final = summary = ask(allowed.link, refused.link);
+      await expectWait(issueId, await start(issueId), by, [ask(allowed.link, "@Other")]);
+    }, 60_000);
+
+  it.each(Object.entries(answering).map(([by, start]) => ({ by, start })))(
+    "does not repeat a question that the agent posted itself with the plain name ($by)", async ({ by, start }) => {
+      const issueId = await task();
+      const other = await addAgent("Other", { canReceiveMentionsFromAgents: false });
+      beforeReport = async runId => {
+        if (failed.has(runId)) return;
+        await expect(issueService(db).addComment(issueId, `Shall ${other.link} send it?`, { agentId, runId })).rejects.toMatchObject({ status: 403 });
+        await issueService(db).addComment(issueId, "Shall @Other send it?", { agentId, runId });
+      };
+      final = summary = `Shall ${other.link} send it?`;
+      await expectWait(issueId, await start(issueId), by, ["Shall @Other send it?"]);
+    }, 60_000);
 });
