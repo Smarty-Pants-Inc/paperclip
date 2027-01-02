@@ -1,17 +1,17 @@
 {
-  "$comment": "Every tests/e2e/playwright-*.config.ts the e2e shards do not run. scripts/native-e2e.mjs runs them in the e2e native job: strict ones fail the job, report ones only warn. A config marked journeys also runs in Fix-line CI, which is counted before a merge. \"seconds\" is how long a config takes on GitHub, without the set-up. Two numbers cut it in two pieces (Playwright's --shard), which can go to two machines. --check fails on an unlisted or missing config. Move a report entry to strict once it passes on fix-line.",
+  "$comment": "Every tests/e2e/playwright-*.config.ts the e2e shards do not run. scripts/native-e2e.mjs runs them in the e2e native job: strict ones fail the job, report ones only warn. A config marked journeys also runs in Fix-line CI, which is counted before a merge. \"seconds\" is how long a config takes on GitHub, without the set-up. Several numbers cut it in as many pieces (Playwright's --shard), which can go to different machines. --check fails on an unlisted or missing config. Move a report entry to strict once it passes on fix-line.",
   "version": 1,
   "configs": [
     {
       "config": "playwright-company-context.config.ts",
       "mode": "strict",
-      "seconds": 8
+      "seconds": 7
     },
     {
       "config": "playwright-recovered-reply.config.ts",
       "mode": "strict",
       "native": true,
-      "seconds": 522
+      "seconds": 550
     },
     {
       "config": "playwright-runner-native.config.ts",
@@ -22,12 +22,12 @@
     {
       "config": "playwright-fold-under-reader.config.ts",
       "mode": "strict",
-      "seconds": 181
+      "seconds": 163
     },
     {
       "config": "playwright-no-organization-sign-out.config.ts",
       "mode": "strict",
-      "seconds": 23
+      "seconds": 26
     },
     {
       "config": "playwright-admin-sets-primary.config.ts",
@@ -38,51 +38,51 @@
       "config": "playwright-admin-company-access-sidebar.config.ts",
       "mode": "report",
       "reason": "it came with the merge of the two fork lines and has not run in the native CI job yet",
-      "seconds": 26
+      "seconds": 24
     },
     {
       "config": "playwright-short-menus.config.ts",
       "mode": "strict",
       "native": true,
-      "seconds": 657
+      "seconds": 757
     },
     {
       "config": "playwright-short-sidebar.config.ts",
       "mode": "strict",
-      "seconds": 180
+      "seconds": 167
     },
     {
       "config": "playwright-agent-one-page.config.ts",
       "mode": "report",
       "reason": "new: this journey has not run in the native CI job yet",
-      "seconds": 201
+      "seconds": 262
     },
     {
       "config": "playwright-primary-agent-listing.config.ts",
       "mode": "strict",
-      "seconds": 54
+      "seconds": 60
     },
     {
       "config": "playwright-own-computer.config.ts",
       "mode": "strict",
       "native": true,
-      "seconds": 247
+      "seconds": 228
     },
     {
       "config": "playwright-own-computer-who-starts.config.ts",
       "mode": "strict",
       "native": true,
-      "seconds": [695, 210]
+      "seconds": [695, 230]
     },
     {
       "config": "playwright-sidebar-follows-mark.config.ts",
       "mode": "strict",
-      "seconds": 32
+      "seconds": 31
     },
     {
       "config": "playwright-invite-binds-primary.config.ts",
       "mode": "strict",
-      "seconds": 120
+      "seconds": 114
     },
     {
       "config": "playwright-pinned-navigation.config.ts",
@@ -92,19 +92,19 @@
     {
       "config": "playwright-sidebar-chat-filter.config.ts",
       "mode": "strict",
-      "seconds": 80
+      "seconds": 76
     },
     {
       "config": "playwright-float.config.ts",
       "mode": "report",
       "reason": "new: it passes in a local run, and has not run in the native CI job yet",
-      "seconds": [635, 450]
+      "seconds": [800, 270, 415, 620, 270, 405]
     },
     {
       "config": "playwright-float-full-menus.config.ts",
       "mode": "report",
       "reason": "new: the full-menu Float guard journey has not run in native CI yet",
-      "seconds": 24
+      "seconds": 22
     },
     {
       "config": "playwright-steer-placement.config.ts",
@@ -116,7 +116,7 @@
       "config": "playwright-looked-something-up.config.ts",
       "mode": "strict",
       "native": true,
-      "seconds": 101
+      "seconds": 108
     },
     {
       "config": "playwright-chat-messages-in-a-row.config.ts",
@@ -134,21 +134,21 @@
       "mode": "report",
       "native": true,
       "reason": "new: it passes on its head and fails on its base in a local run, and has not run in the native CI job yet",
-      "seconds": 474
+      "seconds": 470
     },
     {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,
       "reason": "composer-stop.spec.ts:136 times out on its run predicate (:49) on fix-line 712c573a",
-      "seconds": 89
+      "seconds": 84
     },
     {
       "config": "playwright-transcript-delivery.config.ts",
       "mode": "report",
       "native": true,
       "reason": "the journey never finds 'Could not load events. Try again.' on fix-line 712c573a",
-      "seconds": 84
+      "seconds": 83
     },
     {
       "config": "playwright-multiuser.config.ts",
@@ -156,7 +156,7 @@
       "server": "local_trusted",
       "port": 3104,
       "reason": "7 to 9 of 20 fail against a local_trusted server on fix-line 712c573a",
-      "seconds": 100
+      "seconds": 111
     },
     {
       "config": "playwright-multiuser-authenticated.config.ts",
@@ -169,23 +169,23 @@
     {
       "config": "playwright-agent-retry-switch.config.ts",
       "mode": "strict",
-      "seconds": 55
+      "seconds": 72
     },
     {
       "config": "playwright-no-computer-wait.config.ts",
       "mode": "strict",
-      "seconds": 149
+      "seconds": 164
     },
     {
       "config": "playwright-stop-then-send.config.ts",
       "mode": "strict",
       "native": true,
-      "seconds": 94
+      "seconds": 98
     },
     {
       "config": "playwright-primary-agent-link-settings.config.ts",
       "mode": "strict",
-      "seconds": 45
+      "seconds": 48
     }
   ]
 }

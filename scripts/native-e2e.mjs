@@ -8,10 +8,10 @@
 //                                         tests/e2e/playwright-*.config.ts
 //                                         is listed, every listed one exists
 //   node scripts/native-e2e.mjs           the guard, then every config
-//   node scripts/native-e2e.mjs --part=1/9   the guard, then the first of nine
+//   node scripts/native-e2e.mjs --part=1/12  the guard, then the first of twelve
 //                                         parts. "seconds" in the list says how
-//                                         long each config takes on GitHub; two
-//                                         numbers cut it in two pieces
+//                                         long each config takes on GitHub;
+//                                         several numbers cut it in pieces
 //   node scripts/native-e2e.mjs --journeys --part=1/2   only the configs marked
 //                                         "journeys": those Fix-line CI also
 //                                         runs, before a merge
@@ -173,7 +173,7 @@ function partOf(entries, [part, parts]) {
 }
 
 const wanted = process.argv.includes("--journeys") ? configs.filter((entry) => entry.journeys) : piecesOf(configs);
-const [, part = "1", parts = "1"] = /^--part=([1-9])\/([1-9])$/.exec(process.argv.find((arg) => arg.startsWith("--part")) ?? "--part=1/1") ?? [null, "0"];
+const [, part = "1", parts = "1"] = /^--part=([1-9]\d?)\/([1-9]\d?)$/.exec(process.argv.find((arg) => arg.startsWith("--part")) ?? "--part=1/1") ?? [null, "0"];
 if (!Number(part) || Number(part) > Number(parts)) throw new Error("--part=N/M required, with N up to M");
 const due = partOf(wanted, [Number(part), Number(parts)]);
 if (!due.length) throw new Error(`part ${part}/${parts} has no config: fewer parts are enough`);
