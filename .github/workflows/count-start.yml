@@ -1,7 +1,7 @@
 name: Count start
 
-# Starts the full run (fix-line-ci.yml) for a pull request, on the merge GitHub makes of its head and its line. When the
-# run has ended, count-sign.yml on `master` judges it and sets the status; nothing here may set one that counts.
+# Starts fix-line-ci.yml on the merge of the pull request and its base. Nothing here signs the result.
+# The proposed count-sign.yml on master would report ci-count-trial after the run, not replace ci-count.
 # A ready pull request gets one run for each head. The label `count-again` starts a new one, also for a draft.
 # There is no ci/count/ branch here: GitHub's token may not create a branch whose workflow files differ from the default
 # branch's, and the line's do.
@@ -22,13 +22,14 @@ on:
 permissions: {}
 
 concurrency:
-  # A new head or a new request stops the run that is going. Any other label is a group of its own.
+  # A new head or a new request stops the run that is going. Any other label is a group of its own. `Ready for review`
+  # waits for it instead: a head that has had its run needs no other.
   group: count-start-${{ github.event.pull_request.number }}${{ github.event.action == 'labeled' && github.event.label.name != 'count-again' && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event.action != 'ready_for_review' }}
 
 jobs:
-  # Every pull request is counted, also one that changes this suite, the count script or its list: count-sign.yml takes the
-  # script and the list as they stand on fix-line, and looks harder at a change to the suite. This job checks out nothing.
+  # The proposed signer would read ci-count.mjs and known-reds.json from the tip of the target branch
+  # (here, future-line), never from the pull request. This job checks out nothing.
   check:
     name: Is a run due
     # The same condition as in run-name.

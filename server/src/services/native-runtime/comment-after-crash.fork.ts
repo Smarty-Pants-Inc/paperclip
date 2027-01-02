@@ -19,7 +19,7 @@ import { crashSourceStillSaved, firstPiCrashSession, NATIVE_PROVIDER_CRASH_HOLD_
 type Run = typeof heartbeatRuns.$inferSelect;
 type Wake = typeof agentWakeupRequests.$inferSelect;
 type Writer = { type: "user" | "agent"; id: string };
-export type CommentAgain = { wakeId: string; writer: Writer; ids: string[]; asked: Wake | undefined; at: Date };
+export type CommentAgain = { wakeId: string; writer: Writer; ids: string[]; asked: Wake | undefined; at: Date; along?: CommentAgain[] };
 
 /** Longer than this nobody waits for such a comment: something keeps its own run from starting. */
 const GOES_FIRST_MS = 20 * 60_000;
@@ -61,17 +61,27 @@ export async function commentsOfFallenOpening(tx: Db, run: Run, issueId: string,
   return again.size ? [...again.values()] : null;
 }
 
+/** Beyond the limit an hour, which a person does not wait for: an agent's comment starts no run of its own there, so the agents' comments go with
+ * one person's request, that of the person for whom the fallen run acted if that one wrote. Without a person the writers stay as they are. */
+export function goingWithAPerson(again: CommentAgain[], actedFor: string | null): CommentAgain[] {
+  const persons = again.filter(one => one.writer.type === "user");
+  const host = persons.find(one => one.writer.id === actedFor) ?? persons[0];
+  return host ? persons.map(one => one === host ? { ...one, along: again.filter(other => other.writer.type === "agent") } : one) : again;
+}
+
 /** Saves each writer's comments again as that writer's own request, for a new conversation if `anew`. The caller holds the task and records their ids on
  * the hold. By that record it is known that the fallen run gave them to nobody (crash-input-returned.fork.ts). The run itself stays as it ended. */
 export async function saveCommentsAgain(tx: Db, run: Run, issueId: string, holdId: string, again: CommentAgain[], now: Date, anew = false): Promise<void> {
   const { companyId, agentId } = run, wait = { reason: "execution_recovery", recoveryActionId: holdId, message: WAITS_TEXT, expediteAt: now.getTime() };
-  for (const { wakeId, writer, ids, asked, at } of again) {
-    const told = Object.fromEntries(TOLD.flatMap(key => asked?.payload?.[key] === undefined ? [] : [[key, asked.payload[key]]]));
+  for (const { wakeId, writer, ids: own, asked, at, along = [] } of again) {
+    // The person's own comments are the latest ones here: who is answered, and what a Stop or a Resume reads, goes by the last one.
+    const ids = [...along.flatMap(one => one.ids), ...own];
+    const told = Object.fromEntries([...along.map(one => one.asked), asked].flatMap(from => TOLD.flatMap(key => from?.payload?.[key] === undefined ? [] : [[key, from.payload[key]]])));
     const context = withQueuedCommentIdsInRunContext({ ...told, issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
       leavesWaitingMessages: true, [COMMENT_AGAIN_KEY]: run.id, ...(anew ? { forceFreshSession: true } : {}) }, ids);
     await tx.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, source: asked?.source ?? "automation", triggerDetail: asked?.triggerDetail ?? "system", reason: "issue_commented",
       status: "deferred_issue_execution", requestedByActorType: writer.type, requestedByActorId: writer.id, requestedAt: asked?.requestedAt ?? at, updatedAt: now,
-      idempotencyKey: `comment-after-crash:${run.id}:${ids[0]}`,
+      idempotencyKey: `comment-after-crash:${run.id}:${own[0]}`,
       payload: withQueuedCommentIdsInWakePayload({ ...told, issueId, mutation: "comment", _paperclipWakeContext: context, executionWait: wait }, ids) });
   }
   // Who wrote meanwhile waits behind them now. That wait ends with them, also when they are deleted before their run starts.
@@ -145,9 +155,13 @@ export async function asksAboutComment(tx: Db, run: Pick<Run, "id" | "companyId"
   return true;
 }
 
-/** Whether this hold asks a person about such a comment, which fell twice. Another person's run does not answer that. */
+/** On the hold of a crash: the server could not bring its comment back in time, for example at the limit an hour, and asked a person. */
+export const COMMENT_UNHEARD_KEY = "commentUnheard";
+
+/** Whether this hold asks a person about such a comment, which fell twice or never came back. Another person's run does not answer that. */
 export async function asksAboutFallenComment(db: Db, hold: Pick<typeof issueRecoveryActions.$inferSelect, "companyId" | "cause" | "ownerType" | "evidence">): Promise<boolean> {
   if (hold.cause !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE || hold.ownerType !== "board") return false;
+  if (hold.evidence[COMMENT_UNHEARD_KEY] === true) return true;
   const [fell] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, hold.companyId),
     sql`${heartbeatRuns.id}::text = ${hold.evidence.runId}`, sql`${heartbeatRuns.contextSnapshot}->${COMMENT_AGAIN_KEY}::text is not null`));
   return fell !== undefined;
