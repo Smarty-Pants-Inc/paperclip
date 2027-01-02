@@ -27,6 +27,7 @@ import { sha256FileStreamed } from "./off-loop-file-work.js";
 import { predecessorWarmOwner } from "./native-restart-recovery.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
+import { conversationFilesIn } from "./runner-authority-collision.fork.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
@@ -415,6 +416,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         const { completedAt, providerSessionIdentity, providerArtifacts } = verified!.manifest;
         const control = await buildNativeHarnessBackupManifestStreamed({ backupRoot: stock, execution,
           runnerInstanceId: native.runnerInstanceId, sourceProviderLeaseId: providerLeaseId, completedAt, providerSessionIdentity });
+        control.conversationFiles = await conversationFilesIn(stock);
         if (providerArtifacts) control.providerArtifacts = providerArtifacts;
         expect(control).toEqual(verified!.manifest);
         expect(JSON.stringify(control)).toBe(await readFile(join(backups, "current", "manifest.json"), "utf8"));
