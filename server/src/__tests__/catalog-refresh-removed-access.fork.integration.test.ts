@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, createDb, heartbeatRuns, issues, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, createDb, heartbeatRuns, issues, principalPermissionGrants, toolCatalogEntries, toolConnections, toolMcpAppViews, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessService } from "../services/tool-access.js";
 
@@ -23,6 +23,7 @@ import { toolAccessService } from "../services/tool-access.js";
 // to seed the run (no route starts a run without an adapter), to make a saved action list 16 minutes old, to delete a
 // profile the way a server without this change does, and to hold a row lock. The last step of an agent's request for an
 // app is called on the service, because its route needs a running agent.
+// What a person took away is off for every way in: the agent's own call, and a call that a person makes as that agent, from the Test window or from an app's view inside a task.
 const support = await getEmbeddedPostgresTestSupport();
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const STARTUP_DEADLINE_MS = 180_000;
@@ -241,6 +242,12 @@ describe.skipIf(!support.supported)("a refresh of the action list after a person
     };
     const connectionId = await add();
     if (signedIn?.grantKind === "user") await ok("POST", `/companies/${companyId}/tools/apps/${connectionId}/finalize-oauth-access`, { grantKind: "user" });
+    return { ...notesOf({ companyId, connectionId, agentId: agent!.id, runId, issueId }), add };
+  }
+
+  /** What the tests do with one connection to the notes app, as the person and as the agent in its run. */
+  function notesOf(ids: { companyId: string; connectionId: string; agentId: string; runId: string; issueId: string }) {
+    const { companyId, connectionId, agentId, runId, issueId } = ids;
     const catalog = async () => (await ok("GET", `/tool-connections/${connectionId}/catalog`)).catalog as Array<{ id: string; toolName: string; status: string }>;
     const profile = async () => ((await ok("GET", `/tool-connections/${connectionId}/profile-configuration`)).profiles as Array<{ id: string; profileKey: string; status: string }>)
       .find((candidate) => candidate.profileKey === `app:${connectionId}`);
@@ -250,14 +257,14 @@ describe.skipIf(!support.supported)("a refresh of the action list after a person
       const id = (name: string) => entries.find((entry) => entry.toolName === name)!.id;
       await ok("POST", `/companies/${companyId}/tools/apps/${connectionId}/finish`, { enabledCatalogEntryIds: writing === "off" ? [id("note_read")] : entries.map((entry) => entry.id),
         askFirstCatalogEntryIds: writing === "off" ? [] : [id("note_write")], reviewedCatalogEntryIds: entries.filter((entry) => entry.status === "quarantined").map((entry) => entry.id),
-        access: { agentIds: [agent!.id] } });
+        access: { agentIds: [agentId] } });
     };
     /** What each action is for the agent: allowed, ask_first or off. */
-    const access = async () => Object.fromEntries(((await ok("GET", `/tool-connections/${connectionId}/test-agents/${agent!.id}/access`)).access.tools as
+    const access = async () => Object.fromEntries(((await ok("GET", `/tool-connections/${connectionId}/test-agents/${agentId}/access`)).access.tools as
       Array<{ toolName: string; decision: string }>).map((tool) => [tool.toolName, tool.decision]));
     /** The agent's own call of the reading action, in its run. Tells whether it reached the notes server. */
     const call = async () => {
-      const session = await ok("POST", "/tool-gateway/sessions", { companyId, agentId: agent!.id, runId, issueId });
+      const session = await ok("POST", "/tool-gateway/sessions", { companyId, agentId, runId, issueId });
       const header = { "x-paperclip-tool-gateway-token": session.token as string };
       const listed = await server.api("GET", "/tool-gateway/tools", undefined, header);
       const offered = ((Array.isArray(listed.body) ? listed.body : listed.body.tools) as Array<{ name: string; upstreamToolName?: string }>)
@@ -268,9 +275,29 @@ describe.skipIf(!support.supported)("a refresh of the action list after a person
       return { offered: Boolean(offered), status: answer.status, reached: notes.seen.calls > before };
     };
     let gatewayName = "";
-    return { companyId, connectionId, agentId: agent!.id, add, catalog, profile, savePermissions, access, call };
+    /** The person's call of one action as the agent, from the Test window. */
+    const test = async (toolName: "note_read" | "note_write") => {
+      const before = notes.seen.calls;
+      const answer = await ok("POST", `/tool-connections/${connectionId}/test-calls`, { agentId, toolName, parameters: {} });
+      return { decision: answer.decision as string, reached: notes.seen.calls > before, actionRequestId: answer.actionRequestId as string,
+        reasonCode: answer.error?.reasonCode as string | undefined };
+    };
+    /** The person approves a test call that asked first. Tells whether it then reached the notes server. */
+    const approve = async (actionRequestId: string) => {
+      const before = notes.seen.calls;
+      await server.api("POST", `/tool-gateway/action-requests/${actionRequestId}/approve`, { companyId });
+      const status = async () => (await ok("GET", `/tool-connections/${connectionId}/test-calls/${actionRequestId}`)) as { phase: string; error?: unknown };
+      await expect.poll(async () => (await status()).phase, { timeout: 30_000 }).toBe("done");
+      return { reached: notes.seen.calls > before, failed: Boolean((await status()).error) };
+    };
+    /** The agent may use tools: all of them, as every newly hired agent may, or only those the scope names. */
+    const allowTools = async (scope: Record<string, unknown> | null = null) => {
+      await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: agentId, permissionKey: "tools:use", scope });
+    };
+    return { ...ids, catalog, profile, savePermissions, access, call, test, approve, allowTools };
   }
-  type Notes = Awaited<ReturnType<typeof companyWithNotes>>;
+  type Notes = ReturnType<typeof notesOf>;
+  type AddedNotes = Awaited<ReturnType<typeof companyWithNotes>>;
 
   const ON = { note_read: "allowed", note_write: "ask_first" };
   const OFF = { note_read: "off", note_write: "off" };
@@ -287,7 +314,7 @@ describe.skipIf(!support.supported)("a refresh of the action list after a person
 
   const takeAway = {
     archived: async (f: Notes) => { await ok("PATCH", `/tool-profiles/${(await f.profile())!.id}`, { status: "archived" }); },
-    deleted: async (f: Notes) => { await ok("DELETE", `/tool-profiles/${(await f.profile())!.id}`, {}); },
+    deleted: async (f: Notes) => { await ok("DELETE", `/tool-profiles/${(await f.profile())!.id}?force=true`, { force: true }); },
   };
   /** The provider ends the company's sign-in, and the next refresh finds it out: the connection is a draft again. */
   async function endSignIn(f: Notes) {
@@ -297,11 +324,11 @@ describe.skipIf(!support.supported)("a refresh of the action list after a person
     expect((await ok("GET", `/tool-connections/${f.connectionId}`)).status).toBe("draft");
   }
   const reconnect = {
-    "the Reconnect button": async (f: Notes) => {
+    "the Reconnect button": async (f: AddedNotes) => {
       const started = await ok("POST", `/tools/oauth/${f.connectionId}/start`, {});
       await signIn(started.authorizationUrl);
     },
-    "the setup page": async (f: Notes) => { await f.add({ resumeConnectionId: f.connectionId }); },
+    "the setup page": async (f: AddedNotes) => { await f.add({ resumeConnectionId: f.connectionId }); },
   };
   const refresh = {
     "the Refresh button": async (f: Notes) => { await ok("POST", `/tool-connections/${f.connectionId}/catalog/refresh`); },
@@ -488,6 +515,75 @@ describe.skipIf(!support.supported)("a refresh of the action list after a person
     });
     await deleting;
     await expectOff(f);
+  });
+
+  for (const kind of ["archived", "deleted"] as const) {
+    it(`${kind}: a person's call as the agent is off too, also one that was asked before and is approved after`, async () => {
+      const f = await companyWithNotes();
+      await f.allowTools();
+      await f.savePermissions();
+      const asked = await f.test("note_write");
+      expect(asked).toMatchObject({ decision: "ask_first", reached: false });
+      await takeAway[kind](f);
+      for (const action of ["note_read", "note_write"] as const) {
+        expect(await f.test(action)).toMatchObject({ decision: "off", reached: false });
+      }
+      expect(await f.approve(asked.actionRequestId)).toEqual({ reached: false, failed: true });
+    });
+  }
+
+  it("a person's call as the agent follows the agent's rules and the person's own, and either no or ask first wins", async () => {
+    const f = await companyWithNotes();
+    await f.savePermissions();
+    expect(await f.test("note_read")).toMatchObject({ decision: "allowed", reached: true });
+    const asked = await f.test("note_write");
+    expect(asked).toMatchObject({ decision: "ask_first", reached: false });
+    expect(await f.approve(asked.actionRequestId)).toEqual({ reached: true, failed: false });
+
+    await f.savePermissions("off");
+    expect(await f.test("note_read")).toMatchObject({ decision: "allowed", reached: true });
+    expect(await f.test("note_write")).toMatchObject({ decision: "off", reached: false });
+
+    const policy = (policyType: string, priority: number) => ok("POST", `/companies/${f.companyId}/tools/policies`,
+      { name: `People: ${policyType}`, policyType, selectors: { connectionId: f.connectionId, actorType: "user" }, priority });
+    await policy("require_approval", 2);
+    expect(await f.access(), "the agent's own rules are as before").toEqual({ note_read: "allowed", note_write: "off" });
+    expect(await f.test("note_read")).toMatchObject({ decision: "ask_first", reached: false });
+    expect(await f.test("note_write")).toMatchObject({ decision: "off", reached: false });
+    await policy("block", 1);
+    expect(await f.test("note_read")).toMatchObject({ decision: "off", reached: false });
+  });
+
+  it("a person's call as the agent counts once against a rate limit, also when it is approved first", async () => {
+    const f = await companyWithNotes();
+    await f.savePermissions();
+    await ok("POST", `/companies/${f.companyId}/tools/policies`, { name: "Three notes a day", policyType: "rate_limit", priority: 1,
+      selectors: { connectionId: f.connectionId }, config: { limit: 3, windowSeconds: 86_400, keyBy: ["company"] } });
+    expect(await f.test("note_read")).toMatchObject({ decision: "allowed", reached: true });
+    const asked = await f.test("note_write");
+    expect(asked).toMatchObject({ decision: "ask_first", reached: false });
+    expect(await f.approve(asked.actionRequestId)).toEqual({ reached: true, failed: false });
+    expect(await f.test("note_read")).toMatchObject({ decision: "allowed", reached: true });
+    expect(await f.test("note_read")).toMatchObject({ decision: "off", reasonCode: "rate_limited", reached: false });
+  });
+
+  it("an app's view inside a task cannot call what is off for its agent", async () => {
+    const f = await companyWithNotes();
+    await f.savePermissions();
+    const entryOf = async (toolName: string) => (await f.catalog()).find((entry) => entry.toolName === toolName)!.id;
+    const readId = await entryOf("note_read");
+    // The notes app declares no view of its own, so the view and its leave to call the action are put in place here.
+    await db.update(toolCatalogEntries).set({ uiMeta: { resourceUri: "ui://notes/list.html", visibility: ["model", "app"] } }).where(eq(toolCatalogEntries.id, readId));
+    const [view] = await db.insert(toolMcpAppViews).values({ companyId: f.companyId, issueId: f.issueId, runId: f.runId, agentId: f.agentId, connectionId: f.connectionId,
+      catalogEntryId: readId, applicationName: "Notes", toolName: "note_read", upstreamToolName: "note_read", resourceUri: "ui://notes/list.html", toolResult: {} }).returning();
+    const callFromView = async () => {
+      const before = notes.seen.calls;
+      const answer = await ok("POST", `/issues/${f.issueId}/mcp-app-views/${view!.id}/tool-calls`, { name: "note_read", arguments: {} });
+      return { refused: answer.isError === true, reached: notes.seen.calls > before };
+    };
+    expect(await callFromView()).toEqual({ refused: false, reached: true });
+    await takeAway.archived(f);
+    expect(await callFromView()).toEqual({ refused: true, reached: false });
   });
 
   it("a connection that never had a profile gets one at its first refresh", async () => {
