@@ -80,9 +80,10 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript, and is both of its ids.
 let thread = lines()[0]?.id;
 // As Pi's driver does it: the turn that a person's Stop ends is a completed one, not an interrupted one.
-let personStopped = false;
+let personStopped = false, refused = 0;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  if (frame.id === "ended") return;
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed" && personStopped) { personStopped = false; frame.params.turn.status = "completed"; }
   if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
@@ -114,6 +115,14 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   }
   if (method === "turn/interrupt" && modelArgs?.includes("--silent-on-stop")) process.kill(process.pid, "SIGSTOP");
+  // As Pi does it between a turn's end and the save of its history: each Stop is refused. After that time the turn ends by itself, or never.
+  const saving = modelArgs?.find(arg => arg.startsWith("--refuse-stops"));
+  if (method === "turn/interrupt" && saving) {
+    process.stdout.write(JSON.stringify({ id, error: { code: -32000, message: "Provider request failed." } }) + "\\n");
+    const ms = Number(saving.split("=")[1]), end = { id: "ended", method, params: { ...params, threadId: "codex-thread-1" } };
+    if (ms && !refused++) setTimeout(() => { personStopped = true; child.stdin.write(JSON.stringify(end) + "\\n"); }, ms);
+    return;
+  }
   if (method === "turn/interrupt" && params.reason === "person_stop") personStopped = true;
   folder = params?.cwd ?? folder;
   if (method === "turn/start") {

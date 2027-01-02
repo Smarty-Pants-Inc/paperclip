@@ -34,7 +34,8 @@ export const wordByWord = (shared: string) => `
 (() => {
   const fs = require("node:fs"), shared = ${JSON.stringify(shared)}, say = process.stdout.write.bind(process.stdout);
   let turn = null, held = [], words = [], speak = null;
-  const unanswered = new Set();
+  // The Stops that wait for their answer, each with it once the model has given one.
+  const unconfirmed = new Map();
   const give = (method, params) => say(JSON.stringify({ method, params: { threadId: turn.threadId, turnId: turn.id, ...params } }) + "\\n");
   const end = () => {
     clearInterval(speak); speak = null;
@@ -44,7 +45,7 @@ export const wordByWord = (shared: string) => `
   };
   process.stdout.write = line => {
     const frame = JSON.parse(line);
-    if (unanswered.delete(frame.id)) return true;
+    if (unconfirmed.has(frame.id)) { unconfirmed.set(frame.id, line); return true; }
     if (turn && frame.method) { held.push(line); return true; }
     const sent = say(line);
     if (frame.method === "turn/started" && fs.existsSync(shared + "/say-words")) {
@@ -60,14 +61,20 @@ export const wordByWord = (shared: string) => `
     }
     return sent;
   };
-  // A person's Stop ends the turn where it is.
+  // A person's Stop ends the turn where it is. While confirmations are withheld, the turn goes on and nobody hears of the Stop.
   require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
-    if (!turn) return;
-    const { method, id } = JSON.parse(line);
+    const { id, method } = JSON.parse(line);
     if (method !== "turn/interrupt") return;
-    if (fs.readFileSync(shared + "/says-words", "utf8") === "keep-writing") unanswered.add(id);
-    else end();
+    fs.appendFileSync(shared + "/stops", "\\n");
+    if (fs.existsSync(shared + "/withhold")) unconfirmed.set(id, null);
+    else if (turn) end();
   });
+  setInterval(() => {
+    if (!unconfirmed.size || !fs.existsSync(shared + "/confirm-now")) return;
+    fs.rmSync(shared + "/confirm-now");
+    for (const line of unconfirmed.values()) if (line) say(line);
+    unconfirmed.clear();
+  }, 50).unref();
 })();
 `;
 
@@ -178,8 +185,14 @@ export function lostSight(boxes: Map<string, Box>, shared: string, home: string)
     /** The Runners that live now. */
     runners: () => [...boxes.values()].flatMap(({ pid }) => processes(pid, true)),
     /** The next turn says one word after the other until `endWords`. */
-    sayWords: (onStop: "end" | "keep-writing" = "end") => writeFile(join(shared, "say-words"), onStop),
+    sayWords: () => writeFile(join(shared, "say-words"), ""),
     said: () => existsSync(join(shared, "said")) ? Number(readFileSync(join(shared, "said"), "utf8")) : 0,
     endWords: () => writeFile(join(shared, "end-now"), ""),
+    /** From now on the model confirms no Stop until `confirmStops`, and a turn that says words goes on. */
+    withholdConfirmations: () => writeFile(join(shared, "withhold"), ""),
+    /** It confirms those it has got by now. Later ones stay without an answer. */
+    confirmStops: () => writeFile(join(shared, "confirm-now"), ""),
+    /** How many Stops it has got. */
+    stops: () => existsSync(join(shared, "stops")) ? readFileSync(join(shared, "stops"), "utf8").length : 0,
   };
 }
