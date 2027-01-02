@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq, exists, gt, inArray, isNull, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
+import { givenUpReason } from "../cleanup-first-reason.fork.js";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
@@ -82,8 +83,10 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     if (!predecessors) return false;
     const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
     // Done, Cancelled, or a destroy after the turn, retires the reusable lease even when the provider stops rather than destroys the sandbox.
+    // Fork: so does having given it up for another sandbox, whatever the start that did so had met there.
     const obsoleteStopped = lease.status === "expired"
-      && ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(lease.failureReason ?? "")
+      && (reusableSandboxRetired(lease)
+        || ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(givenUpReason(lease) ?? ""))
       && termination?.state === "stopped" && typeof termination.confirmedAt === "string" && Number.isFinite(Date.parse(termination.confirmedAt))
       && hasRemoteTerminationReceipt(lease) && !(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), ne(heartbeatRuns.id, input.currentRunId),
@@ -146,11 +149,18 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
         gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
       )).limit(1);
     if ((await later).length) return false;
+    // Fork: for a given-up sandbox that the provider has only stopped, nothing else asks whether this run has already begun in the new one. What
+    // that start wrote there is newer than this backup.
+    if (obsoleteStopped && reusableSandboxRetired(lease)) {
+      const [target] = await db.execute<{ free: boolean }>(sql`select ${unstartedReplacementTarget(db, lease.companyId, input,
+        readReplaceBeforeReuseMarker(lease.metadata)?.predecessorRunId ?? null, true)} as free`);
+      if (target?.free !== true) return false;
+    }
     if (!idleSource || claimedByAnother) return true;
     // A late event or a new target holder need not change the source lease. Check both in the replacement claim itself.
-    const replacement = lease.status === "pending_cleanup" && !reusableSandboxRetired(lease) && readReplaceBeforeReuseMarker(lease.metadata);
+    const replacement = lease.status === "pending_cleanup" && readReplaceBeforeReuseMarker(lease.metadata);
     const guard = replacement ? and(notExists(later),
-      unstartedReplacementTarget(db, lease.companyId, input, replacement.predecessorRunId)) : undefined;
+      unstartedReplacementTarget(db, lease.companyId, input, replacement.predecessorRunId, reusableSandboxRetired(lease))) : undefined;
     if (await supersedeIdleWarmSource(db, lease, input, guard)) return true;
     // Retry once only if a background cleanup settlement (e.g. pending_cleanup ->
     // released/expired or metadata update) raced the CAS on the first read.
@@ -247,8 +257,9 @@ async function idleWarmSourceRetiresBackup(
       eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, triedBy))).limit(1);
     if (trying && !TERMINAL_SOURCE_RUN_STATUSES.has(trying.status)) return false;
   }
-  // The marker of a start that asked for another sandbox. Its stop still has to be proved below.
-  const replacement = nonExportPendingCleanup && !replacedPending && !hasStopOnlyCleanup(lease) && !Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup")
+  // The marker of a start that asked for another sandbox. Its stop still has to be proved below, unless the sandbox was given up: no start
+  // gets it then, also while its removal is on its way (`pendingCleanupInFlight`).
+  const replacement = nonExportPendingCleanup && !reusableSandboxRetired(lease) && !hasStopOnlyCleanup(lease) && !Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup")
     ? readReplaceBeforeReuseMarker(lease.metadata) : null;
   if (lease.leasePolicy !== "reuse_by_environment"
     || (!idleRetainedOrReleased && !nonExportPendingCleanup && !replacedPending)
@@ -275,7 +286,7 @@ async function idleWarmSourceRetiresBackup(
 // by an earlier controller. Only this admission's own pre-launch request is harmless.
 function unstartedReplacementTarget(db: Db, companyId: string, input: {
   currentRunId: string; targetProviderLeaseId?: string | null; currentLaunchRequestSeq?: number;
-}, predecessorRunId: string | null) {
+}, predecessorRunId: string | null, givenUp: boolean) {
   const { currentRunId, targetProviderLeaseId, currentLaunchRequestSeq } = input;
   if (!targetProviderLeaseId) return sql`false`;
   const otherHolder = db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
@@ -287,7 +298,8 @@ function unstartedReplacementTarget(db: Db, companyId: string, input: {
       ne(heartbeatRunEvents.seq, currentLaunchRequestSeq))));
   // Runtime selection can copy the stopped predecessor's identity back onto a retry.
   const unstarted = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, currentRunId), notExists(otherHolder), notExists(priorStart),
+    // A start before this one can have had the new box already, and have fallen there before its turn. The source is given up all the same.
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, currentRunId), givenUp ? undefined : notExists(otherHolder), notExists(priorStart),
     or(and(isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt)),
       predecessorRunId ? sql`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId' = ${predecessorRunId}` : undefined)));
   return exists(unstarted);

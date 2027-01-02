@@ -181,6 +181,9 @@ const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
 /** Fork: the wait for the run.attach that reopens a saved conversation on a cold Runner: Pi's cold admission, and Codex's too. */
 const COLD_REOPEN_TIMEOUT_MS = 60_000;
+/** The budget sent to the Runner. Tests of a silent provider can shorten its
+ * clock without racing the controller's own admission deadline. */
+export const coldProviderStart = { waitMs: COLD_REOPEN_TIMEOUT_MS };
 /** Fork: the same wait while the sandbox's own disk is still being brought back and the provider and its conversation are read
  * through a stand-in: up to three minutes were seen. Only for a Runner that hears a Stop meanwhile. */
 const RESTORING_REOPEN_TIMEOUT_MS = 162_000;
@@ -5913,6 +5916,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     );
   }
 
+  /**
+   * Fork. The signal lives as long as its registration. A listener written inside the handover would keep all of that
+   * handover, the release of the run before it included, and so chain every finished run of a warm session together.
+   */
+  #failWithRegistration(registration: ControlPlaneRegistration | null): void {
+    void registration?.failure?.catch((error: unknown) => {
+      this.#failTransport(error instanceof Error ? error : new Error(String(error)));
+    });
+  }
+
   async #registerControlPlane(
     core: DurablePrpControlPlane,
     identity?: DurableRecoveryIdentity,
@@ -6461,13 +6474,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       });
       const runRegistrationActivate = () => measureAttachStep("runner.attach.registration_activate", async () => {
         await registration?.activate?.();
-        if (registration?.failure) {
-          void registration.failure.catch((error: unknown) => {
-            this.#failTransport(
-              error instanceof Error ? error : new Error(String(error)),
-            );
-          });
-        }
+        this.#failWithRegistration(registration);
         await this.#awaitRegistrationReady(registration?.ready, assertHandoverOpen);
       });
       if (needsPhysicalProof && registration?.connection?.mode === "listen") {
@@ -10240,7 +10247,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #coldStartWaits(): { providerStartWaitMs?: number; providerStartRestoringWaitMs?: number } {
     const provider = this.options.provider ?? "codex";
     if (this.options.adoptExistingRunner || (provider !== "codex" && provider !== "pi_rpc")) return {};
-    return { providerStartWaitMs: COLD_REOPEN_TIMEOUT_MS,
+    return { providerStartWaitMs: coldProviderStart.waitMs,
       ...(this.#sandboxDiskRestoring() ? { providerStartRestoringWaitMs: RESTORING_REOPEN_TIMEOUT_MS } : {}) };
   }
 

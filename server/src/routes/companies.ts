@@ -83,6 +83,7 @@ import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, ha
 import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { readableTasks } from "./task-reader-gate.fork.js";
 import { exportReader } from "../services/export-reader.fork.js";
+import { taskSettingsRefusal } from "../services/main-agent-task-settings.fork.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
 
 // A company import can arrive one of two ways on the import + preview routes:
@@ -697,6 +698,12 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
           ...(importBody.collisionStrategy === "replace" && !primaryAgentRuleAlwaysAllows(req.actor) ? {
             assertMayReplaceAgents: async (companyId: string, agentIds: string[]) => {
               for (const agentId of agentIds) await assertMayControlPrimaryAgent(db, req, { companyId, agentId });
+            },
+          } : {}),
+          ...(importBody.include?.issues !== false ? {
+            assertMayChooseTaskSettings: async (companyId: string, agentId: string, settings: unknown, tx?: Db) => {
+              const refusal = await taskSettingsRefusal(tx ?? db, { actor: req.actor, companyId, agentId, settings });
+              if (refusal) throw refusal;
             },
           } : {}),
         });

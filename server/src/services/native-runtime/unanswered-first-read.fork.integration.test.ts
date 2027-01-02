@@ -128,8 +128,12 @@ describeEmbeddedPostgres("the first look at the last turn gets no answer", () =>
   boxIt.each([[API, "his last turn is saved"], [LATE, "his last turn is saved"], [UNSURE, "there is no save"]])(
     "keeps the conversation after one start without an answer: %s, %s", async (what, save) => {
     if (save === "there is no save") await withoutSave();
-    instead = () => looks <= 2 ? what : undefined;
+    // However often this start looks: this line asks again more often when a command was cut off at its limit than after an error.
+    let fell = false;
+    instead = () => fell ? undefined : what;
     await expectFall();
+    process.stdout.write(`LOOKS of the start that fell: ${looks}\n`);
+    fell = true;
     await nextStart();
     await expectAnswer("same", 1);
   }, 300_000);
@@ -159,10 +163,10 @@ describeEmbeddedPostgres("the first look at the last turn gets no answer", () =>
       }
       return t.heartbeat.wakeup(...wake);
     });
-    // In review she gets her answer in a new conversation. With a question or an approval open the recovery waits for the person.
+    // In review, or while an approval waits, she gets her answer in a new conversation. With a question open the recovery waits for the person.
     expect(await marks()).toEqual([false, false]);
     await nextStart();
-    if (wait === "in review") await expectAnswer("new", 1);
+    if (wait !== "a question waits") await expectAnswer("new", 1);
     else expect([(await t.runs()).map(run => run.status), await t.opens()]).toEqual([["succeeded", "failed"], [(await t.opens())[0]]]);
   }, 300_000);
 

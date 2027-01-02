@@ -134,6 +134,34 @@ describe("Native finalization after Stop or a dependency change", () => {
     return { issueId, runId };
   }
 
+  it("returns only the second writer's waiting words when Stop lands during finalization", async () => {
+    const { issueId, runId } = await seedAcceptedRun({ board: { answer: "Here is the report.", blocked: false } });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [row] = await db.execute<{ first: string; second: string }>(sql`select
+      clock_timestamp()::text as first, (clock_timestamp() + interval '400 milliseconds')::text as second`);
+    const send = async (authorUserId: string, seconds: number) => {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
+        authorUserId, body: "Check the figures.", createdAt: new Date(Date.parse(row!.first) + seconds * 1000) }).returning();
+      return comment!.id;
+    };
+    const stopped = await send("blake", -1), other = await send("casey", -1), later = await send("blake", 1);
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+      reason: "issue_execution_deferred", requestedByActorType: "user", requestedByActorId: "blake",
+      status: "deferred_issue_execution", payload: { issueId, commentId: later,
+        _paperclipWakeContext: { wakeCommentIds: [stopped, other, later] } } }).returning();
+    const press = (userId: string, pressedAt: string, requestId: string) =>
+      admitPersonStop(db, run!, { userId, pressedAt, requestId });
+    const id = randomUUID();
+    await expect(press(userId, row!.first, randomUUID())).resolves.toMatchObject({ kind: "finalization" });
+    await expect(press("blake", row!.second, id)).resolves.toMatchObject({ kind: "finalization" });
+    await expect(press("blake", new Date(Date.parse(row!.second) + 2000).toISOString(), id)).resolves.toMatchObject({ kind: "no_op" });
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [waiting] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+    expect.soft(saved!.resultJson?.personStop).toMatchObject({ returned: [stopped] });
+    expect(waiting).toMatchObject({ status: "deferred_issue_execution",
+      payload: { _paperclipWakeContext: { wakeCommentIds: [other, later] } } });
+  });
+
   async function setResultTerminal(runId: string, runTerminalState: string) {
     const stored = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runId)).then(rows => rows[0]!);
     await db.update(nativeRunResults).set({ resultJson: { ...(stored.resultJson as Record<string, unknown>),

@@ -264,7 +264,8 @@ test("the first reply frame has a usable composer and a stable position with a p
     console.log(`reply-before-availability=${early} first=${JSON.stringify(first)} later=${JSON.stringify(later)}`);
     expect(first.editable).toBe(true);
     expect(first.question).toBe(true);
-    expect(later.top).toBe(first.top);
+    // Fractions of a pixel come from rounding line heights. A person sees no movement below one.
+    expect(Math.abs(later.top - first.top)).toBeLessThan(1);
     expect(early).toBe(false);
   } finally {
     releasePlugins();

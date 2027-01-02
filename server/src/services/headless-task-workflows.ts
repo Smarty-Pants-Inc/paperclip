@@ -22,10 +22,12 @@ import {
 import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { advanceTaskMonitors } from "./issue-monitor-wake-when.fork.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { reviewPatchOnReopen } from "./issue-execution-policy.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
+import { settingsForNewHolder } from "./main-agent-task-settings.fork.js";
 import {
   ensureChannel,
   resolveAssigneeAgent,
@@ -44,6 +46,8 @@ import {
 import { assertSchemaExists } from "./headless-schemas.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 import { handOverWaitingStarts } from "../modules/wake-queue/index.js"; // Fork
+import { answerCustody } from "./question-response-delivery.js"; // Fork
+import { holdStoppedAnswersAtHandOver } from "./fallen-card-answer.fork.js"; // Fork
 
 function hasActiveWork(issue: {
   claimTokenHash: string | null;
@@ -197,9 +201,6 @@ export async function assignTask(
     if (opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, resolvedAgentId);
     }
-    // Fork: the task is locked here. "force" overrules another run, not a person who waits.
-    if (actor.principalType === "agent") await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: resolvedAgentId }, opts?.actorRunId ?? null);
-
     const now = new Date();
     const clearingLease = hasActiveWork(issue);
     const shouldPromoteBacklog =
@@ -209,8 +210,11 @@ export async function assignTask(
     const nextStatus: IssueStatus = shouldPromoteBacklog || shouldReturnLeasedToTodo
       ? "todo"
       : (issue.status as IssueStatus);
+    // Fork: the task is locked here. "force" overrules another run, not a person who waits. The status counts too: it can change without a new agent.
+    if (actor.principalType === "agent") await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: resolvedAgentId, status: nextStatus }, opts?.actorRunId ?? null);
 
     if (clearingLease) {
+      if (issue.executionRunId && issue.monitorNextCheckAt) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
     if (resolvedAgentId === null && nextStatus === "todo" && issue.channelId) {
@@ -222,6 +226,7 @@ export async function assignTask(
       .set({
         assigneeAgentId: resolvedAgentId,
         assigneeUserId: null,
+        ...(await settingsForNewHolder(tx, { task: issue, agentId: resolvedAgentId, actor })),
         status: nextStatus,
         ...(clearingLease
           ? {
@@ -243,8 +248,13 @@ export async function assignTask(
     // A hiring manager's retirement of the new assignee cannot interleave (see the helper).
     if (resolvedAgentId && resolvedAgentId !== issue.assigneeAgentId) await assertAssigneesNotRetired(tx, issue.companyId, [resolvedAgentId]);
     // Fork: this route writes the task itself, so it also passes on what a person wrote before the former agent's turn began.
-    if (resolvedAgentId !== issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
-      fromAgentId: issue.assigneeAgentId, toAgentId: nextStatus === "done" || nextStatus === "cancelled" ? null : resolvedAgentId });
+    // An answer that a Stop holds goes along as held, first, as on the page's route (issues.ts). It starts nothing by itself.
+    if (resolvedAgentId !== issue.assigneeAgentId) {
+      await holdStoppedAnswersAtHandOver(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId });
+      await answerCustody.reproject(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }, resolvedAgentId);
+      await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+        fromAgentId: issue.assigneeAgentId, toAgentId: nextStatus === "done" || nextStatus === "cancelled" ? null : resolvedAgentId });
+    }
 
     if (input.comment?.trim()) {
       await tx.insert(issueComments).values({
@@ -478,8 +488,8 @@ export async function handoffTask(
     if (assigneeChanging && opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, nextAssigneeAgentId);
     }
-    // Fork: the task is locked here. Whoever has claimed the task is at work on it.
-    if (actor.principalType === "agent" && !hadActiveLease) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: nextAssigneeAgentId }, opts?.actorRunId ?? null);
+    // Fork: the task is locked here. Whoever has claimed the task is at work on it. The status is set below, also when the agent stays.
+    if (actor.principalType === "agent" && !hadActiveLease) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: nextAssigneeAgentId, status: input.status ?? "todo" }, opts?.actorRunId ?? null);
 
     let nextResultSchemaRef = issue.resultSchemaRef;
     if (input.resultSchema !== undefined) {
@@ -528,6 +538,7 @@ export async function handoffTask(
         ...(labelsChanged ? { kvLabels: nextKvLabels } : {}),
         assigneeAgentId: nextAssigneeAgentId,
         assigneeUserId: nextAssigneeUserId,
+        ...(await settingsForNewHolder(tx, { task: issue, agentId: nextAssigneeAgentId, actor })),
         ...(input.priority !== undefined ? { priority: input.priority } : {}),
         resultSchemaRef: nextResultSchemaRef,
         ...(hadActiveLease
@@ -550,8 +561,12 @@ export async function handoffTask(
     if (assigneeChanging && nextAssigneeAgentId && nextAssigneeAgentId !== issue.assigneeAgentId) {
       await assertAssigneesNotRetired(tx, issue.companyId, [nextAssigneeAgentId]);
     }
-    if (nextAssigneeAgentId !== issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
-      fromAgentId: issue.assigneeAgentId, toAgentId: nextAssigneeAgentId }); // Fork: as assignTask; a task handed off is always open
+    if (nextAssigneeAgentId !== issue.assigneeAgentId) { // Fork: as assignTask; a task handed off is always open
+      await holdStoppedAnswersAtHandOver(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId });
+      await answerCustody.reproject(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id }, nextAssigneeAgentId);
+      await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+        fromAgentId: issue.assigneeAgentId, toAgentId: nextAssigneeAgentId });
+    }
 
     if (finalChannel && finalChannel.id !== issue.channelId) {
       if (issue.channelId) await recordTaskContentWithdrawn(tx, { companyId: issue.companyId, issueIds: [issue.id] });
@@ -834,6 +849,7 @@ export async function cancelTask(
       .where(eq(issues.id, issue.id))
       .returning();
 
+    await advanceTaskMonitors(tx, updated!);
     if (input.reason?.trim()) {
       await tx.insert(issueComments).values({
         companyId: issue.companyId,

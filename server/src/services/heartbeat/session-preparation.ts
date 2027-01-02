@@ -12,6 +12,7 @@ import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, read
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { historyExclusions } from "../native-runtime/crash-start-waiting.fork.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { continuationOriginCommentIds } from "../execution-continuation.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import {
   describeSessionResetReason, shouldResetTaskSessionForWake, isCanonicalSessionIdForAdapter,
@@ -689,6 +690,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
     notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
+    openingRun: { id: run.id, takenIn: () => continuationOriginCommentIds(context) },
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??

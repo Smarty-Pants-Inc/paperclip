@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
 import { inUuidArray } from "../../database-id-filter.js";
+import { fellBeforeWorkSql, nobodyWorkedSinceSql, startsBeforeSql } from "./fallen-starts.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
@@ -14,6 +15,7 @@ import {
   type QueuedRunDispatchFacts,
   type QueuedRunDispatchInput,
 } from "./queued-run-dispatch-order.js";
+import { issueRunPriorityRank, rankQueuedIssues } from "./run-priority.js";
 import { isHeartbeatConcurrencyConfigurable, parseHeartbeatPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS, cleanContinuationSourceRunId, listCleanContinuationSourceRunIds } from "./queued-run-provenance.js";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "../instance-settings.js";
@@ -60,16 +62,6 @@ function queuedRunContextSnapshotSql() {
     QUEUED_RUN_ORDER_CONTEXT_KEYS.map((key) => sql`${key}::text, ${heartbeatRuns.contextSnapshot}->${key}::text`),
     sql`, `,
   )})`;
-}
-
-export function issueRunPriorityRank(priority: string | null | undefined) {
-  switch (priority) {
-    case "critical": return 0;
-    case "high": return 1;
-    case "medium": return 2;
-    case "low": return 3;
-    default: return 4;
-  }
 }
 
 export function personOriginRunSql(companyId: SQL, runId: SQL) {
@@ -163,15 +155,25 @@ function savedBehindRunSql(runId: SQL) {
  * that came by itself (a pushed change, an opened issue: the record of its delivery tells); and the word has not been taken
  * back. No reason, note or mark counts: an agent can write those. The run before is what the server wrote: `retry_of_run_id`,
  * or for a pause and a turn without a result the server's own request. A new turn on the task has none, so an old message
- * makes no later turn hers. */
+ * makes no later turn hers. But a start that fell before its agent could begin left everything unread: the agent's next run of
+ * the task goes on with it, whoever or whatever woke that one. From such a step on (`loose`) nobody else may have worked on the
+ * task in between, up to the run that is asked about. Her words in a run count only while they are `unread`. */
 export function askedByPersonSql(companyId: SQL, runId: SQL) {
-  const run = sql`r.id, r.wakeup_request_id, coalesce(r.retry_of_run_id, (select ${canonicalExecutionUuid(sql`coalesce(own.payload->>'interruptedRunId',
+  const linked = sql`cross join lateral (select coalesce(r.retry_of_run_id, (select ${canonicalExecutionUuid(sql`coalesce(own.payload->>'interruptedRunId',
       case when own.requested_by_actor_id = 'heartbeat' then own.payload->>'sourceRunId' end)`)}
-    from agent_wakeup_requests own where own.id = r.wakeup_request_id and own.company_id = r.company_id and own.requested_by_actor_type = 'system'))`;
-  return sql<boolean>`exists (with recursive turn(run_id, wake_id, before_id, depth) as (
-      select ${run}, 0 from heartbeat_runs r where r.id = ${runId}
-      union all select ${run}, turn.depth + 1 from turn join heartbeat_runs r on r.company_id = ${companyId} and r.id = turn.before_id
-        where turn.depth < ${PERSON_ORIGIN_CHAIN_DEPTH})
+    from agent_wakeup_requests own where own.id = r.wakeup_request_id and own.company_id = r.company_id and own.requested_by_actor_type = 'system')) as id offset 0) linked`;
+  const before = sql`coalesce(linked.id, (select case when last.fell then last.id end
+    from ${startsBeforeSql({ companyId: sql`r.company_id`, agentId: sql`r.agent_id`, startedAt: sql`r.started_at` }, sql`r.issue_id`)} last
+    order by last.started_at desc, last.id desc limit 1))`;
+  const quiet = nobodyWorkedSinceSql("r", { companyId, agentId: sql`turn.agent_id`, createdAt: sql`turn.made`, startedAt: sql`turn.began` }, sql`r.issue_id`,
+    sql`and work.id <> all(turn.path)`);
+  return sql<boolean>`exists (with recursive turn(run_id, wake_id, before_id, loose, depth, unread, path, agent_id, made, began) as (
+      select r.id, r.wakeup_request_id, ${before}, linked.id is null, 0, true, array[r.id], r.agent_id, r.created_at, r.started_at
+        from heartbeat_runs r ${linked} where r.id = ${runId}
+      union all select r.id, r.wakeup_request_id, ${before}, turn.loose or linked.id is null, turn.depth + 1,
+          case when turn.unread and ${fellBeforeWorkSql("r")} then ${quiet} else false end, turn.path || r.id, turn.agent_id, turn.made, turn.began
+        from turn join heartbeat_runs r on r.company_id = ${companyId} and r.id = turn.before_id ${linked}
+        where turn.depth < ${PERSON_ORIGIN_CHAIN_DEPTH} and case when turn.loose then ${quiet} else true end)
     select 1 from turn cross join lateral (select * from agent_wakeup_requests own where own.id = turn.wake_id
       union all select * from agent_wakeup_requests joined where joined.company_id = ${companyId} and joined.run_id = turn.run_id
       union all select * from (${savedBehindRunSql(sql`turn.run_id`)}) behind where turn.depth = 0) asked
@@ -181,13 +183,13 @@ export function askedByPersonSql(companyId: SQL, runId: SQL) {
         and taken.id = ${canonicalExecutionUuid(sql`asked.payload->>'commentId'`)})
       and not exists (select 1 from chat_actions event join chat_deliveries delivery on delivery.id = event.delivery_id and delivery.company_id = event.company_id
         where event.id = asked.id and event.company_id = ${companyId} and event.kind = 'inbound_wakeup'
-          and delivery.normalized_event ?| array['githubAutomatic', 'githubIssue'] and not delivery.normalized_event ? 'githubManual'))
+          and delivery.normalized_event ?| array['githubAutomatic', 'githubIssue'] and not delivery.normalized_event ? 'githubManual')
     -- A person's comment joined a request that somebody else had saved behind the turn before: the run counts as that one's by its
     -- row, but it brings her words. Only a comment that came after the request counts, so naming an old one gives nothing.
-    or exists (select 1 from heartbeat_runs r join agent_wakeup_requests own on own.id = r.wakeup_request_id and own.company_id = r.company_id
+    union all select 1 from turn join heartbeat_runs r on r.id = turn.run_id join agent_wakeup_requests own on own.id = r.wakeup_request_id and own.company_id = r.company_id
       join issue_comments said on said.company_id = r.company_id and said.issue_id = coalesce(r.issue_id, r.native_issue_id)
         and said.created_at >= own.requested_at and r.context_snapshot->'wakeCommentIds' ? said.id::text
-      where r.id = ${runId} and r.company_id = ${companyId} and said.author_user_id is not null and said.created_by_run_id is null and said.deleted_at is null
+      where turn.unread and r.company_id = ${companyId} and said.author_user_id is not null and said.created_by_run_id is null and said.deleted_at is null
         -- What an event of GitHub's wrote by itself [an automatic review] stands in a person's name, but it is nobody's word.
         and not exists (select 1 from chat_message_links link join chat_deliveries delivery on delivery.id = link.delivery_id and delivery.company_id = link.company_id
           where link.company_id = said.company_id and link.comment_id = said.id
@@ -552,6 +554,7 @@ async function batchAgentQueuedRunLines(
       : Promise.resolve(new Set<string>()),
   ]);
 
+  await rankQueuedIssues(db, issueRows);
   const issueById = new Map(issueRows.map((row) => [row.id, row]));
   const userRequestIds = new Set(userRequests.map((row) => row.id));
   const joinedUserKeys = new Set(

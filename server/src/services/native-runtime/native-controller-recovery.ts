@@ -29,6 +29,7 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
 import { savedFallenStart } from "./fallen-start.fork.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 import { onlyStatusUnsettled } from "./unsettled-status.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
@@ -301,6 +302,7 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   await handBackRefusedWaiterMessages(tx as unknown as Db, { run: ended, issueId: coordinator.issueId });
   // Its own claimed wake ends with it, as a run's end settles it.
   await settleNativeTerminalWake(tx as unknown as Db, ended);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })
@@ -646,7 +648,9 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     || metadata.checkpoint.runnerInstanceId !== source.runnerInstanceId) {
     return { kind: "missing_evidence", reason: "snapshot_digest_or_checkpoint_binding" };
   }
-  const fallen = await savedFallenStart(db, { ...input, goodRunId: source.id, runnerInstanceId: source.runnerInstanceId });
+  // Fork: a second try that opens exactly the good turn's save goes on from that turn's own journal.
+  const back = await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId });
+  const fallen = back?.retry?.manifestSha256 ? null : await savedFallenStart(db, { ...input, goodRunId: source.id, runnerInstanceId: source.runnerInstanceId });
   if (fallen) return { kind: "suspended_model_follower", checkpoint: fallen, snapshot: snapshot as unknown as PersistedNativeSession, metadata };
   let checkpoint: DurablePrpCheckpoint | null;
   try {

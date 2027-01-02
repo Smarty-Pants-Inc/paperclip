@@ -5,8 +5,9 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, expect } from "vitest";
+import { afterEach, expect, onTestFinished } from "vitest";
 import { agents, agentWakeupRequests, companyMemberships, heartbeatRunEvents, heartbeatRuns, issues, issueThreadInteractions, principalPermissionGrants } from "@paperclipai/db";
+import { stoppedTurnTiming } from "@paperclipai/paperclip-runner";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider-hq.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -139,6 +140,10 @@ describeEmbeddedPostgres("a run that closes another task on which a person's mes
       await control({ action: "create", objective: "Bring the list up to date" });
       await expect.poll(goal, { timeout: 20_000 }).toMatchObject({ goal: { status: "active" }, pendingAction: null });
       if (waits === "a message waits") { await sheWrites(); await herMessageWaits(); }
+      // The stand-in for the model never says that its stopped turn has ended. The server waits two minutes for that.
+      const limit = stoppedTurnTiming.limitMs;
+      onTestFinished(() => { stoppedTurnTiming.limitMs = limit; });
+      if (waits === "nobody waits") stoppedTurnTiming.limitMs = 3_000;
       const closed = await request(server).patch(`/api/issues/${t.issueId}`).send({ status });
       if (waits === "nobody waits") {
         expect(closed.status, JSON.stringify(closed.body)).toBe(200);

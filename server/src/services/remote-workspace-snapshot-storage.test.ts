@@ -1,15 +1,19 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { encryptFileOffThread } from "../storage/file-crypto-pool.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
 import {
   configureWorkspaceSnapshotArchiveCacheForTests,
+  findUnchangedWorkspaceSnapshot,
   loadWorkspaceSnapshotArchive,
   newWorkspaceSnapshotStorageTiming,
   type WorkspaceSnapshotRef,
@@ -472,4 +476,38 @@ describe("remote workspace snapshot storage streaming digest and local archive c
       await configureWorkspaceSnapshotArchiveCacheForTests(storage, { clear: true });
     }
   });
+
+  it("waits out a storage outage before it says whether an unchanged workspace is already saved, also outside a run", async () => {
+    const companyId = randomUUID(), workspaceId = randomUUID(), payload = randomBytes(1024);
+    const { ref, plaintextSha256 } = await createEncryptedSnapshotFixture({ dir: root, storage: baseStorage, companyId, workspaceId, payload });
+    const outageUntil = Date.now() + 3_000;
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        if (Date.now() < outageUntil) res.writeHead(503).end();
+        else res.writeHead(200, { "content-length": String(ref.byteSize), etag: '"saved"' }).end();
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    vi.stubEnv("AWS_ACCESS_KEY_ID", "fixture-access-key");
+    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "fixture-secret-key");
+    try {
+      const s3 = createS3StorageProvider({ bucket: "bucket", region: "us-east-1", forcePathStyle: true,
+        endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+      const storage: StorageService = { ...baseStorage, headObject: (_companyId, objectKey) => s3.headObject({ objectKey }) };
+      const parent = { ...ref, executionWorkspaceId: workspaceId, status: "committed" };
+      const db = { select: () => ({ from: () => ({ where: async () => [parent] }) }) };
+      const snapshot = { id: randomUUID(), companyId, executionWorkspaceId: workspaceId, parentSnapshotId: ref.id, status: "pending",
+        objectKey: null, sha256: null, byteSize: null, key: null, manifestDigest: null, metadata: {} };
+      const input = { db, storage, snapshot, manifestDigest: ref.manifestDigest, archiveSha256: plaintextSha256,
+        archiveBytes: payload.length } as unknown as Parameters<typeof findUnchangedWorkspaceSnapshot>[0];
+
+      // No run's storage scope here: a repeated copy-back runs in a background worker.
+      await expect(findUnchangedWorkspaceSnapshot(input)).resolves.toMatchObject({ id: ref.id, objectKey: ref.objectKey });
+      expect(Date.now()).toBeGreaterThanOrEqual(outageUntil);
+    } finally {
+      vi.unstubAllEnvs();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 30_000);
 });

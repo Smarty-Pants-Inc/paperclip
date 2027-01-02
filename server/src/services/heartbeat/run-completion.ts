@@ -1,7 +1,7 @@
 import { writeSetupFailure } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
-import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
+import { ensureModelSelectionFailureNotice, isModelSelectionFailureCode } from "../model-selection-failure.js";
 import { preserveAcceptedRunUsageProjectionSql, runUsageAccountingFields } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { NativeProviderStateIncompatibleError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -56,7 +56,7 @@ import {
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
-import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
+import { announceRunReply, settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
 import { materializeCommittedSteeredChatReplies, repairCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { savedAcrossCompanyStop } from "../native-runtime/preserved-native-result-finalization.js";
 import { acknowledgedSteering } from "../native-runtime/native-steered-chat-replies.js";
@@ -68,7 +68,7 @@ import { measureRunTransaction } from "../execution-transaction-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "../native-runtime/native-turn-start-refusal.js";
-import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
+import { ANTIGRAVITY_MODEL_NOT_GEMINI, PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
@@ -151,13 +151,14 @@ import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
-import { logActivity } from "../activity-log.js";
 import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagnostic, type UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
-import { readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
+import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, waitingTurnPresentsAnswer } from "../native-runtime/native-governance.js";
+import { hasYieldedSemanticResult, readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
+import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
+import { nativeRunTurnStopRequested } from "../native-runtime/status-decision-committer.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
 import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
@@ -419,8 +420,9 @@ function nonRetryablePreflightFailureCode(error: unknown): string | null {
   const gitAuthCode = findGitAuthenticationFailureCode(error);
   if (gitAuthCode) return gitAuthCode;
   return mapErrorInCauseChain(error, (cause) => {
-    if (cause instanceof PaperclipRunnerProviderProfileError && cause.code === ANTIGRAVITY_SWARM_UNAVAILABLE) {
-      return ANTIGRAVITY_SWARM_UNAVAILABLE;
+    if (cause instanceof PaperclipRunnerProviderProfileError &&
+        (cause.code === ANTIGRAVITY_SWARM_UNAVAILABLE || cause.code === ANTIGRAVITY_MODEL_NOT_GEMINI)) {
+      return cause.code;
     }
     if (cause instanceof ChatControlRecoveryUnresolvedError) {
       return CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
@@ -753,6 +755,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     failedProcessRunCancellations,
     pluginWorkerManager,
   } = dependencies;
+
+  // Pi can refuse during setup; Antigravity checks the effective model later, at runtime selection.
+  // The terminal failure is durable. A missed notice can be repaired without replaying the turn.
+  async function settleModelSelectionFailure(run: Run) {
+    await ensureModelSelectionFailureNotice(db, run, issuesSvc.addComment)
+      .catch((err) => logger.warn({ err, runId: run.id }, "Model selection notice deferred to recovery"));
+    await settleConversationTurn(db, run);
+  }
 
   // Both terminal paths persist server-prepared authority, never adapter-supplied
   // receipts. Completion also publishes legacy session state; a throw cannot do
@@ -1266,6 +1276,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
+      // Fork: this run's chosen answer is the closing message of a turn that ended waiting.
+      let waitingAnswerChosen = false;
       // A late live save must use the same locked reply and receipt as recovery,
       // never publish separately or bypass a cancellation or handoff.
       if (issueId && livenessRun.runtimeMode === "native" && adapterResult.nativeFinalization?.terminal.runTerminalState === "succeeded"
@@ -1309,6 +1321,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
             ))
           : null;
+        // Fork: a turn that a person stopped or paused keeps today's rule.
+        const waitingTurnFinished = Boolean(issueId) && !isConversation(issueContext) && !externalChatPresentationContext && livenessRun.status === "succeeded"
+          && !nativeRunTurnStopRequested(livenessRun.resultJson) && hasYieldedSemanticResult(responseResultJson ?? {})
+          && await measureRunPhase("response.resolve", () => waitingTurnPresentsAnswer({
+            db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
+            agentId: livenessRun.agentId,
+            finalizationPhase: persistedResultJson?.finalizationPhase,
+            finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
+          }));
         const resolved = resolveHeartbeatRunResponse({
           resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
@@ -1326,12 +1347,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               finalizationPhase: persistedResultJson?.finalizationPhase,
               finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
             })),
+          waitingTurnFinished,
+          finalTextAsSaved: waitingTurnFinished && finalAgentMessage && mayContainInventedHostLink(finalAgentMessage.text)
+            ? relativizeInventedHostLinks(finalAgentMessage.text, { companyPrefix: issueRef?.identifier?.split("-")[0] ?? null, ownOrigin: instancePublicOrigin() }) : null,
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
             && (chatProseBesideCardEnabled() || finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD ||
               (Boolean(finalAgentMessage) && Boolean(issueId) && await finalFollowsOwnCard(db, { companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id, finalSeq: finalAgentMessage!.seq }))),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
-          runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
+          runComments: issueId && (existingRunComment || waitingTurnFinished) && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
               clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
               eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
@@ -1351,6 +1375,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             externalChatPresentationAuthorization ===
               CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         });
+        waitingAnswerChosen = waitingTurnFinished && resolved.decision.chosenSource === "final_agent_message";
         let presentationDecision = resolved.decision;
         // Prose written before the card is shown beside it and is no reply: no completion report, no decision comment.
         const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
@@ -1495,28 +1520,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.warn({ err, runId: livenessRun.id }, "run presentation decision not saved before the reply was announced");
             }
           }
-          if (presentationDecision.commentAction === "create" || displayOnly) await measureRunPhase("response.activity", () => logActivity(db, {
-            companyId: livenessRun.companyId,
-            actorType: "agent",
-            actorId: agent.id,
-            agentId: agent.id,
-            runId: livenessRun.id,
-            issueId,
-            action: "issue.comment_added",
-            entityType: "issue",
-            entityId: issueId,
-            details: {
-              commentId: comment.id,
-              bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
-                ? LOW_TRUST_QUARANTINED_BODY
-                : comment.body.slice(0, 120),
-              identifier: issueRef?.identifier ?? null,
-              issueTitle: issueRef?.title ?? null,
-              authorizationReason: presentationAuthorizationReason,
-              source: "run_presentation_resolver",
-              presentationSource: presentationDecision.chosenSource,
-            },
-          }));
+          if (presentationDecision.commentAction === "create" || displayOnly) await measureRunPhase("response.activity", () =>
+            announceRunReply(db, livenessRun, { ...issueRef, id: issueId }, {
+              id: comment.id, body: comment.body,
+              snippetOverride: isLowTrustQuarantined(comment.sourceTrust) ? LOW_TRUST_QUARANTINED_BODY : undefined,
+            }, presentationAuthorizationReason, presentationDecision.chosenSource));
         } else if (!presentationDecisionRecorded && presentationDecision.commentAction === "create") {
           presentationDecision = {
             ...presentationDecision,
@@ -1597,6 +1605,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         livenessRun,
         agent,
         resolvedPresentationDecision,
+        waitingAnswerChosen,
       );
       const conversationSettled = await settleConversationTurn(db, livenessRun, { cardWaitNotice: true });
       // The next run may be admitted as soon as the issue is released: save the
@@ -2409,6 +2418,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         });
         const livenessRun =
           (await measureRunPhase("completion.liveness", () => classifyAndPersistRunLiveness(failedRun))) ?? failedRun;
+        if (isModelSelectionFailureCode(livenessRun.errorCode)) {
+          await settleModelSelectionFailure(livenessRun);
+        }
         try {
           await completeSkillTestRunForHeartbeatOutcome({
             run: livenessRun,
@@ -3085,12 +3097,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).issueId,
       );
       if (setupFailureIssueId) {
-        if (livenessRun.errorCode === PI_MODEL_PROVIDER_REQUIRED) {
-          // The terminal failure is durable authority to park the turn. Notice
-          // publication is repairable and must never prevent settle/release.
-          await ensurePiModelSelectionFailureNotice(db, livenessRun, issuesSvc.addComment)
-            .catch((noticeError) => logger.warn({ err: noticeError, runId }, "Pi selection notice deferred to recovery"));
-          await settleConversationTurn(db, livenessRun);
+        if (isModelSelectionFailureCode(livenessRun.errorCode)) {
+          await settleModelSelectionFailure(livenessRun);
         }
         await completeSkillTestRunForHeartbeatOutcome({
           run: livenessRun,

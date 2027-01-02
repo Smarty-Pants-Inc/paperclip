@@ -26,7 +26,7 @@ describeEmbeddedPostgres("a Pi crash in the automatic second try after a failed 
     await expect.poll(async () => {
       await t.heartbeat.dispatchPendingNativeStatusWakeups({ companyId: t.companyId });
       return (await t.drain()).length;
-    }, { timeout: 30_000 }).toBe(3);
+    }, { timeout: 90_000 }).toBe(3); // The Runner gives a silent Pi 48 seconds.
     const failed = (await t.runs())[1]!;
     expect(failed.status).toBe("failed");
     expect(failed.errorCode).not.toBe("native_provider_process_crashed");

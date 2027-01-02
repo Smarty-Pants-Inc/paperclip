@@ -506,6 +506,8 @@ describe("a manual Pause during a person's Stop", () => {
     expect(await claimWithIdentity(companyId, agentId, issueId)).toEqual([]);
     expect(await db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`))
       .toMatchObject([{ status: "cancelled", startedAt: null, errorCode: "issue_terminal_status" }]);
+    // A note alone does not undo the cancel: the person opens the task again and then writes.
+    await issueService(db).update(issueId, { status: "todo" });
     const id = await say("Please answer this after all.");
     expect(await claimWithIdentity(companyId, agentId, issueId)).toMatchObject([{ active: member, ids: [id], message: id }]);
   });

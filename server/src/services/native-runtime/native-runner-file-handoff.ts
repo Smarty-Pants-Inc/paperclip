@@ -28,6 +28,7 @@ import {
 } from "@paperclipai/db";
 
 import {
+  allowedAttachmentTypes,
   isAllowedContentType,
   MAX_ATTACHMENT_BYTES,
   normalizeUploadAttachmentContentType,
@@ -374,7 +375,12 @@ export async function readVerifiedWorkspaceFile(
     isAllowedContentType,
   });
   if (!isAllowedContentType(contentType)) {
-    throw new Error("paperclip_runner_file_handoff_content_type_denied");
+    const advice = [
+      ...(isAllowedContentType("text/plain") ? ["Send a text file as text/plain."] : []),
+      ...(isAllowedContentType("application/zip") ? ["Put other files in a .zip and send it as application/zip."] : []),
+      `Allowed types: ${allowedAttachmentTypes().join(", ")}.`,
+    ];
+    throw new Error(`paperclip_runner_file_handoff_content_type_denied: ${advice.join(" ")}`);
   }
 
   if (binding.executionTargetKind === "remote") {
