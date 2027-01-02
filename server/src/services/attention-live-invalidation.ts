@@ -15,10 +15,12 @@ export const ATTENTION_NEUTRAL_LIVE_EVENT_TYPES: ReadonlySet<LiveEventType> = ne
   "heartbeat.run.event",
   "heartbeat.run.progress",
   "heartbeat.run.startup_stage",
-  "heartbeat.run.startup_step",
   "heartbeat.run.activity",
   "heartbeat.run.tool_progress",
 ]);
+
+/** Fork: the same for the live events upstream does not have. */
+export const FORK_ATTENTION_NEUTRAL_LIVE_EVENT_TYPES: ReadonlySet<LiveEventType> = new Set<LiveEventType>(["heartbeat.run.startup_step"]);
 
 export function shouldInvalidateAttentionSummaryForLiveEvent(
   event: Pick<LiveEvent, "type"> | { type?: string | null } | null | undefined,
@@ -27,7 +29,7 @@ export function shouldInvalidateAttentionSummaryForLiveEvent(
   if (typeof eventType !== "string" || eventType.length === 0) {
     return true;
   }
-  return !ATTENTION_NEUTRAL_LIVE_EVENT_TYPES.has(eventType as LiveEventType);
+  return !ATTENTION_NEUTRAL_LIVE_EVENT_TYPES.has(eventType as LiveEventType) && !FORK_ATTENTION_NEUTRAL_LIVE_EVENT_TYPES.has(eventType as LiveEventType);
 }
 
 const BOUNDED_RETRY_EXHAUSTED_PREFIX = "Bounded retry exhausted";
