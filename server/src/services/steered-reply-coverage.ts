@@ -1,6 +1,24 @@
 import { sql, type SQL } from "drizzle-orm";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
+/** Notes that a run saves itself. "Workspace ready" answers nobody. "Prepared <file> for this response" can be the whole answer: see fileTurnCompletedSql. */
+export const isWorkspaceReadyNoteSql = (presentation: unknown) => sql`coalesce(${presentation}->>'kind' = 'system_notice' and ${presentation}->>'title' like 'Workspace ready · %', false)`;
+export const isFileNoteSql = (metadata: unknown) => sql`coalesce(${metadata} ? 'attachmentPreparation', false)`;
+
+/**
+ * A prepared file is the whole answer only once the provider turn that prepared it has completed. The run's first turn event after the note tells: a turn
+ * that broke off, or was lost so that another one began, left its answer open. With `before`, the completion must come before that time.
+ */
+export const fileTurnCompletedSql = (input: { companyId: unknown; runId: unknown; preparedAt: unknown; before?: unknown }) => sql`coalesce((
+  select turn_event.event_type = 'turn.completed'${input.before ? sql` and turn_event.created_at <= ${input.before}` : sql``} from heartbeat_run_events turn_event
+  where turn_event.company_id = ${input.companyId} and turn_event.run_id = ${input.runId} and turn_event.created_at >= ${input.preparedAt}
+    and turn_event.event_type in ('turn.submitted', 'turn.accepted', 'turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.interrupted')
+  order by turn_event.seq limit 1), false)`;
+
+/** A run that goes on after its server was lost has a second turn. */
+export const resumedRunSql = (run: { companyId: unknown; runId: unknown }) => sql`(select count(distinct started.payload#>>'{prpEvent,turnId}') from heartbeat_run_events started
+  where started.company_id = ${run.companyId} and started.run_id = ${run.runId} and started.event_type = 'turn.started') > 1`;
+
 export const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
 
 /**

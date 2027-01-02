@@ -523,7 +523,8 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         turnId: typeof ack.turnId === "string" && ack.turnId.length > 0 ? ack.turnId : null,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
-    if (acknowledgements.length === 0) return restored;
+    const opening = await unansweredSteeredOpening(tx, input.companyId, run.id);
+    if (acknowledgements.length === 0 && !opening) return restored;
     const released = record(result.steeredWakeReleases);
     const holds = record(result.cardHolds);
     const generation = context.conversationSessionGeneration ?? null;
@@ -536,7 +537,8 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     // create one normal deferred request for the still-owed openings under the same run lock.
     // While the turn's own card still waits (ownCardTakingUpSql), they wait on it instead: no run starts before the person
     // answers, the answer's wake carries the turn on, and they come back once if that card closes unanswered (restoreHeldOnClosedCards).
-    const opening = await unansweredSteeredOpening(tx, input.companyId, run.id);
+    // Nothing joined a resumed turn that broke off: its opening goes with the message that waited longest.
+    if (opening?.waiting && acknowledgements.length === 0 && !wakes.has(opening.userId)) wakes.set(opening.userId, opening.waiting);
     const returned: string[] = [], answered: string[] = [];
     for (const commentId of opening?.commentIds ?? []) {
       if (released[commentId] || holds[commentId]) continue;

@@ -1,3 +1,4 @@
+import { fileTurnCompletedSql, isFileNoteSql, isWorkspaceReadyNoteSql, resumedRunSql } from "./steered-reply-coverage.js";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { providerInputRedactor } from "./provider-input-redaction.js";
@@ -205,6 +206,9 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
     eq(issueComments.authorAgentId, issue.conversationAgentId),
     or(eq(issueComments.createdByRunId, input.runId), eq(issueComments.derivedCreatedByRunId, input.runId)),
     sql`btrim(${issueComments.body}) <> ''`,
+    // Nor is a note the run saves itself; a prepared file can be the reply once its own turn has completed.
+    sql`not ${isWorkspaceReadyNoteSql(issueComments.presentation)}`,
+    sql`(not ${isFileNoteSql(issueComments.metadata)} or ${fileTurnCompletedSql({ companyId: input.companyId, runId: input.runId, preparedAt: issueComments.createdAt })})`,
     // A progress note (the report_progress receipt names it) is a status line, not a reply to the opening.
     sql`not exists (select 1 from ${heartbeatRuns} progress_run
       cross join lateral jsonb_each(case when jsonb_typeof(progress_run.result_json->'semanticToolReceipts') = 'object'
@@ -283,6 +287,14 @@ async function steerableCopy(executor: Pick<Db, "select">, input: {
     if (error instanceof NativeSessionSteeringError) throw error;
     keepQueued();
   }
+}
+
+/** One answer is shared with the opening only in a run's first turn (steered-reply-coverage.ts), and a resumed turn's final doesn't show whether it
+ * answered the opening, too. So a message waits for the next run until this one has replied. If it breaks off, its opening goes with that message (unansweredSteeredOpening). */
+export async function resumedTurnOwesOpening(executor: Pick<Db, "select">, runId: string) {
+  const [run] = await executor.select({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+    resumedRunSql({ companyId: heartbeatRuns.companyId, runId: heartbeatRuns.id })));
+  return run ? await steeredOpeningInstruction(executor, { companyId: run.companyId, runId, messageId: "" }) !== null : false;
 }
 
 export async function deliverSteeredMessage(db: Db, input: {

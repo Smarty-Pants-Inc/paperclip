@@ -12,6 +12,9 @@ import { json } from "./agent-chat.shared";
 // Real Pi: CHAT_ROWS_REAL_PI=1 on the same command. The first case then runs against a real Pi and its model (CHAT_ROWS_PI_MODEL
 // names the model, default paperclip/agent-default). It checks the same facts, but a real model's words are not scripted, so
 // it counts agent replies that contain each word (exactly one each) and has no exact reply count.
+// A second scene, on a computer and on a phone: the agent hands over a file, and only then does the person send KIWI. The product's own note "Prepared Spring.csv for this
+// response." is no answer to ALPHA: the steered text says that ALPHA is still open, and the agent answers both. The endings that need a
+// server of their own are in server/src/__tests__/file-note-server-path.fork.integration.test.ts, with the same scripted provider.
 test.setTimeout(180_000);
 
 const WORDS = ["ALPHA", "KIWI", "MANGO"] as const;
@@ -19,6 +22,10 @@ const realPi = process.env.CHAT_ROWS_REAL_PI === "1";
 const OPENING = realPi
   ? { "one-final": "Write the numbers 1 to 300, one per line. Then reply with the word ALPHA." }
   : { "one-final": "Please reply with the word ALPHA. CHAT-ROWS-ONE-FINAL", "two-finals": "Please reply with the word ALPHA. CHAT-ROWS-TWO-FINALS" };
+const FILE_OPENING = {
+  "file-first-desktop": "Please make a table of the beds, and reply with the word ALPHA. CHAT-ROWS-FILE-FIRST",
+  "file-first-phone": "Please make a table of the beds, and reply with the word ALPHA. CHAT-ROWS-FILE-FIRST",
+};
 const SECOND = "Also reply with the word KIWI.";
 const THIRD = "And reply with the word MANGO.";
 const REPLY = /Reply [0-9a-f]{6}(?:\/\d+)?: [A-Z +]+/;
@@ -44,7 +51,7 @@ test.beforeAll(async ({ playwright }, info) => {
   companyId = company.id;
   prefix = company.issuePrefix;
   // One agent per case, so each case has a chat of its own.
-  for (const mode of Object.keys(OPENING)) {
+  for (const mode of [...Object.keys(OPENING), ...(realPi ? [] : Object.keys(FILE_OPENING))]) {
     const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
       name: `Chat agent ${mode}`, role: "engineer", adapterType: "paperclip_runner",
       adapterConfig: realPi ? { provider: "pi_rpc", model: process.env.CHAT_ROWS_PI_MODEL ?? "paperclip/agent-default" } : { provider: "codex", model: "gpt-5.1-codex-mini" },
@@ -58,11 +65,12 @@ test.beforeAll(async ({ playwright }, info) => {
   lookupServer = createServer((incoming, outgoing) => {
     const text = new URL(incoming.url ?? "/", "http://127.0.0.1").searchParams.get("text") ?? "";
     const find = async () => {
-      if (!lookupChatId || !text || !lookupBoard) return null;
-      const mine = (await comments(lookupBoard, lookupChatId)).filter((comment) => !comment.authorAgentId && text.startsWith(comment.body));
-      return mine.sort((left, right) => right.body.length - left.body.length)[0]?.id ?? null;
+      if (!lookupChatId || !lookupBoard) return { id: null, filed: false };
+      const list = await comments(lookupBoard, lookupChatId);
+      const mine = list.filter((comment) => text && !comment.authorAgentId && text.startsWith(comment.body));
+      return { id: mine.sort((left, right) => right.body.length - left.body.length)[0]?.id ?? null, filed: files(list) > 0 };
     };
-    void find().catch(() => null).then((id) => { outgoing.setHeader("content-type", "application/json"); outgoing.end(JSON.stringify({ id })); });
+    void find().catch(() => ({ id: null, filed: false })).then((found) => { outgoing.setHeader("content-type", "application/json"); outgoing.end(JSON.stringify(found)); });
   });
   await new Promise<void>((done) => lookupServer!.listen(Number(process.env.PAPERCLIP_CHAT_ROWS_LOOKUP_PORT), "127.0.0.1", done));
 });
@@ -107,6 +115,7 @@ async function comments(request: APIRequestContext, issueId: string): Promise<Co
   return (Array.isArray(list) ? list : list.items ?? list.comments ?? []) as Comment[];
 }
 const replies = (list: Comment[]) => list.filter((comment) => comment.authorAgentId && (realPi || REPLY.test(comment.body)));
+const files = (list: Comment[]) => list.filter((comment) => comment.authorAgentId && comment.body === "Prepared Spring.csv for this response.").length;
 const answered = (list: Comment[], word: string) => replies(list).filter((comment) => comment.body.includes(word)).length;
 
 async function journey(page: Page, request: APIRequestContext, mode: keyof typeof OPENING) {
@@ -163,5 +172,36 @@ for (const mode of Object.keys(OPENING) as Array<keyof typeof OPENING>) {
     expect(seen.runs).toBe(1);
     // The scripted provider answers the same burst in one or two replies.
     if (!realPi) expect(replies(seen.list)).toHaveLength(mode === "one-final" ? 1 : 2);
+  });
+}
+
+const words = (list: Comment[]) => Object.fromEntries(["ALPHA", "KIWI"].map((word) => [word, answered(list, word)]));
+for (const [mode, opening] of Object.entries(FILE_OPENING)) {
+  test(`a file handed over before the next message is no answer to the first one (${mode})`, async ({ page, request }) => {
+    test.skip(realPi, "the scripted provider makes the file");
+    await page.setViewportSize(mode === "file-first-phone" ? { width: 390, height: 844 } : { width: 1280, height: 900 });
+    await page.goto(`/${prefix}/chats/${agents[mode]}`);
+    await send(page, opening);
+    const chatId = async () => {
+      const value = await request.get(`/api/companies/${companyId}/chats/${agents[mode]}`);
+      return value.ok() ? (await value.json() as { id?: string } | null)?.id ?? "" : "";
+    };
+    await expect.poll(async () => (lookupChatId = await chatId()), { timeout: 60_000 }).not.toBe("");
+    const chat = lookupChatId;
+    await expect.poll(async () => files(await comments(request, chat)), { timeout: 120_000 }).toBe(1);
+    await expect(page.getByText("Spring.csv").first()).toBeVisible();
+    await send(page, SECOND);
+    let quietReads = 0;
+    await expect.poll(async () => {
+      const live = await json(await request.get(`/api/issues/${chat}/live-runs`)) as unknown[];
+      const queue = await json(await request.get(`/api/issues/${chat}/queued-comments`)) as { entries?: unknown[] };
+      quietReads = answered(await comments(request, chat), "KIWI") > 0 && live.length === 0 && (queue.entries ?? []).length === 0 ? quietReads + 1 : 0;
+      return quietReads;
+    }, { timeout: 150_000 }).toBeGreaterThanOrEqual(3);
+    const list = await comments(request, chat);
+    expect({ ...words(list), files: files(list) }).toEqual({ ALPHA: 1, KIWI: 1, files: 1 });
+    // The person sees both answers, also after a reload.
+    await page.reload();
+    for (const reply of replies(list)) await expect(page.getByText(reply.body, { exact: true })).toBeVisible();
   });
 }
