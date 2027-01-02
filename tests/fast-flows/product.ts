@@ -462,8 +462,8 @@ export const product: Product<World, X> = {
     ['\\b\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?\\b|\\b20\\d\\d-\\d\\d-\\d\\d(?:T[\\d:.]+Z)?', '1/5'],
     ['\\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\\b', 'Monday'],
     ['\\b\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s?[AP]M)?\\b', '9:30 AM'],
-    // 3m ago | 2 minutes ago | Just now, and 3m alone
-    ['\\b(?:\\d+ ?(?:s|m|h|d|sec|min|second|minute|hour|day)s? ago|[Jj]ust now)\\b|^(?:\\d+ ?[smhd]|now)$', 'just now'],
+    // 3m ago | 2 minutes ago | Just now, and how long something took or has run when that stands alone: 45s | 1m 5s | 3m | 850ms
+    ['\\b(?:\\d+ ?(?:s|m|h|d|sec|min|second|minute|hour|day)s? ago|[Jj]ust now)\\b|^(?:(?:\\d+(?:\\.\\d+)? ?(?:ms|[smhd]) ?)+|now)$', 'just now'],
     // a field that saves itself says so for a moment
     ['^(?:Saved|Idle)$', 'Saved'],
     // how long something took: 850ms | 1.2s | 1m 4s
