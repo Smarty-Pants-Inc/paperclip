@@ -1,5 +1,5 @@
 import { textAsUuid } from "../database-id-filter.js";
-import { beganWithMoreSql } from "./pending-steered-wake-release.js";
+import { beganWithMoreSql, carriedByAnswer } from "./pending-steered-wake-release.js";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -167,7 +167,18 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                             and entered.seq < final_event.seq and entered.event_type = 'item.started'
                             and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
                             and steered.value->>'status' = 'acknowledged'
-                            and entered.payload#>>'{prpEvent,itemId}' like '%:input:' || steered.key))))
+                            and entered.payload#>>'{prpEvent,itemId}' like '%:input:' || steered.key)))
+                  -- Without a final, a turn that ended well presents its result's summary. If nothing that joined ever
+                  -- went into the turn, that, too, is the opening's own reply.
+                  or (answer_run.status = 'succeeded'
+                    and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
+                    and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
+                    and not exists (select 1 from heartbeat_run_events entered
+                      cross join lateral jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                        then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) steered
+                      where entered.company_id = answer_run.company_id and entered.run_id = answer_run.id and entered.event_type = 'item.started'
+                        and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage' and steered.value->>'status' = 'acknowledged'
+                        and entered.payload#>>'{prpEvent,itemId}' like '%:input:' || steered.key)))
                 and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
                     then answer_run.result_json->'continuousReplies' else '{}'::jsonb end) receipt
                   where receipt.value->>'commentId' = reply.id::text) then true
@@ -296,7 +307,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
   const commentIds = await unansweredHandedInputs(db, companyId, row.issueId, candidates);
   // Nothing joined the turn: what a card's answer had carried into it still comes back, once, as the next turn carries nothing. A turn that broke has its
   // own retry. A card holds the whole opening while it waits. Once it's closed, whatever closed it, the opening comes back (closedAgainSql is the brake).
-  const { carriedQuestionCommentIds: carried } = context;
+  const carried = carriedByAnswer(context);
   const comesBack = row.joined || (!row.broke && (row.closedCardId !== null || (Array.isArray(carried) && carried.length > 0)));
   return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds, comesBack, closedCardId: row.closedCardId, broke: row.broke } : null;
 }
