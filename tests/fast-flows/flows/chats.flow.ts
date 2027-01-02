@@ -72,8 +72,8 @@ const waiting: Steps = async (x) => {
   await step(x, 'taken back', async () => { await button(x.main, NAME.remove).last().click(); await expect(says(x, 'And the opening hours?')).toHaveCount(0); await expect.poll(async () => (await words(x)).filter((w) => /^And the/.test(w))).toEqual([]); });
   await stopIt(x);
 };
-// What the server says about a stopped answer comes bit by bit, over half a minute: the pictures leave the conversation out.
-const THREAD = 'main [data-mobile-chrome-scroll]', AFTER_STOP = `${ABOVE},${THREAD}`;
+// What the server says about a stopped answer comes bit by bit, over half a minute, above the chat and below it: no picture of them.
+const THREAD = 'main [data-mobile-chrome-scroll]', AFTER_STOP = `${ABOVE},main`;
 const now: Steps = async (x) => {
   await hold(x);
   await step(x, 'a second one waits', () => waits(x, 'And the prices?'));
@@ -89,7 +89,7 @@ const stop: Steps = async (x) => {
   await hold(x);
   await step(x, 'stopped', async () => { await stopIt(x); expect((await runs(x)).map((r) => r.status)).toEqual(['cancelled']); }, AFTER_STOP);
   // the test agent is a plain program: the server doesn't start it again by itself after a stop, so no answer follows here
-  await step(x, 'one can write again', async () => { await send(x, 'Once more, please'); await expect(says(x, 'Once more, please')).toHaveCount(1); await expect.poll(async () => (await words(x)).filter((w) => w === 'Once more, please').length).toBe(1); }, 'main');
+  await step(x, 'one can write again', async () => { await send(x, 'Once more, please'); await expect(says(x, 'Once more, please')).toHaveCount(1); await expect.poll(async () => (await words(x)).filter((w) => w === 'Once more, please').length).toBe(1); }, AFTER_STOP);
 };
 // after a file was chosen, the field is sometimes tall and sometimes flat
 const FIELD = '[data-testid="task-chat-composer-dock"]';
