@@ -4,18 +4,62 @@ import { createDb, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { loadConfig } from "../src/config.js";
 import { createStorageProviderFromConfig } from "../src/storage/provider-registry.js";
-import { UnreadCheckpoint } from "../src/services/native-runtime/checkpoint-file.fork.js";
+import { UnreadCheckpoint, type SavedRun } from "../src/services/native-runtime/checkpoint-file.fork.js";
 import { bounded, readMovedRun } from "../src/services/native-runtime/checkpoint-restore.fork.js";
 
-const [command, company, extra] = process.argv.slice(2);
+const [command, company, ...options] = process.argv.slice(2);
 const manual = command === "dry" || command === "move";
-if (!manual && (!command || !["restore", "check", "tidy"].includes(command) || extra || (company && !isUuidLike(company)))) {
-  throw new Error("Usage: checkpoint-files.ts check|restore|tidy [company-uuid] | dry company | move company --archive-check file [--apply]");
+const listed = command === "restore" && options.length > 0;
+if (!manual && (!command || !["restore", "check", "tidy"].includes(command) || (company !== undefined && !isUuidLike(company))
+  || (options.length && (!listed || !company || options.length !== 2 || options[0] !== "--archive-check" || !options[1])))) {
+  throw new Error("Usage: checkpoint-files.ts check|restore|tidy [company-uuid] | restore company --archive-check file | dry company | move company --archive-check file [--apply] [--servers-ended-before time]");
 }
 const config = loadConfig();
 if (!config.databaseUrl) throw new Error("A PostgreSQL database is required");
 const db: Db = createDb(config.databaseUrl);
 let inspected = 0, failed = 0, unreferenced = 0;
+
+async function inspect(run: SavedRun) {
+  inspected++;
+  try {
+    await readMovedRun(db, run, command === "check", (file, reason) => {
+      failed++;
+      console.error(run.runId, file, reason);
+    });
+  } catch (error) {
+    failed++;
+    console.error(run.runId, error instanceof UnreadCheckpoint ? error.kind : "database or file read failed");
+  }
+}
+
+async function restoreListed(companyId: string, file: string) {
+  const { readArchiveCheck } = await import("./checkpoint-move.js");
+  const entries = await readArchiveCheck(companyId, file, (id, error) => {
+    failed++;
+    console.error(id, error.message);
+  });
+  const ids = new Set(entries.map(e => e.runId.trim().toLowerCase()));
+  if (!ids.size) return 0;
+  const scope = sql`company_id=${companyId}::uuid and run_id in ${[...ids]}`;
+  const moved = await bounded(db, tx => tx.execute<SavedRun>(sql`
+    select company_id as "companyId", issue_id as "issueId", run_id as "runId"
+    from native_runner_checkpoints where ${scope} and part='moved'`));
+  for (const run of moved) await inspect(run);
+
+  // A retry can find some journals already back. Don't count a missing or
+  // retired journal as restored, or a different batch's marker as a failure.
+  const final = await bounded(db, tx => tx.execute<{ id: string; part: string }>(sql`
+    select run_id as id, part from native_runner_checkpoints where ${scope}
+      and (part='moved' or (part='header' and coalesce(material->>'schema','') not like 'paperclip.native-runner-checkpoint-retirement.%'))`));
+  let remaining = 0;
+  for (const row of final) {
+    ids.delete(row.id);
+    if (row.part === "moved") { console.error(row.id, "still moved"); remaining++; }
+  }
+  for (const id of ids) { console.error(id, "no live checkpoint"); failed++; }
+  if (remaining) process.exitCode = 1;
+  return remaining;
+}
 
 async function visit() {
   const scope = company ? sql`and company_id=${company}::uuid` : sql``;
@@ -27,17 +71,7 @@ async function visit() {
     if (!page.length) break;
     for (const run of page) {
       after = run.runId;
-      inspected++;
-      try {
-        await readMovedRun(db, run, command === "check", (file, reason) => {
-          failed++;
-          console.error(run.runId, file, reason);
-        });
-      }
-      catch (error) {
-        failed++;
-        console.error(run.runId, error instanceof UnreadCheckpoint ? error.kind : "database or file read failed");
-      }
+      await inspect(run);
     }
   }
   if (command === "restore") {
@@ -77,16 +111,23 @@ async function tidy() {
   }
 }
 
+let stillMoved: number | undefined;
 try {
   if (manual) {
     const { checkpointMove } = await import("./checkpoint-move.js");
     await checkpointMove(db, command, process.argv.slice(3));
   } else if (command === "tidy") await tidy();
+  else if (listed) stillMoved = await restoreListed(company!, options[1]!);
   else await visit();
 } catch (error) {
-  console.error(manual ? "Checkpoint command refused: check arguments, manifest and configured store" : "Checkpoint inspection interrupted");
+  if (manual || listed) {
+    const { Refused } = await import("../src/services/native-runtime/checkpoint-move.fork.js");
+    const specific = listed || options.includes("--servers-ended-before");
+    console.error("Checkpoint command refused:", specific && error instanceof Refused ? error.message : "check arguments, manifest and configured store");
+  } else console.error("Checkpoint inspection interrupted");
   failed++;
 } finally { await db.$client.end(); }
 if (failed) process.exitCode = 1;
 if (!manual) console.log(command, process.exitCode ? "failed" : "complete", { inspected, failed,
+  ...(stillMoved !== undefined ? { stillMoved } : {}),
   ...(command === "tidy" ? { reportOnly: true, unreferenced } : {}) });

@@ -17,10 +17,10 @@ type Point = "upload" | "download";
 describe("manual checkpoint movement", () => {
   const fixture = nativeRestartFixture();
   let t: Awaited<ReturnType<typeof sandboxConversation>>;
-  let intercept: ((point: Point, key: string) => Promise<void>) | undefined;
+  let intercept: ((point: Point, key: string) => Promise<number | void>) | undefined;
   const store = objectStorage(fixture, {
     beforePutReply: async key => { if (key.includes("/runner-checkpoints/")) await intercept?.("upload", key); },
-    beforeGet: async key => { if (key.includes("/runner-checkpoints/")) await intercept?.("download", key); },
+    beforeGet: async key => { if (key.includes("/runner-checkpoints/")) return intercept?.("download", key); },
   });
   afterEach(async () => { intercept = undefined; await t?.close(); });
 
@@ -36,10 +36,13 @@ describe("manual checkpoint movement", () => {
     });
     return { child, done };
   }
-  async function move(entries: Entry[], apply = true) {
+  async function archiveCheck(entries: Entry[]) {
     const manifest = join(fixture.current.runtimeRoot, randomUUID() + ".json");
     await writeFile(manifest, JSON.stringify(entries));
-    return launch("move", t.companyId, "--archive-check", manifest, ...apply ? ["--apply"] : []);
+    return manifest;
+  }
+  async function move(entries: Entry[], apply = true, ...options: string[]) {
+    return launch("move", t.companyId, "--archive-check", await archiveCheck(entries), ...options, ...apply ? ["--apply"] : []);
   }
   // Independent encoding of every column, taken from the pre-move copy,
   // including the header. The product never issues its own archive proof.
@@ -97,13 +100,18 @@ describe("manual checkpoint movement", () => {
   const parts = async (id: string) => (await t.db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
     .where(eq(nativeRunnerCheckpoints.runId, id))).map(r => r.part).sort();
 
+  async function anotherTask() {
+    const id = randomUUID();
+    await t.db.insert(issues).values({ id, companyId: t.companyId, title: "Check a month", status: "in_progress",
+      priority: "medium", assigneeAgentId: t.agentId, responsibleUserId: t.owner, createdByUserId: t.owner });
+    return id;
+  }
+
   it("previews without writes, refuses a different digest, and resumes ten independently checked conversations", async () => {
     t = await sandboxConversation(fixture);
     const server = await t.startController(), entries: Entry[] = [], tasks: string[] = [];
     for (let i = 0; i < 10; i++) {
-      const task = i ? randomUUID() : t.issueId;
-      if (i) await t.db.insert(issues).values({ id: task, companyId: t.companyId, title: "Check a month", status: "in_progress",
-        priority: "medium", assigneeAgentId: t.agentId, responsibleUserId: t.owner, createdByUserId: t.owner });
+      const task = i ? await anotherTask() : t.issueId;
       entries.push(await saved(server, task));
       tasks.push(task);
     }
@@ -129,6 +137,225 @@ describe("manual checkpoint movement", () => {
       await server.pause();
     }
   }, 600_000);
+
+  async function endedWarmTurn() {
+    t = await sandboxConversation(fixture);
+    const server = await t.startController();
+    const first = await server.wake();
+    expect(first.status).toBe("succeeded");
+    expect(await server.pause()).toMatchObject({ closed: 1, failed: 0 });
+    await server.kill();
+    await close(first.id, t.issueId);
+    // Model the older rows that never recorded the warm close.
+    await t.db.execute(sql`update native_run_finalizations set failure_detail=failure_detail-'warmSessionClosed',
+      controller_process_started_at=now()-interval '5 days'
+      where run_id=${first.id}::uuid`);
+    return first.id;
+  }
+
+  it("needs an explicit past cutoff, checks even non-header writes, and resumes the same warm thread", async () => {
+    const id = await endedWarmTurn();
+    const thread = (await t.turns())[0]!.thread;
+    const entry = await comparison(id);
+    const flag = "--servers-ended-before";
+    const old = await (await move([entry])).done;
+    expect(old.code).toBe(1);
+    expect(old.output).toContain("possible late save");
+    const future = await (await move([entry], true, flag, new Date(Date.now() + 86_400_000).toISOString())).done;
+    expect(future.code).toBe(1);
+    expect(future.output).toContain("future");
+    expect(await comparison(id)).toEqual(entry);
+
+    const boundary = new Date().toISOString();
+    await t.db.execute(sql`update native_runner_checkpoints set updated_at=${boundary}::timestamptz + interval '1 microsecond'
+      where run_id=${id}::uuid and part=(select min(part) from native_runner_checkpoints where run_id=${id}::uuid and part<>'header')`);
+    const latest = await comparison(id);
+    expect(latest).not.toEqual(entry);
+    expect((await (await move([latest], true, flag, boundary)).done).code).toBe(1);
+    expect(await comparison(id)).toEqual(latest);
+    const past = new Date().toISOString();
+    const preview = await (await move([latest], false, flag, past)).done;
+    expect(preview.code, preview.output).toBe(0);
+    expect(preview.output).toContain("Operator confirms");
+    expect(await comparison(id)).toEqual(latest);
+    const accepted = await (await move([latest], true, flag, past)).done;
+    expect(accepted.code, accepted.output).toBe(0);
+    expect(accepted.output).toContain(`"serversEndedBefore":"${past}"`);
+    expect(await parts(id)).toEqual(["header", "moved"]);
+    const next = await t.startController();
+    expect((await next.say("And the next month?")).status).toBe("succeeded");
+    expect(await t.turns()).toEqual([{ thread, before: 0 }, { thread, before: 1 }]);
+    expect(await parts(id)).not.toContain("moved");
+  }, 240_000);
+
+  it("refuses two live older servers before storage and stops a batch on renewal during upload", async () => {
+    t = await sandboxConversation(fixture);
+    const first = await t.startController(), second = await t.startController();
+    const a = await saved(first, t.issueId), b = await saved(second, await anotherTask());
+    // The test controllers run without the background lease worker. Give
+    // their actual boots live leases on the disposable database clock.
+    const boots = await t.db.execute<{ id: string }>(sql`
+      insert into controller_instances(boot_id, process_space, pid, started_at, lease_expires_at)
+      select controller_boot_id, 'test', controller_pid, now()-interval '1 minute', now()+interval '1 hour'
+      from native_run_finalizations where run_id in (${a.runId}::uuid,${b.runId}::uuid)
+      returning boot_id as id`);
+    expect(boots).toHaveLength(2);
+    const boundary = new Date().toISOString(), expired = randomUUID(), current = randomUUID();
+    const attempt = async (apply: boolean) => (await move([a, b], apply, "--servers-ended-before", boundary)).done;
+    try {
+      const requests = store.snapshot().requests.length;
+      for (const apply of [false, true]) {
+        const result = await attempt(apply);
+        expect(result.code, result.output).toBe(1);
+        expect(result.output).toContain("2 live server");
+      }
+      expect(store.snapshot().requests).toHaveLength(requests);
+      expect(await comparison(a.runId)).toEqual(a);
+      expect(await comparison(b.runId)).toEqual(b);
+      await first.kill();
+      await second.kill();
+      await t.db.execute(sql`update controller_instances set stopped_at=now() where boot_id=${boots[0]!.id}`);
+      await t.db.execute(sql`update controller_instances set fenced_at=now() where boot_id=${boots[1]!.id}`);
+      await t.db.execute(sql`insert into controller_instances(boot_id, process_space, pid, started_at, lease_expires_at)
+        values (${expired}, 'test', 1, ${boundary}::timestamptz-interval '1 microsecond', now()-interval '1 day'),
+               (${current}, 'test', 2, ${boundary}::timestamptz, now()+interval '1 hour')`);
+      const uploads = new Set<string>();
+      intercept = async (point, key) => {
+        if (point !== "upload") return;
+        uploads.add(key.split("/").at(-2)!);
+        await t.db.execute(sql`update controller_instances set lease_expires_at=now()+interval '1 hour' where boot_id=${expired}`);
+      };
+      const raced = await attempt(true);
+      expect(raced.code, raced.output).toBe(1);
+      expect(raced.output).toContain("1 live server");
+      expect([...uploads]).toEqual([a.runId]);
+      expect(await comparison(a.runId)).toEqual(a);
+      expect(await comparison(b.runId)).toEqual(b);
+    } finally {
+      await t.db.execute(sql`delete from controller_instances where boot_id in ${[...boots.map(row => row.id), expired, current]}`);
+    }
+  }, 240_000);
+
+  it("rejects a dispatch-only lease and a live older process registered after the cutoff", async () => {
+    t = await sandboxConversation(fixture);
+    const server = await t.startController();
+    const entry = await saved(server, t.issueId);
+    const time = new Date().toISOString();
+    const attempt = async () => (await move([entry], false, "--servers-ended-before", time)).done;
+    const [owner] = await t.db.execute<{ boot: string }>(sql`update native_run_finalizations
+      set controller_process_started_at=${time}::timestamptz - interval '1 microsecond'
+      where run_id=${entry.runId}::uuid returning controller_boot_id as boot`);
+    const boot = owner!.boot;
+    try {
+      await t.db.execute(sql`insert into controller_instances
+        (boot_id, process_space, pid, started_at, lease_expires_at, dispatching_at, dispatch_lease_expires_at)
+        values (${boot}, 'test', 1, ${time}::timestamptz - interval '1 second', now()-interval '1 day',
+          now(), now()+interval '1 hour')`);
+      const dispatch = await attempt();
+      expect.soft(dispatch.code, dispatch.output).toBe(1);
+      expect.soft(dispatch.output).toContain("1 live server");
+      await t.db.execute(sql`update controller_instances set dispatching_at=null where boot_id=${boot}`);
+      const idle = await attempt();
+      expect(idle.code, idle.output).toBe(0);
+      await t.db.execute(sql`update controller_instances set started_at=${time}::timestamptz + interval '1 second',
+        lease_expires_at=now()+interval '1 hour' where boot_id=${boot}`);
+      const late = await attempt();
+      expect(late.code, late.output).toBe(1);
+      expect(late.output).toContain("1 live server");
+      expect(await comparison(entry.runId)).toEqual(entry);
+    } finally {
+      await t.db.execute(sql`delete from controller_instances where boot_id=${boot}`);
+    }
+  }, 240_000);
+
+  it("checks the successor's server again after upload, including a newly recorded boot", async () => {
+    const id = await endedWarmTurn();
+    const flag = "--servers-ended-before", boundary = new Date().toISOString();
+    const other = await t.startController();
+    const later = await other.say("Next month.");
+    expect(later.status).toBe("succeeded");
+    expect(await other.pause()).toMatchObject({ closed: 1, failed: 0 });
+    await other.kill();
+    await close(later.id, t.issueId);
+    // Process-start probes vary by platform. Set the successor's recorded
+    // start explicitly, one microsecond on the unsafe side of the boundary.
+    const [owner] = await t.db.execute<{ boot: string }>(sql`update native_run_finalizations g
+      set controller_process_started_at=${boundary}::timestamptz + interval '1 microsecond'
+      from heartbeat_runs o join heartbeat_runs r on r.id=${id}::uuid
+      where g.run_id=o.id and o.id=${later.id}::uuid and o.native_session_id=r.native_session_id
+      returning g.controller_boot_id as boot`);
+    expect(owner?.boot).toBeTruthy();
+    // Isolate the boot check from the last-write check.
+    await t.db.execute(sql`update native_runner_checkpoints set updated_at=now()-interval '4 days' where run_id=${id}::uuid`);
+    const entry = await comparison(id);
+    const attempt = async (apply = false) => (await move([entry], apply, flag, boundary)).done;
+    expect((await attempt()).code).toBe(1);
+    await t.db.execute(sql`delete from controller_instances where boot_id=${owner!.boot}`);
+    await t.db.execute(sql`update native_run_finalizations
+      set controller_process_started_at=${boundary}::timestamptz - interval '5 seconds' + interval '1 microsecond'
+      where run_id=${later.id}::uuid`);
+    expect((await attempt()).code).toBe(1);
+    await t.db.execute(sql`update native_run_finalizations
+      set controller_process_started_at=${boundary}::timestamptz - interval '5 seconds' where run_id=${later.id}::uuid`);
+    const exact = await attempt();
+    expect(exact.code, exact.output).toBe(0);
+    await t.db.execute(sql`update native_run_finalizations set controller_process_started_at=null where run_id=${later.id}::uuid`);
+    await t.db.execute(sql`update heartbeat_runs set finished_at=null where id=${later.id}::uuid`);
+    expect((await attempt()).output).toContain("recent or unfinished work");
+    await close(later.id, t.issueId);
+    const missing = await attempt();
+    expect(missing.code, missing.output).toBe(0);
+    let changed = false;
+    intercept = async point => {
+      if (changed || point !== "download") return;
+      await t.db.execute(sql`insert into controller_instances(boot_id, process_space, pid, started_at, lease_expires_at)
+        values (${owner!.boot}, 'test', 1, ${boundary}::timestamptz, now()-interval '1 day')`);
+      changed = true;
+    };
+    const raced = await attempt(true);
+    expect(changed).toBe(true);
+    expect(raced.code, raced.output).toBe(1);
+    expect(await comparison(id)).toEqual(entry);
+  }, 240_000);
+
+  it("restores only the named batch, reports a failed read and counts only its remaining markers", async () => {
+    t = await sandboxConversation(fixture);
+    const server = await t.startController();
+    const first = await saved(server, t.issueId);
+    const second = await saved(server, await anotherTask()), other = await saved(server, await anotherTask());
+    const original = await contents(first.runId), next = await contents(second.runId);
+    const moved = await (await move([first, second, other])).done;
+    expect(moved.code, moved.output).toBe(0);
+    const untouched = await comparison(other.runId);
+    const file = await archiveCheck([first, second]);
+    const restore = () => launch("restore", t.companyId, "--archive-check", file).done;
+
+    expect((await launch("restore", t.companyId, "--archive-check").done).code).not.toBe(0);
+    const invalid = await archiveCheck([{ ...other, companyId: randomUUID() }, { ...second, contentSha256: "bad" }]);
+    const denied = await launch("restore", t.companyId, "--archive-check", invalid).done;
+    expect(denied.code).toBe(1);
+    expect(denied.output).toContain(other.runId);
+    expect(denied.output).toContain(second.runId);
+    for (const e of [first, second, other]) expect(await parts(e.runId)).toEqual(["header", "moved"]);
+
+    intercept = async (at, key) => { if (at === "download" && key.includes(first.runId)) return 404; };
+    const interrupted = await restore();
+    expect(interrupted.code).toBe(1);
+    expect(interrupted.output).toContain(first.runId + " still moved");
+    expect(interrupted.output).toContain("stillMoved: 1");
+    await expectResealed(second.runId, next);
+    intercept = undefined;
+    const restored = await restore();
+    expect(restored.code, restored.output).toBe(0);
+    expect(restored.output).toContain("stillMoved: 0");
+    await expectResealed(first.runId, original);
+    await expectResealed(second.runId, next);
+    expect(await comparison(other.runId)).toEqual(untouched);
+    // Later cases restore the entire fixture company under a different key.
+    const cleanup = await launch("restore", t.companyId, "--archive-check", await archiveCheck([other])).done;
+    expect(cleanup.code, cleanup.output).toBe(0);
+    expect(await parts(other.runId)).not.toContain("moved");
+  }, 240_000);
 
   it("restores every archived part in a process with only the new write key", async () => {
     t = await sandboxConversation(fixture);
