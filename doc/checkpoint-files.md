@@ -50,8 +50,11 @@ before each swap it counts servers started strictly before the cutoff.
 It uses the writing-key check's inventory: server registrations, open
 server connections (even idle ones) and live work or dispatch leases
 for unregistered boots. Registration can be late: an earlier controller
-or run start on the same boot also counts. There is no grace period for this check. A nonzero
-count stops the batch without undoing completed swaps. An expired lease
+or run start on the same boot also counts. There is no grace period for
+this check. A recent connection or lease alone cannot prove when the
+process started: an older server can reconnect. A live boot without a
+key registration therefore also stops the batch, even if it first
+appears during upload. Completed swaps are not undone. An expired lease
 does not establish that a process exited.
 
 The command prints the operator's confirmation and includes it in the

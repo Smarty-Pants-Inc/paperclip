@@ -51,6 +51,11 @@ export async function assertServerCutoff(tx: Tx, time: string, checked?: MasterK
   if (state.live) {
     throw new InvalidServerCutoff(`--servers-ended-before refused: ${state.live} live server${state.live === 1 ? "" : "s"} started before ${time}`);
   }
+  // Without a key registration, startedAt can be just a connection or
+  // lease start. Reconnecting does not prove that the process is new.
+  if (servers.some(server => server.keyId === null)) {
+    throw new InvalidServerCutoff("--servers-ended-before refused: unverified server start (no key registration)");
+  }
 }
 
 // A completed attachment may be saved under a later run's authority.

@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { agents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { agents, createDb, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { candidate, moveCheckpoint } from "./checkpoint-move.fork.js";
 import { bounded } from "./checkpoint-restore.fork.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
@@ -307,6 +307,42 @@ describe("manual checkpoint movement", () => {
       await idle`reset application_name`;
       idle.release();
     }
+  }, 240_000);
+
+  it("stops the swap when an unregistered boot reconnects after the cutoff during upload", async () => {
+    const id = await endedWarmTurn(), entry = await comparison(id);
+    const applicationName = "paperclip:" + randomUUID();
+    const connect = () => createDb(fixture.current.temporary.connectionString, { applicationName, maxConnections: 1 });
+    const first = connect();
+    const [stamp] = await first.execute<{ cutoff: string }>(sql`
+      select to_char(clock_timestamp() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cutoff`)
+      .finally(() => first.$client.end());
+    // No connection from this boot at preflight. Its new backend is too
+    // young to reveal the process start and it has no registration or run.
+    const replacement = connect();
+    let reconnected = false;
+    try {
+      intercept = async point => {
+        if (point !== "upload" || reconnected) return;
+        const [row] = await replacement.execute<{ newer: boolean }>(sql`
+          select backend_start > ${stamp!.cutoff}::timestamptz as newer from pg_stat_activity
+          where pid=pg_backend_pid() and application_name=${applicationName}`);
+        reconnected = row?.newer === true;
+      };
+      const attempt = async () => (await move([entry], true, "--servers-ended-before", stamp!.cutoff)).done;
+      const result = await attempt();
+      expect(reconnected).toBe(true);
+      expect(result.code, result.output).toBe(1);
+      expect(result.output).toContain("unverified server start");
+      expect(await comparison(id)).toEqual(entry);
+
+      const requests = store.snapshot().requests.length;
+      const preflight = await attempt();
+      expect(preflight.code, preflight.output).toBe(1);
+      expect(preflight.output).toContain("unverified server start");
+      expect(store.snapshot().requests).toHaveLength(requests);
+      expect(await comparison(id)).toEqual(entry);
+    } finally { await replacement.$client.end(); }
   }, 240_000);
 
   it("refuses two live older servers before storage and stops a batch on renewal during upload", async () => {
