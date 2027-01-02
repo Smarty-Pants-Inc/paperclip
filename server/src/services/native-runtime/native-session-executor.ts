@@ -68,11 +68,12 @@ import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { recordRunnerLaunch, startsSince } from "./undelivered-attachment.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
-import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
+import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, hasDurableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
   keepTurnEndNativeHarnessBackup, nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup,
   readTurnEndNativeHarnessBackup, currentWarmTurnBackup, isCurrentWarmTurnBackup, recordSweptBackup, verifyDurableNativeHarnessBackup,
   type StoredNativeHarnessBackup, type WarmTurnPublication } from "./native-harness-backup-storage.js";
 import { noteNativeHarnessBackupChange } from "../native-harness-backup-expiration-notifications.js";
+import { noteTurnLeftUnsaved } from "./finished-turn-save-notice.fork.js";
 import { restoreNativeProviderArtifacts, retainNativeProviderArtifacts, retainExistingNativeProviderArtifacts,
   retainReadyNativeProviderArtifacts, NativeProviderArtifactTransferTimeoutError, nativeProviderArtifactTransferBounds,
   type NativeProviderArtifactReceipt } from "./native-provider-artifacts.js";
@@ -1937,6 +1938,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         if (await leaveSandboxToNewerStart(entry)) return;
         entry.failedCloses = (entry.failedCloses ?? 0) + 1;
         entry.lastCloseFailure = error;
+        // Fork: the next close can give this same failure back and save nothing.
+        if (entry.publishedTurn?.runId !== entry.runId && hasDurableNativeHarnessStorage()) noteTurnLeftUnsaved(entry.sandboxLeaseDb, entry);
         void recordWarmCloseFailure(entry, error, reason, entry.failedCloses, origin === "idle_timer");
         try { await entry.instructionWorkingCopy?.retirementFailed?.(); }
         catch (receiptError) { throw new AggregateError([error, receiptError], "Warm instruction retirement and receipt both failed"); }
@@ -2603,6 +2606,8 @@ function runAfterIdleClose(entry: WarmNativeSession): void {
 function forgetWarmNativeSession(scope: string, entry: WarmNativeSession) {
   if (warmNativeSessions.get(scope) !== entry) return;
   warmNativeSessions.delete(scope);
+  // Fork: nobody here tries to save this turn any more. A copy of it on a server's disk can still be stored.
+  if (entry.publishedTurn?.runId !== entry.runId && hasDurableNativeHarnessStorage()) noteTurnLeftUnsaved(entry.sandboxLeaseDb, entry);
   // A run still attached keeps its entry; its own end releases it.
   if (!runnerConnectionListeners.get(scope)?.sink) runnerConnectionListeners.delete(scope);
   entry.warmAttachState?.release();
@@ -4856,6 +4861,16 @@ export function nativeSessionScopeDigestIsBusy(digest: string): boolean {
   return scopes.some(
     (scope) => createHash("sha256").update(scope).digest("hex") === digest,
   );
+}
+
+/** Fork: whether this server saves the conversation of this digest itself: "busy" while it is at work in it or opens or closes it, "warm" while
+ * it holds its session and tries again by itself. Not once its closes failed and rest: the next one can give the same failure back. */
+export function savesConversationHere(digest: string): "busy" | "warm" | false {
+  const meant = (scope: string) => createHash("sha256").update(scope).digest("hex") === digest;
+  if ([...executingRunnerdSessionScopes.keys(), ...initializingSessionToolAuthorities, ...closingWarmNativeSessions.keys()].some(meant)) return "busy";
+  const entry = [...warmNativeSessions].find(([scope]) => meant(scope))?.[1];
+  if (!entry || entry.released || !entry.busy && failedCloseRests(entry)) return false;
+  return entry.busy || entry.failedCloses ? "busy" : "warm";
 }
 
 function nativeSessionKey(execution: NativeExecutionInput): string {
@@ -9225,6 +9240,67 @@ export async function stageWarmCustodyBackup(input: NativeHarnessBackupManifestI
   writeFileSync(resolve(input.backupRoot, "manifest.json.tmp"), JSON.stringify(manifest), { encoding: "utf8", mode: 0o600 });
   renameSync(resolve(input.backupRoot, "manifest.json.tmp"), resolve(input.backupRoot, "manifest.json"));
   return manifest;
+}
+
+/**
+ * Fork: a copy of a finished turn on this server's disk, as the store takes it (finished-turn-save.fork.ts). One that the ordinary save had made
+ * ready is taken as it is. The private copy of an idle Runner is made ready in `target` first, as the ordinary save does it. Null: it is damaged
+ * or half written, or the Runner was not at the end of its turn.
+ */
+export async function finishedTurnCopy(input: { db: Db; execution: NativeExecutionInput; runnerInstanceId: string; source: string; target: string }):
+  Promise<{ root: string; manifest: NativeHarnessBackupManifest } | null> {
+  const { db, execution, runnerInstanceId, source, target } = input;
+  const whole = (root: string) => verifyNativeHarnessBackupStreamed({ db, execution, runnerInstanceId, recordRefusal: false, root: scopedRunnerdStateRoot(execution) }, [root]);
+  const found = await whole(source);
+  if (!found || !Number.isFinite(Date.parse(found.manifest.completedAt))) return null;
+  const settled = (lifecycle: "ready" | "suspended") => idleReadyHarnessStateIsSettled(runner, provider, lifecycle);
+  const read = (file: string, limit: number, reason: string) => record(JSON.parse(readBoundedNativeFile(resolve(source, "runner", file), limit, reason).toString("utf8")));
+  const runner = read("runner-state.json", NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large");
+  const provider = read(runnerProviderStateFilename(execution), REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large");
+  if (settled("suspended")) return { root: source, manifest: found.manifest };
+  if (!settled("ready")) return null;
+  await removeNativeHarnessBackup(target);
+  await cp(source, target, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+  // A start can have put a newer copy there meanwhile. What was copied has to be what was looked at.
+  const copied = await whole(target);
+  if (!copied || canonicalJson(copied.manifest) !== canonicalJson(found.manifest)) return null;
+  const { providerArtifacts, providerSessionIdentity, sourceProviderLeaseId, completedAt, homeLeftOut } = found.manifest;
+  rmSync(resolve(target, "manifest.json"));
+  writeFileSync(resolve(target, "runner", "runner-state.json"), JSON.stringify({ ...runner, lifecycle: "suspended" }), { mode: 0o600 });
+  const manifest = await buildNativeHarnessBackupManifestStreamed({ backupRoot: target, execution, runnerInstanceId, providerSessionIdentity,
+    sourceProviderLeaseId, completedAt, homeLeftOut });
+  if (providerArtifacts) manifest.providerArtifacts = providerArtifacts;
+  writeFileSync(resolve(target, "manifest.json.tmp"), JSON.stringify(manifest), { encoding: "utf8", mode: 0o600 });
+  renameSync(resolve(target, "manifest.json.tmp"), resolve(target, "manifest.json"));
+  return { root: target, manifest };
+}
+
+/**
+ * Fork: the stored copy takes the place of this server's own last one, and the sandbox of its turn gets its stamp, as after an ordinary save. Called
+ * while nobody can start the task. The one before is only set aside, under a name that the expiration removes as well.
+ */
+export async function placeFinishedTurn(tx: Db, input: { execution: NativeExecutionInput; runId: string; root: string; manifest: NativeHarnessBackupManifest }): Promise<void> {
+  const { execution, runId, root, manifest } = input, { companyId } = execution.binding;
+  const backups = harnessBackupRoot(scopedRunnerdStateRoot(execution)), current = resolve(backups, "current");
+  if (root !== current) {
+    const before = resolve(backups, `.expired-${randomUUID()}`), replaced = existsSync(current);
+    if (replaced) renameSync(current, before);
+    try { renameSync(root, current); }
+    catch (error) { if (replaced) renameSync(before, current); throw error; }
+    if (replaced) void removeNativeHarnessBackup(before).catch(error => { logger.warn({ ...boundedErrorFields(error), runId }, "could not remove the copy before a finished turn's"); });
+  }
+  const box = { companyId, providerLeaseId: manifest.sourceProviderLeaseId };
+  const stamp = createNativeHarnessBackupStamp({ manifestPath: resolve(current, "manifest.json"), sessionScopeId: nativeSessionScopeKey(execution),
+    authorizedProviderLeaseId: manifest.sourceProviderLeaseId, normalizedSessionId: manifest.normalizedSessionId,
+    runnerInstanceId: manifest.runnerInstanceId, completedAt: manifest.completedAt });
+  const stamps = { nativeHarnessBackup: stamp, ...await homeLeftOutMark(tx, box, manifest) };
+  const before = sql`${environmentLeases.metadata}->'nativeHarnessBackup'`;
+  await writeEnvironmentCleanup(tx, write => write.update(environmentLeases).set({ updatedAt: new Date(),
+    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(stamps)}::jsonb` })
+    .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId), eq(environmentLeases.providerLeaseId, manifest.sourceProviderLeaseId),
+      or(sql`${before} is null`, sql`${before}->>'sessionScopeSha256' = ${stamp.sessionScopeSha256} and (${before}->>'completedAt')::timestamptz < ${stamp.completedAt}::timestamptz`))),
+  { companyId, runId });
+  await homeSavedWhole(tx, box, manifest);
 }
 
 async function promoteWarmNativeCheckpoint(input: {

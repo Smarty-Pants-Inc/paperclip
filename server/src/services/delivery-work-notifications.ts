@@ -67,6 +67,8 @@ export const DELIVERY_QUEUES = {
   obsoletePolicyReviews: "obsolete-policy-reviews",
   cancelledWorkspacePreservation: "cancelled-workspace-preservation",
   brokenOffTurns: "broken-off-turns",
+  /** Fork: a finished turn that is in no save and lies on a server's disk (finished-turn-save.fork.ts). */
+  finishedTurnSaves: "finished-turn-saves",
   instructionCollection: "instruction-collection",
   directoryCleanup: "directory-cleanup",
   instructionCommit: "instruction-commit",

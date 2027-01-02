@@ -30,6 +30,7 @@ import { registerRoutineExecutionStatusWork } from "./services/routine-execution
 import { routineExecutionStatusService } from "./services/routine-run-status.js";
 import { registerMergeConfirmationWork } from "./services/merged-pr-confirmation-work.js";
 import { registerSavedConversationReading } from "./services/native-runtime/saved-conversation-reading.fork.js";
+import { registerFinishedTurnSaves } from "./services/native-runtime/finished-turn-save.fork.js";
 import { registerNativeHarnessBackupExpirationWork } from "./services/native-runtime/native-harness-backup-expiration-work.js";
 import { registerGitHubConnectionEventWork, registerGitHubConnectionContinuityWork } from "./services/github-connection-work.js";
 import { registerProviderTraceRetentionWork } from "./services/provider-trace-retention-work.js";
@@ -1643,6 +1644,9 @@ async function startServerWithDatabaseTeardown(
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby());
   trackHeartbeatSchedulerWork(savedConversationReading.ready);
   server.on("close", savedConversationReading.stop);
+  // Fork: the start waits for nothing here: an upload can take minutes.
+  if (mayOwnRuns) server.on("close", registerFinishedTurnSaves(db as any, deliveryWork,
+    () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby()).stop);
   const providerTraceRetentionWork = registerProviderTraceRetentionWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby());
   trackHeartbeatSchedulerWork(providerTraceRetentionWork.ready);
