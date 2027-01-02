@@ -109,7 +109,7 @@ import { retryDeadlockVictim } from "../../../services/transient-lock-contention
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
-import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
+import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, issueTreeControlService, isVerifiedIssueTreeControlInteractionWake, saveTreePauseMessages } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
@@ -565,6 +565,7 @@ async function otherAuthorsAtStop(tx: Parameters<typeof lockQueuedStopWakes>[0],
 
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
   onlyWakeIds?: readonly string[], task?: IssueRow): WakeQueueTransaction {
+  let reopenedVersion: number | undefined;
   const decisions = new Map<string, SavedDecision>();
   const freshAfterHandback = new Set<string>();
   const treeControlSvc = issueTreeControlService(tx);
@@ -916,6 +917,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         if (session === "wait") return "saved_session_unverified";
         if (session === "fresh") freshAfterHandback.add(wakeId);
       }
+      // An in-flight save can land after Pause has already collected the waiting comments.
+      if (activePauseHold && payload.mutation === "task_text_change") {
+        await saveTreePauseMessages(tx, companyId, [wakeId], and(eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+          eq(agentWakeupRequests.agentId, agentId), isNull(agentWakeupRequests.runId)));
+        return "pause_hold";
+      }
       const decision = handedBackDecision(wakeId, payload);
       if (!decision) return null;
       // A pause hold keeps handed-back input saved: it is not a verified interaction, and the pause must not cancel it.
@@ -1169,6 +1176,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async reopenIssue({ companyId, issueId, status = "todo" }) {
       const updated = await issuesSvc.updateForCompany(issueId, companyId, { status, executionState: null }, tx);
+      if (task?.status === "done") reopenedVersion = updated?.statusVersion;
       return updated ? toIssueSnapshot(updated as unknown as IssueRow) : null;
     },
 
@@ -1237,6 +1245,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         if (!isDependencyReady) Object.assign(input.contextSnapshot,
           { dependencyBlockedInteraction: true, unresolvedBlockerIssueIds, unresolvedBlockerCount });
       }
+      // A Stop may have withdrawn a saver since selection. Use the author still on the claimed receipt.
+      const [promotedWake] = await tx.select({
+        requestedByActorType: agentWakeupRequests.requestedByActorType,
+        requestedByActorId: agentWakeupRequests.requestedByActorId,
+      }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        eq(agentWakeupRequests.id, input.wakeId),
+      )).limit(1);
       const newRun = await insertIssueRun(tx, {
         id: receivingRunId,
         companyId: input.deferredAgent.companyId,
@@ -1258,7 +1274,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             and h.scheduled_retry_reason = ${PROVIDER_LIMIT_WAIT_RETRY_REASON}
             and prior.company_id = h.company_id and prior.agent_id = h.agent_id and prior.issue_id = h.issue_id
             and prior.result_json#>>'{providerLimitWait,episodeRunId}' is not null)` } : {}),
-        responsibleUserId: input.responsibleUserId,
+        responsibleUserId: input.payload.mutation === "task_text_change" && promotedWake?.requestedByActorType === "user"
+          ? promotedWake.requestedByActorId ?? input.responsibleUserId : input.responsibleUserId,
         sessionIdBefore: input.sessionBefore,
         continuationAttempt: readContinuationAttempt(input.contextSnapshot.livenessContinuationAttempt),
       }, input.answerContinuation);
@@ -1271,7 +1288,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // null` guard only protects against writing the link twice.
       await tx
         .update(agentWakeupRequests)
-        .set({ runId: newRun.id, updatedAt: input.now })
+        .set({ runId: newRun.id, updatedAt: input.now,
+          // Only this exact reopening can be undone if the edit is withdrawn in the queue.
+          payload: input.payload.mutation === "task_text_change" && reopenedVersion !== undefined
+            ? sql`jsonb_set(${agentWakeupRequests.payload}, '{textReopenedVersion}', to_jsonb(${reopenedVersion}::bigint))` : undefined })
         .where(
           and(
             eq(agentWakeupRequests.id, input.wakeId),
@@ -1305,13 +1325,6 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // A stopped run's undelivered pre-provider input is the next turn's input. When another person's saved wake
       // won this release, keep that input as its own saved wake for its author behind the promoted run so it is
       // not lost with the finishing run and never merges into the other person's promoted run.
-      const [promotedWake] = await tx.select({
-        requestedByActorType: agentWakeupRequests.requestedByActorType,
-        requestedByActorId: agentWakeupRequests.requestedByActorId,
-      }).from(agentWakeupRequests).where(and(
-        eq(agentWakeupRequests.companyId, input.companyId),
-        eq(agentWakeupRequests.id, input.wakeId),
-      )).limit(1);
       if (promotedWake?.requestedByActorType === "user" && promotedWake.requestedByActorId) {
         const [stopped] = await tx.select().from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, input.companyId),

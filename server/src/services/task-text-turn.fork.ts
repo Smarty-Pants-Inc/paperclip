@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
 import { activityLog, agents, agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
@@ -111,11 +111,17 @@ export async function saveTaskTextTurn(tx: Db, input: {
     await drop(tx, { ...task, agentId: before.assigneeAgentId }, "The task has another assignee");
   }
   const agentId = after.assigneeAgentId;
-  if (sameText(before, after) || !agentId || actorAgentId === agentId) return;
+  if (sameText(before, after) || !agentId) return;
   if (after.status === "cancelled" || (closes && actorUserId)) return;
   const scope = { ...task, agentId };
   const given = await lastGivenText(tx, scope);
   if (given && sameText(given, after)) return drop(tx, scope, "The text is back to what the agent's turn started with");
+  // A waiting comment may have delivered the change. Check before an edit hides what that turn received.
+  const delivered = given && sameText(given, before);
+  if (actorAgentId === agentId) {
+    if (delivered) await drop(tx, scope, "The agent already had this title and text");
+    return;
+  }
 
   // A plug-in may name no one; its change counts too.
   const saver: Saver = { type: actorUserId ? "user" : actorAgentId ? "agent" : "system", id: actorUserId ?? actorAgentId ?? null,
@@ -123,7 +129,7 @@ export async function saveTaskTextTurn(tx: Db, input: {
   // One owed turn however many saves. It names everyone who saved, so that a Stop takes back the presser's change alone.
   const [saved] = await tx.select().from(agentWakeupRequests).where(savedTurns(scope)).for("update");
   if (saved) {
-    const others = saversOf(saved.payload).filter(one => one.type !== saver.type || one.id !== saver.id);
+    const others = delivered ? [] : saversOf(saved.payload).filter(one => one.type !== saver.type || one.id !== saver.id);
     await tx.update(agentWakeupRequests).set(owedTo([...others, saver]))
       .where(and(eq(agentWakeupRequests.companyId, after.companyId), eq(agentWakeupRequests.id, saved.id)));
     return notifyDeferredExecutionWork(tx, { companyId: after.companyId, requestId: saved.id });
@@ -212,6 +218,28 @@ export async function dropSpentTaskTextTurn(tx: Db, scope: Scope) {
   const reason = await spentTaskTextTurn(tx, scope);
   if (reason) await drop(tx, scope, reason);
   return reason !== null;
+}
+
+/** Recheck a queued text-only turn under the task lock. A retry repeats work, even with the same text. */
+export async function spentQueuedTextTurn(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "companyId" | "agentId" | "contextSnapshot" | "retryOfRunId" | "startedAt">, issueId: string) {
+  const context = run.contextSnapshot;
+  if (run.startedAt || run.retryOfRunId || context?.wakeReason !== WAKE_REASON ||
+      context.wakeCommentId || queuedCommentIdsFromRunContext(context).length) return false;
+  return await spentTaskTextTurn(tx, { companyId: run.companyId, agentId: run.agentId, issueId }) !== null;
+}
+
+/** Otherwise assignment recovery would replace the cancelled start. Never reverse a later task decision. */
+export async function canUndoTextReopen(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  if (!run.wakeupRequestId || run.retryOfRunId || run.contextSnapshot?.wakeReason !== WAKE_REASON) return false;
+  const [owned] = await tx.select({ id: issues.id }).from(issues).innerJoin(agentWakeupRequests, and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id), taskTextWakeSql,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`${agentWakeupRequests.payload}->>'textReopenedVersion' = ${issues.statusVersion}::text`,
+  )).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.status, "todo"),
+    eq(issues.assigneeAgentId, run.agentId)));
+  return Boolean(owned);
 }
 
 /** The wake a retry repeats: each retry names the run it repeats, back to the first try, and that one names its wake. */

@@ -305,7 +305,7 @@ import { chooseCodingProvider, readCoders } from "./coding-provider-choice.js";
 import type { ModelSlots } from "./run-slot-settings.js";
 import { AgentRunSlotsFull, ModelRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedPlaceFreeSql, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit, memberWithOwnAgentSql } from "./run-slot-admission.js";
 import { ageInLineSql, keptPlaceSql, runsWaitInLine } from "./place-in-line.fork.js";
-import { dropSpentTaskTextTurn, savedAfterStop, taskTextWakeSql, verifyTaskTextWake, withoutTaskTextMark } from "../task-text-turn.fork.js";
+import { dropSpentTaskTextTurn, savedAfterStop, spentQueuedTextTurn, taskTextWakeSql, verifyTaskTextWake, withoutTaskTextMark } from "../task-text-turn.fork.js";
 import {
   evaluateAgentInvokability,
   evaluateAgentInvokabilityFromDb,
@@ -2726,7 +2726,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (issueId && owner?.conversationAgentId && await steeredReleaseHoldsChat(tx, run.companyId, issueId)) {
         return declined("steered_release_pending");
       }
-      if (issueId && savedDecision(run) && !await savedRunCurrent(tx, run, "claim")) {
+      if (issueId && ((savedDecision(run) && !await savedRunCurrent(tx, run, "claim")) ||
+          await spentQueuedTextTurn(tx, run, issueId))) {
         savedClaimRefused = true;
         return declined("saved_request_changed");
       }
@@ -6294,6 +6295,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       : null;
     const isolatedWorkspacesEnabled =
       experimentalSettings?.enableIsolatedWorkspaces === true;
+    // A saved text turn re-entering admission after a pause works for its author, like a saved comment.
+    if (executionWaitRequestId && payload?.mutation === "task_text_change" && opts.requestedByActorType === "user") {
+      enrichedContextSnapshot.responsibleUserId = opts.requestedByActorId;
+    }
     let operatorResponsibleUserId: string | null = opts.manualUserWake ? opts.requestedByActorId! : null;
     // Admission calls this inside its transaction: read on it, never on the shared pool.
     const resolveQueuedResponsibleUserId = async (issueContext: IssueAttributionSnapshot | null, reader?: Pick<Db, "select">) => {

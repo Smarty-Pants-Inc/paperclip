@@ -12,7 +12,7 @@ import { notifyNativeStatusReassessment } from "./native-status-reassessment-not
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
-import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -479,6 +479,18 @@ function restoreStatusFromCancelSnapshot(status: IssueStatus): IssueStatus | nul
   if (status === "in_progress") return "todo";
   if (isTerminalIssue(status)) return null;
   return status;
+}
+
+/** Keep accepted input for Resume, whether Pause or the release drain finds it first. */
+export async function saveTreePauseMessages(tx: Pick<Db, "update">, companyId: string, ids: string[], unclaimed: SQL | undefined, now = new Date()) {
+  const wait = deferredWorkIntentWait("issue_tree_hold_active", "This task is paused. Resume it to send your saved message.",
+    { status: "paused", savedAtPauseStop: true });
+  await notifyDeferredExecutionWork(tx, { companyId });
+  await tx.update(agentWakeupRequests).set({
+    status: "deferred_issue_execution", updatedAt: now,
+    payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}',
+      coalesce(${agentWakeupRequests.payload}->'executionWait', '{}'::jsonb) || ${JSON.stringify(wait)}::jsonb)`,
+  }).where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, ids), unclaimed));
 }
 
 export function issueTreeControlService(db: Db) {
@@ -1422,16 +1434,7 @@ export function issueTreeControlService(db: Db) {
       for (const agentId of new Set(affected.map(wake => wake.agentId))) await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId });
       const saved = affected.filter(wake => wake.keep).map(wake => wake.id);
-      if (saved.length) {
-        const wait = deferredWorkIntentWait("issue_tree_hold_active", "This task is paused. Resume it to send your saved message.",
-          { status: "paused", savedAtPauseStop: true });
-        await notifyDeferredExecutionWork(tx, { companyId });
-        await tx.update(agentWakeupRequests).set({
-          status: "deferred_issue_execution", updatedAt: now,
-          payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}',
-            coalesce(${agentWakeupRequests.payload}->'executionWait', '{}'::jsonb) || ${JSON.stringify(wait)}::jsonb)`,
-        }).where(and(inArray(agentWakeupRequests.id, saved), unclaimed));
-      }
+      if (saved.length) await saveTreePauseMessages(tx, companyId, saved, unclaimed, now);
       const cancelled = affected.filter(wake => !wake.keep).map(wake => wake.id);
       const byId = mode === "pause" || crossProcessWorkEnabled();
       if (byId && !cancelled.length) return [];

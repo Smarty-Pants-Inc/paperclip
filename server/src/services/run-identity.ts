@@ -20,7 +20,7 @@ import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from 
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { preparesTakenOverRun } from "./takeover-preparation.fork.js";
 
-/** Resolve an explicit click from persisted receipts, never caller context or message authors. */
+/** Resolve an explicit user action from persisted receipts, never caller context or message authors. */
 export async function explicitOperatorRunIdentity(
   executor: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId">,
@@ -29,6 +29,13 @@ export async function explicitOperatorRunIdentity(
     eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
     eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
   )) : [];
+  // A text-only turn has no comment to replace the preceding turn's identity. Its saved author does.
+  if (request?.payload?.mutation === "task_text_change" && request.requestedByActorType === "user" &&
+      request.requestedByActorId && run.contextSnapshot?.wakeReason === "issue_text_changed" &&
+      request.payload.issueId === run.contextSnapshot.issueId && !run.contextSnapshot.wakeCommentId &&
+      !queuedCommentIdsFromRunContext(run.contextSnapshot).length) {
+    return { actorId: request.requestedByActorId, cause: "issue_text_changed" };
+  }
   if (request?.payload?.manualUserWake === true) {
     if (request.requestedByActorType !== "user" || !request.requestedByActorId) {
       throw forbidden("Manual wake requires an authenticated user");

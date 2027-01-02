@@ -8,11 +8,12 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, runIdentityContexts } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
 import { logger } from "../middleware/logger.js";
 import { agentRoutes } from "../routes/agents.js";
+import { issueTreeControlRoutes } from "../routes/issue-tree-control.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -75,7 +76,7 @@ const support = await getEmbeddedPostgresTestSupport();
     held.clear();
   }
 
-  async function fixture() {
+  async function fixture(responsible = "local-board") {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = "local-board";
     await db.insert(authUsers).values({ id: userId, name: "Person", email: "person@example.invalid",
       createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
@@ -83,6 +84,12 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(companies).values({ id: companyId, name: "Text turn", issuePrefix: prefix, defaultResponsibleUserId: userId });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
       membershipRole: "owner", status: "active" });
+    if (responsible !== userId) {
+      await db.insert(authUsers).values({ id: responsible, name: "Owner", email: `${responsible}@example.invalid`,
+        createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: responsible,
+        membershipRole: "member", status: "active" });
+    }
     const address = gate.address() as AddressInfo;
     await db.insert(agents).values({ id: agentId, companyId, name: "Writer", role: "engineer", status: "idle",
       adapterType: "process",
@@ -90,7 +97,7 @@ const support = await getEmbeddedPostgresTestSupport();
         args: ["-e", "fetch(process.env.GATE_URL).then(r => r.text())"] },
       runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } });
     await db.insert(issues).values({ id: issueId, companyId, identifier: `${prefix}-1`, title: "First title",
-      description: "First text", status: "todo", assigneeAgentId: agentId, responsibleUserId: userId });
+      description: "First text", status: "todo", assigneeAgentId: agentId, responsibleUserId: responsible });
 
     heartbeat = heartbeatService(db);
     const workErrors: unknown[] = [];
@@ -102,6 +109,7 @@ const support = await getEmbeddedPostgresTestSupport();
     app.use(actorMiddleware(db, { deploymentMode: "local_trusted" }));
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
     app.use("/api", agentRoutes(db));
+    app.use("/api", issueTreeControlRoutes(db));
     app.use(errorHandler);
 
     /** A person's save, through the task update. */
@@ -109,7 +117,28 @@ const support = await getEmbeddedPostgresTestSupport();
       request(app).patch(`/api/issues/${issueId}`).send(body).then(res => {
         expect(res.status, JSON.stringify(res.body)).toBe(status);
       });
-    const comment = (body: string) => request(app).post(`/api/issues/${issueId}/comments`).send({ body }).expect(201);
+    const comment = (body: string, status = 201) => request(app).post(`/api/issues/${issueId}/comments`).send({ body }).expect(status);
+    const pauseParent = async () => {
+      const parentId = randomUUID();
+      await db.insert(issues).values({ id: parentId, companyId, identifier: `${prefix}-2`, title: "Parent", status: "todo",
+        responsibleUserId: userId });
+      await issueService(db).update(issueId, { parentId });
+      const path = `/api/issues/${parentId}/tree-holds`;
+      const pause = await request(app).post(path).send({ mode: "pause" }).expect(201);
+      return () => request(app).post(`${path}/${pause.body.hold.id}/release`).send({ metadata: { wakeAgents: true } }).expect(200);
+    };
+    /** Leave this task's next run queued behind a different task of the same agent. */
+    const occupySlot = async () => {
+      const otherId = randomUUID();
+      await db.insert(issues).values({ id: otherId, companyId, identifier: `${prefix}-2`, title: "Other", status: "todo",
+        assigneeAgentId: agentId, responsibleUserId: userId });
+      open = false;
+      void heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+        payload: { issueId: otherId }, contextSnapshot: { issueId: otherId, taskId: otherId, wakeReason: "issue_assigned" } });
+      const end = await nextTurn();
+      await issueService(db).update(otherId, { status: "done", actorAgentId: agentId });
+      return end;
+    };
     /** The agent's own change, as the task update makes it for an agent. */
     const agentSaves = (body: Record<string, unknown>) => issueService(db).update(issueId, { ...body, actorAgentId: agentId });
     /** A second person's save, as the task update writes it for them. */
@@ -207,7 +236,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.update(heartbeatRuns).set({ resultJson: { personStop: { requestedAt: new Date().toISOString(), userId } } })
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, first!.id)));
     };
-    return { issueId, waiting, waitsFor, recordPress, handBack, retryOfTry, refuseToWait, workErrors, save, comment, agentSaves, otherSaves, task, turns, settle, reasons, endFirst, switchOffWaking, stop, block, claimTextWake };
+    return { issueId, pauseParent, occupySlot, waiting, waitsFor, recordPress, handBack, retryOfTry, refuseToWait, workErrors, save, comment, agentSaves, otherSaves, task, turns, settle, reasons, endFirst, switchOffWaking, stop, block, claimTextWake };
   }
 
   const given = (run: { contextSnapshot: Record<string, unknown> | null }) =>
@@ -241,18 +270,116 @@ const support = await getEmbeddedPostgresTestSupport();
     await settle();
   }, 60_000);
 
-  it("gives one turn for a changed text and a comment that both wait", async () => {
+  it.each([false, true])("gives one turn for a changed text and a comment that both wait (own edit: %s)", async ownEdit => {
     const { save, comment, agentSaves, turns, settle, endFirst } = await fixture();
     await save({ title: "Changed title" });
     await comment("And one more thing.");
     await agentSaves({ status: "done" });
     endFirst();
     const endSecond = await nextTurn();
-    expect(given((await turns())[1]!).title).toBe("Changed title");
+    const second = (await turns())[1]!;
+    expect(second.contextSnapshot?.wakeReason).toBe("issue_commented");
+    expect(given(second).title).toBe("Changed title");
+    if (ownEdit) await agentSaves({ title: "The agent's new title" });
     await agentSaves({ status: "done" });
     endSecond();
     await settle();
     expect(await turns()).toHaveLength(2);
+  }, 60_000);
+
+  it("keeps an accepted late save during a parent pause and reopens Done once on release", async () => {
+    const { save, agentSaves, comment, pauseParent, task, waiting, turns, settle, reasons } = await fixture(randomUUID());
+    const textEditStartedAt = new Date().toISOString();
+    await agentSaves({ status: "done" });
+    await settle();
+    const release = await pauseParent();
+    // A new comment is explicitly refused. The editor's in-flight save is accepted, so it must wait.
+    await comment("During the pause", 409);
+    await save({ description: "Late change", textEditStartedAt, expectedDescription: "First text", textSaveId: randomUUID() });
+    await expect.poll(waiting, { timeout: 30_000 }).not.toEqual([["issue_text_changed", undefined]]);
+    expect(await waiting()).toEqual([["issue_text_changed", "issue_tree_hold_active"]]);
+    expect((await task()).status).toBe("done");
+    expect(await reasons()).toEqual(["issue_assigned"]);
+    open = false;
+    await release();
+    const end = await nextTurn();
+    const second = (await turns())[1]!;
+    expect(given(second).description).toBe("Late change");
+    expect(second.responsibleUserId).toBe("local-board");
+    expect(await reasons()).toEqual(["issue_assigned", "issue_text_changed"]);
+    await agentSaves({ status: "done" });
+    end();
+    await settle();
+    expect(await waiting()).toEqual([]);
+    expect(await turns()).toHaveLength(2);
+  }, 60_000);
+
+  it.each(["text", "comment"])("undo while queued withdraws only a text turn, not a comment (%s)", async kind => {
+    const { save, agentSaves, comment, occupySlot, task, turns, settle } = await fixture();
+    const textEditStartedAt = new Date().toISOString();
+    await agentSaves({ status: "done" });
+    await settle();
+    const release = await occupySlot();
+    if (kind === "text") await save({ description: "Late change", textEditStartedAt });
+    else await comment("After Done");
+    await expect.poll(async () => (await turns())[1]?.status, { timeout: 30_000 }).toBe("queued");
+    if (kind === "comment") await save({ description: "Brief change" });
+    await save({ description: "First text" });
+    release();
+    if (kind === "comment") {
+      const end = await nextTurn();
+      await agentSaves({ status: "done" });
+      end();
+    }
+    await settle();
+    const runs = await turns();
+    expect(runs.filter(run => run.startedAt).map(run => run.contextSnapshot?.wakeReason))
+      .toEqual(kind === "text" ? ["issue_assigned"] : ["issue_assigned", "issue_reopened_via_comment"]);
+    expect(runs[1]!.status).toBe(kind === "text" ? "cancelled" : "succeeded");
+    const current = await task();
+    expect(current.executionRunId).toBeNull();
+    expect(current.status).toBe("done");
+    // A cancelled queued start must not come back as an automatic assignment recovery.
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: current.companyId, issueId: current.id });
+    await settle();
+    expect(await turns()).toHaveLength(2);
+  }, 60_000);
+
+  it.each(["text", "comment"])("works for the person who sent the waiting %s, not the previous run's person", async kind => {
+    const owner = randomUUID();
+    const { save, agentSaves, comment, turns, settle, endFirst } = await fixture(owner);
+    if (kind === "text") await save({ title: "Please check" });
+    else await comment("Please check");
+    await agentSaves({ status: "done" });
+    endFirst();
+    const end = await nextTurn();
+    await agentSaves({ status: "done" });
+    end();
+    await settle();
+    const runs = await turns();
+    expect(runs.map(run => run.responsibleUserId)).toEqual([owner, "local-board"]);
+    const second = runs[1]!;
+    const [identity] = await db.select().from(runIdentityContexts).where(and(eq(runIdentityContexts.companyId, second.companyId),
+      eq(runIdentityContexts.runId, second.id), eq(runIdentityContexts.id, second.activeIdentityContextId!)));
+    expect(identity?.responsibleUserId).toBe("local-board");
+  }, 60_000);
+
+  it.each(["another agent", "a plug-in"])("keeps the task's person when %s changes the text", async kind => {
+    const owner = randomUUID();
+    const { issueId, task, agentSaves, turns, settle, endFirst } = await fixture(owner);
+    const actorAgentId = kind === "another agent" ? randomUUID() : undefined;
+    if (actorAgentId) await db.insert(agents).values({ id: actorAgentId, companyId: (await task()).companyId,
+      name: "Peer", role: "engineer", status: "idle", adapterType: "process" });
+    await issueService(db).update(issueId, { description: "From elsewhere", actorAgentId });
+    // The first turn did not receive this change. Its own edit must not spend it.
+    await agentSaves({ title: "Edited by the assignee", status: "done" });
+    endFirst();
+    const end = await nextTurn();
+    expect(given((await turns())[1]!).description).toBe("From elsewhere");
+    await agentSaves({ status: "done" });
+    end();
+    await settle();
+    expect((await turns()).map(run => run.responsibleUserId)).toEqual([owner, owner]);
   }, 60_000);
 
   it("owes the turn for a text typed during a turn and saved after it, and nothing for one typed later", async () => {

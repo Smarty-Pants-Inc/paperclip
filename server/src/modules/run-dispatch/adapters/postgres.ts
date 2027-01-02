@@ -75,6 +75,7 @@ import { isVerifiedDependencyInteractionResponse } from "../../../services/queue
 import { returnAnswerRefusedByBlock } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { startsLikeMessage } from "../../../services/person-answer-start.fork.js";
+import { canUndoTextReopen, spentQueuedTextTurn } from "../../../services/task-text-turn.fork.js";
 import { restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -956,7 +957,8 @@ export function createPostgresRunDispatchAdapter(
           ? "approval" : null,
       issueFound: issue !== null,
       personBlockedSince: Boolean(issue && input.waitingRun && await personBlockedWaitingRun(dbOrTx, issue, input.waitingRun)),
-      continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))),
+      continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))
+        || (input.waitingRun && await spentQueuedTextTurn(dbOrTx, input.waitingRun, issueId))),
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
@@ -1880,6 +1882,10 @@ export function createPostgresRunDispatchAdapter(
         if (deferred) return deferred;
       }
       const cancelled = await cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now);
+      if (cancelled.outcome === "cancelled" && input.expectedStatus === "queued" && facts?.continuationDecisionChanged &&
+          facts.issueExecutionRunId === run.id && await canUndoTextReopen(tx, run, issueId)) {
+        await issueService(tx).updateForCompany(issueId, run.companyId, { status: "done" }, tx, publications);
+      }
       if (cancelled.outcome === "cancelled" && executionBlocker && !await returnNewerReviewRequest(tx, run, issueId, executionBlocker, input.now))
         await settleOlderRunHold(tx, run, issueId, executionBlocker, input.now);
       return cancelled;
