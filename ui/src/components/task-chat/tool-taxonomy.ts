@@ -489,6 +489,19 @@ export function toolActivityPresentation(input: ToolActivityPresentationInput): 
   };
 }
 
+const PAPERCLIP_THING = /(^|_)(tasks?|documents?|agents?|approvals?|records?|requirements?|routines?|workflows?|projects?|skills?|areas?|responsibilit(y|ies)|workspaces?|attachments?|deliverables?|comments?|dependencies|people|identity|frontier)(_|$)/;
+
+/**
+ * Ours. What a finished group may call a tool. The groups "Read files", "Edited files" and "Searched files" also take a
+ * tool by its verb alone, so "create_task" became an edited file. A tool named after a thing of Paperclip's counts as a tool.
+ */
+export function summaryFamily({ family, icon, technicalName }: Pick<ToolActivityPresentation, "family" | "icon" | "technicalName">): { family: ToolFamily; icon: ToolIcon } {
+  const name = (technicalName ?? "").trim(), key = normalizedKey(name);
+  // Some agents send a title and no name: "Read AGENTS.md". Its words say which file, not which tool.
+  const ours = !/\s/.test(name) && /^(read|edit|search)$/.test(family) && PAPERCLIP_THING.test(key) && !/(^|_)files?(_|$)/.test(key);
+  return ours ? { family: "other", icon: FAMILY_ICONS.other } : { family, icon };
+}
+
 /** Compact compatibility mapping used by legacy tool rows and live pills. */
 export function toolTaxonomy(name: string | undefined | null): ToolTaxonomyEntry {
   const presentation = toolActivityPresentation({ name });
