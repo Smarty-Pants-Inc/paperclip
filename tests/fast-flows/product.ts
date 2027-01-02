@@ -236,6 +236,14 @@ export const PLUGINS = { leaflets: 'fast-flows.leaflets', plain: 'fast-flows.pla
 const install = (admin: Api) => Promise.all(Object.keys(PLUGINS).map((name) => admin.post('/api/plugins/install', { packageName: path.join(import.meta.dirname, 'plugins', name), isLocalPath: true })));
 export const pluginId = async (admin: Api, key: string): Promise<string> => (await admin.get('/api/plugins')).find((p: any) => p.pluginKey === key).id;
 
+// Histories of a remote workspace, in the same throwaway database as the server.
+export function history(state: string, task: object, action: string | [number, string, string]) {
+  const out = execFileSync(process.execPath, ['--import', loader, 'server/src/__tests__/fixtures/chat-history.fork.ts', config(state)], {
+    cwd: root, encoding: 'utf8', input: JSON.stringify({ ...task, action }),
+  });
+  return out ? JSON.parse(out) : null;
+}
+
 // ---- the server
 const loader = path.join(root, 'cli/node_modules/tsx/dist/loader.mjs');
 const home = (state: string) => path.join(state, 'home');

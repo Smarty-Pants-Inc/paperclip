@@ -29,7 +29,7 @@ if (ctx.wakeReason === "onboarding_chat_greeting") {
   await comment("Welcome to Paperclip! I'm your first agent teammate. Tell me what you'd like to achieve, or ask me to interview you so we can work it out together.");
   process.exit(0);
 }
-if (!task.conversationAgentId) {
+if (!task.conversationAgentId && task.description !== "hold-for-chat-question") {
   if (task.description?.includes("proactive-digest-fixture")) {
     await api("/agents/me/chat/messages", "POST", {
       body: "## Morning PR digest\n\nPlease review [PR 123](https://github.com/paperclipai/paperclip/pull/123), [PR 456](https://github.com/paperclipai/paperclip/pull/456), and [PR 789](https://github.com/paperclipai/paperclip/pull/789).",
