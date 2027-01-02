@@ -36,8 +36,8 @@ export function emergencyButton(db: Db, companyId: string, owner: string) {
 }
 
 /** The cleanup keeps its own pause of 30 s between two passes. A server stops four agents at a time, so an agent's own stop job can come late. */
-export async function startServerWorkers({ db, heartbeat, pluginWorkerManager, settleNativeHolds }: { db: Db; heartbeat: ReturnType<typeof heartbeatService>;
-  pluginWorkerManager: PluginWorkerManager; settleNativeHolds?: boolean }, stopJobsRun = () => true) {
+export async function startServerWorkers({ db, heartbeat, pluginWorkerManager, settleNativeHolds, startContinuations }: { db: Db; heartbeat: ReturnType<typeof heartbeatService>;
+  pluginWorkerManager: PluginWorkerManager; settleNativeHolds?: boolean; startContinuations?: () => boolean }, stopJobsRun = () => true) {
   const work = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { console.error(error); } }), run = () => true;
   const lifecycle = startAgentLifecycle(db, createLifecycleDriver(db, pluginWorkerManager), stopJobsRun);
   lifecycle.setWake(work.register(DELIVERY_QUEUES.agentLifecycle, agentLifecycleDeliveryTask(lifecycle)).wake);
@@ -56,7 +56,7 @@ export async function startServerWorkers({ db, heartbeat, pluginWorkerManager, s
     ] : []),
     heartbeat.registerActiveRunSilenceWork(work, run), heartbeat.registerNativePendingEffectWork(work, run),
     // It starts the turn that the check of assigned work has only recorded.
-    registerExecutionControlWork(work, [{ queue: DELIVERY_QUEUES.executionContinuation, run: () => deliverReconciledExecutions(db, heartbeat.wakeup),
+    registerExecutionControlWork(work, [{ queue: DELIVERY_QUEUES.executionContinuation, run: async () => startContinuations?.() === false ? undefined : deliverReconciledExecutions(db, heartbeat.wakeup),
       next: executionControlSchedule(db).continuation }], run)].map(pass => pass.ready));
   return async () => { await lifecycle.stop(); await work.stop(); };
 }

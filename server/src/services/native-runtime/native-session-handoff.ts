@@ -1,6 +1,7 @@
 import { redactNativeReplyText } from "../../redaction.js";
 import { CHAT_CARD_WAIT_NOTICE_KEY_PREFIX } from "../chat-card-wait-notice.js";
 import { REOPENED_REPORT_NOTICE_KEY_PREFIX } from "../chat-completion-delivery.js";
+import { chatAnswerCutNote, STOPPED_ANSWER_WAITS_KEY_PREFIX } from "../chat-cut-by-company-stop.fork.js";
 import { and, asc, desc, eq, isNotNull, isNull, lte, notInArray, or, sql, gte, inArray } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
@@ -146,6 +147,7 @@ export async function buildNativeSessionHandoff(input: {
     sql`coalesce(${issueComments.clientRequestId}, '') not like ${`${CHAT_CARD_WAIT_NOTICE_KEY_PREFIX}%`}`,
     // The same for the line under an answer whose task was opened again.
     sql`coalesce(${issueComments.clientRequestId}, '') not like ${`${REOPENED_REPORT_NOTICE_KEY_PREFIX}%`}`,
+    sql`coalesce(${issueComments.clientRequestId}, '') not like ${`${STOPPED_ANSWER_WAITS_KEY_PREFIX}%`}`,
     lte(issueComments.createdAt, input.before),
     missing ? or(inArray(issueComments.createdByRunId, missing.runIds), missing.commentIds.length ? inArray(issueComments.id, missing.commentIds) : undefined,
       and(gte(issueComments.createdAt, missing.since), through, or(isNotNull(issueComments.authorUserId), isNotNull(issueComments.authorAgentId)))) : undefined,
@@ -313,7 +315,9 @@ export async function buildNativeSessionHandoff(input: {
   const lost = missing ? null : await lastTurnWasNotSaved(db, input);
   const why = lost ? unsavedLastTurnHandoff(lost)
     : !missing && await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF : !missing && input.notContinued ? NOT_CONTINUED_HANDOFF : undefined; // Fork
-  const done = missing ? undefined : conversation ?? undefined; // Fork
+  // Fork: a chat's opening has no other account of what the company's Emergency STOP cut off.
+  const cut = issue.conversationAgentId && !missing && input.openingRun ? await chatAnswerCutNote(db, { companyId, issueId, startId: input.openingRun.id }) : null;
+  const done = missing ? undefined : [conversation, cut && mask(cut)].filter(Boolean).join("\n") || undefined; // Fork
   return renderNativeSessionHandoff({ why, done, missingTurns: missing !== undefined, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),

@@ -7,6 +7,7 @@ import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrash
 import { cancelledCrashStart, cancelledStartDecisionCurrent } from "./native-runtime/cancelled-crash-start.fork.js";
 import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
+import { isCompanyEmergencyStop } from "./governance-pause-stop.js";
 import { historyReadDeliveredCommentIds } from "./queued-comment-delivery.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
@@ -27,7 +28,9 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   deferred?: boolean;
 }): Promise<string[] | null> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, sessionId: heartbeatRuns.nativeSessionId,
-    status: heartbeatRuns.status,
+    status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+    stop: sql<Record<string, unknown> | null>`jsonb_build_object('cancellation', ${heartbeatRuns.resultJson}->'cancellation') || case when ${heartbeatRuns.resultJson} ? 'pauseStop'
+      then jsonb_build_object('pauseStop', ${heartbeatRuns.resultJson}->'pauseStop') else '{}'::jsonb end`,
     result: sql<Record<string, unknown> | null>`jsonb_build_object('queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
       'fileReadNotices', ${heartbeatRuns.resultJson}->'fileReadNotices', 'continuedSessionInput', ${heartbeatRuns.resultJson}->'continuedSessionInput')`,
     context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration', 'carriedQuestionCommentIds', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds',
@@ -45,8 +48,8 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     // stop) also owes input; a person's Stop or cancel and a turn-only pause settle their own. Every cancel
     // records startupCancellation, so for a cancelled run only its own cancellation record decides.
     input.unstopped ? sql`(${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)
-      or ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
-        and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system'
+      or ${heartbeatRuns.status} = 'cancelled' and (${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
+        and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system' or ${heartbeatRuns.errorCode} = 'company_emergency_stop')
         and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false))` : undefined,
   )).limit(1);
   if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) {
@@ -61,7 +64,9 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   // Its own request is the cut work, which stays in the task history; carrying it would make the next turn redo it.
   // A person's Retry of a cancelled run still owes the run's own request.
   const systemCut = Boolean(input.unstopped) && source.status === "cancelled";
-  const ids = systemCut ? new Set(acknowledged) : new Set([...queuedCommentIdsFromRunContext(source.context),
+  // Fork: the company's Emergency STOP was not meant for this chat. Its question still waits for the answer that was cut off.
+  const putOff = systemCut && isCompanyEmergencyStop({ status: source.status, errorCode: source.errorCode, resultJson: source.stop });
+  const ids = systemCut && !putOff ? new Set(acknowledged) : new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? []),
     ...acknowledged,
     // A card's answer run owes the message its card took up (its source) and what it carried, though it presents neither as new input.
@@ -178,6 +183,8 @@ export async function invalidateReassignedCrash(tx: Db, companyId: string, issue
 export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
   /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
   sessionKept: boolean; requireSameSession?: true;
+  /** Fork: it answers a chat's question that the company's Emergency STOP cut off. */
+  stoppedChat?: true;
   /** Fork: the run that was to be this continuation and was cancelled while it waited. */
   cancelledRunId?: string };
 
@@ -203,7 +210,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
       eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId)));
     if (!task || !(cancelled ? cancelledStartDecisionCurrent(task, cancelled) : crashDecisionCurrent(task, record.evidence))) return null;
   }
-  const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown; preTurnWriter?: unknown } | undefined;
+  const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown; preTurnWriter?: unknown; stoppedChat?: unknown } | undefined;
   const sourceRunId = (record.evidence.executionReconciliation as { runId?: unknown } | undefined)?.runId;
   if (typeof sourceRunId !== "string" || typeof fresh?.recordedAt !== "string") return null;
   if (requiresCrashResume(record.evidence)) {
@@ -220,7 +227,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
     input.replacement ? sql`${heartbeatRuns.id} <> ${input.replacement.id}` : undefined)).limit(1);
   if (intervening) return null;
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
-    sessionKept: freshContinuationKeepsSession(record.evidence),
+    sessionKept: freshContinuationKeepsSession(record.evidence), ...(fresh.stoppedChat ? { stoppedChat: true } : {}),
     ...(requiresCrashResume(record.evidence) ? { requireSameSession: true } : {}), ...(cancelled ? { cancelledRunId: cancelled.runId } : {}) };
 }
 

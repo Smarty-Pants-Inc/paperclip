@@ -258,6 +258,7 @@
   "server/src/services/native-runtime/waiting-at-task-lock.fork.integration.test.ts",
   "server/src/services/native-runtime/emergency-stop-keeps-sandbox.fork.integration.test.ts",
   "server/src/services/native-runtime/emergency-stop-cut-start.fork.integration.test.ts",
+  "server/src/services/native-runtime/chat-answer-after-emergency-stop.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-start-unanswered-message.fork.integration.test.ts",
   "server/src/services/native-runtime/second-start-after-fallen-opening.fork.integration.test.ts",
   "server/src/services/native-runtime/unheard-chat-messages.fork.integration.test.ts",

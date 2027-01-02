@@ -227,8 +227,11 @@ export function requiresCrashResume(evidence: Record<string, unknown>): boolean 
  * must go on in the saved conversation. The record left the task open, so any other status was set after it: hours can pass
  * until the run starts, for example while the agent is paused. Whatever ended the run, a Blocked that says what else the
  * task waits for is such a decision. */
-export function continuationDecisionCurrent(task: { status: string; statusVersion: number; lastStatusDecisionId: string | null; unblockDescriptor: unknown },
-  evidence: Record<string, unknown>): boolean {
+export function continuationDecisionCurrent(task: { status: string; statusVersion: number; lastStatusDecisionId: string | null; unblockDescriptor: unknown;
+  conversationUserId: string | null; conversationSessionGeneration: number }, evidence: Record<string, unknown>): boolean {
+  // Fork: a chat that began anew since, or has another person now, waits for no answer to the question that the STOP cut off.
+  const chat = object(object(evidence.freshContinuation).stoppedChat);
+  if (chat.userId !== undefined && (chat.userId !== task.conversationUserId || chat.generation !== task.conversationSessionGeneration)) return false;
   if (requiresCrashResume(evidence)) return crashDecisionCurrent(task, evidence);
   const fresh = object(evidence.freshContinuation);
   if (fresh.awaitedTasksDone === true) return ["todo", "in_progress"].includes(task.status);
@@ -719,7 +722,7 @@ export async function personOwnedTaskWait(tx: Db, input: { companyId: string; is
 }
 
 /** Actions of the source run that ended with an unknown outcome. */
-async function unverifiedActions(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<string[]> {
+export async function unverifiedActions(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<string[]> {
   const names = new Set<string>();
   for (const receipt of Object.values(object(object(run.resultJson).apiToolReceipts)).map(object)) {
     if (receipt.state !== "completed" || object(receipt.result).outcome === "unknown")
@@ -743,7 +746,7 @@ async function taskHistoryReadsOfRun(tx: Db, run: Pick<typeof heartbeatRuns.$inf
 
 const quoted = (value: string, max = 80) => `"${value.replace(/\s+/g, " ").trim().slice(0, max)}${value.length > max ? "..." : ""}"`;
 
-async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<FreshContinuationCreatedObjects> {
+export async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): Promise<FreshContinuationCreatedObjects> {
   const [children, comments, revisions] = await Promise.all([
     tx.select({ identifier: issues.identifier, title: issues.title }).from(issues).where(and(
       eq(issues.companyId, run.companyId), eq(issues.originRunId, run.id), isNull(issues.hiddenAt)))
@@ -1657,6 +1660,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // of its own. Distinguish that decision from the existing lease-only keep.
     ...(restart ? { restartWithoutSavedInput: true } : {}),
     ...(newWork ? { awaitedTasksDone: true } : {}),
+    ...(issue.conversationAgentId && isCompanyEmergencyStop(run)
+      ? { stoppedChat: { userId: issue.conversationUserId, generation: issue.conversationSessionGeneration } } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     ...(preTurnWriter && !otherAnswer ? { preTurnWriter } : {}),

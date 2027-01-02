@@ -1,4 +1,5 @@
 // The same board actions in either of the two controller processes. No Paperclip instance or live session.
+import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import type { Db } from "@paperclipai/db";
@@ -20,6 +21,10 @@ export function sandboxBoard(db: Db, pluginWorkerManager: PluginWorkerManager,
   const path = `/api/issues/${task.issueId}`;
   return {
     close: (status: "done" | "cancelled") => request(app).patch(path).send({ status }).expect(200),
+    /** A message as the chat's own page sends it. */
+    write: (body: string) => request(app).post(`${path}/comments`).send({ body, clientRequestId: randomUUID() }).expect(201),
+    /** What the page knows of the task. */
+    page: () => request(app).get(path).expect(200).then(res => res.body),
     comment: (body: string, reopen = false) => request(app).post(`${path}/comments`)
       .send({ body, reopen }).expect(res => {
         if (res.status !== 201) throw new Error(`Comment refused: ${res.status} ${res.body.error}`);

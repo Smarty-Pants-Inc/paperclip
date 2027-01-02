@@ -90,6 +90,7 @@ import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController, legacyCont
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
 import { isWaitingConversation, settleConversationTurnForRun, deliverConversationComments } from "../agent-conversations.js";
+import { continueChatCutByCompanyStop } from "../chat-cut-by-company-stop.fork.js";
 import {
   and,
   asc,
@@ -1305,11 +1306,13 @@ function isStrandedIssueRecoveryIssue(
   return isStrandedIssueRecoveryOriginKind(issue.originKind);
 }
 
-function startCancelledByCompanyStop(run: LatestIssueRun): boolean {
-  if (!run || run.startedAt || run.status !== "cancelled") return false;
+function cancelledByCompanyStop(run: LatestIssueRun): boolean {
+  if (!run || run.status !== "cancelled") return false;
   const result = parseObject(run.resultJson);
   return isCompanyEmergencyStop({ ...run, resultJson: parseObject(result.pauseStopEvidence ?? result) });
 }
+
+const startCancelledByCompanyStop = (run: LatestIssueRun) => !run?.startedAt && cancelledByCompanyStop(run);
 
 function isManualPauseStop(latestRun: NonNullable<LatestIssueRun>): boolean {
   const evidence = parseObject(parseObject(latestRun.resultJson).pauseStopEvidence);
@@ -5732,6 +5735,17 @@ export function recoveryService(
             result.skipped += 1;
             continue;
           }
+        }
+        // Fork: what the person wrote since has its own turn by now. Without one, the answer that the STOP cut off goes on.
+        const goesOn = lastRun?.startedAt && cancelledByCompanyStop(lastRun) ? await continueChatCutByCompanyStop(db,
+          { companyId: issue.companyId, issueId: issue.id, runId: lastRun.id, resumedAt: company?.lastResumedAt ?? null }) : null;
+        if (goesOn) {
+          if ("retryAt" in goesOn) opts?.onDeferredDeadline?.(goesOn.retryAt.getTime());
+          if (goesOn.kind === "continued") {
+            result.continuationRequeued += 1;
+            result.issueIds.push(issue.id);
+          } else result.skipped += 1;
+          continue;
         }
       }
       if (issue.hiddenAt || isWaitingConversation(issue)) { result.skipped += 1; continue; }

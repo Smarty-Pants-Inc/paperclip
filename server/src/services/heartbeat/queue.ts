@@ -7341,6 +7341,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               delete enrichedContextSnapshot.forceFreshSession;
             const explicitReset = opts.requestedByActorType === "user" && !opts.taskRetryRequestId && opts.contextSnapshot?.forceFreshSession === true;
             keptCrash = continuationToDeliver.requireSameSession === true && !explicitReset;
+            // Fork: her message takes the place of the start that was to answer the question cut off by the STOP. It brings that question along.
+            if (continuationToDeliver.stoppedChat && !personRetryQuestionSource && wakeCommentId && opts.requestedByActorType === "user" && opts.requestedByActorId)
+              personRetryQuestionSource = { sourceRunId: continuationToDeliver.sourceRunId, userId: opts.requestedByActorId, unstopped: true };
           }
           if (keptCrash) enrichedContextSnapshot.requireSameSession = true;
           // Fork: recheck while holding the task lock. A message or Retry

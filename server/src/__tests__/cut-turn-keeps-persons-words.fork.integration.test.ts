@@ -179,7 +179,7 @@ describe("what a person put into a turn that was cut", () => {
     await db.update(agentWakeupRequests).set({ status: "queued" }).where(eq(agentWakeupRequests.id, f.opening.wakeId));
   }
 
-  it.each([["chat", "behind the turn"], ["task", "behind the turn"], ["task", "in line, never begun"]] as const)("the company's STOP: %s, a message %s is heard once after Resume", async (kind, where) => {
+  it.each([["chat", "behind the turn"], ["task", "behind the turn"], ["task", "in line, never begun"], ["chat", "in line, never begun"]] as const)("the company's STOP: %s, a message %s is heard once after Resume", async (kind, where) => {
     const inLine = where !== "behind the turn", f = await turnAtWork(kind === "chat", 0, inLine ? 0 : 1), actor = { actorType: "user" as const, actorId: f.person };
     try {
       if (inLine) await leaveInLine(f);
@@ -207,7 +207,8 @@ describe("what a person put into a turn that was cut", () => {
       await watch();
       await f.passes();
       await watch();
-      expect(await f.heard()).toMatchObject({ turns: 1, by: f.person, all: [inLine ? f.opening.id : f.messages[0]!.id],
+      // In a chat that turn answers the question that was cut off as well. In a task it is the work itself, which goes on.
+      expect(await f.heard()).toMatchObject({ turns: 1, by: f.person, all: inLine ? [f.opening.id] : [...kind === "chat" ? [f.opening.id] : [], f.messages[0]!.id],
         ...(inLine ? { first: [f.opening.id] } : {}) });
     } finally { await f.work.stop(); }
   }, 180_000);
