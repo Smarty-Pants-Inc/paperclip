@@ -101,6 +101,7 @@ import {
   traceGitHubPublicationFetch,
   type GitHubPublicationPreflight,
 } from "./chat-github-publication-tracing.js";
+import { pinned, pinnedColumn } from "./prepared-pins.js";
 
 type Session = {
   companyId: string;
@@ -2123,7 +2124,9 @@ export function githubChatReviewService(
   async function processPending(limit = 10) {
     const rows = await db
       .select({
-        id: chatActions.id,
+        // Each released lease wakes this queue on every server, mostly for nothing:
+        // a slot of its own keeps the plan of this read and of nextPendingAt.
+        id: limit === 10 ? pinnedColumn("github.publications-due", chatActions.id) : chatActions.id,
         status: chatActions.status,
         result: chatActions.result,
       })
@@ -2163,7 +2166,7 @@ export function githubChatReviewService(
           substring(c.external_thread_id from '^github:[^:]+:(?:issue:)?([1-9][0-9]*)'))`;
   }
   async function nextPendingAt(): Promise<number | null> {
-    const [row] = await db.select({ at: sql<string | null>`min(greatest(
+    const [row] = await db.select({ at: sql<string | null>`${pinned("github.publications-next")} min(greatest(
       case when ${chatActions.status} = 'received' then now()
         else (${chatActions.result}->>${"retryAt"}::text)::timestamptz end,
       ${publicationLeaseExpiresAt()}
