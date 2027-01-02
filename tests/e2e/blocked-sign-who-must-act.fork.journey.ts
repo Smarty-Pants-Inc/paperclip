@@ -1489,6 +1489,22 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     } finally {
       await sql.end();
     }
+    // A third task is a resting agent's, and the busy one is asked to run for it. The event then names neither.
+    const resting = await post(`/api/companies/${company.id}/agents`, { name: "Resting one", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", ""] }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } });
+    const caterer = await create("Pick the caterer");
+    await json(await request.fetch(`/api/issues/${caterer.id}`,
+      { method: "PATCH", data: { status: "blocked", unblockDescriptor: { owner: "board", action: "Pick the caterer" } } }));
+    const own = await database();
+    try {
+      await own`update issues set assignee_agent_id = ${resting.id} where company_id = ${company.id} and id = ${caterer.id}`;
+    } finally {
+      await own.end();
+    }
+    const taskPage = await page.context().newPage();
+    await openLive(taskPage, `/${company.issuePrefix}/issues/${caterer.identifier}`);
+    await expect.soft.poll(() => pageSign(taskPage), { message: "before a run, the caterer's page", timeout: 30_000 })
+      .toBe("red · Person: Pick the caterer");
     expect(await runsOf(venue)).toEqual([]);
     expect(await runsOf(day)).toEqual([]);
 
@@ -1537,6 +1553,10 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     await queue(day);
     await shows(day, RUNNING, "a run is queued for the day");
     await picture(page, info, `${device}-runs-queued`);
+    await queue(caterer);
+    await expect.soft.poll(() => pageSign(taskPage), { message: "another agent's run is queued, the open task page", timeout: 20_000 })
+      .toBe(BLUE);
+    await picture(taskPage, info, `${device}-other-agents-run-queued`);
     await quiet();
     await post(`/api/heartbeat-runs/${venueRun.id}/cancel`, {});
     await shows(venue, `red · Person: ${VENUE}`, "the venue's run is called off");

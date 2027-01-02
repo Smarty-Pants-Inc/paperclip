@@ -2439,9 +2439,10 @@ function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, re
   const embeds = (task: Issue) => task.blockedBy?.some(matches) || task.blocks?.some(matches)
     || task.relatedWork?.outbound?.some(item => matches(item.issue)) || task.relatedWork?.inbound?.some(item => matches(item.issue));
   const detailDrawsSign = (task: Issue | undefined) => {
-    // Issue events already refresh their own detail, including any deferral for the visible task.
+    // Issue events already refresh their own detail, including any deferral for the visible task. A run event does
+    // so only when it names the task or comes from its assignee.
     if (!task || (task.companyId && task.companyId !== companyId)) return false;
-    if (source !== "approval" && changed?.has(task.id)) return false;
+    if (source !== "approval" && source !== "run" && changed?.has(task.id)) return false;
     return matches(task) || !!embeds(task);
   };
   queryClient.invalidateQueries({
@@ -3975,6 +3976,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     const liveTasks = () => new Set(queryClient.getQueryData<LiveRunForIssue[]>(queryKeys.liveRuns(liveCompanyId))
       ?.flatMap(run => run.issueId ? [run.issueId] : []));
     let previous = liveTasks();
+    let listed = queryClient.getQueryData(queryKeys.liveRuns(liveCompanyId)) !== undefined;
     const unsubscribeRuns = queryClient.getQueryCache().subscribe(event => {
       if (event.type !== "updated" || event.action.type !== "success") return;
       const key = event.query.queryKey;
@@ -3982,7 +3984,9 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       const next = liveTasks();
       const changed = [...previous, ...next].filter(id => previous.has(id) !== next.has(id));
       previous = next;
-      if (changed.length) invalidateTaskSignViews(invalidationBatcher.clientForEvent(false), liveCompanyId, changed, "run");
+      // The first read of the list shows what already runs. No run has changed, so nothing is read again for it.
+      if (changed.length) invalidateTaskSignViews(invalidationBatcher.clientForEvent(false), liveCompanyId, changed, listed ? "run" : "issue");
+      listed = true;
     });
 
     return () => {
