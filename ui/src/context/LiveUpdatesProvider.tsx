@@ -3381,6 +3381,8 @@ function handleLiveEvent(
     if (issueId) {
       for (const ref of resolveIssueQueryRefs(queryClient, expectedCompanyId, issueId, payload)) {
         void invalidateAfterInFlightRead(queryClient, queryKeys.issues.queuedComments(ref));
+        // Fork: the task's own read says why a saved message waits.
+        void invalidateAfterInFlightRead(queryClient, queryKeys.issues.detail(ref));
       }
     }
     return;
