@@ -9,6 +9,7 @@ import type { ConnectToolAppResult, FinishToolApp, ToolCatalogEntry } from "@pap
 import type { FinishConnectionSetup } from "../catalog/contracts.js";
 import { hasAgentAccessConfiguredMarker } from "../connection-access-boundary.js";
 import { NEW_WRITE_TOOL_REASON } from "../catalog/new-write-tool.fork.js";
+import { ownSignInAccess } from "./own-sign-in-access.fork.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -21,6 +22,8 @@ export function createOAuthCatalogCompletion(db: Db, finishGalleryAppConnection:
     catalog: ToolCatalogEntry[];
     suggestedDefaults: ConnectToolAppResult["suggestedDefaults"];
     activateQuarantined?: boolean;
+    /** The person who signed in, when the identity is their own. */
+    signedInUserId?: string | null;
     actor?: ActorInfo;
     interactionId?: string | null;
   }) {
@@ -92,10 +95,14 @@ export function createOAuthCatalogCompletion(db: Db, finishGalleryAppConnection:
         input.connection.config.connectionMethodKey,
       )
       || hasAgentAccessConfiguredMarker(input.connection.config);
+    // A person's own sign-in is never opened to every agent by default, whatever the app recommends.
+    const ownAccess = !deferTaskAccess && !preserveEmptyInstalls && installs.length === 0 && input.connection.credentialPolicy === "per_user"
+      ? await ownSignInAccess(db, input.connection, input.signedInUserId)
+      : null;
     const access: FinishToolApp["access"] = deferTaskAccess
       ? { agentIds: [] }
       : installs.length === 0
-        ? preserveEmptyInstalls ? { agentIds: [] } : normalizedSuggestedAccess
+        ? preserveEmptyInstalls ? { agentIds: [] } : ownAccess ?? normalizedSuggestedAccess
         : companyInstall
           ? "all_agents"
           : { agentIds };
@@ -164,7 +171,8 @@ export function createOAuthCatalogCompletion(db: Db, finishGalleryAppConnection:
           .onConflictDoNothing();
       }
     }
-    return finished;
+    // What a person's own sign-in really got, so that no answer suggests every agent for it.
+    return { ...finished, ownAccess: input.connection.credentialPolicy === "per_user" ? access : null };
   }
   return finishOAuthCatalogWithRecommendedDefaults;
 }

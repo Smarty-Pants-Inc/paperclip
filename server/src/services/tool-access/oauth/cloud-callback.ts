@@ -1,3 +1,4 @@
+import { defaultsForSignIn } from "./own-sign-in-access.fork.js";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { createGitHubGrantContinuity } from "../github-grant-continuity.js";
@@ -473,6 +474,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           connection,
           catalog: refresh.catalog,
           suggestedDefaults,
+          signedInUserId: subjectUserId,
           activateQuarantined: true,
           actor: input.actor,
         })
@@ -511,7 +513,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       connection: finished?.connection ?? refresh.connection,
       catalog,
       actions: groupedActions(catalog),
-      suggestedDefaults,
+      suggestedDefaults: await defaultsForSignIn(db, connection, stateRow.subjectUserId, suggestedDefaults, finished?.ownAccess),
       auth: null,
     };
   }

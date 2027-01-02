@@ -52,6 +52,7 @@ import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/conn
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
 import { createOAuthCatalogCompletion } from "./tool-access/oauth/catalog-completion.js";
+import { defaultsForSignIn } from "./tool-access/oauth/own-sign-in-access.fork.js";
 import { NEW_WRITE_TOOL_REASON } from "./tool-access/catalog/new-write-tool.fork.js";
 import { createOAuthAuthorizationStart } from "./tool-access/oauth/authorization-start.js";
 import { createDirectOAuthCallback } from "./tool-access/oauth/direct-callback.js";
@@ -1195,7 +1196,7 @@ export function toolAccessService(
   const completeOAuthCallback = createDirectOAuthCallback(db, { now, getConnectionRow, state: oauthState, store: credentialStore, setupPolicy, refreshCatalog, finishOAuthCatalogWithRecommendedDefaults, checkConnectionHealth, ensureDefaultOrganizationGrant, oauthEndpointsForConnection, exchangeOAuthToken, currentCloudConnector });
   const completePaperclipCloudConnectorCallback = createCloudOAuthCallback(db, { now, getConnectionRow, state: oauthState, store: credentialStore, refreshCatalog, finishOAuthCatalogWithRecommendedDefaults, currentCloudConnector, syncGitHubGrantBindings });
   const completeVercelConnectCallback = createVercelOAuthCallback(db, { now, getConnectionRow, state: oauthState, refreshCatalog, finishOAuthCatalogWithRecommendedDefaults, vercelConnect });
-  const finalizeOAuthAccess = createOAuthAccessFinalization(db, { getConnectionRow, secrets, store: credentialStore, assertAgentsInCompany, finishGalleryAppConnection });
+  const finalizeOAuthAccess = createOAuthAccessFinalization(db, { getConnectionRow, secrets, store: credentialStore, assertAgentsInCompany, finishGalleryAppConnection, assertConnectorConnectionSetupEnabled });
   const runtimeHealth = createToolRuntimeHealth(db, options, now, trustedRuntimeHost);
   const toolActivity = createToolActivityService(db, getConnectionRow);
   const toolActionReviewQueue = createToolActionReviewQueue(db);
@@ -3482,13 +3483,13 @@ export function toolAccessService(
       }
       if (input.saveDraft && (remoteMcpConnector || method?.credentialMinter)) {
         return { connectionId: connectionRow.id, application: toApplication(applicationRow), connection: toConnection(connectionRow),
-          catalog: [], actions: { readOnly: [], canMakeChanges: [] }, suggestedDefaults: { access: "all_agents", askFirstRiskLevels: [] } };
+          catalog: [], actions: { readOnly: [], canMakeChanges: [] }, suggestedDefaults: await defaultsForSignIn(db, connectionRow, personalIdentityUserId, { access: "all_agents", askFirstRiskLevels: [] }) };
       }
       if (galleryEntry && method?.auth === "oauth") {
-        const suggestedDefaults = recommendedDefaultsForApp(
+        const suggestedDefaults = await defaultsForSignIn(db, connectionRow, personalIdentityUserId, recommendedDefaultsForApp(
           galleryEntry,
           method.key,
-        );
+        ));
         return {
           connectionId: connectionRow.id,
           application: toApplication(applicationRow),
@@ -3562,10 +3563,10 @@ export function toolAccessService(
             connection: toConnection(oauthConnection),
             catalog: [],
             actions: { readOnly: [], canMakeChanges: [] },
-            suggestedDefaults: {
+            suggestedDefaults: await defaultsForSignIn(db, oauthConnection, personalIdentityUserId, {
               access: "all_agents",
               askFirstRiskLevels: [],
-            },
+            }),
             // The endpoint asked for authorization and discovery found a real
             // authorization server, so the wizard can offer "Sign in to
             // continue" instead of a dead end. The caller starts the flow and
@@ -3657,12 +3658,12 @@ export function toolAccessService(
         connection: refresh.connection,
         catalog: refresh.catalog,
         actions: groupedActions(refresh.catalog),
-        suggestedDefaults: galleryEntry
+        suggestedDefaults: await defaultsForSignIn(db, refresh.connection, personalIdentityUserId, galleryEntry
           ? recommendedDefaultsForApp(galleryEntry, method?.key)
           : {
               access: "all_agents",
               askFirstRiskLevels: [],
-            },
+            }),
       };
     } catch (error) {
       if (personalPublicSetupEstablished) throw error;

@@ -74,6 +74,7 @@ import {
   connectionMethodSupportsAutomaticOAuth,
   connectionMethodUsesManagedConnector,
   credentialConfigPath,
+  appStartsPersonal,
   getAppDefinitionForUrl,
   getAppDefinitionForApplicationKey,
   getConnectableAppDefinition,
@@ -110,6 +111,7 @@ import { AgentMultiSelect, AgentSelect, type AgentMultiSelectOption } from "@/co
 import { describeError, errorStatus } from "@/api/errors";
 import { InlineBanner } from "@/components/InlineBanner";
 import { useQueryView } from "@/components/QueryView";
+import { usePrimaryAgent } from "@/hooks/usePrimaryAgent";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
@@ -152,7 +154,7 @@ import {
   grantKindFromConnection,
   useGenericDraftResume,
 } from "./useGenericDraftResume";
-import { autoExtendNotice, INSTALL_ALL_WARNING, installInfoNotice, installPayload } from "@/lib/tool-installs";
+import { autoExtendNotice, INSTALL_ALL_WARNING, installInfoNotice, installPayload, installStateFrom } from "@/lib/tool-installs";
 import { settleEnrollmentWindow } from "./enrollment-window";
 
 type Step = "gallery" | "key" | "success";
@@ -410,7 +412,9 @@ const OAUTH_SIGN_IN_STEP_LABELS = ["Sign in"];
  *
  * Company identity is the product default whenever the selected method permits
  * it. Personal-only methods still stay personal, and reconnects preserve their
- * original identity through the explicit reconnect hint.
+ * original identity through the explicit reconnect hint. Apps that hold a
+ * person's own mail, calendar, files or meetings start personal too
+ * (`appStartsPersonal`, a deliberate difference from upstream).
  */
 function defaultGrantKindFor(method: ConnectionMethodDef | null, preferPersonal = false): ConnectionGrantKind {
   // A Copilot PAT represents a person's paid runtime account. Sharing it must
@@ -422,9 +426,10 @@ function defaultGrantKindFor(method: ConnectionMethodDef | null, preferPersonal 
   return "organization";
 }
 
-function defaultInstallChoiceFor(method: ConnectionMethodDef | null, requestedAgentId?: string): "specific" | "all" {
-  // A dedicated agent identity belongs to exactly one chosen agent.
-  return requestedAgentId || method?.ai?.provider === "github" || defaultGrantKindFor(method) === "agent" ? "specific" : "all";
+function defaultInstallChoiceFor(method: ConnectionMethodDef | null, requestedAgentId?: string, startsPersonal = false): "specific" | "all" {
+  // A dedicated agent identity belongs to exactly one chosen agent, and a
+  // person's own sign-in starts with only the agents that person picks.
+  return requestedAgentId || defaultGrantKindFor(method, startsPersonal) !== "organization" ? "specific" : "all";
 }
 
 function oauthConfigRecord(
@@ -835,6 +840,8 @@ function StandardConnectionSetupFlow({
   const [installChoice, setInstallChoice] = useState<"specific" | "all">(
     restoredEnrollmentAccess?.installChoice ?? (requestedAgentId ? "specific" : "all"),
   );
+  /** The person has chosen agents themselves, so a default may no longer fill the list. */
+  const [agentChoiceTouched, setAgentChoiceTouched] = useState(Boolean(restoredEnrollmentAccess));
   const resumingAfterOAuthFailure = Boolean(
     resumeConnectionId
     && (oauthCallbackOutcome === "failed" || oauthCallbackOutcome === "denied"),
@@ -1262,8 +1269,9 @@ function StandardConnectionSetupFlow({
     setGoogleSheetsError(null);
     setConnectResult(null);
     setInstallAgentIds(new Set(requestedAgentId ? [requestedAgentId] : []));
-    setInstallChoice(defaultInstallChoiceFor(initialMethod, requestedAgentId));
-    setGrantKind(reconnectGrantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId)));
+    setInstallChoice(defaultInstallChoiceFor(initialMethod, requestedAgentId, appStartsPersonal(picked.slug)));
+    setGrantKind(reconnectGrantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId) || appStartsPersonal(picked.slug)));
+    setAgentChoiceTouched(false);
     setStep("key");
     navigate(
       credentialSource === "vercel_connect"
@@ -1801,6 +1809,33 @@ function StandardConnectionSetupFlow({
   useEffect(() => {
     if (effectiveGrantKind === "agent" && installChoice !== "specific") setInstallChoice("specific");
   }, [effectiveGrantKind, installChoice]);
+  // A person's own sign-in starts with one agent in the list: the one whose task
+  // asks for the app, or else the person's own primary agent. Without either the
+  // list stays empty and the primary action waits for a choice.
+  const savedConnection = identityConnection ?? existingOAuthConnection;
+  const startsWithOwnAgent = Boolean(entry) && !entry?.methods.some((method) => method.ai) && !requestedAgentId
+    && (!savedConnection || (savedConnection.status === "draft" && !savedConnection.installs?.length))
+    && effectiveGrantKind === "user" && installChoice === "specific";
+  const primaryAgent = usePrimaryAgent(startsWithOwnAgent && !requiredAgentId ? selectedCompanyId : null);
+  const firstAgentId = requiredAgentId ?? primaryAgent.data?.primaryAgentId ?? null;
+  // Still pending between the answer and the render that puts the agent in the list.
+  const firstAgentPending = startsWithOwnAgent && !agentChoiceTouched && installAgentIds.size === 0
+    && (primaryAgent.loading || firstAgentId !== null);
+  useEffect(() => {
+    if (!startsWithOwnAgent || agentChoiceTouched || !firstAgentId || installAgentIds.size > 0) return;
+    setInstallAgentIds(new Set([firstAgentId]));
+  }, [startsWithOwnAgent, agentChoiceTouched, firstAgentId, installAgentIds]);
+  // Setting up an existing own sign-in again keeps the agents it already has.
+  const seededOwnInstalls = useRef<string | null>(null);
+  useEffect(() => {
+    if (!savedConnection || requestedAgentId || savedConnection.credentialPolicy !== "per_user"
+      || savedConnection.connectionPurpose === "ai" || !savedConnection.installs
+      || !entry || seededOwnInstalls.current === savedConnection.id) return;
+    seededOwnInstalls.current = savedConnection.id;
+    const saved = installStateFrom(savedConnection.installs);
+    setInstallChoice(saved.onAll ? "all" : "specific");
+    setInstallAgentIds(saved.agentIds);
+  }, [savedConnection, requestedAgentId, entry]);
   // A connected result (from the link probe or machine sign-in) goes straight to
   // review with every discovered action enabled by default.
   function acceptConnectedResult(result: ConnectToolAppResult) {
@@ -2147,11 +2182,12 @@ function StandardConnectionSetupFlow({
       const matchingEnrollmentAccess = restoredEnrollmentAccess?.companyId === selectedCompanyId
         ? restoredEnrollmentAccess
         : null;
-      setGrantKind(reconnectGrantKind ?? matchingEnrollmentAccess?.grantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId)));
+      setGrantKind(reconnectGrantKind ?? matchingEnrollmentAccess?.grantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId) || appStartsPersonal(requestedEntry.slug)));
+      setAgentChoiceTouched(Boolean(matchingEnrollmentAccess));
       setInstallAgentIds(new Set(
         matchingEnrollmentAccess?.agentIds ?? (requestedAgentId ? [requestedAgentId] : []),
       ));
-      setInstallChoice(matchingEnrollmentAccess?.installChoice ?? defaultInstallChoiceFor(initialMethod, requestedAgentId));
+      setInstallChoice(matchingEnrollmentAccess?.installChoice ?? defaultInstallChoiceFor(initialMethod, requestedAgentId, appStartsPersonal(requestedEntry.slug)));
       // Route/service selection initializes the wizard once. Later renders must
       // preserve the user's current step in both hosts instead of snapping back
       // to Access after they continue.
@@ -2702,7 +2738,10 @@ function StandardConnectionSetupFlow({
       && nextMethod?.grantKinds
       && !nextMethod.grantKinds.includes(grantKind)
     ) {
-      setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId)));
+      const nextGrantKind = defaultGrantKindFor(nextMethod, Boolean(requestedAgentId) || appStartsPersonal(entry?.slug));
+      setGrantKind(nextGrantKind);
+      // The new method can only be a person's own sign-in: do not carry "Any agent" over from the shared one.
+      if (nextGrantKind === "user") setInstallChoice("specific");
     }
     setCredentials({});
     setCuratedOAuthClientId("");
@@ -2735,13 +2774,15 @@ function StandardConnectionSetupFlow({
   // agent identity must name exactly one agent before it can connect.
   const preservesAgentAccess = Boolean((automaticOAuthEntry && (resumableOAuthConnection || reconnectConnection)) || reconnectConnection?.connectionPurpose === "ai");
   const dedicatedAgentMissing = effectiveGrantKind === "agent" && !requestedAgentId && !preservesAgentAccess && installAgentIds.size !== 1;
+  const ownAgentMissing = startsWithOwnAgent && !preservesAgentAccess && installAgentIds.size === 0;
   const renderConnectionDefaults = step === "key" ? (
     (extra?: ReactNode, forceOpen?: boolean) => (
     <>
     <ConnectionAccessDefaults
       key="connection-defaults"
       extra={extra}
-      forceOpen={forceOpen || dedicatedAgentMissing}
+      forceOpen={forceOpen || dedicatedAgentMissing || (ownAgentMissing && !firstAgentPending)}
+      staysOpen={ownAgentMissing && !firstAgentPending}
       companyId={selectedCompanyId}
       sentence={connectionDefaultSummarySentence({
         grantKind: effectiveGrantKind,
@@ -2761,6 +2802,7 @@ function StandardConnectionSetupFlow({
             ?? "Only someone who can configure this connection can give every agent access."
           : null,
         requestedAgentId ? "This task grants access only to the agent that asked for it." : null,
+        ownAgentMissing && !firstAgentPending ? "Pick at least one agent to continue." : null,
         requiredAgentId ? "Include the requesting agent when choosing specific agents." : null,
       ].filter((reason): reason is string => Boolean(reason))}
       authKind={accessStepAuthKind}
@@ -2770,7 +2812,10 @@ function StandardConnectionSetupFlow({
       installChoice={installChoice}
       setInstallChoice={setInstallChoice}
       installAgentIds={installAgentIds}
-      setInstallAgentIds={setInstallAgentIds}
+      setInstallAgentIds={(next) => {
+        setAgentChoiceTouched(true);
+        setInstallAgentIds(next);
+      }}
       lockedAgentId={requestedAgentId}
       capabilities={galleryQuery.data?.capabilities}
       githubIdentity={entry?.slug === "github" || entry?.slug === "github-copilot"}
@@ -2945,7 +2990,7 @@ function StandardConnectionSetupFlow({
       }
     }
   };
-  if (entry && !directOAuthLookupPending) {
+  if (entry && !directOAuthLookupPending && !firstAgentPending) {
     oneClickRef.current = {
       eligible: Boolean(
         showCuratedOAuthState
@@ -2955,6 +3000,7 @@ function StandardConnectionSetupFlow({
         && !resumeConnectionId
         && !SIGN_IN_GUIDANCE_SLUGS.has(entry.slug)
         && !isGoogleWorkspaceUnifiedSlug(entry.slug)
+        && !ownAgentMissing
         && additionalSettingsValid,
       ),
       begin: () => void beginDirectOAuth(),
@@ -2984,7 +3030,7 @@ function StandardConnectionSetupFlow({
           </div>
         ) : null}
         defaults={curatedOAuthDefaults}
-        settingsValid={additionalSettingsValid}
+        settingsValid={additionalSettingsValid && !ownAgentMissing}
         onOpenAuthorization={openAuthorizationTab}
         cancelling={cancellingSignIn}
         onRetry={beginDirectOAuth}
@@ -3326,7 +3372,7 @@ function StandardConnectionSetupFlow({
       ) : step === "key" && entry && credentialStep !== undefined ? credentialStep : step === "key" && entry ? (
         <KeyStep
           companyId={selectedCompanyId}
-          settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
+          settingsValid={additionalSettingsValid && !dedicatedAgentMissing && !ownAgentMissing}
           entry={entry}
           selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
           error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}
@@ -4829,6 +4875,8 @@ export function AccessStep({ companyId, ...props }: Omit<Parameters<typeof Acces
   return <AccessStepContent {...props} agents={(agentsQuery.data ?? []).filter((agent) => agent.status !== "terminated")} agentsLoading={agentsQuery.isLoading || agentsView.kind === "reconnecting"} />;
 }
 
+const JUST_ME_MEANING = "Agents can use it only while they work for you.";
+
 /** Shared Gmail access presentation; callers supply agents so review stories stay offline. */
 export function AccessStepContent({
   agents: allAgents,
@@ -4973,6 +5021,8 @@ export function AccessStepContent({
                           ? "That agent always uses this account, regardless of who starts the run."
                           : "Eligible agents use one shared credential, regardless of who starts the run."}
                     </p>
+                  ) : allowedGrantKinds[0] === "user" ? (
+                    <p className="mt-1 text-xs text-muted-foreground">{JUST_ME_MEANING}</p>
                   ) : null}
                 </div>
               </div>
@@ -4995,7 +5045,8 @@ export function AccessStepContent({
                     title: githubIdentity ? "My GitHub account" : "Just me",
                     description: githubIdentity
                       ? "Agents use it only for runs where you are the responsible person."
-                      : undefined,
+                      : JUST_ME_MEANING,
+                    accessibleLabel: githubIdentity ? undefined : "Just me",
                     icon: <UserRound className="h-4 w-4" aria-hidden="true" />,
                   },
                   {
@@ -5003,7 +5054,8 @@ export function AccessStepContent({
                     title: "A dedicated account for an agent",
                     description: githubIdentity
                       ? "That agent always uses this account, regardless of who starts the run."
-                      : undefined,
+                      : "One agent always uses this account, whoever it works for.",
+                    accessibleLabel: githubIdentity ? undefined : "A dedicated account for an agent",
                     icon: <Bot className="h-4 w-4" aria-hidden="true" />,
                   },
                   {
@@ -5011,7 +5063,7 @@ export function AccessStepContent({
                     title: githubIdentity ? "Shared organization GitHub account (advanced)" : "Any human in the organization",
                     description: githubIdentity
                       ? "Eligible agents use one shared credential, regardless of who starts the run."
-                      : undefined,
+                      : "Agents can use it while they work for anyone here.",
                     icon: <UsersRound className="h-4 w-4" aria-hidden="true" />,
                     accessibleLabel: canCreateOrganizationGrant
                       ? githubIdentity ? "Shared organization GitHub account (advanced)" : "Any human in the organization"
@@ -5065,7 +5117,8 @@ export function AccessStepContent({
                       ? grantKind === "user"
                         ? "Only selected agents may use your GitHub when you’re responsible."
                         : "Only selected agents may use the shared account."
-                      : undefined,
+                      : "Only the agents you choose below.",
+                    accessibleLabel: githubIdentity ? undefined : "Just agents I pick",
                     icon: <Bot className="h-4 w-4" aria-hidden="true" />,
                   },
                   {
@@ -5075,7 +5128,7 @@ export function AccessStepContent({
                       ? grantKind === "user"
                         ? "Every agent may use your GitHub when you’re responsible."
                         : "Every agent may use the shared account."
-                      : undefined,
+                      : "Every agent here, and every agent added later.",
                     icon: <BotGroupIcon />,
                     accessibleLabel: canSetCompanyInstall
                       ? "Any agent"
@@ -5179,6 +5232,7 @@ export function ConnectionAccessDefaults({
   extra,
   flat = false,
   forceOpen = false,
+  staysOpen = false,
   disabled = false,
   ...accessProps
 }: Omit<Parameters<typeof AccessStepContent>[0], "agents" | "agentsLoading" | "submitLabel" | "onBack" | "onContinue" | "pending" | "continuesToProvider" | "hideFooter" | "bare"> & {
@@ -5200,9 +5254,14 @@ export function ConnectionAccessDefaults({
   extra?: ReactNode;
   /** Something inside is load-bearing right now, so do not hide it. */
   forceOpen?: boolean;
+  /** It opened to ask for agents: the first pick must not close it before the person is done. */
+  staysOpen?: boolean;
   disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (staysOpen) setOpen(true);
+  }, [staysOpen]);
   const expanded = open || forceOpen;
   const { installChoice, installAgentIds } = accessProps;
   const { selected, available } = useMemo(

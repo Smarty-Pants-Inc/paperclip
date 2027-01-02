@@ -559,6 +559,18 @@ export function resolveConnectionMethodServerUrl(
   }
 }
 
+/**
+ * Apps that hold a person's own mail, calendar, files or meetings. An organization can share them, but setup starts
+ * with the person's own identity and only the agents they pick. (Fork: upstream starts these with the whole organization.)
+ */
+const PERSONAL_FIRST_APP_SLUGS: ReadonlySet<string> = new Set([
+  "gmail", "google-calendar", "google-drive", "google-workspace", "fireflies", "circleback",
+]);
+
+export function appStartsPersonal(slug: string | null | undefined): boolean {
+  return Boolean(slug && PERSONAL_FIRST_APP_SLUGS.has(slug));
+}
+
 export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string | null): Record<string, unknown> {
   // Keep the parameters in the public contract: callers resolve defaults for a
   // concrete app/method. Connection finalization remains a configure-authorized,

@@ -1,3 +1,4 @@
+import { defaultsForSignIn, needsOAuthSetup } from "./own-sign-in-access.fork.js";
 import { writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import { connectionActorUserId } from "../actor.js";
 import { vercelConnectHttpError, vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
@@ -264,7 +265,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
         "Vercel Connect connection is missing its reviewed app definition",
       );
     const method = connectionMethodForConnection(galleryEntry, connection);
-    const shouldFinalizeDefaults = preActivationLifecycle.status === "draft";
+    const shouldFinalizeDefaults = await needsOAuthSetup(db, activating);
     const refresh = await refreshCatalog(connection, input.actor, {
       enableAllByDefault: shouldFinalizeDefaults,
       skipDefaultProfileSync: shouldFinalizeDefaults,
@@ -284,6 +285,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
           connection,
           catalog: refresh.catalog,
           suggestedDefaults,
+          signedInUserId: stateRow.subjectUserId,
           actor: input.actor,
         })
       : null;
@@ -297,7 +299,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
       connection: finished?.connection ?? refresh.connection,
       catalog: refresh.catalog,
       actions: groupedActions(refresh.catalog),
-      suggestedDefaults,
+      suggestedDefaults: await defaultsForSignIn(db, connection, stateRow.subjectUserId, suggestedDefaults, finished?.ownAccess),
       auth: null,
     };
   }

@@ -1,3 +1,5 @@
+import { ownSignInAccess, savedOwnAccess } from "./own-sign-in-access.fork.js";
+import { savedAccessResult } from "./saved-access-result.fork.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import { notifyToolConnectionHealth, writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import { connectionActorUserId } from "../actor.js";
@@ -16,6 +18,7 @@ import { secretService } from "../../secrets.js";
 import type { OAuthCredentialStore } from "./credential-store.js";
 
 import type { FinishConnectionSetup } from "../catalog/contracts.js";
+import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import { connectionRemovedOrSignInCancelled, lockConnectionForSignIn } from "../connections/first-sign-in.js";
 import { alignSharedCredentialRefs, connectionOwnRefs, keepRefsTakenOff, onlySharedCredentialRefs } from "../connections/organization-grant.js";
 import { withAccessTokenHeader, withOwnRefs } from "../connections/own-credential-paths.js";
@@ -28,6 +31,7 @@ type Dependencies = {
   store: Pick<OAuthCredentialStore, "createOrRotateOAuthSecret" | "syncCredentialBindings">;
   assertAgentsInCompany(companyId: string, agentIds: string[]): Promise<void>;
   finishGalleryAppConnection: FinishConnectionSetup;
+  assertConnectorConnectionSetupEnabled: ConnectionSetupPolicy["assertConnectorConnectionSetupEnabled"];
 };
 
 export function createOAuthAccessFinalization(db: Db, dependencies: Dependencies) {
@@ -62,9 +66,16 @@ async function finalizeOAuthAccess(
       throw badRequest("This connection does not use browser sign-in");
     if (connectionRemovedOrSignInCancelled(connection))
       throw conflict("Archived app connections cannot be finished");
+    await dependencies.assertConnectorConnectionSetupEnabled(connection);
     const actorUserId = connectionActorUserId(actor);
     if (!actorUserId)
       throw badRequest("Finishing browser sign-in requires a signed-in user");
+    // Fork: a person's own sign-in stays as it was saved, and never turns back on what was taken away. Checked before
+    // anything is written.
+    const ownFinish = !requestingAgentId && input.grantKind === "user";
+    const savedAccess = ownFinish ? await savedOwnAccess(db, connection) : "never_saved";
+    if (savedAccess === "taken_away")
+      throw conflict("Access to this app was taken away. Give it back on the app's Permissions page.");
 
     const [personalGrant] = await db
       .select()
@@ -387,6 +398,8 @@ async function finalizeOAuthAccess(
     // access-finalization step of the same gallery setup flow (Apps and inline
     // task cards both reach it), hence `gallery`.
     emitConnectionUpdated(connection, preFinalizeLifecycle, "gallery");
+    if (ownFinish && savedAccess === "in_force") return await savedAccessResult(db, connection);
+    const ownAccess = ownFinish ? await ownSignInAccess(db, connection, actorUserId) : null;
     const catalog = await db
       .select()
       .from(toolCatalogEntries)
@@ -425,14 +438,15 @@ async function finalizeOAuthAccess(
         askFirstCatalogEntryIds: catalog
           .filter((entry) => askFirstRiskLevels.has(entry.riskLevel))
           .map((entry) => entry.id),
-        access: setupAccess ?? (requestingAgentId
+        access: setupAccess ?? ownAccess ?? (requestingAgentId
           ? { agentIds: [requestingAgentId] }
           : "all_agents"),
         preserveExistingAccess: Boolean(requestingAgentId),
       },
       actor,
     );
-    if (!setupAccess) await db
+    // A person's own sign-in: the finish above has saved exactly its agents.
+    if (!setupAccess && !ownAccess) await db
       .insert(toolConnectionInstalls)
       .values({
         companyId,

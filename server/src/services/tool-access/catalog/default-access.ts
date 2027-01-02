@@ -8,6 +8,7 @@ import type { Db } from "@paperclipai/db";
 import { toolCatalogEntries, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolPolicy } from "@paperclipai/shared";
 import { defaultConnectionProfileBindingTargets } from "../connection-access-boundary.js";
+import { ownSignInAccess } from "../oauth/own-sign-in-access.fork.js";
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -71,11 +72,22 @@ export function createCatalogDefaultAccess(db: Db) {
         ),
       )
       .limit(1);
-    await lockManagedAppPolicies(dbClient, input.connection.companyId, input.connection.id);
     const createdProfile = !profile;
     const resetToRecommendedDefaults = !profile || profile.status !== "active";
+    // Discovery alone cannot tell a personal setup from a task request or a withdrawn profile.
+    // Leave the audience to explicit setup; ordinary refresh may only extend an active profile.
+    if (resetToRecommendedDefaults && input.connection.credentialPolicy === "per_user" && !input.restoreDraftDefaults) return;
+    await lockManagedAppPolicies(dbClient, input.connection.companyId, input.connection.id);
     if (resetToRecommendedDefaults) await lockToolAssignmentAgents(dbClient, input.connection.companyId, [{ targetType: "company", targetId: input.connection.companyId }]);
-    const defaultBindingTargets = () => defaultConnectionProfileBindingTargets(dbClient, input.connection);
+    const defaultBindingTargets = async () => {
+      // Fork: a person's own sign-in that is set up again keeps the choice saved for it, or starts with that person's primary agent.
+      const own = input.connection.credentialPolicy === "per_user"
+        ? await ownSignInAccess(dbClient, input.connection, connectionActorUserId(input.actor))
+        : "all_agents";
+      return own === "all_agents"
+        ? await defaultConnectionProfileBindingTargets(dbClient, input.connection)
+        : own.agentIds.map((targetId) => ({ targetType: "agent" as const, targetId }));
+    };
 
     if (!profile) {
       const [sameName] = await dbClient

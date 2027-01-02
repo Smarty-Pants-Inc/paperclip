@@ -1,3 +1,4 @@
+import { defaultsForSignIn, needsOAuthSetup } from "./own-sign-in-access.fork.js";
 import { assertSignInServerUnchanged, destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
@@ -165,7 +166,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     );
     // Reauthorization refreshes credentials and catalog without rebuilding the
     // operator's action profile, policy rules, or access bindings.
-    const shouldFinalizeDefaults = connection.status === "draft";
+    const shouldFinalizeDefaults = await needsOAuthSetup(db, connection);
     const preCallbackLifecycle = {
       status: connection.status,
       enabled: connection.enabled,
@@ -488,6 +489,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             connection,
             catalog: refresh.catalog,
             suggestedDefaults,
+            signedInUserId: stateRow.subjectUserId,
             actor: input.actor,
           })
         : null;
@@ -497,7 +499,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         connection: finished?.connection ?? refresh.connection,
         catalog: refresh.catalog,
         actions: groupedActions(refresh.catalog),
-        suggestedDefaults,
+        suggestedDefaults: await defaultsForSignIn(db, connection, stateRow.subjectUserId, suggestedDefaults, finished?.ownAccess),
         auth: null,
       };
     }
