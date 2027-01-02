@@ -118,11 +118,10 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
   const r = heartbeatRuns, i = issues, limit = serverRunLimit();
   // What each agent has at work, counted once an agent, not anew for every run of it that waits.
   const work = db.select({ agentId: r.agentId, runs: sql<number>`count(*)`.as("runs") }).from(r).where(sql`${r.status} = 'running'`).groupBy(r.agentId).as("work");
-  const choose = codingProviderChoice();
   const rows = await db.select({
-    ...(choose ? { codingGroup: movableCodingRunSql() } : {}),
+    ...(codingProviderChoice() ? { codingGroup: movableCodingRunSql() } : {}),
     ...(runSlotShare() === null ? {} : {
-      maker: choose ? runModelMakerSql() : sql<ModelMaker | null>`case when ${modelLimitsSql()} is not null then ${runModelMakerSql()} end`,
+      maker: sql<ModelMaker | null>`case when ${modelLimitsSql()} is not null then ${runModelMakerSql()} end`,
       engineer: engineerRoleSql,
       room: modelRoomSql(),
     }),

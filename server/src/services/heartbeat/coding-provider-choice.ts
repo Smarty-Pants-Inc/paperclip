@@ -14,7 +14,7 @@ import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js"
 import { askedByPersonSql } from "./queued-run-line.js";
 import { modelMakerSql, runModelMakerSql } from "./run-model.js";
 import { memberOwnAgentSql, runTaskSql } from "./run-slot-admission.js";
-import { hasModelRoom, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
+import { hasModelRoom, modelLimitsSql, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 export const codingProviderChoice = () => process.env.PAPERCLIP_CODING_PROVIDER_CHOICE === "true";
@@ -26,9 +26,10 @@ const maker = modelMakerSql(sql`${a.adapterConfig}->>'model'`);
 const ready = sql`${a.lifecycleState} = 'ready' and ${a.status} not in ('paused','terminated','pending_approval')
   and not ${memberOwnAgentSql(sql`${a.companyId}`, sql`${a.id}`)}`;
 
+/** Without a limit for GPT there is nothing to choose by: GPT would always have room, and every coding task would go there. */
 function movableTask() {
   const excluded = (process.env.PAPERCLIP_CODING_EXCLUDED_PROJECT_IDS ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
-  return sql`${i.assigneeAgentId} = ${r.agentId} and ${i.assigneeUserId} is null
+  return sql`${modelLimitsSql()} ? 'gpt' and ${i.assigneeAgentId} = ${r.agentId} and ${i.assigneeUserId} is null
     and ${i.createdByUserId} is null and ${i.conversationAgentId} is null and ${i.conversationUserId} is null
     and ${i.scope} <> 'chat' and ${i.visibility} = 'open' and ${i.claimHolderAgentId} is null and ${i.claimHolderUserId} is null
     ${excluded.length ? sql`and (${i.projectId} is null or ${i.projectId}::text not in (${sql.join(excluded.map(id => sql`${id}`), sql`, `)}))` : sql.empty()}

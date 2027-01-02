@@ -53,7 +53,7 @@ describeEmbeddedPostgres("a provider refused a task turn", () => {
   const heldNames = Object.keys(heldFlags) as (keyof typeof heldFlags)[];
   it.each(["policy", "flag", "zero output", "earlier turn", "after output", "second call", "after tool", "after text", "reasoning", "usage report",
     "incomplete usage", ...continues, "model", "new owner", "board block", "subtask block", "Stop", "flag again", ...heldNames,
-    "coding refusal", "coding refusal after output", "coding ordinary", "coding human", "coding Claude"] as const)("commits one decision: %s", async scenario => {
+    "coding refusal", "coding refusal after output", "coding ordinary", "coding human", "coding Claude", "coding without a limit"] as const)("commits one decision: %s", async scenario => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const { db, issueId, runId, native, preparedProfile } = await fixture.seedRun(randomUUID());
     const userId = randomUUID();
@@ -66,6 +66,7 @@ describeEmbeddedPostgres("a provider refused a task turn", () => {
       vi.stubEnv("PAPERCLIP_CODING_PROVIDER_CHOICE", "true");
       vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "10");
       vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "50");
+      await instanceSettingsService(db).updateGeneral({ runSlotsByModel: { gpt: scenario === "coding without a limit" ? null : 5 } });
       await db.insert(agents).values({ id: peer, companyId, role: "engineer", status: "idle", name: peer,
         adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "fixture/claude-test", piRpcThinkingLevel: "high" },
         metadata: { codingGroup: group } });
