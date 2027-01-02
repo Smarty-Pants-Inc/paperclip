@@ -411,6 +411,10 @@ describe("a run started again before its provider conversation opened", () => {
     const cut = (await c.runs(issueId))[1]!;
     expect(await c.events(cut.id, "native.runner_launch_sent"), "no Runner was launched").toEqual([]);
     if (killed) await start();
+    const say = async (w: string) => process.stdout.write(`PLAY ${w} ${breaks} ${keeps} ${JSON.stringify((await db.execute(sql`select (select json_agg(json_build_array(left(r.id::text,4), r.status, left(r.error,110), left(r.native_session_id::text,4)) order by r.created_at) from heartbeat_runs r where r.issue_id = ${issueId}::uuid) runs,
+      (select json_agg(json_build_array(left(l.heartbeat_run_id::text,4), l.status, l.lease_policy, l.cleanup_status, right(l.provider_lease_id, 12), l.failure_reason) order by l.created_at) from environment_leases l where l.issue_id = ${issueId}::uuid) leases, (select json_agg(json_build_array(left(b.run_id::text,4), b.status)) from native_harness_backups b where b.issue_id = ${issueId}::uuid) backups`))[0]).slice(0, 1500)}\n`);
+    await say("broken off");
+    await c.ended(issueId, 3).catch(async error => { await say("third"); await new Promise(r => setTimeout(r, 90_000)); await say("later"); process.stdout.write(`PLAY heard ${JSON.stringify(inputs((await seen()).slice(from)).map(e => [e.threadId === threadId, copies(e.text!, marker)]))}\n`); throw error; });
     // The same run can't go on, so the task's next one answers.
     expect((await c.ended(issueId, 3)).nativeSessionId).toBe(cut.nativeSessionId);
     const entries = (await seen()).slice(from);
