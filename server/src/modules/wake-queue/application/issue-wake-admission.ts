@@ -7,6 +7,7 @@ type ConversationWakeIssue = {
   conversationState: string | null;
   status: string;
   originKind: string | null;
+  projectId?: string | null;
 };
 
 export function createIssueWakePreflight(readIssue: (companyId: string, issueId: string) => Promise<ConversationWakeIssue | null>) {
@@ -22,7 +23,8 @@ export function createIssueWakePreflight(readIssue: (companyId: string, issueId:
     hasIndependentConversationWakeCause: boolean;
     annotationQuestionReaction?: boolean;
   }): Promise<
-    | { kind: "eligible"; onboardingCompletion: boolean }
+    /** `task` is the task as read here; undefined when the id names none. */
+    | { kind: "eligible"; onboardingCompletion: boolean; task?: { projectId: string | null } }
     | { kind: "skipped" }
     | { kind: "conversation_owner_required"; action: "start" | "retry" }
   > {
@@ -46,7 +48,7 @@ export function createIssueWakePreflight(readIssue: (companyId: string, issueId:
         return { kind: "skipped" };
       }
     }
-    return { kind: "eligible", onboardingCompletion };
+    return { kind: "eligible", onboardingCompletion, ...(issue?.projectId === undefined ? {} : { task: { projectId: issue.projectId } }) };
   };
 }
 

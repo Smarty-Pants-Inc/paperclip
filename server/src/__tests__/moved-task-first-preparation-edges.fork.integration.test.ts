@@ -181,8 +181,9 @@ describe("a moved task's run that was never prepared: the edges, on the real ser
       expect(projectOf((await c.versions(first.id)).at(-1)!), "the run that worked keeps its project").toBe(c.before.id);
     }, 300_000);
 
-    /** The task moves while its run waits, and an attempted-run cap does not agree with the move. */
-    it.each(["the new project's cap has not counted it", "the old project's cap has counted it"] as const)("leaves a queued run as it was when %s", async which => {
+    /** The task moves while its run waits, and one of the two projects caps its attempted runs. The claim counts the run
+     * under the project its task is in by then, so the cap agrees with the move and the start takes the new project. */
+    it.each(["the new project has a cap", "the old project has a cap"] as const)("counts a queued run only in the project its task moved to when %s", async which => {
       const c = await guidedCompany(server, "Cap"), capped = which.startsWith("the new") ? c.after.id : c.before.id;
       await server.api("cap the project", "POST", `/companies/${c.companyId}/budgets/policies`, { scopeType: "project", scopeId: capped, metric: "attempted_runs",
         windowKind: "rolling_24h", amount: 5, hardStopEnabled: true });
@@ -194,10 +195,10 @@ describe("a moved task's run that was never prepared: the edges, on the real ser
       const attempts = await server.db.$client`select project_id, outcome, trigger_kind from budget_run_attempts where company_id = ${c.companyId} and heartbeat_run_id = ${runId}`;
       const claimed = attempts.filter(row => row.trigger_kind !== "pre_lease_failed");
       process.stdout.write(`OBS ${JSON.stringify({ which, attempts: attempts.map(row => [row.project_id === c.after.id ? "new" : "old", row.trigger_kind, row.outcome]), status: run.status, errorCode: run.errorCode, handedOff: run.handedOff })}\n`);
-      expect(claimed.map(row => row.project_id), "where the claim counted the run").toEqual(which.startsWith("the new") ? [] : [c.before.id]);
-      expect([...new Set((await c.versions(runId)).map(projectOf))], "projects of the stored run").toEqual([c.before.id]);
-      // As before the change: its setup is refused, so it does not work in the new project without being counted there.
-      expect({ status: run.status, errorCode: run.errorCode, handedOff: run.handedOff }).toEqual({ status: "failed", errorCode: "setup_failed", handedOff: false });
+      expect(claimed.map(row => row.project_id), "where the claim counted the run").toEqual(which.startsWith("the new") ? [c.after.id] : []);
+      expect([...new Set((await c.versions(runId)).map(projectOf))], "projects of the stored run").toEqual([c.before.id, c.after.id]);
+      // It works in the new project, and that project's cap, if it has one, has counted it.
+      expect({ status: run.status, errorCode: run.errorCode, handedOff: run.handedOff }).toEqual({ status: "succeeded", errorCode: null, handedOff: true });
     }, 300_000);
 
     it.each(["executionPolicy", "workspaceValidationRecovery", "retryWorkspaceRefusal"] as const)("keeps %s, which the run before it stored, and leaves the next run as it was", async key => {

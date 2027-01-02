@@ -348,6 +348,7 @@ import {
 } from "./native-runtime/native-workspace-finalization-ownership.js";
 
 import { reserveRunBudget } from "./budget-reservations.js";
+import { runProviderWorkHandedOff } from "./run-budget-project.js";
 import { accountRunCost, createCostAccountingReconciler } from "./run-cost-accounting.js";
 
 import { toolActionDeliveryService } from "./tool-action-delivery.js";
@@ -3732,6 +3733,10 @@ export function heartbeatService(
       };
       let { requestedExecutionWorkspaceMode, issueRef } = workspaceInputs();
       const storedLedgerScope = parseObject(parseObject(run.usageJson).ledgerScope);
+      // A run prepared again before its provider work started (a configuration park, a wait for a plugin worker) is
+      // charged to the project its task is in now, not the one its first preparation stored. A recovery keeps its scope.
+      const movedBeforeStart = Boolean(issueContext) && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery
+        && !runProviderWorkHandedOff(run) && readNonEmptyString(storedLedgerScope.projectId) !== issueContext!.projectId;
       const persistLedgerScope = async () => {
         const updateIssueResponsibleUserPromise =
           shouldPersistIssueResponsibleUser && issueContext && responsibleUserId
@@ -3748,12 +3753,13 @@ export function heartbeatService(
             : Promise.resolve(undefined);
         const [scopeResult, responsibleUserResult] = await Promise.allSettled([
           (async () => {
-            const scope = Object.keys(storedLedgerScope).length > 0
+            const scope = Object.keys(storedLedgerScope).length > 0 && !movedBeforeStart
               ? storedLedgerScope
-              : await resolveLedgerScopeForRun(db, agent.companyId, run);
+              // The same task read this preparation uses, so a move in between cannot split the two.
+              : { ...await resolveLedgerScopeForRun(db, agent.companyId, run), ...(issueContext ? { projectId: issueContext.projectId } : {}) };
             await db.update(heartbeatRuns).set({
               usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: scope })}::jsonb`,
-            }).where(eq(heartbeatRuns.id, run.id));
+            }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
             return scope;
           })(),
           updateIssueResponsibleUserPromise,
