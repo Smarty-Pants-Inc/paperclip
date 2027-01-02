@@ -247,6 +247,43 @@ async function resolveAddresseeAgentId(
   return match.id;
 }
 
+// The board already publishes interaction.created and task.blocked after commit.
+// Record who changed the status for answer dispatch, without publishing a second time.
+async function recordInteractionCreated(
+  tx: DbOrTx,
+  issue: typeof issues.$inferSelect,
+  actor: HeadlessActorContext,
+  interaction: typeof issueThreadInteractions.$inferSelect,
+) {
+  const entry = {
+    companyId: issue.companyId,
+    actorType: actor.principalType === "agent" ? "agent" : "user",
+    actorId: actor.principalType === "agent" ? actor.agentId ?? "unknown-agent" : actor.userId ?? "board",
+    agentId: actor.agentId ?? null,
+    responsibleUserId: actor.responsibleUserId ?? null,
+    entityType: "issue",
+    entityId: issue.id,
+  };
+  await tx.insert(activityLog).values({
+    ...entry,
+    action: "issue.thread_interaction_created",
+    details: {
+      interactionId: interaction.id,
+      kind: interaction.kind,
+      resolverPolicy: interaction.effectiveResolverPolicy,
+      continuationPolicy: interaction.continuationPolicy,
+    },
+  });
+  // A second question must not replace the person's earlier block.
+  if (issue.status !== "blocked") {
+    await tx.insert(activityLog).values({
+      ...entry,
+      action: "issue.updated",
+      details: { status: "blocked", _previous: { status: issue.status } },
+    });
+  }
+}
+
 export async function askOnIssue(
   db: Db,
   issueId: string,
@@ -427,25 +464,7 @@ export async function askOnIssue(
         .where(eq(issues.id, issue.id));
     }
 
-    await tx.insert(activityLog).values({
-      companyId: issue.companyId,
-      actorType: actor.principalType === "agent" ? "agent" : "user",
-      actorId:
-        actor.principalType === "agent"
-          ? actor.agentId ?? "unknown-agent"
-          : actor.userId ?? "board",
-      agentId: actor.agentId ?? null,
-      responsibleUserId: actor.responsibleUserId ?? null,
-      action: "issue.thread_interaction_created",
-      entityType: "issue",
-      entityId: issue.id,
-      details: {
-        interactionId: interaction!.id,
-        kind: interaction!.kind,
-        resolverPolicy,
-        continuationPolicy,
-      },
-    });
+    await recordInteractionCreated(tx, issue, actor, interaction!);
 
     const events: BoardEventView[] = [];
     const createdEvent = await appendBoardEvent(tx, {
@@ -655,25 +674,7 @@ export async function confirmOnIssue(
         .where(eq(issues.id, issue.id));
     }
 
-    await tx.insert(activityLog).values({
-      companyId: issue.companyId,
-      actorType: actor.principalType === "agent" ? "agent" : "user",
-      actorId:
-        actor.principalType === "agent"
-          ? actor.agentId ?? "unknown-agent"
-          : actor.userId ?? "board",
-      agentId: actor.agentId ?? null,
-      responsibleUserId: actor.responsibleUserId ?? null,
-      action: "issue.thread_interaction_created",
-      entityType: "issue",
-      entityId: issue.id,
-      details: {
-        interactionId: interaction!.id,
-        kind: interaction!.kind,
-        resolverPolicy,
-        continuationPolicy,
-      },
-    });
+    await recordInteractionCreated(tx, issue, actor, interaction!);
 
     const events: BoardEventView[] = [];
     const createdEvent = await appendBoardEvent(tx, {

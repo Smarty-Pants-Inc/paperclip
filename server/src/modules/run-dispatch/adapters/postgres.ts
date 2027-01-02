@@ -858,7 +858,13 @@ export function createPostgresRunDispatchAdapter(
     const interactionResolvedAt = readNonEmptyString(context.interactionResolvedAt);
     const hasResolvedInteractionEvidence =
       interactionResolvedAt !== null && !Number.isNaN(Date.parse(interactionResolvedAt));
-    const isResolvedInteractionContinuation = isResolvedInteractionContinuationWakeContext(context);
+    // /confirm sends the interaction mutation in the wake payload but not in
+    // the run snapshot. Check a later move to Backlog just as for /ask.
+    const answerContext = issue?.status === "backlog" && context.interactionKind === "request_confirmation" &&
+      context.sourceCommentId && !context.sourceRunId && !context.mutation &&
+      (context.source === "issue.interaction.accept" || context.source === "issue.interaction.reject")
+      ? { ...context, mutation: "interaction" } : context;
+    const isResolvedInteractionContinuation = isResolvedInteractionContinuationWakeContext(answerContext);
 
     const continuationParkApplies = Boolean(
       issue &&
@@ -971,7 +977,7 @@ export function createPostgresRunDispatchAdapter(
       liftedForAnswer: isResolvedInteractionContinuation && !decisionChanged && input.saved?.kind === "answer"
         && input.saved.status === "todo" && input.saved.liftedForAnswer === true,
       startsLikeMessageFrom: isResolvedInteractionContinuation && issue
-        ? (await startsLikeMessage(dbOrTx, { companyId: input.companyId, issueId, context }))?.status : null,
+        ? (await startsLikeMessage(dbOrTx, { companyId: input.companyId, issueId, context: answerContext }))?.status : null,
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
