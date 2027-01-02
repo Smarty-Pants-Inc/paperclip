@@ -327,10 +327,12 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
     await expectSameConversation(first, 2);
     if (!what.includes("before that turn")) await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
-    for (const box of t.boxes.values()) box.halt();
+    // A halted box still takes orders, so this server would start a new Runner in it. A lost one is gone altogether.
+    for (const [id, box] of t.boxes) {
+      if (elsewhere) box.halt();
+      else { t.boxes.delete(id); await box.stop(); }
+    }
     t.provider.refuse = () => false;
-    const [old] = t.boxes.keys();
-    if (!elsewhere) t.provider.resume = box => box === old ? "expired" : undefined;
     await t.say(NEXT, {}, other?.wakeup);
     await expect.poll(async () => {
       // The other server's start asks again whether this one still holds the conversation.
