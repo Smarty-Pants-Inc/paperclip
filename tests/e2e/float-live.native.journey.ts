@@ -219,3 +219,62 @@ test("a second try names its steps like the first, somebody further up still see
   await expect(talk(page).getByTestId("live-activity-totals").last()).toHaveText(/^Stopped after .*Tools called 1/);
   await picture(page, "stopped");
 });
+
+test("Stop keeps the next message in the field, says why it is refused, and is always in reach", async ({ float }) => {
+  const { owner, reader, company } = float;
+  const agent = await hire(float);
+  script([{ command: "npm run check", for: 1_500, output: "x".repeat(4_000) }, { command: "npm run long", for: 120_000, output: "ok\n" }, { say: "Done.", final: true }]);
+  const task = await owner.ok<{ id: string; identifier: string }>("POST", `/api/companies/${company.id}/issues`,
+    { title: "Check the till", description: "All of it.", status: "todo", assigneeAgentId: agent.id });
+  const address = `/issues/${task.identifier}`;
+  const page = await owner.open(address);
+  await expect(live(page)).toContainText("Running npm run long", { timeout: 150_000 });
+
+  // Somebody who may only read presses Stop. The server refuses, and the page says so.
+  const other = await reader.open(address);
+  await live(other).getByRole("button", { name: "Stop" }).click(SLOW);
+  await expect(other.getByRole("alert").filter({ hasText: "read-only" })).toBeVisible(SLOW);
+  await picture(other, "refused");
+
+  // A low window with large letters: the row at the foot has no room, so the field shows its Stop.
+  const size = page.viewportSize()!;
+  if (onPhone()) {
+    const letters = await page.addStyleTag({ content: "* { font-size: 32px !important; }" });
+    for (const height of [568, 650]) {
+      await page.setViewportSize({ width: 320, height });
+      await page.getByTestId("task-chat-composer-stop").click({ trial: true });
+      await picture(page, `large-${height}`);
+    }
+    await letters.evaluate((element) => (element as HTMLElement).remove());
+    await page.setViewportSize(size);
+  }
+  await expect(page.getByTestId("task-chat-composer-stop")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(1);
+
+  // The first message is saved, but the page doesn't know it yet. Enter holds the second one; Stop lets go of it.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let saved = () => {};
+  const first = new Promise<void>((resolve) => { saved = resolve; });
+  await page.route("**/comments", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    saved();
+    await held;
+    await route.fulfill({ response });
+  });
+  await write(page, "Count the coins, too.");
+  await first;
+  await field(page).fill("And the notes.");
+  await field(page).press("Enter");
+  const stopped = page.waitForResponse((response) => response.request().method() === "POST" && /cancel|stop|interrupt/.test(response.url()), SLOW);
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  expect((await stopped).ok()).toBe(true);
+  release();
+  await expect(talk(page).getByText(/^Stopped after/).first()).toBeVisible(SLOW);
+  await expect(field(page)).toContainText("And the notes.");
+  const comments = JSON.stringify(await owner.ok("GET", `/api/issues/${task.id}/comments`));
+  expect(comments).toContain("Count the coins, too.");
+  expect(comments).not.toContain("And the notes.");
+  await picture(page, "kept");
+});

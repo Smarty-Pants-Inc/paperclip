@@ -62,7 +62,7 @@ export function useStartSteps({ companyId, issueId, runId, live, stage, resumed 
       const order = orderOf(payload.stage as RunStartupStage);
       start.resumed ||= payload.sessionResumed === true;
       // A second try begins anew, and its steps are named like the first one's.
-      if (order === 0 && start.order > 0 && at > (start.overAt ?? start.steps.at(-1)!.at)) { start.steps = []; start.order = -1; start.overAt = null; start.attempt += 1; }
+      if (order === 0 && (start.order > 0 || start.overAt !== null) && at > (start.overAt ?? start.steps.at(-1)!.at)) { start.steps = []; start.order = -1; start.overAt = null; start.attempt += 1; }
       if (order >= 0) moved = begin(start, payload.stage as RunStartupStage, order, at);
     }
     if (moved) changed();

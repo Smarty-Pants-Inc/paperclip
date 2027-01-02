@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type ReactElement, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import {
   AlignLeft, ArrowUp, ChevronRight, CircleAlert, CircleHelp, Clock, Download, FileText, Globe, History, MessageCircle, Pencil, Play, Plug, Power,
   Sparkles, Square, Terminal, type LucideIcon,
@@ -83,10 +83,13 @@ interface Input {
   agent: { name?: string | null; icon?: string | null; agent?: AvatarAgent | null };
   /** The newest message this reply answers, if the person who looks wrote it and the server has it. */
   ownSavedMessageAtMs: number | null;
+  /** The message field's own Stop. It keeps what stands in the field, and says there why a Stop failed. */
   onStop: (() => unknown) | undefined;
   stopping: boolean;
 }
 export interface Live {
+  /** The Stop of the lower row can be pressed where it stands. Otherwise the message field shows its own. */
+  stopInReach: boolean;
   foot(content: ReactNode): ReactNode;
   provide(content: ReactNode): ReactNode;
   totals(runId: string, answeredAtMs: number | null): ToolCallTotals | null;
@@ -139,6 +142,8 @@ export function useLiveActivity({ companyId, issueId, line, run, countedRunId, e
 
   // Its two upper parts go when the answer's own totals stand there. Said in the same render, so that they can take over.
   const above = useRef<HTMLDivElement>(null);
+  const [stop, setStop] = useState<HTMLButtonElement | null>(null);
+  const stopInReach = useInReach(stop);
   const ran = useRef<string | null>(null);
   if (state && started && runId) ran.current = runId;
   else if (!state && ran.current) {
@@ -171,16 +176,45 @@ export function useLiveActivity({ companyId, issueId, line, run, countedRunId, e
           ? `/agents/${encodeURIComponent(agentRouteRef(agent.agent as { id: string }))}/runs/${attention.predecessorRunId}` : agentDetailHref(agentRouteRef(agent.agent as { id: string }), "runtime")}>
           {attention.cause === "previous_run_cleanup_required" ? "Open the previous run" : "Open the agent’s setup"}
         </Link> : props?.waitAction ? <span className="fl-live-action">{props.waitAction}</span> : null}
-        {onStop ? <button type="button" className="fl-live-stop" aria-label="Stop" title="Stop this reply" disabled={stopping}
-          onClick={() => { void Promise.resolve().then(onStop).catch(() => undefined); }}><span><Square aria-hidden="true" /></span></button> : null}
+        {onStop ? <button ref={setStop} type="button" className="fl-live-stop" aria-label="Stop" title="Stop this reply" disabled={stopping}
+          onClick={() => void onStop()}><span><Square aria-hidden="true" /></span></button> : null}
       </div>
     </div>
   ) : null;
   return {
+    stopInReach,
     foot: (content) => <>{content}{activity}</>,
     provide: (content) => <LiveSteps.Provider value={fold}><Now.Provider value={pill}>{content}</Now.Provider></LiveSteps.Provider>,
     totals,
   };
+}
+
+/**
+ * Whether a finger reaches the button where it stands. In a low window with large letters the conversation is so short that
+ * the button never comes out from under the title and the field; and for somebody who reads further up it's out of sight.
+ */
+function useInReach(element: HTMLButtonElement | null): boolean {
+  const [reached, setReached] = useState(true);
+  useLayoutEffect(() => {
+    if (!element) return setReached(true);
+    let timer: number | undefined;
+    const look = () => {
+      timer = undefined;
+      if (!element.checkVisibility({ visibilityProperty: true })) return;
+      const { left, right, top, bottom } = element.getBoundingClientRect();
+      const x = (left + right) / 2;
+      setReached([top + 6, (top + bottom) / 2, bottom - 6].every((y) => element.contains(document.elementFromPoint(x, y))));
+    };
+    // Not at every frame: a look makes the browser lay out the page.
+    const later = () => { timer ??= window.setTimeout(look, 120); };
+    look();
+    const size = new ResizeObserver(later), sight = new IntersectionObserver(later, { threshold: [0, 0.5, 1] });
+    for (let box: Element | null = element; box && box !== document.body; box = box.parentElement) size.observe(box);
+    sight.observe(element);
+    document.addEventListener("scroll", later, { capture: true, passive: true });
+    return () => { window.clearTimeout(timer); size.disconnect(); sight.disconnect(); document.removeEventListener("scroll", later, { capture: true }); };
+  }, [element]);
+  return reached;
 }
 
 /** Which step the upper row shows. Each that shows stays for a moment; a start step that earned its words comes before what follows it. */

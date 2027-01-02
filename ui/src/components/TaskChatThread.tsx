@@ -6525,18 +6525,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !latestUserComment.consumedByRunId && (!statusLineRun || requestRun?.id === statusLineRun.id) ? latestUserComment : null;
   // Its totals outlast the line: an answer whose run the server hasn't finished yet has them from the page's own record.
   const countedRunId = statusLineRun?.id ?? tailRunId;
+  const composerStop = useRef<(() => Promise<void>) | null>(null);
   const live = useLiveActivity({
     companyId, issueId, line: statusLine, run: statusLineRun, countedRunId, execution: byPhase(liveExecution, statusLineRun?.status),
     entries: transcriptByRun.get(countedRunId ?? "") ?? EMPTY_TRANSCRIPT, items: statusLineRun && statusLineInputAt == null ? statusLineItems : null,
     events: nativeEventsByRun?.get(countedRunId ?? ""), shown: tailItems, starting: statusLineBeforeTurn, computerReused: !statusLineNamesComputerStart,
     agent: { name: visibleTailAgentName ?? requestAgent?.name, icon: tailAgent?.icon, agent: tailAgent ?? requestAgent },
-    ownSavedMessageAtMs: ownNewestMessage ? toMs(ownNewestMessage.createdAt) : null, onStop: stopEarlierTurn ?? handleCancelRun, stopping: stoppingReply,
+    ownSavedMessageAtMs: ownNewestMessage ? toMs(ownNewestMessage.createdAt) : null, onStop: showComposer && (stopEarlierTurn ?? handleCancelRun) ? () => composerStop.current?.() : undefined, stopping: stoppingReply,
   });
   const liveTotals = live?.totals;
   const runTotals = useCallback<ContextType<typeof RunTotals>>((runId, answerId, answeredAtMs) => {
     const saved = linkedRunMetaById.get(runId);
-    return liveTotals?.(runId, answeredAtMs) ?? (answerId ? saved?.nativeAnswerCompletions?.find(({ commentId }) => commentId === answerId)?.toolTotals
-      : saved?.resultJson?.toolTotals as ReturnType<ContextType<typeof RunTotals>> | undefined) ?? null;
+    // The server's own count first: a page opened in the middle of the turn may not have read all of it.
+    return (answerId ? saved?.nativeAnswerCompletions?.find(({ commentId }) => commentId === answerId)?.toolTotals
+      : saved?.resultJson?.toolTotals as ReturnType<ContextType<typeof RunTotals>> | undefined) ?? liveTotals?.(runId, answeredAtMs) ?? null;
   }, [liveTotals, linkedRunMetaById]);
   // Fork: the line says what the chat waits for. The notice at the top of the page doesn't say it a second time.
   const { reportHeld } = useTaskChatStatus(), statusLineOwner = useId(), statusLineShown = Boolean(conversationMode && showComposer && statusLine);
@@ -7823,7 +7825,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             comment.authorUserId === currentUserId && comment.clientRequestId &&
                             !comment.id.startsWith("optimistic-")
                           ).map((comment) => comment.clientRequestId!))}
-                          onStop={live && statusLine ? undefined : stopEarlierTurn ?? handleCancelRun}
+                          onStop={stopEarlierTurn ?? handleCancelRun}
+                          stopRef={composerStop}
+                          stopElsewhere={Boolean(live?.stopInReach && statusLine)}
                           confirmedStoppedRunIds={confirmedStoppedRunIds}
                           stopPending={stoppingReply}
                           stopScope={stopScope}

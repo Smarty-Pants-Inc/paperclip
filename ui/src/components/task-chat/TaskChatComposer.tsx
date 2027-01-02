@@ -20,6 +20,7 @@ import {
   type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
   type Ref,
+  type RefObject,
 } from "react";
 import { useVisibleWelcomeEntry } from "@/lib/onboarding-chat";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
@@ -209,6 +210,9 @@ interface TaskChatComposerProps {
   onRestoreReady?: () => void;
   resubmittedCommentIds?: ReadonlySet<string>;
   onStop?: () => Promise<void>;
+  /** Ours: the Float look draws Stop at the foot of the running turn. It calls this box's Stop, which keeps the draft and says why a Stop failed. */
+  stopRef?: RefObject<(() => Promise<void>) | null>;
+  stopElsewhere?: boolean;
   confirmedStoppedRunIds?: ReadonlySet<string>;
   stopPending?: boolean;
   stopScope?: "leaf" | "subtree";
@@ -477,6 +481,8 @@ export function TaskChatComposer({
   onRestoreReady,
   resubmittedCommentIds,
   onStop,
+  stopRef,
+  stopElsewhere = false,
   deliveryRun,
   confirmedStoppedRunIds,
   stopPending = false,
@@ -599,6 +605,7 @@ export function TaskChatComposer({
     heldSendRef.current = null;
     return stopControl.stop();
   }
+  useImperativeHandle(stopRef, () => stopResponse);
   function setAttachments(
     update:
       | ComposerAttachment[]
@@ -1168,8 +1175,8 @@ export function TaskChatComposer({
     !queuedEdit &&
     Boolean(onStop || stopControl.stopping);
   const hasDraftContent = hasText || draftAttachments.length > 0;
-  const showStop = canShowStop && !submitting && !hasDraftContent;
-  const showSecondaryStop = canShowStop && !showStop;
+  const showStop = canShowStop && !stopElsewhere && !submitting && !hasDraftContent;
+  const showSecondaryStop = canShowStop && !stopElsewhere && !showStop;
   const modelRetry = showConversationModel && !creation && !queuedEdit && !pause && !takeover && !canShowStop
     ? modelRetryControl : null;
   useRetryDrawn(modelRetry?.runId, modelRetry?.onDrawn);
