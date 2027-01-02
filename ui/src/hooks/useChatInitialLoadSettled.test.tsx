@@ -220,7 +220,6 @@ describe("deferred sidebar/chrome/browsers queries on /chats/:agentRef", () => {
     viewCounts: { ...EMPTY_ATTENTION_VIEW_COUNTS, mine: 3, all: 3 },
     countsBySourceKind: {
       agent_error_alert: 0,
-      sign_in_notice: 0,
       approval: 0,
       blocker_attention: 0,
       budget_alert: 0,

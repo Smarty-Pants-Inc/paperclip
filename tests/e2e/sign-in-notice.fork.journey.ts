@@ -46,7 +46,7 @@ test("a sign-in from a new place shows in the Inbox of the person and of the own
   };
   const post = async (request: APIRequestContext, route: string, data: object) => {
     const response = await request.post(`${origin}/api/${route}`, { headers: { Origin: origin }, data });
-    expect(response.ok(), `POST ${route.split("/")[0]}: ${response.status()} ${await response.text()}`).toBe(true);
+    expect(response.ok(), `POST ${route.split("/")[0]}: ${response.status()}`).toBe(true);
     return response.json();
   };
   const accept = (request: APIRequestContext, url: string) => post(request, `invites/${new URL(url, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
@@ -73,23 +73,29 @@ test("a sign-in from a new place shows in the Inbox of the person and of the own
     const ada = await join(laptop, "Ada Example");
     const colleague = await from("203.0.113.30");
     await join(colleague, "Max Colleague");
-    const inbox = (page: Page) => page.goto(`${origin}/${company.issuePrefix}/decisions`);
+    const inbox = async (page: Page) => {
+      const feed = page.waitForResponse(response => response.url().includes(`/companies/${company.id}/attention?`) && response.ok());
+      await page.goto(`${origin}/${company.issuePrefix}/decisions`);
+      await feed;
+    };
     const own = (page: Page) => page.getByText("Was this you? New sign-in to your account").first();
     const others = (page: Page) => page.getByText("New sign-in to Ada Example's account").first();
 
     // Nobody has a notice from joining.
     await inbox(laptop);
     await expect(laptop.getByRole("main")).toBeVisible({ timeout: 45_000 });
-    await laptop.waitForLoadState("networkidle").catch(() => undefined);
     await expect(own(laptop)).toHaveCount(0);
 
     // A stranger with Ada's password, somewhere else, in a browser of their own.
+    const signIn = async (page: Page) => {
+      await page.goto(`${origin}/auth`);
+      await page.getByLabel(/email/i).fill(ada.email);
+      await page.getByLabel(/password/i).first().fill(ada.password);
+      await page.getByRole("button", { name: /^sign in$/i }).last().click();
+      await expect(page).not.toHaveURL(/\/auth/, { timeout: 45_000 });
+    };
     const stranger = await from("192.0.2.77");
-    await stranger.goto(`${origin}/auth`);
-    await stranger.getByLabel(/email/i).fill(ada.email);
-    await stranger.getByLabel(/password/i).first().fill(ada.password);
-    await stranger.getByRole("button", { name: /^sign in$/i }).last().click();
-    await expect(stranger).not.toHaveURL(/\/auth/, { timeout: 45_000 });
+    await signIn(stranger);
 
     for (const [page, notice, name] of [[laptop, own, "person"], [owner, others, "owner"]] as const) {
       await inbox(page);
@@ -103,8 +109,8 @@ test("a sign-in from a new place shows in the Inbox of the person and of the own
       await page.setViewportSize({ width: 1280, height: 900 });
     }
     await inbox(colleague);
-    await colleague.waitForLoadState("networkidle").catch(() => undefined);
     await expect(others(colleague)).toHaveCount(0);
+    await colleague.context().close();
 
     // The stranger clears Ada's. The owner still has it.
     await inbox(stranger);
@@ -115,6 +121,25 @@ test("a sign-in from a new place shows in the Inbox of the person and of the own
     await expect(card).toHaveCount(0, { timeout: 15_000 });
     await inbox(owner);
     await expect(others(owner)).toBeVisible({ timeout: 45_000 });
+    await owner.context().close();
+
+    // Without a visitor address, two separate browser profiles of one kind share a card.
+    const phone = await from("127.0.0.1", { width: 393, height: 852 });
+    await signIn(phone);
+    await inbox(phone);
+    const blind = (page: Page) => page.locator("[data-attention-card]").filter({ hasText: "can't see the address" });
+    await blind(phone).getByRole("button", { name: /close|dismiss|more|actions/i }).first().click();
+    await phone.getByRole("menuitem", { name: /archive/i }).first().click();
+    await expect(blind(phone)).toHaveCount(0, { timeout: 15_000 });
+    const another = await from("127.0.0.1");
+    await signIn(another);
+    await another.context().close();
+    for (const [page, name] of [[laptop, "desktop"], [phone, "phone"]] as const) {
+      await inbox(page);
+      await expect(blind(page)).toHaveCount(1);
+      await expect(blind(page)).toContainText("2 sign-ins");
+      await page.screenshot({ path: info.outputPath(`returned-${name}.png`) });
+    }
 
     // Ada still gets to where the notice sends her, and the stranger is out.
     await laptop.goto(`${origin}/${company.issuePrefix}/company/settings/instance/profile`);

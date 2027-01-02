@@ -1,29 +1,36 @@
-import { index, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { index, integer, pgTable, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { authUsers } from "./auth.js";
+import { companies } from "./companies.js";
 
-/**
- * Where an account has been signed in from. A session row goes when somebody signs out, so what an account knows is kept here.
- * `address` is an IP address; `browser` is the hash of the mark a browser gets at its first sign-in; `user_agent` is the md5 of
- * the user agent of a session that is older than those marks.
- */
+// One row per account, independent of place expiry. Only accounts present at upgrade have older sessions.
+export const signInHistory = pgTable("sign_in_history", {
+  userId: text("user_id").primaryKey().references(() => authUsers.id, { onDelete: "cascade" }),
+  legacyBefore: timestamp("legacy_before", { withTimezone: true }),
+});
+
+/** A known network address or the hash of a random browser mark. */
 export const signInPlaces = pgTable("sign_in_places", {
   id: uuid("id").primaryKey().defaultRandom(),
   userId: text("user_id").notNull().references(() => authUsers.id, { onDelete: "cascade" }),
-  kind: text("kind").$type<"address" | "browser" | "user_agent">().notNull(),
+  kind: text("kind").$type<"address" | "browser">().notNull(),
   value: text("value").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  lastUsedAt: timestamp("last_used_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
   userKindValueUq: uniqueIndex("sign_in_places_user_kind_value_uq").on(table.userId, table.kind, table.value),
 }));
 
-/** A sign-in from a new place, shown in the Inbox of the person and of their organizations' owners and admins. */
+/** One card per company, account, address (including unknown) and kind of browser. */
 export const signInNotices = pgTable("sign_in_notices", {
   id: uuid("id").primaryKey().defaultRandom(),
+  companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   userId: text("user_id").notNull().references(() => authUsers.id, { onDelete: "cascade" }),
-  /** Null when this server cannot see the visitor's real address. */
+  accountName: text("account_name").notNull(),
   address: text("address"),
   browser: text("browser").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  count: integer("count").notNull().default(1),
+  lastSignInAt: timestamp("last_sign_in_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
-  userCreatedIdx: index("sign_in_notices_user_created_idx").on(table.userId, table.createdAt),
+  group: unique("sign_in_notices_group_uq").on(table.companyId, table.userId, table.address, table.browser).nullsNotDistinct(),
+  userTime: index("sign_in_notices_user_time_idx").on(table.userId, table.lastSignInAt),
+  companyTime: index("sign_in_notices_company_time_idx").on(table.companyId, table.lastSignInAt),
 }));

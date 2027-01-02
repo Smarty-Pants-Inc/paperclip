@@ -742,7 +742,7 @@ export interface AttentionFeed {
    */
   viewCounts: AttentionViewCounts;
   nextCursor: string | null;
-  countsBySourceKind: Record<AttentionSourceKind, number>;
+  countsBySourceKind: Record<Exclude<AttentionSourceKind, "sign_in_notice">, number> & { sign_in_notice?: number };
   items: AttentionItem[];
   /**
    * Receipts for the requesting person, newest first (PAP-749 plan §6). Set
