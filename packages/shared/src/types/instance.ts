@@ -47,6 +47,8 @@ export interface InstanceGeneralSettings {
   primaryAgentLinksStopped?: boolean;
   /** A theme the served page offers; null is the build's own look. */
   uiTheme: string | null;
+  /** The name this instance shows for itself; null is the build's own name. */
+  productName?: string | null;
   /** Fork: per company (its id), which model a task goes on with after a refused turn. Absent = none. For an instance admin only.
    * The task's whole conversation then goes to the listed model's provider, because the company listed it. The task's owner is not asked. */
   modelAfterRefusal?: Record<string, ModelAfterRefusalList>;
@@ -117,6 +119,7 @@ export interface InstanceExperimentalSettings {
   /** Enable experimental Grok Bot agents; requires MCP and the managed/native Runner. */
   enableGrokBot: boolean;
   enableMuse: boolean;
+  enableOwnComputer?: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */
   enableMcpAggregators: boolean;
   /** Show experimental memory connection setup. Existing connections remain usable. */
@@ -271,7 +274,7 @@ export interface InstanceExperimentalSettings {
  * (activation cutoffs, lookback hours) are excluded by construction.
  */
 export type ManagedExperimentalFeatureKey = {
-  [K in keyof InstanceExperimentalSettings]-?: InstanceExperimentalSettings[K] extends boolean
+  [K in keyof InstanceExperimentalSettings]-?: Exclude<InstanceExperimentalSettings[K], undefined> extends boolean
     ? K
     : never;
 }[keyof InstanceExperimentalSettings];

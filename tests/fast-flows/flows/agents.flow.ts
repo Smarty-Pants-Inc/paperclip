@@ -1,17 +1,31 @@
 // Agents: the list and an agent's own pages.
 import { expect } from 'e2e';
-import { button, opens, visible, type PaperclipFlow, type Steps } from '../product.ts';
+import { button, opens, visible, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
 const NAME = {
   chat: (a: string) => `Chat with ${a}`, message: 'editable markdown', menu: (a: string) => `${a} navigation`,
-  tabs: [['Identity', /identity/], ['Harness / Runtime', /runtime/], ['Secrets & variables', /secrets/], ['Permissions / Trust', /permissions/], ['Advanced', /advanced/], ['Activity', /activity/], ['Runs', /runs/], ['Costs', /costs/], ['Budgets', /budget/], ['Overview', /overview/]] as [string, RegExp][],
+  // each page: its name in the menu, its address, and words that stand only in its own part
+  tabs: {
+    overview: ['Overview', /\/overview$/, 'Events this week'], identity: ['Identity', /\/identity$/, 'Instructions bundles are only available for local adapters.'], runtime: ['Harness / Runtime', /\/runtime$/, 'Thinking effort'],
+    secrets: ['Secrets & variables', /\/secrets$/, 'Secret access'], permissions: ['Permissions / Trust', /\/permissions$/, 'No connectors are allowed yet.'], advanced: ['Advanced', /\/advanced$/, 'Runs at once'],
+    activity: ['Activity', /\/activity$/, 'Export CSV'], runs: ['Runs', /\/runs$/, 'No runs match these filters.'], costs: ['Costs', /\/costs$/, /^No cost events for Alpha/], budgets: ['Budgets', /\/budgets$/, 'No cap configured'],
+  } as Record<string, [string, RegExp, string | RegExp]>,
 };
 const COVERS = ['pages/AgentDetailPage.tsx', 'pages/AgentDetail.tsx'];
 
+// The agent's name stands above every page, so it says nothing about the page itself.
+const shows = async (x: X, page: string) => {
+  await expect(x.screen.getByRole('heading', { name: new RegExp(x.agent.name), ...visible }).first()).toBeVisible();
+  await x.see(x.agent.name);
+  await x.see(NAME.tabs[page][2]);
+};
 const eachPage: Steps = async (x) => {
   await x.go(`/agents/${x.agent.id}`);
-  await x.step('overview', () => expect(x.screen.getByRole('heading', { name: new RegExp(x.agent.name) }).first()).toBeVisible());
-  for (const page of ['identity', 'permissions', 'runs', 'budget']) await x.step(page, async () => { await x.go(`/agents/${x.agent.id}/${page}`); await expect(x.screen.getByText(x.agent.name, visible).first()).toBeVisible(); });
+  await x.step('overview', () => shows(x, 'overview'));
+  for (const page of ['identity', 'permissions', 'runs', 'budget', 'budgets']) await x.step(page, async () => {
+    await x.go(`/agents/${x.agent.id}/${page}`);
+    await shows(x, page === 'budget' ? 'budgets' : page);
+  });
 };
 const intoTheChat: Steps = async (x) => {
   const chat = button(x.screen, NAME.chat(x.agent.name)).first();
@@ -23,10 +37,14 @@ const intoTheChat: Steps = async (x) => {
 const walk: Steps = async (x) => {
   const menu = x.screen.getByRole('navigation', { name: NAME.menu(x.agent.name) });
   await x.go(`/agents/${x.agent.id}/overview`);
-  await x.step('Overview', () => expect(x.main).toContainText(x.agent.name));
-  for (const [name, url] of NAME.tabs) await x.step(name, async () => {
+  const marked = () => x.browser.evaluate((name: string) => [...document.querySelectorAll(`nav[aria-label="${name}"] [aria-current=page]`)].map((e) => (e.textContent ?? '').trim()), NAME.menu(x.agent.name));
+  await x.step('at the start', () => shows(x, 'overview'));
+  const [overview, ...others] = Object.keys(NAME.tabs);
+  for (const page of [...others, overview]) await x.step(NAME.tabs[page][0], async () => {
+    const [name, url] = NAME.tabs[page];
     const link = menu.getByRole('link', { name, exact: true }).first();
-    await link.click(); await x.browser.waitForURL(url); await expect(link).toBeVisible();
+    await link.click(); await x.browser.waitForURL(url);
+    await shows(x, page); await expect.poll(marked).toEqual([name]); await expect(link).toBeVisible();
     await expect(x.main).not.toContainText(/something went wrong|page not found/i);
   });
 };

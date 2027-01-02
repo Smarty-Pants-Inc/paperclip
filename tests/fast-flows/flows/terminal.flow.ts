@@ -11,7 +11,7 @@ const title = (x: X, name: string) => expect(x.screen.getByRole('heading', { nam
 // `stands` is how the request stands, `is` who the terminal is once it was let in, or the refusal.
 async function asks(requestedAccess = 'board') {
   const it = new Elsewhere(), { id, token, boardApiToken, approvalPath } = (await it.send('POST', '/api/cli-auth/challenges', { command: NAME.command, clientName: 'A terminal', requestedAccess })).body;
-  return { page: approvalPath as string, stands: async () => (await it.send('GET', `/api/cli-auth/challenges/${id}?token=${token}`)).body.status, is: async () => { const r = await it.send('GET', '/api/cli-auth/me', undefined, boardApiToken); return r.status === 200 ? r.body.userId : r.status; } };
+  return { id: id as string, token: token as string, page: approvalPath as string, stands: async () => (await it.send('GET', `/api/cli-auth/challenges/${id}?token=${token}`)).body.status, is: async () => { const r = await it.send('GET', '/api/cli-auth/me', undefined, boardApiToken); return r.status === 200 ? r.body.userId : r.status; } };
 }
 
 const approve: Steps = async (x) => {
@@ -33,7 +33,8 @@ const forAnAdministrator: Steps = async (x) => {
   const terminal = await asks('instance_admin_required');
   await x.out(terminal.page);
   await x.step('may not, and says why', async () => { await title(x, NAME.asks); await expect(x.screen.getByText(NAME.administrator)).toBeVisible(); await expect(button(x.screen, NAME.approve)).toBeDisabled(); });
-  expect(await terminal.stands()).toBe('pending');
+  expect(await x.tries('POST', `/api/cli-auth/challenges/${terminal.id}/approve`, { token: terminal.token })).toBe(403);
+  expect(await terminal.stands()).toBe('pending'); expect(await terminal.is()).toBe(401);
 };
 const signedOutFirst: Steps = async (x) => {
   const terminal = await asks();

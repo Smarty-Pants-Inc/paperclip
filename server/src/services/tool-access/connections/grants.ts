@@ -2,10 +2,13 @@ import { assertSecretsIssuedForAddress, lockGrantsThenConnection } from "../../c
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
+import { keepsTakenOffRefs } from "../../connection-taken-off-refs-grant.js";
 import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnectionGrant } from "./projection.js";
+import { assertSignInTokensOnlyAtTheirPaths } from "./organization-grant.js";
+import { assertKeyKeepsSavedAddress } from "../../connection-saved-address.js";
 import { retireConnectionIntentGrants } from "../connection-intent-policies.js"; // Fork: retire access with the grant.
 import { actorBinding } from "../actor.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
@@ -33,6 +36,11 @@ type GrantDependencies = {
   secrets: Pick<ReturnType<typeof secretService>, "remove">;
 };
 
+/**
+ * The grants of a connection that its page and `GET .../grants` show. The one
+ * that only keeps refs taken off the connection is left out: the page would
+ * show the shared credential as revoked although it works.
+ */
 export async function readConnectionGrantRows(
   db: Db,
   companyId: string,
@@ -54,7 +62,7 @@ export async function readConnectionGrantRows(
         desc(connectionGrants.isDefault),
         desc(connectionGrants.updatedAt),
       )
-      .then((rows) => rows),
+      .then((rows) => rows.filter((grant) => !keepsTakenOffRefs(grant))),
   );
   const grantIds = grants.map((grant) => grant.id);
   const [members, delegations] =
@@ -477,19 +485,26 @@ replaceConnectionGrantMembers: async (
     ) => {
       await actor?.managementContext?.reauthorize();
       const connection = await getConnectionRow(idOrUid);
+      // Only a connection's own setup, reconnect or sign-in marks a ref as
+      // naming a secret it made; a request's mark is dropped.
+      const credentialSecretRefs = (input.credentialSecretRefs ?? [])
+        .map(({ madeByConnection: _ignored, ...ref }) => ref);
       await assertSecretRefs(
         connection.companyId,
-        input.credentialSecretRefs ?? [],
+        credentialSecretRefs,
         { actor, stage: "company_only" },
       );
       const binding = actorBinding(actor);
       const grant = await db.transaction(async (tx) => {
         const { connection: locked } = await lockGrantsThenConnection(tx, connection, "organization");
         if (!locked) throw notFound("Tool connection not found");
-        await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, input.credentialSecretRefs ?? []);
+        await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, credentialSecretRefs);
+        // The connection's own sign-in token is named only at its own path: an installation grant names none.
+        await assertSignInTokensOnlyAtTheirPaths(tx, connection.companyId, null, { credentialSecretRefs });
+        await assertKeyKeepsSavedAddress(tx, connection.companyId, credentialSecretRefs);
         await assertSecretRefs(
           locked.companyId,
-          input.credentialSecretRefs ?? [],
+          credentialSecretRefs,
           { actor, stage: "caller_only", allowExistingToolConnectionReuse: true, db: tx },
         );
         if (input.isDefault) {
@@ -510,7 +525,7 @@ replaceConnectionGrantMembers: async (
             connectionId: connection.id,
             kind: "organization",
             providerTenant: input.providerTenant,
-            credentialSecretRefs: input.credentialSecretRefs ?? [],
+            credentialSecretRefs,
             status: "active",
             isDefault: input.isDefault ?? false,
             createdByAgentId:

@@ -27,19 +27,18 @@ const approval = (x: X) => x.main.getByRole('switch', { name: NAME.approval });
 const approvalOn: Steps = async (x) => {
   await x.go('/company/settings');
   await x.step('off', () => expect(approval(x)).not.toBeChecked());
-  await x.step('on', async () => {
-    await approval(x).click(); await expect(approval(x)).toBeChecked();
-    if (await save(x).isEnabled()) await save(x).click();
-    await expect.poll(async () => (await company(x)).requireBoardApprovalForNewAgents).toBe(true);
-  });
+  // the switch saves itself
+  await x.step('on', async () => { await approval(x).click(); await expect(approval(x)).toBeChecked(); await expect.poll(async () => (await company(x)).requireBoardApprovalForNewAgents).toBe(true); });
+  await x.step('still on after a reload', async () => { await x.browser.reload(); await expect(approval(x)).toBeChecked(); });
 };
 const approvalRefused: Steps = async (x) => {
   await x.go('/company/settings');
   await x.step('off', () => expect(approval(x)).not.toBeChecked());
-  await x.step('refused, still off', async () => {
+  await x.step('refused, says why, and still off', async () => {
     const [answer] = await Promise.all([x.browser.waitForResponse({ method: 'PATCH', url: `**/companies/${x.company.id}` }), approval(x).click()]);
-    expect(answer.status).toBe(403); expect((await company(x)).requireBoardApprovalForNewAgents).toBe(false); await expect(approval(x)).not.toBeChecked();
+    expect(answer.status).toBe(403); await readsWhy(x); expect((await company(x)).requireBoardApprovalForNewAgents).toBe(false); await expect(approval(x)).not.toBeChecked();
   });
+  await x.step('off after a reload, too', async () => { await x.browser.reload(); await expect(approval(x)).not.toBeChecked(); });
 };
 
 // A long walk: every page by its link.

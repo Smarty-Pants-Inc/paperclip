@@ -14,17 +14,22 @@ export const planOf = (file: string, run: string): Plan => {
 };
 
 export function sum(file: string, dir: string, run: string): number {
-  const plan = planOf(file, run), wrong: string[] = [], from = new Map<number, string>(), green: Result[] = [], took: number[] = [];
+  const plan = planOf(file, run), wrong: string[] = [], notRun = new Set<number>(), from = new Map<number, string>(), green: Result[] = [], took: number[] = [];
   for (const name of fs.readdirSync(dir, { recursive: true }).map(String).filter((f) => f.endsWith('.result.json')).sort()) {
     const say = (what: string) => wrong.push(`${name}: ${what}`);
     try {
-      const d: Delivery = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      const d: Delivery | { run: string; shares: number[]; notRun: 'package'; results: [] } = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
       if (d.run !== run) { say(`is of another run, ${d.run}`); continue; }
       if (!Array.isArray(d.shares) || !d.shares.every(Number.isInteger)) throw Error(`its shares are ${JSON.stringify(d.shares)}`);
       for (const n of d.shares) {
         if (!plan.shares[n - 1]) say(`share ${n} is not in the plan`);
         if (from.has(n)) say(`share ${n} came already, in ${from.get(n)}`);
         from.set(n, name);
+      }
+      if ('notRun' in d) {
+        if (d.notRun !== 'package' || d.shares.length !== 1 || !Array.isArray(d.results) || d.results.length || 'exit' in d || 'warm' in d || 'errors' in d) say('invalid package delivery report');
+        else notRun.add(d.shares[0]);
+        continue;
       }
       const compare = (what: string, rows: Result[], want: string[]) => {
         const left = new Set(want);
@@ -45,8 +50,10 @@ export function sum(file: string, dir: string, run: string): number {
   plan.shares.forEach((ids, i) => { if (!from.has(i + 1)) wrong.push(`share ${i + 1} is missing: ${ids.join(', ')}`); });
   const add = (k: 'states' | 'pictures') => green.reduce((n, r) => n + r[k], 0);
   took.sort((a, b) => a - b);
-  const text = [...wrong.map((w) => `RED ${w}`), `${wrong.length ? 'RED' : 'GREEN'}: ${green.length} of ${plan.shares.flat().length} flows green, ${add('states')} states, ${add('pictures')} pictures, ${from.size} of ${plan.shares.length} shares, ${took.length} machines: ${[took[0], took[took.length >> 1], took.at(-1)].map((s) => s?.toFixed(1)).join(', ')} s`].join('\n');
+  const verdict = wrong.length ? 'RED' : notRun.size ? 'NOT RUN' : 'GREEN';
+  const missing = [...notRun].map((n) => `Share ${n}: not run, GitHub didn't deliver the package.`);
+  const text = [...missing, ...wrong.map((w) => `RED ${w}`), `${verdict}: ${green.length} of ${plan.shares.flat().length} flows green, ${add('states')} states, ${add('pictures')} pictures, ${from.size - notRun.size} of ${plan.shares.length} shares, ${took.length} machines: ${[took[0], took[took.length >> 1], took.at(-1)].map((s) => s?.toFixed(1)).join(', ')} s`].join('\n');
   console.log(text);
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\`\`\`\n${text}\n\`\`\`\n`);
-  return Number(wrong.length > 0);
+  return wrong.length ? 1 : notRun.size ? 2 : 0;
 }
