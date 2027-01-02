@@ -40,14 +40,17 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
     eq(issueRecoveryActions.id, input.actionId), completedWorkspaceRecoveryCondition(run.id))).limit(1);
   const operationIds = (action?.evidence.systemRecovery as { preservationOperationIds?: unknown } | undefined)?.preservationOperationIds;
   // Fork: a proved unchanged release in this transaction kept the committed
-  // snapshot, so there is no export operation. Only the stopped sign-in
-  // attempt's own lease can return, never an older hold or another task.
+  // snapshot, so there is no export operation. Only the lease of the stopped
+  // sign-in attempt, or of a run that never had a Runner, can return, never an older hold or another task.
   if (unchanged) {
     if (!remote.success || remote.data.state !== "saved" || remote.data.snapshotId !== unchanged.snapshotId
       || remote.data.leaseId !== unchanged.leaseId || run.nativeIssueId !== input.issueId) return [];
-    const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
-    const proof = await preTurnFailure(db, input);
-    if (proof?.detail?.piSignInWait !== "await_remote_stop" || !("retiredLeases" in proof)) return [];
+    const { attachmentNeverLeft } = await import("./native-runtime/undelivered-attachment.fork.js");
+    if (!await attachmentNeverLeft(db, input)) {
+      const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
+      const proof = await preTurnFailure(db, input);
+      if (proof?.detail?.piSignInWait !== "await_remote_stop" || !("retiredLeases" in proof)) return [];
+    }
   } else if (!action || !Array.isArray(operationIds)) return [];
   // A failed attachment already rotated its predecessor's Runner out of the live
   // directory. Saving the workspace did not put it back. Leave the stopped lease
