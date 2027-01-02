@@ -1,5 +1,5 @@
 import { expect, test, type Float } from "./float.shared";
-import type { Locator, Page } from "@playwright/test";
+import type { Locator, Page, Request } from "@playwright/test";
 
 // The frame around every page on a computer: the sidebar with the organization and Search on top, the pages, the recent
 // tasks and the profile. Each test takes a person through it from a page, the way people get there. What a page draws
@@ -606,7 +606,8 @@ test("what one sends or discards in another tab is settled, also when this one's
     return {
       onItsWay,
       answer: async () => {
-        const over = page.waitForEvent(reaches === "the server" ? "requestfailed" : "requestfinished", (request) => request.method() === "POST" && comments(new URL(request.url())));
+        const isComment = (request: Request) => request.method() === "POST" && comments(new URL(request.url()));
+        const over = reaches === "the server" ? page.waitForEvent("requestfailed", isComment) : page.waitForEvent("requestfinished", isComment);
         letGo();
         await over;
         await page.unroute(comments);
