@@ -125,6 +125,12 @@
       "config": "playwright-stop-then-send.config.ts",
       "mode": "strict",
       "native": true
+    },
+    {
+      "config": "playwright-emergency-stop.config.ts",
+      "mode": "strict",
+      "native": true,
+      "journeys": true, "seconds": 270
     }
   ]
 }
