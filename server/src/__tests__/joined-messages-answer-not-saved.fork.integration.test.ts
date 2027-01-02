@@ -528,7 +528,7 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
       await turn.savesIn(id, messagesOf(run).map(message => names.get(message)!));
       await turn.release(db, id); await turn.pass();
     };
-    return { ...turn, pair, person, path, end, ask, close, next, holds, rest, answered, writePlan };
+    return { ...turn, begin, waiting, pair, person, path, end, ask, close, next, holds, rest, answered, writePlan };
   }
 
   // Every way a card can close, before its turn ends and while the next one (MINT's) works. The two come back once, together, at BEANS' place: never behind ROSES.
@@ -580,9 +580,9 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
 
   // His answer is saved, but its request isn't made yet when the turn ends without a word. Nothing he wrote starts before it.
   const north = { answers: [{ questionId: "bed", optionIds: ["north"] }] };
-  const delivers = (wakeup?: (...args: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>) => Promise<unknown>) => {
+  const delivers = (wakeup?: (...args: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>) => Promise<unknown>, now?: () => Date) => {
     const heartbeat = heartbeatService(other);
-    return questionResponseDeliveryService(other, { heartbeat: { ...heartbeat, ...(wakeup && { wakeup: wakeup as typeof heartbeat.wakeup }) } });
+    return questionResponseDeliveryService(other, { now, heartbeat: { ...heartbeat, ...(wakeup && { wakeup: wakeup as typeof heartbeat.wakeup }) } });
   };
   for (const shape of ["both opened it", "one joined it"] as const) {
     it(`he answers, and the turn ends before the answer is on its way (${shape}): the answer takes them along`, async () => {
@@ -597,7 +597,7 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
         pressed = turn.person().post(`${turn.path}/interactions/${card.id}/respond`).send(north).then(response => response.status);
         await expect.poll(async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id)))[0]!.status, { timeout: 10_000 }).toBe("answered");
         await turn.end(runId);
-        expect(await turn.holds(runId), "the question goes on holding both").toEqual(["beans", "peas"]);
+        expect(await turn.holds(runId), "the question holds what its answer doesn't settle").toEqual(["beans"]);
       });
       expect(await pressed).toBe(200);
       await db.execute(sql.raw("drop trigger hold_answer_log on activity_log"));
@@ -611,17 +611,55 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
       await issueThreadInteractionService(other).answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id, north, { userId: "person" });
       await delivers(async (...args) => { await turn.end(runId); return heartbeat.wakeup(...args); }).deliver(card.id);
       await turn.pass();
-      expect(await turn.rest(), "PEAS is what the question was about").toEqual(["mint", "roses", "<answered>", "beans"]);
+      expect(await turn.rest()).toEqual(["mint", "roses", "<answered>", "beans"]);
     }, 60_000);
 
-    it(`the answer can't be delivered (${shape}): they come back at their place`, async () => {
+    it(`the answer can't be delivered (${shape}): what it wouldn't have settled comes back at its place`, async () => {
       const turn = await oneTurn(shape), { companyId, issueId, runId } = turn, card = await turn.ask(runId, question);
       await issueThreadInteractionService(other).answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id, north, { userId: "person" });
       await turn.end(runId);
       const delivery = delivers(async () => { throw new Error("no wake"); });
       await expect.poll(async () => (await delivery.deliver(card.id))?.status, { timeout: 10_000 }).toBe("failed");
       await turn.answered(await turn.next("mint"));
-      expect(await turn.rest()).toEqual(["beans+peas", "roses"]);
+      expect(await turn.rest()).toEqual(["beans", "roses"]);
+    }, 60_000);
+
+    // A worker hangs in its last try, another one gives the answer up after the lease, and the first one sends it all the same.
+    for (const ends of ["before the last try", "while it hangs", "after the answer was given up"] as const)
+      it(`an answer that was given up is sent after all, and the turn ended ${ends} (${shape}): nothing is heard twice`, async () => {
+        const turn = await oneTurn(shape), { companyId, issueId, runId } = turn, card = await turn.ask(runId, question), heartbeat = heartbeatService(other);
+        await issueThreadInteractionService(other).answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id, north, { userId: "person" });
+        const refuses = async () => { throw new Error("no wake"); }, heard: string[] = [];
+        for (let tries = 0; tries < 4; tries++) await delivers(refuses).deliver(card.id);
+        if (ends === "before the last try") await turn.end(runId);
+        await delivers(async (...args) => {
+          if (ends === "while it hangs") await turn.end(runId);
+          await delivers(refuses, () => new Date(Date.now() + 120_000)).sweepPending();
+          expect(await db.execute(sql`select status from issue_question_response_deliveries where interaction_id = ${card.id}`)).toEqual([{ status: "failed" }]);
+          if (ends === "after the answer was given up") await turn.end(runId);
+          await turn.pass();
+          for (let waits = await turn.waiting(); waits; waits = await turn.waiting()) { await turn.begin(waits.id); heard.push(...messages(waits)); await turn.answered(waits.id); }
+          return heartbeat.wakeup(...args);
+        }).deliver(card.id);
+        await turn.pass();
+        function messages(run: { contextSnapshot: Record<string, unknown> | null }) { return ((run.contextSnapshot?.wakeCommentIds ?? [run.contextSnapshot?.wakeCommentId]) as string[]).map(id => turn.names.get(id)!); }
+        expect(heard.filter(name => name === "beans"), "BEANS comes back once").toEqual(["beans"]);
+        expect(heard, "the answer settles PEAS").not.toContain("peas");
+        // The late answer can still name BEANS as read, which shows it to nobody again.
+        const left = (await turn.turns()).filter(one => one.decision);
+        expect([left.length, left.flatMap(one => one.hears).filter(name => name !== "peas")]).toEqual([1, []]);
+      }, 60_000);
+
+    if (shape === "one joined it") for (const ends of ["before", "after"] as const) it(`a question about the first message, whose answer can't be delivered, and the turn ends ${ends} that: with one that joined, it still comes back`, async () => {
+      const turn = await oneTurn(shape), { companyId, issueId, runId } = turn, card = await turn.ask(runId, question);
+      await db.update(issueThreadInteractions).set({ sourceCommentId: turn.names.get("beans")! }).where(eq(issueThreadInteractions.id, card.id));
+      await issueThreadInteractionService(other).answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id, north, { userId: "person" });
+      if (ends === "before") await turn.end(runId);
+      const delivery = delivers(async () => { throw new Error("no wake"); });
+      await expect.poll(async () => (await delivery.deliver(card.id))?.status, { timeout: 10_000 }).toBe("failed");
+      if (ends === "after") await turn.end(runId);
+      await turn.pass();
+      expect((await turn.rest()).filter(one => one.includes("beans"))).toEqual(["beans+peas"]);
     }, 60_000);
 
     it(`the system closes the card at the very moment the turn ends, and the agent takes back the next (${shape}): one return`, async () => {
@@ -661,7 +699,7 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
       expect(await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `question-response:${card.id}`))).toEqual([{ status: "skipped" }]);
       await startsOnDemand(true);
       await turn.end(runId);
-      expect(await turn.holds(runId), "the question goes on holding both").toEqual(["beans", "peas"]);
+      expect(await turn.holds(runId), "the question holds what its answer doesn't settle").toEqual(["beans"]);
       await delivers().deliver(card.id);
       await turn.pass();
       expect(await turn.rest()).toEqual(["mint", "roses", "<answered> with beans"]);
