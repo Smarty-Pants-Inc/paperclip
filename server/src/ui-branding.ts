@@ -2,6 +2,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseBuildCommit, readBuildCommit } from "./build-commit.js";
+import { renderLastScreenMeta } from "./last-screen-switch.fork.js";
 
 const FAVICON_BLOCK_START = "<!-- PAPERCLIP_FAVICON_START -->";
 const FAVICON_BLOCK_END = "<!-- PAPERCLIP_FAVICON_END -->";
@@ -258,7 +259,7 @@ export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.e
     withFavicon,
     RUNTIME_BRANDING_BLOCK_START,
     RUNTIME_BRANDING_BLOCK_END,
-    [renderRuntimeBrandingMeta(branding), renderBuildCommitMeta(pageBuildCommit(env))].filter(Boolean).join("\n"),
+    [renderRuntimeBrandingMeta(branding), renderBuildCommitMeta(pageBuildCommit(env)), renderLastScreenMeta(env)].filter(Boolean).join("\n"),
   );
 }
 

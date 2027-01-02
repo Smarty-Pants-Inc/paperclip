@@ -1,6 +1,7 @@
 import { describeError } from "@/api/errors";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { onChunkLoadReloadAbandoned, reloadForChunkLoadError } from "@/lib/chunk-load-recovery";
+import { dropLastScreen } from "@/lib/last-screen.fork";
 import { captureBrowserException } from "@/lib/sentry";
 import { ServerAwayNotice } from "./ServerAwayNotice";
 
@@ -29,6 +30,7 @@ export class AppErrorBoundary extends Component<{ children: ReactNode }, AppErro
   }
 
   override componentDidCatch(error: unknown, info: ErrorInfo): void {
+    dropLastScreen();
     this.stopWaitingForReload?.();
     this.stopWaitingForReload = null;
     if (reloadForChunkLoadError(error)) {

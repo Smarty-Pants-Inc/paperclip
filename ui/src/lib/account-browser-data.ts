@@ -3,6 +3,7 @@ import { queryKeys } from "./queryKeys";
 import { legacyPinKey } from "./navigation-pin-keys";
 import { legacyReasoningKeyPrefix } from "./reasoning-display-keys";
 import { DEVICE_STORAGE_KEYS } from "./device-storage";
+import { BROWSER_DATA_OWNER_KEY } from "./browser-data-keys.fork";
 import { QUERY_CACHE_CLEARED, QUERY_CACHE_PREFIX, REVISION_PREFIX, revokeSavedReads } from "./persisted-query-cache";
 import { STAGED_FILES_PENDING_DELETE_KEY, deleteStagedIssueFileStore } from "./staged-issue-files";
 
@@ -26,7 +27,7 @@ import { STAGED_FILES_PENDING_DELETE_KEY, deleteStagedIssueFileStore } from "./s
  * `sessionStorage` covers this tab's own data, which another tab cannot reach
  * and therefore cannot clear.
  */
-export const BROWSER_DATA_OWNER_KEY = "paperclip:browser-data-owner";
+export { BROWSER_DATA_OWNER_KEY };
 export const SIGNED_OUT_OWNER = "signed-out";
 
 /**

@@ -96,6 +96,19 @@ Read-only bootstrap endpoint for cold browser loads of `/:companyPrefix/chats/:a
   - `bootstrap`: When `chat` is non-null, the single-issue chat-bootstrap payload (identical to `GET /api/issues/{ref}/chat-bootstrap`); `null` when `chat` is `null`.
 - **Error responses**: `400` on unexpected query parameters, `401` when unauthenticated, `403` for non-board or scoped board API keys, `404` when the company prefix is unknown/inaccessible, the agent is missing/unreadable, or the conversation is unreadable, and `409` when `agentRef` is ambiguous.
 
+## Agent Chat Facts
+
+```
+GET /api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/facts
+```
+
+Confirms whose agent chat an address is, for a browser that saved that chat's last screen and may show it only on this answer. It returns nothing of the chat itself.
+
+- **Authentication & authorization**: A browser session only (`401` for API keys, agents, Cloud logins and the local operator). The rights are those of the early bootstrap above, and an active membership, also for an instance admin. All of them are read from the database at one moment, never from a cache.
+- **Query parameters**: Accepts none (`400`).
+- **Response shape**: `{ userId, companyId, agentId, conversationId, mayRead: true, signIn }` with `Cache-Control: private, no-store`. `signIn` is an opaque name for the current sign-in: it changes with every new sign-in.
+- **Error responses**: `401` without a browser session, and for everybody on a server without `PAPERCLIP_CHAT_LAST_SCREEN=on`. Every other refusal, including an unknown company or agent, an ambiguous `agentRef` and a chat that doesn't exist or can't be read, is the same `404`.
+
 ## Pull request work products
 
 `GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`

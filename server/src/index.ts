@@ -145,6 +145,7 @@ import { stdin, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
 import type { Request as ExpressRequest, RequestHandler } from "express";
 import { warnIfUnsupportedNodeVersion } from "@paperclipai/shared/node-version";
+import { warnIfLastScreenWordUnknown } from "./last-screen-switch.fork.js";
 import { and, eq } from "drizzle-orm";
 import {
   createDb,
@@ -442,6 +443,7 @@ async function startServerWithDatabaseTeardown(
   markServerEnvironment();
   setRemoteCommandEnvironmentReporter((entry) => logger.warn(entry, "Removed inherited settings from a remote command"));
   warnIfUnsupportedNodeVersion(process.versions.node, (message) => logger.warn(message));
+  warnIfLastScreenWordUnknown((message) => logger.warn(message));
 
   // Tracing must be active (or have failed and logged) before the first DB
   // connection or the HTTP server exists — see instrumentation.ts.

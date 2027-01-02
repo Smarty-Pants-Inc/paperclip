@@ -159,6 +159,7 @@ import { environmentService } from "./services/environments.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
 import { projectRoutes } from "./routes/projects.js";
 import { issueDetailEtagMiddleware, issueRoutes } from "./routes/issues.js";
+import { chatFactsRoutes } from "./routes/chat-facts.fork.js";
 import { headlessIdentityRoutes } from "./routes/headless-identity.js";
 import { headlessChannelsSchemasRoutes } from "./routes/headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "./routes/headless-queues-events.js";
@@ -586,8 +587,10 @@ export async function createApp(
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
   const serverTiming = apiServerTiming();
-  // Fork: only pages of this server read the header; the link exchange answers another server.
-  app.use("/api", (req, res, next) => /^\/primary-agent-link-exchange\/?$/i.test(req.path) ? next() : serverTiming(req, res, next));
+  // Fork: only pages of this server read the header; the link exchange answers another server. The chat facts say no
+  // without a reason, and how long that took would be a hint.
+  const untimed = /^\/(primary-agent-link-exchange|companies\/by-prefix\/[^/]+\/chats\/[^/]+\/facts)\/?$/i;
+  app.use("/api", (req, res, next) => untimed.test(req.path) ? next() : serverTiming(req, res, next));
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
   // Authenticated internal peer-to-peer mesh endpoint. Mounted after
@@ -1163,6 +1166,7 @@ export async function createApp(
     approveToolActionRequest: (input) => toolGateway.approveActionRequest(input),
     declineToolActionRequest: (input) => toolGateway.declineActionRequest(input),
   }), { scopeMiddlewareToRoutes: true });
+  apiDispatch.use(chatFactsRoutes(db));
   apiDispatch.use(slackToolRoutes(db, opts.authPublicBaseUrl));
   app.locals.toolGateway = toolGateway;
   registerAssignedMcpGateway(db, toolGateway);

@@ -7,6 +7,7 @@ import {
   onChunkLoadReloadAbandoned,
   reloadForChunkLoadError,
 } from "@/lib/chunk-load-recovery";
+import { dropLastScreen } from "@/lib/last-screen.fork";
 import { captureBrowserException } from "@/lib/sentry";
 import { PaperclipLoading } from "./AnimatedPaperclipIcon";
 import { ServerAwayNotice } from "./ServerAwayNotice";
@@ -31,6 +32,7 @@ class RouteErrorBoundaryInner extends Component<RouteErrorBoundaryInnerProps, Ro
   }
 
   override componentDidCatch(error: unknown, info: ErrorInfo): void {
+    dropLastScreen();
     this.stopWaiting();
     if (reloadForChunkLoadError(error)) {
       this.setState({ reloading: true });

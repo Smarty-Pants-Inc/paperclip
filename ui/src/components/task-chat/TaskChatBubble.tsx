@@ -105,9 +105,10 @@ export const TaskChatNewestMessage = createContext<string | undefined>(undefined
 /** The words under a person's queued or sending message, when the thread knows more (e.g. it goes into the live reply). */
 export const TaskChatQueuedLabel = createContext<((item: TaskChatMessageItem) => string | undefined) | null>(null);
 /** Fork: what the person can still do with their own message while it waits for delivery: `always` is on screen without
- * pointing at the message (it waits for the person), `onHover` stands beside Copy. */
+ * pointing at the message (it waits for the person), `onHover` stands beside Copy. `waitsForAgent`: the server has it, and
+ * `always` only says so. */
 export const TaskChatOwnMessageActions = createContext<((item: TaskChatMessageItem) =>
-  { always?: ReactNode; onHover?: ReactNode } | null) | null>(null);
+  { always?: ReactNode; onHover?: ReactNode; waitsForAgent?: boolean } | null) | null>(null);
 /** Live, saved and relocated answers use the same header box. */
 export function TaskChatAnswerIdentity({ children }: { children: ReactNode }) {
   return <div className="flex min-h-8 min-w-0 items-center gap-2 pb-1 pt-2" data-testid="task-chat-runner-identity-row">{children}</div>;
@@ -375,6 +376,8 @@ function TaskChatBubbleContent({
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
+      // Without its delivery line a pending message, or one that waits for the person, would look sent.
+      data-last-screen-omit={isHuman && (item.optimistic || (ownMessageActions?.always && !ownMessageActions.waitsForAgent)) ? "" : undefined}
       // Ours: where focus goes when a Seen card under this message is answered (a ring for the keyboard only).
       {...(isHuman ? {} : { tabIndex: -1, "data-seen-focus-target": "" })}
       ref={readRef}

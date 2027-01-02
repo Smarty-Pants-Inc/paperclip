@@ -24,6 +24,7 @@ import { useOptionalCompany } from "@/context/CompanyContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { beaconRunStatus, beaconVisibilityState, claimPinnedMessageBeacon, isBeaconId, PINNED_MESSAGE_BEACON_AFTER_MS, pinnedMessageBeaconClaimed, sendPinnedMessageBeacon } from "@/lib/pinned-message-beacon";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
+import { LastScreenPlace, useLastScreen } from "@/components/task-chat/LastScreen.fork";
 import {
   recordIssueDetailReadiness,
   useScheduleIssueDetailContentPaint,
@@ -7250,6 +7251,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return () => cancelAnimationFrame(frame);
   }, [historyPending, historyRevealed, historyKey]);
   useScheduleIssueDetailContentPaint(Boolean(historyRevealed && issueId));
+  useLastScreen({ thread: historyShellRef, conversationId: conversationMode && issueId ? issueId : null, revealed: historyRevealed,
+    whole: !historyPending, changed: autoFollowContentKey,
+    copyCard: selectedPendingInput?.kind === "durable" && selectedPendingInput.interaction.kind === "ask_user_questions" });
   useEffect(() => {
     if (conversationMode && historyRevealed) {
       markAgentChatPainted();
@@ -7389,14 +7393,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const offered = isNext ? queuedRowActions.delivery(item.id) : null;
       const delivery = offered === "steer" && nextQueuedHasFiles ? "interrupt" : offered;
       const countdown = queuedRowActions.countdown(item.id);
+      // The server marks this message as held.
+      const waitsForAgent = !countdown && delivery !== "send" && entry.automaticHold === "next_run" && !entry.steeringPending &&
+        !firstTurnIds.has(item.id) && Boolean(targetRunId) && targetRunId === replyingRunId;
       return {
+        waitsForAgent,
         always: countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
           : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
           onSend={() => run(item.id, "interrupt")} />
-          // The server marks this message as held.
-          : entry.automaticHold === "next_run" && !entry.steeringPending && !firstTurnIds.has(item.id) &&
-            targetRunId && targetRunId === replyingRunId
-            ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Waiting</span> : undefined,
+          : waitsForAgent ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Waiting</span> : undefined,
         onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
           onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
@@ -7462,6 +7467,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} />
               </div>
             ) : null}
+            {conversationMode ? <LastScreenPlace conversationId={issueId ?? null} /> : null}
             <div
               className={cn(
                 "relative flex min-h-0 flex-1 flex-col",

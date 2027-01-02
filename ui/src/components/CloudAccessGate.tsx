@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { Navigate, Outlet, useLocation } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,6 +21,7 @@ import { CloudSignIn } from "@/components/CloudSignIn";
 import { useSuppressConnectionBanner } from "@/components/ConnectionStatusBanner";
 import { useSignOut } from "@/hooks/useSignOut";
 import { clearCloudSignInAttempt } from "@/lib/cloud-sign-in";
+import { dropLastScreen } from "@/lib/last-screen.fork";
 import {
   getAdoptedEarlyAgentChatBootstrap,
   type EarlyAgentChatBootstrapPayload,
@@ -322,6 +323,11 @@ export function CloudAccessGate({ allowMembershipRequest = false }: { allowMembe
   useEffect(() => {
     if (isServerStarting) connectivity.reportServerStarting();
   }, [isServerStarting, connectivity]);
+
+  // A sign-in, a no-access page or an error stands alone: a chat's last screen goes.
+  const showsBoard = !blockingError && !isWaitingForConnection && !(isServerStarting && !hasOpenedBoard)
+    && (canOpenFromEarlyAgentChat || canOpenFromPersistedAgentChat || isLoading || (canAccessBoard && !healthQuery.data?.localOperatorSignInRequired));
+  useLayoutEffect(() => { if (!showsBoard) dropLastScreen(); }, [showsBoard]);
 
   if (blockingError || isWaitingForConnection || (isServerStarting && !hasOpenedBoard)) {
     return (
