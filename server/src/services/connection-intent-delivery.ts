@@ -174,6 +174,7 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
     if (interaction.status === "accepted" && payload?.agentSetup !== true) {
       const ready = await connectionIntentService(db).usableConnectionForAgent({ companyId: claimed.companyId,
         agentId: payload!.requestingAgentId!, responsibleUserId: userId!, serviceSlug: payload!.serviceSlug!, purpose: payload!.purpose, sourceRunId: interaction.sourceRunId,
+        connectionId: interaction.result?.outcome === "connected" ? interaction.result.connectionId : null,
         agentSetup: payload!.agentSetup, agentSetupOperationId: payload!.agentSetupOperationId });
       if (!ready) return;
     }
