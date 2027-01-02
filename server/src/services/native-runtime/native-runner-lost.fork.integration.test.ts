@@ -33,6 +33,9 @@ import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 const COMMAND = "made-up-tool --made-up-argument=blue-heron-4417";
+const burst = Array.from({ length: 512 }, (_, i) => ({
+  method: "item/started", item: { id: `command-${i}`, type: "commandExecution", command: COMMAND, status: "inProgress" },
+}));
 /** What the provider leaves open when the Runner goes, or the turn it fails by itself. */
 const OPEN = {
   command: [{ method: "item/started", item: { id: "command", type: "commandExecution", command: COMMAND, status: "inProgress" } }],
@@ -43,6 +46,12 @@ const OPEN = {
   // A provider can report a display title as the name of a built-in tool. One word of it looks like an identifier.
   "built-in tools": [{ method: "item/started", item: { id: "script", type: "builtinToolCall", tool: "codemode", status: "inProgress" } },
     { method: "item/started", item: { id: "titled", type: "builtinToolCall", tool: "blue-heron", status: "inProgress" } }],
+  // The write stays open. Completing all 512 newer calls must not erase it.
+  "oldest write": [
+    { method: "item/started", item: { id: "write", type: "mcpToolCall", server: "made-up", tool: "write_report", status: "inProgress" } },
+    ...burst,
+    ...burst.map(({ item }) => ({ method: "item/completed", item: { ...item, status: "completed", exitCode: 0 } })),
+  ],
   // One more than the observer follows.
   "very many": Array.from({ length: 513 }, (_, i) => ({ method: "item/started", item: { id: `command-${i}`, type: "commandExecution", command: COMMAND, status: "inProgress" } })),
   "free text": [{ method: "item/started", item: { id: "report", type: "mcpToolCall", server: "made-up", tool: COMMAND, status: "inProgress" } }],
@@ -273,8 +282,16 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
     ["no tool", ". "],
   ] as const;
 
-  realProcessIt.each([...cases, ["very many", ', while at least 512 tool calls were open: "bash" (16 calls), and 496 more. '] as const])("fails its run, and that run and the next one's prompt name it, without the command: %s", async (variant, during) => {
+  realProcessIt.each([...cases,
+    ["very many", ', while up to 513 tool calls were open (exact count unknown); confirmed: "bash" (16 calls), and 496 more. '] as const,
+    ["oldest write", ', while up to 2 tool calls were open (exact count unknown); confirmed: "write_report". '] as const,
+  ])("fails its run, and that run and the next one's prompt name it, without the command: %s", async (variant, during) => {
     const { failed, retry, losses, prompts, short, afterFailedStart, afterTurn } = await lose(variant);
+    if (variant === "oldest write" || variant === "very many") {
+      expect(failed.resultJson?.nativeRunnerLost).toMatchObject({
+        openCallsExact: false, openCalls: variant === "oldest write" ? 2 : 513,
+      });
+    }
     const said = `The runner was lost in the middle of the turn${during}`;
     expect(losses).toBe(1);
     expect(afterFailedStart).toContain(said);

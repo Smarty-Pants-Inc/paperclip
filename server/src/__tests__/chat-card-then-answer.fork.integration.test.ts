@@ -174,6 +174,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
           }),
         };
         const playing = (async () => {
+          // As the Runner records what it hands to the model. It is read before a person's answer is put into the turn.
+          emit("turn.submitted", { text });
           emit("turn.started", {});
           await item({ kind: "userMessage", content: [] }, `${turnId}:input:opening`);
           await script(turn);
@@ -797,7 +799,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     // Once: the turn after that has nothing to bring.
     await f.send("And the leeks?");
     await waitForCondition("the third turn's reply", async () => (await f.replies()).length > 2, 60_000);
-    expect(turns.map(turn => turn.opening.includes(`"interactionId":"${card!.id}"`))).toEqual([false, true, false]);
+    // It comes with their message, as an answer that was saved for it does.
+    expect(turns.map(turn => turn.opening.split("Which colour?: Blue").length - 1)).toEqual([0, 1, 0]);
     expect(await f.waiting()).toBe(0);
   }, 150_000);
 

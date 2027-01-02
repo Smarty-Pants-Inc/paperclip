@@ -72,8 +72,10 @@ import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInT
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { returnAnswerRefusedByBlock } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { startsLikeMessage } from "../../../services/person-answer-start.fork.js";
+import { canUndoTextReopen, spentQueuedTextTurn } from "../../../services/task-text-turn.fork.js";
 import { restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -115,6 +117,7 @@ import {
   allowsIssueInteractionWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
+  isRefusalRelayContext,
   isResolvedInteractionContinuationWakeContext,
 } from "../domain/wake-context.js";
 import type {
@@ -294,7 +297,9 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
 
 export function createPostgresRunDispatchAdapter(
   db: Db,
-): ScheduledRetryReader & RunDispatchWriter {
+): ScheduledRetryReader & RunDispatchWriter & {
+  cancelOnIssueCompletion(run: HeartbeatRun, issueId: string): Promise<CancelStaleQueuedRunOutcome>;
+} {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
   const issuesSvc = issueService(db);
@@ -847,7 +852,7 @@ export function createPostgresRunDispatchAdapter(
         eq(issueComments.companyId, input.companyId), eq(issueComments.id, wakeCommentId),
         lt(issueComments.createdAt, issue.cancelledAt), sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.runId}
           and ${heartbeatRuns.resultJson}->'manualPauseKept' = 'true'::jsonb)`))).length > 0;
-    const isInteractionWake = allowsIssueInteractionWake(
+    const isInteractionWake = !isRefusalRelayContext(context) && allowsIssueInteractionWake(
       context,
       ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
     );
@@ -952,7 +957,8 @@ export function createPostgresRunDispatchAdapter(
           ? "approval" : null,
       issueFound: issue !== null,
       personBlockedSince: Boolean(issue && input.waitingRun && await personBlockedWaitingRun(dbOrTx, issue, input.waitingRun)),
-      continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))),
+      continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))
+        || (input.waitingRun && await spentQueuedTextTurn(dbOrTx, input.waitingRun, issueId))),
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
@@ -1402,7 +1408,10 @@ export function createPostgresRunDispatchAdapter(
       comments.find(comment => comment.id === originalCommentId)?.authorUserId !== wake.requestedByActorId) return null;
     const latest = comments.find(comment => comment.id === commentId);
     const stoppedAt = userStopBoundaryAt(source);
-    if (!copybackReplay && (!stoppedAt || !latest || latest.createdAt <= stoppedAt)) return null;
+    // Fork: somebody else's message from before the Stop starts when the stopped run ends (otherAuthorsAtStop, wake-queue). The hold for that
+    // run's files can come right after. The Stop took nothing of it back, so it is saved whenever it was written.
+    const ofAnotherPerson = payload.promotedAfterPersonStopRunId === source.id;
+    if (!copybackReplay && !ofAnotherPerson && (!stoppedAt || !latest || latest.createdAt <= stoppedAt)) return null;
     const sourceIds = runContext.queuedCommentSourceWakeIds;
     if (sourceIds !== undefined && (!Array.isArray(sourceIds) || sourceIds.some(id => typeof id !== "string" || !isUuidLike(id)))) return null;
     const sourceWakeIds = Array.isArray(sourceIds) ? [...new Set(sourceIds as string[])] : [];
@@ -1452,6 +1461,7 @@ export function createPostgresRunDispatchAdapter(
     now: Date,
     providerDispatchNotStarted = false,
     wait?: RemovalWait,
+    completion?: { byAssignee: true },
   ): Promise<CancelStaleQueuedRunOutcome> {
       // A preparation retry can hit generic replacement staleness at either
       // gate. Re-read the verified removal under the same issue → run locks.
@@ -1510,13 +1520,17 @@ export function createPostgresRunDispatchAdapter(
       // the caller's transaction commits, never under this run lock.
       if (expectedStatus === "running") wakeWorkspaceWaitersAfterCommit(db, run.id);
 
-      const restored = await restoreSavedReceipt(tx, row, now);
+      // An explicit completion consumes this start; it must not go back on the queue.
+      const restored = completion?.byAssignee ? null : await restoreSavedReceipt(tx, row, now);
       if (restored) {
         await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"savedReceiptReturned":true}'::jsonb` })
           .where(and(eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.id, row.id)));
         await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: restored });
       }
-      const deferredWakeRequestId = restored ?? (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
+      const deferredWakeRequestId = restored ??
+        (expectedStatus === "queued" || providerDispatchNotStarted
+          ? await returnAnswerRefusedByBlock(tx, row, issueId, decision.errorCode, now) : null) ??
+        (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         // Fork: or the comment by which another agent broke the last turn off.
         ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await saveRefusedAgentDirection(tx, row, issueId, now) : null);
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
@@ -1868,6 +1882,10 @@ export function createPostgresRunDispatchAdapter(
         if (deferred) return deferred;
       }
       const cancelled = await cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now);
+      if (cancelled.outcome === "cancelled" && input.expectedStatus === "queued" && facts?.continuationDecisionChanged &&
+          facts.issueExecutionRunId === run.id && await canUndoTextReopen(tx, run, issueId)) {
+        await issueService(tx).updateForCompany(issueId, run.companyId, { status: "done" }, tx, publications);
+      }
       if (cancelled.outcome === "cancelled" && executionBlocker && !await returnNewerReviewRequest(tx, run, issueId, executionBlocker, input.now))
         await settleOlderRunHold(tx, run, issueId, executionBlocker, input.now);
       return cancelled;
@@ -2138,6 +2156,11 @@ export function createPostgresRunDispatchAdapter(
     nextScheduledRetryAt,
     listDueRetries,
     cancelStaleQueuedRun,
+    // The caller owns the issue, wake and unstarted run locks in this transaction.
+    cancelOnIssueCompletion: (run, issueId) => cancelStaleRunInTx(db, run, issueId, {
+      stale: true, errorCode: "issue_terminal_status", details: { issueId, currentStatus: "done" },
+      reason: "The assignee completed the issue before the queued run started.",
+    }, "queued", new Date(), false, undefined, { byAssignee: true }),
     dispatchResolvedInteractionIfCurrent,
     admitReplacementRunnerLaunch,
     promoteOrCancelDueRetry,

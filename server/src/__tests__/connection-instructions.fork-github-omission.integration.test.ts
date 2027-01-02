@@ -95,7 +95,7 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
   }
 
   it("drops the agent preparation on a call missing its guide", async ({ onTestFinished }) => {
-    // This call queues a real wake and run, beyond the listing harness's fixture tables.
+    // A database of its own: the call reads tables beyond the listing harness's fixture.
     const temporary = await startEmbeddedPostgresTestDatabase("missing-guide-");
     const db = createDb(temporary.connectionString);
     const heartbeat = heartbeatService(db);
@@ -126,7 +126,7 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     const { name, ref } = page.tools[0]!;
     try {
       await expect(authority.execute({ tool: CALL_TOOL, callId: randomUUID(), arguments: { name, ref, arguments: {} } }))
-        .rejects.toThrow("A continuation with updated instructions is queued");
+        .resolves.toMatchObject({ outcome: "refused", code: "connection_instructions_changed", instructions: expect.stringContaining(f.texts[0]!) });
       expect(cache.hasAgent(binding.companyId, binding.agentId)).toBe(false);
     } finally {
       authority.close();

@@ -69,7 +69,7 @@ describeEmbeddedPostgres("the GitHub bridge of a session that is closed", () => 
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat command failed: 429" });
     });
     await close();
-    expect(stops).toBe(1);
+    expect(stops, "it is tried once more").toBe(2);
     expect([existsSync(bridge.folder), existsSync(bridge.access)]).toEqual([false, false]);
   }, 180_000);
 

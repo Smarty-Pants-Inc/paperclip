@@ -225,7 +225,7 @@ export function InboxIssueMetaLeading({
         </span>
       ) : null}
       {isLive && waiting ? (
-        <AgentQueueWaitChip queue={waiting.queue} />
+        <AgentQueueWaitChip {...waiting} />
       ) : isLive && (
         <Badge variant="ghost"
           className={cn(

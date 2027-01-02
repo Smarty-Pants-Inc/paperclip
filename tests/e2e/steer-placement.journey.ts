@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { json } from "./agent-chat.shared";
 
@@ -74,7 +75,7 @@ async function openChat(page: Page, messages: Record<string, string>, interrupt 
     const chat = await conversation();
     await expect.poll(async () => {
       const comments = await json(await page.request.get(`/api/issues/${chat.id}/comments`));
-      const message = comments.find((entry: { body: string }) => entry.body === text);
+      const message = comments.find((entry: { body: string }) => entry.body.startsWith(text)); // The page appends a file's link.
       const events = await json(await page.request.get(`/api/issues/${chat.id}/activity`));
       return events.some((event: { action: string; details: { commentId: string; targetRunId: string } }) =>
         event.action === "issue.queued_comment_steered" && message && event.details.commentId === message.id &&
@@ -87,7 +88,7 @@ async function openChat(page: Page, messages: Record<string, string>, interrupt 
     const runs = await json(await page.request.get(`/api/issues/${chat.id}/live-runs`));
     for (const run of runs) await page.request.post(`/api/heartbeat-runs/${run.id}/cancel`, { data: {} });
   };
-  return { dir, waitFor, send, stop, editor, expectSteered, conversation };
+  return { companyId: company.id as string, dir, waitFor, send, stop, editor, expectSteered, conversation };
 }
 
 test("a text sent while the reply starts stays in the feed until steered", async ({ page }) => {
@@ -176,9 +177,9 @@ for (const order of orders) {
       if (starting) rmSync(join(chat.dir, "hold"));
       await chat.expectSteered();
       const history = page.getByTestId("task-chat-history-content");
-      // The two that wait are outlined wherever they stand, the text the reply took is not.
+      // The one that waits is outlined wherever it stands. The file joined the reply as the text did.
       const unheard = page.locator('[data-delivery-state="unheard"]');
-      await expect(unheard.filter({ hasText: file })).toHaveCount(1);
+      await expect(unheard.filter({ hasText: file })).toHaveCount(0);
       await expect(unheard.filter({ hasText: queued })).toHaveCount(1);
       for (const waiting of [file, queued]) await expect(history.getByText(waiting, { exact: true }).first()).toBeVisible();
       await expect(history.getByText("checklist.txt").first()).toBeVisible();
@@ -420,3 +421,121 @@ for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the fi
     }
   });
 }
+
+/** Messages that wait after a Stop, in a chat whose page offers Send now. */
+async function stopWithWaiting(page: Page, messages: string[]) {
+  const chat = await openChat(page, Object.fromEntries(messages.map((message, index) => [`waiting ${index}`, message])));
+  writeFileSync(join(chat.dir, "texts.json"), JSON.stringify(messages));
+  await chat.send("Please review the plan.");
+  await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 60_000 });
+  for (const body of messages) {
+    await chat.editor.fill(body);
+    await expect(page.getByTestId("task-chat-composer-send")).toBeEnabled();
+    await page.getByTestId("task-chat-composer-send-menu").click();
+    await page.getByTestId("task-chat-send-mode-queue").click();
+  }
+  await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(messages.length, { timeout: 20_000 });
+  // This local fixture has no hosted computer that could prove the stopped run's end, so the page is given that receipt.
+  await page.route(/\/api\/heartbeat-runs\/[^/]+$/, async (route) => {
+    const response = await route.fetch();
+    const run = await response.json();
+    if (run.status === "cancelled" && run.resultJson?.executionCancellation) run.resultJson.executionCancellation.state = "acknowledged";
+    await route.fulfill({ response, json: run });
+  });
+  await page.getByRole("button", { name: "Stop", exact: true }).first().click();
+  const sendNow = page.getByRole("button", { name: "Send queued messages" });
+  await expect(sendNow).toBeVisible({ timeout: 30_000 });
+  const queue = `/api/issues/${(await chat.conversation()).id}/queued-comments`;
+  await expect.poll(async () => (await json(await page.request.get(queue))).targetRunId, { timeout: 30_000 }).toBeNull();
+  /** How many turns the agent was asked for with this message in them. */
+  const asked = (body: string) => readFileSync(join(chat.dir, "provider.log"), "utf8").split("\n").filter((line) => line.includes(`turn/start brought: ${body}`)).length;
+  return { ...chat, queue, sendNow, asked };
+}
+
+/** Lets the server check every waiting message now, as it does by itself every 30 seconds: the end of an operator's drain
+ * asks for it. Done when it has been at each of this chat's. */
+async function serverChecksWaiting(page: Page, companyId: string, chatId: string) {
+  const config = JSON.parse(readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
+  const sql = createRequire(resolve("packages/db/package.json"))("postgres")(config.database.connectionString, {
+    max: 1, connection: { default_transaction_read_only: "on" } });
+  const checked = async (): Promise<number[]> => (await sql`select updated_at from agent_wakeup_requests
+    where company_id = ${companyId} and payload->>'issueId' = ${chatId} and status = 'deferred_issue_execution' order by id`).map((row: { updated_at: Date }) => row.updated_at.getTime());
+  try {
+    const before = await checked();
+    expect(before.length).toBeGreaterThan(1);
+    await json(await page.request.post("/api/instance/task-drain", { data: {} }));
+    await json(await page.request.delete("/api/instance/task-drain"));
+    await expect.poll(async () => (await checked()).filter((at, index) => at > before[index]!).length, { timeout: 30_000 }).toBe(before.length);
+  } finally {
+    await sql.end();
+  }
+}
+
+test("Send now after Stop goes out although the server checked the waiting messages meanwhile", async ({ page }, info) => {
+  const next = "Then list the open points.";
+  const chat = await stopWithWaiting(page, [queued, next]);
+  try {
+    const { id } = await chat.conversation();
+    // The press has read the queue. Before its request reaches the server, the server checks the waiting messages.
+    const revisions: string[] = [];
+    await page.route("**/queued-comments/interrupt", async (route) => {
+      revisions.push(route.request().postDataJSON().revision);
+      await serverChecksWaiting(page, chat.companyId, id);
+      revisions.push((await json(await page.request.get(chat.queue))).revision);
+      await route.continue();
+    });
+    const answer = page.waitForResponse("**/queued-comments/interrupt", { timeout: 60_000 });
+    await chat.sendNow.click();
+    const response = await answer;
+    await page.screenshot({ path: info.outputPath("pressed.png") });
+    expect(response.status(), await response.text()).toBe(200);
+    expect(revisions[1], "nothing a person sees has changed").toBe(revisions[0]);
+    await expect.poll(() => chat.asked(queued), { message: "the agent has it", timeout: 60_000 }).toBe(1);
+    await expect(page.getByRole("button", { name: "Delete message" }), "the other one still waits").toHaveCount(1);
+    await expect(page.getByRole("alert").filter({ hasText: "This message changed." })).toHaveCount(0);
+    expect(chat.asked(next)).toBe(0);
+  } finally {
+    await chat.stop();
+  }
+});
+
+test("after another window's change an older Send now is refused, and two presses send once", async ({ page }) => {
+  const [first, second, third] = [queued, "Then list the open points.", "And add the dates."];
+  const chat = await stopWithWaiting(page, [first, second, third]);
+  type Queue = { queueId: string; revision: string; entries: { comment: { id: string } }[] };
+  const press = ({ queueId, revision }: Queue) => page.request.post(`${chat.queue}/interrupt`, { data: { queueId, revision, targetRunId: null } });
+  const refused = async (queue: Queue, why: string) => {
+    const response = await press(queue);
+    expect(response.status(), why).toBe(409);
+    expect(await response.text(), why).toContain("queued_comment_revision_conflict");
+  };
+  const change = async (method: "PUT" | "PATCH" | "DELETE", path: string, { queueId, revision }: Queue, data = {}): Promise<Queue> =>
+    json(await page.request.fetch(`${chat.queue}/${path}`, { method, data: { queueId, revision, ...data } }));
+  try {
+    const read: Queue = await json(await page.request.get(chat.queue));
+    const ids = read.entries.map(({ comment }) => comment.id);
+    expect(ids).toHaveLength(3);
+    // Moved and moved back, twice: the messages stand as before, but each move is a change of its own.
+    const swapped = [ids[1], ids[0], ids[2]];
+    const passed = [read];
+    for (const orderedCommentIds of [swapped, ids, swapped, ids]) {
+      passed.push(await change("PUT", "order", passed.at(-1)!, { orderedCommentIds }));
+      for (const [index, queue] of passed.slice(0, -1).entries()) await refused(queue, `read before move ${index + 1}`);
+    }
+    const back = passed.at(-1)!;
+    const edited = await change("PATCH", ids[1]!, back, { body: "Then list the closed points." });
+    await refused(back, "edited");
+    const left = await change("DELETE", ids[2]!, edited);
+    await refused(edited, "deleted");
+    expect(chat.asked(first), "nothing went out so far").toBe(0);
+
+    const presses = await Promise.all([press(left), press(left)]);
+    expect(presses.map((response) => response.status()).sort()).toEqual([200, 409]);
+    await expect.poll(() => chat.asked(first), { timeout: 60_000 }).toBe(1);
+    await refused(left, "already sent");
+    await expect(page.getByRole("button", { name: "Delete message" }), "the other one still waits").toHaveCount(1);
+    expect(chat.asked(first)).toBe(1);
+  } finally {
+    await chat.stop();
+  }
+});

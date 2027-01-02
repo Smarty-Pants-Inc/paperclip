@@ -651,7 +651,6 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
         issues: parsed.error.issues,
       });
     }
-    const secrets = secretService(input.db);
     const { privateKey, ...stored } = parsed.data;
     if (stored.tailscaleConnectionId) {
       const binding = await tailscaleConnectionService(input.db).environmentBinding(input.companyId, stored.tailscaleConnectionId, stored.tailscaleDeviceId!);
@@ -670,12 +669,7 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
         value: privateKey,
         actor: input.actor,
       });
-      if (
-        stored.privateKeySecretRef &&
-        stored.privateKeySecretRef.secretId !== nextPrivateKeySecretRef.secretId
-      ) {
-        await secrets.remove(stored.privateKeySecretRef.secretId);
-      }
+      // Fork: a key that this one replaces goes once the save has worked (environment-own-key.fork.ts), never here.
     }
     return {
       ...stored,
@@ -769,7 +763,7 @@ export async function resolveEnvironmentDriverConfigForRuntime(
     applyCustomImageTemplate?: boolean;
     readOnlyCustomImageTemplate?: boolean;
     readOnlyInspection?: boolean;
-    /** A resolved sandbox carrying secret inputs cannot be reused as a later grant. */
+    /** Called when the sandbox settings name a secret, before it is read. */
     onSandboxSecretInput?: () => void;
     onResolvedCustomImageTemplate?: (identity: { id: string; capturedAt: string | null; templateKind: string; bindingField: string }) => void;
   },

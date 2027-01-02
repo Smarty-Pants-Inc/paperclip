@@ -3,7 +3,7 @@
 import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { agents, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
@@ -18,6 +18,9 @@ import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
+
+// The rescue leaves the conversation of the turn five minutes to be saved before it stops the box. Here nothing can be saved meanwhile.
+vi.mock("../warm-close-owed.js", async original => ({ ...await original<typeof import("../warm-close-owed.js")>(), WARM_CLOSE_HOLD_MS: 20_000 }));
 
 describeEmbeddedPostgres("a message while the answered turn's files are being rescued", () => {
   const fixture = nativeRestartFixture();
@@ -156,9 +159,10 @@ describeEmbeddedPostgres("a message while the answered turn's files are being re
     const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
     await expect.poll(async () => {
       await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments) ?? []);
-      return (await rescue(found.run.id))?.attempts;
-    }, { timeout: 60_000, interval: 1_000 }).toBe(1);
-    expect((await rescue(found.run.id))!.state).toBe("scheduled");
+      // The server's own background work can be at the first try. It counts once it has ended.
+      const { attempts, state } = await rescue(found.run.id) ?? {};
+      return { attempts, state };
+    }, { timeout: 60_000, interval: 1_000 }).toEqual({ attempts: 1, state: "scheduled" });
     return found;
   }
   const tell = async (label: string, waited: number) => process.stdout.write(`PROBE ${label}: heard ${await t.heard("Only April, please.")} time(s) after ${waited} ms; `

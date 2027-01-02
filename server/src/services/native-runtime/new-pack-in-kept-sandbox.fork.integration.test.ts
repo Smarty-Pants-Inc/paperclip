@@ -86,7 +86,7 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     await t.say("And May.", {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], [...new Set(limits(isLook))]]).toEqual([[], [], [120_000], [10_000]]);
-    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [60_000, 10_000], [10_000]]);
+    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [60_000, 10_000], [48_000]]);
   }, 240_000);
 
   boxIt("ends the run after a Stop during the unpacking, once the sandbox is done with it", async () => {

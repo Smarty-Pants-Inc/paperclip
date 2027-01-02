@@ -2,6 +2,7 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, type Db } from "@paperclipai/db";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { personMessageWakeRequestSql } from "./person-own-wake.js";
+import { taskTextWakeSql } from "./task-text-turn.fork.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 
 /**
@@ -23,7 +24,7 @@ const arrivedWhilePausingSql = sql`exists (select 1 from ${agents}
  * saved input) naming the comment (or chat receipt) it carries.
  */
 const carriesPersonMessageSql = sql`(${personMessageWakeRequestSql} and (
-  coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
+  coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%' or ${taskTextWakeSql}
   or coalesce(jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}') = 'array'
     then ${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' end), 0) > 0
   or coalesce(${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeCommentId}', ${agentWakeupRequests.payload}->>'wakeCommentId',
@@ -38,8 +39,11 @@ const taskAssignedToAgentSql = sql`exists (select 1 from issues saved_issue wher
   and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
   and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`;
 
+/** A pause may save a person's message only for the task's current assignee. */
+export const assignedPersonMessageSql = sql`(${taskAssignedToAgentSql} and ${carriesPersonMessageSql})`;
+
 /** Kept by a pause's own stop: a person's message on a task assigned to the agent, that arrived after the Pause began. */
-export const keptWhilePausingSql = sql`(${arrivedWhilePausingSql} and ${taskAssignedToAgentSql} and ${carriesPersonMessageSql})`;
+export const keptWhilePausingSql = sql`(${arrivedWhilePausingSql} and ${assignedPersonMessageSql})`;
 
 /**
  * In the pause's stop transaction, a kept person's message becomes the saved message a paused agent's

@@ -508,6 +508,11 @@ export const issueExecutionStageSchema = z.object({
 
 export const issueExecutionMonitorPolicySchema = z.object({
   nextCheckAt: z.string().datetime(),
+  wakeWhen: z.array(z.string().trim().min(1).max(256)).min(1).max(10).optional(),
+  wakeBooking: z.object({
+    agentId: z.string().uuid(), userIds: z.array(z.string()),
+    event: z.string().optional(), bookedFor: z.string().datetime().optional(), checkEnded: z.boolean().optional(),
+  }).optional(),
   notes: z.string().max(500).optional().nullable().default(null),
   scheduledBy: z
     .enum(ISSUE_MONITOR_SCHEDULED_BY)
@@ -580,6 +585,12 @@ export const issueExecutionPolicySchema = z.object({
 });
 
 export const issueExecutionMonitorStateSchema = z.object({
+  github: z.object({
+    booking: z.string().uuid(), agentId: z.string().uuid(), responsibleUserId: z.string().nullable(),
+    bookedAt: z.number(), nextPollAt: z.number(), seen: z.array(z.string()).max(10),
+    deferredSince: z.record(z.string(), z.number()).optional(),
+    retryAt: z.record(z.string(), z.number()).optional(),
+  }).optional(),
   status: z.enum(ISSUE_EXECUTION_MONITOR_STATE_STATUSES),
   nextCheckAt: z.string().datetime().nullable(),
   lastTriggeredAt: z.string().datetime().nullable(),
@@ -945,7 +956,10 @@ const createIssueBaseSchema = z.object({
   assigneeAdapterOverrides: issueAssigneeAdapterOverridesSchema
     .optional()
     .nullable(),
-  executionPolicy: issueExecutionPolicySchema.optional().nullable(),
+  // Only set_task_monitor resolves and authorizes event names under lock.
+  executionPolicy: issueExecutionPolicySchema.extend({
+    monitor: issueExecutionMonitorPolicySchema.omit({ wakeWhen: true, wakeBooking: true }).optional().nullable(),
+  }).optional().nullable(),
   executionWorkspaceId: z.string().guid().optional().nullable(),
   executionWorkspacePreference: z
     .enum(ISSUE_EXECUTION_WORKSPACE_PREFERENCES)
@@ -1148,6 +1162,11 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedStatusVersion: z.number().int().nonnegative().optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
+    /** Fork: reject a text write if the title or description changed after the caller read it. */
+    expectedTitle: z.string().optional(),
+    expectedDescription: z.string().nullable().optional(),
+    /** Fork: names one save of the title or description, so a repeat of it is known and written once. Goes with no other field. */
+    textSaveId: z.string().guid().optional(),
     /** Reject a stage decision unless this stage is still pending with the caller as its active participant. */
     expectedExecutionStageId: z.string().guid().optional(),
     /** Reject a stage decision unless the pending stage attempt matches (distinguishes resubmitted review rounds). */
@@ -1172,6 +1191,9 @@ export const updateIssueSchema = objectWithoutDefaults(
     /** Assignment-only handoff; the following structured goal action owns the wake. */
     deferWakeForGoal: z.boolean().optional(),
     hiddenAt: z.string().datetime().nullable().optional(),
+    /** Fork: when the person began to type the title or description being saved (first key). */
+    textEditStartedAt: z.string().datetime()
+      .refine((at) => Date.parse(at) <= Date.now(), "textEditStartedAt cannot be in the future").optional(),
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;

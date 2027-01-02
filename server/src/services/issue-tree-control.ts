@@ -1,17 +1,18 @@
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
-import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
+import { assignedPersonMessageSql } from "./pausing-new-messages.js";
+import { deferredWorkIntentWait, promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
-import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
+import { notifyDeferredExecutionEligibility, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
-import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -480,6 +481,18 @@ function restoreStatusFromCancelSnapshot(status: IssueStatus): IssueStatus | nul
   return status;
 }
 
+/** Keep accepted input for Resume, whether Pause or the release drain finds it first. */
+export async function saveTreePauseMessages(tx: Pick<Db, "update">, companyId: string, ids: string[], unclaimed: SQL | undefined, now = new Date()) {
+  const wait = deferredWorkIntentWait("issue_tree_hold_active", "This task is paused. Resume it to send your saved message.",
+    { status: "paused", savedAtPauseStop: true });
+  await notifyDeferredExecutionWork(tx, { companyId });
+  await tx.update(agentWakeupRequests).set({
+    status: "deferred_issue_execution", updatedAt: now,
+    payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}',
+      coalesce(${agentWakeupRequests.payload}->'executionWait', '{}'::jsonb) || ${JSON.stringify(wait)}::jsonb)`,
+  }).where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, ids), unclaimed));
+}
+
 export function issueTreeControlService(db: Db) {
   async function listTreeIssues(companyId: string, rootIssueId: string): Promise<TreeIssue[]> {
     const root = await db
@@ -702,8 +715,8 @@ export function issueTreeControlService(db: Db) {
     };
   }
 
-  async function listActivePauseHeldIssueIds(companyId: string, issueIds: string[], options?: { anyActivePauseHold?: boolean }): Promise<Set<string>> {
-    if (issueIds.length === 0 || !(options?.anyActivePauseHold ?? await hasActivePauseHold(db, companyId))) return new Set();
+  async function listActivePauseHeldIssueIds(companyId: string, issueIds: string[]): Promise<Set<string>> {
+    if (issueIds.length === 0 || !await hasActivePauseHold(db, companyId)) return new Set();
     const result = await db.execute<{ issueId: string }>(sql`
       with recursive chain(start_id, id, depth, path) as (
         select requested.id, requested.id, 1, array[requested.id]
@@ -1396,7 +1409,7 @@ export function issueTreeControlService(db: Db) {
     return { issueId, agentId: run.agentId, interruptedRunId: run.id, holdId: hold.id, unfinished: !run.finishedAt, turnStopped };
   }
 
-  async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, reason: string) {
+  async function cancelUnclaimedWakeupsForTree(companyId: string, rootIssueId: string, mode: "pause" | "cancel") {
     const treeIssues = await listTreeIssues(companyId, rootIssueId);
     const issueIds = treeIssues.map((issue) => issue.id);
     if (issueIds.length === 0) return [];
@@ -1409,27 +1422,32 @@ export function issueTreeControlService(db: Db) {
       );
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
       // starts to match during the cancel is treated as one that arrived just after it.
-      let lockedIds: string[] | null = null;
-      let affected: { agentId: string }[];
-      if (crossProcessWorkEnabled()) {
-        const locked = await tx.select({ id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
-          .where(unclaimed).orderBy(agentWakeupRequests.id).for("update");
-        lockedIds = locked.map(wake => wake.id);
-        affected = locked;
-      } else {
-        affected = await tx.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(unclaimed).for("update");
-      }
+      // A task Pause is temporary. Keep the assignee's accepted board comments on their own
+      // receipts, including those returned by a company pause. Inbound chat and Interrupt have
+      // separate admission paths; a subtree Cancel still cancels everything.
+      const keep = mode === "pause" ? sql<boolean>`(${assignedPersonMessageSql}
+        and coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'
+        and ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null
+        and jsonb_typeof(${agentWakeupRequests.payload}->'_paperclipWakeContext') = 'object')` : sql<boolean>`false`;
+      const affected = await tx.select({ id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId, keep })
+        .from(agentWakeupRequests).where(unclaimed).orderBy(agentWakeupRequests.id).for("update");
       for (const agentId of new Set(affected.map(wake => wake.agentId))) await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId });
+      const saved = affected.filter(wake => wake.keep).map(wake => wake.id);
+      if (saved.length) await saveTreePauseMessages(tx, companyId, saved, unclaimed, now);
+      const cancelled = affected.filter(wake => !wake.keep).map(wake => wake.id);
+      const byId = mode === "pause" || crossProcessWorkEnabled();
+      if (byId && !cancelled.length) return [];
       return tx
         .update(agentWakeupRequests)
         .set({
           status: "cancelled",
           finishedAt: now,
-          error: reason,
+          error: mode === "pause" ? "Cancelled because an active subtree pause hold was created"
+            : "Cancelled because a subtree cancel operation was applied",
           updatedAt: now,
         })
-        .where(lockedIds ? and(inArray(agentWakeupRequests.id, lockedIds), unclaimed) : unclaimed)
+        .where(byId ? and(inArray(agentWakeupRequests.id, cancelled), unclaimed) : unclaimed)
         .returning({
           id: agentWakeupRequests.id,
           agentId: agentWakeupRequests.agentId,

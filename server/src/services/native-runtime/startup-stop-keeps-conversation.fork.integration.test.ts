@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
+import { expect, vi } from "vitest";
+import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
   issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
@@ -17,6 +17,8 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { heartbeatService } from "../heartbeat.js";
+import { issueService } from "../issues.js";
+import { stopTaskPauseTurn } from "../pause-turn-before-cancel.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { giveBackClaimOfStoppedStart } from "./stopped-before-runner.fork.js";
@@ -41,10 +43,19 @@ async function line(target: string) {
   return { url: target.replace(`:${port}`, `:${(server.address() as { port: number }).port}`), cut: () => { for (const socket of open) socket.destroy(); } };
 }
 
+// The Stop route's own server part: the same stand-in model as the fixture's, because in the product both are one server.
+vi.mock("../heartbeat.js", async original => {
+  const real = await original<typeof import("../heartbeat.js")>(), stand = globalThis as { standIn?: unknown };
+  return { ...real, heartbeatService: (db: never, options: { nativeSessionBackendFactory?: unknown } = {}) => {
+    stand.standIn = options.nativeSessionBackendFactory ?? stand.standIn;
+    return real.heartbeatService(db, { ...options, nativeSessionBackendFactory: stand.standIn } as never);
+  } };
+});
+
 describeEmbeddedPostgres("a person's Stop while a run is still starting (fork)", () => {
   const fixture = nativeRestartFixture();
 
-  async function task(options: { provider?: "pi_rpc" | "codex"; lifecycle?: "per_turn" | "warm"; diskWhole?: boolean } = {}) {
+  async function task(options: { noHeldResult?: boolean; provider?: "pi_rpc" | "codex"; lifecycle?: "per_turn" | "warm"; diskWhole?: boolean } = {}) {
     const provider = options.provider ?? "pi_rpc", lifecycle = options.lifecycle ?? "per_turn";
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
@@ -62,7 +73,7 @@ const { createInterface } = require('node:readline');
 const holdTurn = existsSync(${JSON.stringify(hold)});
 if (holdTurn) { rmSync(${JSON.stringify(hold)}); writeFileSync(${JSON.stringify(held)}, ''); }
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
-  '--terminal-result-file', ${JSON.stringify(report)}, '--durable-turn-ids', ...(holdTurn ? ['--hold-turn'] : [])],
+  '--durable-turn-ids', ...(holdTurn ? ['--hold-turn'] : []), ...(holdTurn && ${!!options.noHeldResult} ? [] : ['--terminal-result-file', ${JSON.stringify(report)}])],
   { stdio: ['pipe', 'pipe', 'inherit'] });
 const pi = ${JSON.stringify(provider === "pi_rpc")};
 const requests = new Map();
@@ -173,8 +184,9 @@ child.on('exit', code => process.exit(code ?? 0));
       return runs();
     }
     /** A person's message on the task, with the wake the comment route gives the assignee. */
-    async function comment(userId: string, body: string) {
+    async function comment(userId: string, body: string, afterSave?: (id: string) => Promise<void>) {
       const [written] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body }).returning();
+      await afterSave?.(written!.id);
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
         requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: written!.id, mutation: "comment" },
         contextSnapshot: { issueId, taskId: issueId, commentId: written!.id, wakeCommentId: written!.id, source: "issue.comment",
@@ -183,12 +195,13 @@ child.on('exit', code => process.exit(code ?? 0));
     }
     /** The next run is stopped by this person while it is still starting: the runtime chose the native path, and its
      * executor has not claimed it yet (its coordinator row is held until the Stop is recorded). Returns the run. */
-    async function commentThenStopWhileStarting(author: string, stopper: string) {
+    async function commentThenStopWhileStarting(author: string, stopper: string, queue?: () => Promise<void>) {
       let answer: Promise<request.Response> | undefined;
       let gate: Promise<{ attempt: number; leaseOwner: string | null }> | undefined;
       edits.beforeClaim = runId => {
         gate = db.transaction(async tx => {
           const [coordinator] = await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).for("update");
+          await queue?.();
           answer = stop(runId, stopper);
           await waitForCondition("the person's Stop recorded on the starting run", async () =>
             (await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]?.result
@@ -204,7 +217,14 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(stopped).toMatchObject({ status: "cancelled", resultJson: {
         startupCancellation: expect.any(Object), cancelledByActorType: "user", cancelledByUserId: stopper,
         nativeCancellation: { scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: false } } });
-      return (await runs()).find(run => run.id === stopped!.id)!;
+      const saved = (await runs()).find(run => run.id === stopped!.id)!;
+      // A comment can be posted while Stop is still in flight. Recovery must order it
+      // against the board press, not the later cancellation write.
+      const press = (saved.resultJson?.personStop as { requestedAt?: string } | undefined)?.requestedAt;
+      expect(press).toMatch(/\.\d{6}Z$/);
+      expect(saved.resultJson?.personStop).toMatchObject({ lastPressedAt: press });
+      expect(saved.resultJson?.cancellation).toMatchObject({ source: "operator", recordedAt: press });
+      return saved;
     }
     /** The next run is stopped by its person after its executor has claimed it and before it asks for a Runner. The start goes on as soon
      * as the Stop is on record, so its last check refuses it while the press is still on its way. Returns the run and its claim. */
@@ -263,6 +283,167 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(next.nativeSessionId).not.toBe(t.first.nativeSessionId);
     expect(await t.newSessionLine(next.id)).toBe(true);
   }
+
+  realProcessIt.each(["Avery first", "Blake first"] as const)(
+    "a second Stop returns only the presser's message when both wakes come later (%s)", async order => {
+      const t = await task();
+      const stopped = await t.commentThenStopWhileStarting(t.avery, t.avery);
+      const first = order === "Avery first" ? t.avery : t.blake;
+      const last = first === t.avery ? t.blake : t.avery;
+      let firstId = "";
+      const latter = await t.comment(last, "My question: " + last, async () => {
+        firstId = (await t.comment(first, "My question: " + first, async () => {
+          expect((await t.stop(stopped.id, t.avery)).status).toBe(200);
+        })).id;
+      });
+      const [held, wanted] = first === t.avery ? [firstId, latter.id] : [latter.id, firstId];
+      const runs = await t.drain();
+      const mark = runs[1]!.resultJson?.personStop as { returned: string[] };
+      expect(mark.returned.filter(id => id === held)).toHaveLength(1);
+      expect(mark.returned).not.toContain(wanted);
+      expect(runs).toHaveLength(3);
+      expect(runs[2]!.status).toBe("succeeded");
+      expect(runs[2]!.contextSnapshot?.wakeCommentId).toBe(wanted);
+      expect(runs[2]!.contextSnapshot?.wakeCommentIds ?? []).not.toContain(held);
+    }, 120_000);
+
+  realProcessIt.each(["live", "cancel", "opening", "twice", "closed", "reassigned", "reverse"] as const)(
+    "a different person's waiting words continue once after Stop (%s)", async phase => {
+      const t = await task({ provider: ["live", "opening", "twice"].includes(phase) ? "pi_rpc" : "codex", noHeldResult: true });
+      let blake = "", held = "", runId = "";
+      const keep = async (id: string) => {
+        if (runId) await t.db.update(issueComments).set({ chatDeliveryIntent: { mode: "queue", runId, revision: randomUUID(), state: "pending" } })
+          .where(eq(issueComments.id, id));
+      };
+      const queue = async () => {
+        const theirs = async () => (await t.comment(t.blake, "Blake still needs June.", keep)).id;
+        if (phase === "reverse") blake = await theirs();
+        held = (await t.comment(t.avery, "Take this back.", keep)).id;
+        if (!blake) blake = await theirs();
+      };
+      if (phase !== "opening" && phase !== "twice") {
+        await t.hold();
+        const draining = t.comment(t.avery, "Check April too.").then(() => t.drain());
+        await waitForCondition("the provider has a live turn", async () => {
+          const run = (await t.runs())[1];
+          runId = run?.id ?? "";
+          return !!run && t.held() && (await t.providerWork(run.id)).includes("turn.started");
+        }, 60_000);
+        await queue();
+        const waiting = await t.db.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.agentId, t.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+        for (const id of [held, blake]) expect(JSON.stringify(waiting.map(w => w.payload))).toContain(id);
+        if (phase === "closed") await t.db.update(issues).set({ status: "done" }).where(eq(issues.id, t.issueId));
+        if (phase === "reassigned") {
+          const [other] = await t.db.insert(agents).values({ companyId: t.companyId, name: "Other", role: "engineer",
+            status: "idle", adapterType: "paperclip_runner" }).returning();
+          await t.db.update(issues).set({ assigneeAgentId: other!.id }).where(eq(issues.id, t.issueId));
+        }
+        expect((await t.stop(runId, t.avery)).status).toBe(200);
+        await draining;
+      } else {
+        runId = (await t.commentThenStopWhileStarting(t.avery, t.avery, queue)).id;
+        if (phase === "twice") expect((await t.stop(runId, t.avery)).status).toBe(200);
+      }
+      const runs = await t.drain();
+      const returned = (runs[1]!.resultJson?.personStop as { returned?: string[] })?.returned ?? [];
+      expect(runs[1]!.status).toBe("cancelled");
+      if (phase === "closed" || phase === "reassigned") {
+        expect(runs).toHaveLength(2);
+        return;
+      }
+      expect(returned).toContain(held);
+      expect(returned).not.toContain(blake);
+      expect(runs).toHaveLength(3);
+      expect(runs[2]!.status, runs[2]!.error ?? phase).toBe("succeeded");
+      expect(runs[2]!.responsibleUserId).toBe(t.blake);
+      expect(runs[2]!.sessionIdBefore).toBe(t.first.sessionIdAfter);
+      expect(runs[2]!.contextSnapshot?.wakeCommentId).toBe(blake);
+      expect(runs[2]!.contextSnapshot?.wakeCommentIds ?? []).not.toContain(held);
+    }, 150_000);
+
+  // The same as with waiting words, for the turn that a changed title or text of the task is owed (task-text-turn.fork.ts).
+  realProcessIt.each(["one of them presses Stop", "both press Stop at once", "both press Stop, one after the other", "one of them pauses the task"] as const)(
+    "two people change the task's title and text during a turn and %s", async who => {
+      const t = await task({ noHeldResult: true });
+      await t.hold();
+      const draining = t.comment(t.avery, "Check April too.").then(() => t.drain());
+      let runId = "";
+      await waitForCondition("the provider has a live turn", async () => {
+        runId = (await t.runs())[1]?.id ?? "";
+        return !!runId && t.held() && (await t.providerWork(runId)).includes("turn.started");
+      }, 60_000);
+      await issueService(t.db).update(t.issueId, { title: "Blake's title", actorUserId: t.blake });
+      await issueService(t.db).update(t.issueId, { description: "Avery's text", actorUserId: t.avery });
+      const both = who.startsWith("both"), paused = who === "one of them pauses the task";
+      // A Pause of the task ends the turn as a Stop does, and takes nothing back.
+      if (paused) expect(await stopTaskPauseTurn(t.db, runId, t.avery, randomUUID())).toBe(true);
+      else {
+        const first = t.stop(runId, t.avery);
+        if (who === "both press Stop, one after the other") await first;
+        const presses = await Promise.all([first, ...(both ? [t.stop(runId, t.blake)] : [])]);
+        // 202: the turn already ends, and the press is on record for it.
+        for (const press of presses) expect([200, 202]).toContain(press.status);
+      }
+      await draining;
+      const runs = await t.drain();
+      expect(runs[1]!.status).toBe("cancelled");
+      const [saved] = await t.db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.agentId, t.agentId), sql`${agentWakeupRequests.payload}->>'mutation' = 'task_text_change'`));
+      const turns = runs.filter(run => run.contextSnapshot?.wakeReason === "issue_text_changed");
+      if (both) {
+        expect(saved).toMatchObject({ status: "cancelled", runId: null });
+        expect(turns).toEqual([]);
+        return;
+      }
+      // Whoever pressed Stop asks for nothing any more: the turn is the other one's.
+      expect(saved).toMatchObject({ status: "completed", requestedByActorId: paused ? t.avery : t.blake });
+      expect(turns).toHaveLength(1);
+      expect(turns[0]!.status, turns[0]!.error ?? "the turn for the other one").toBe("succeeded");
+      expect(turns[0]!.contextSnapshot?.paperclipIssue).toMatchObject({ title: "Blake's title", description: "Avery's text" });
+    }, 150_000);
+
+  realProcessIt.each([["somebody else's change of the task's text gets its turn", true], ["the presser's own one gets none", false],
+  ] as const)("after a Stop of a starting run %s", async (_what, theirs) => {
+    const t = await task();
+    await t.commentThenStopWhileStarting(t.avery, t.avery, async () => {
+      await issueService(t.db).update(t.issueId, { title: "Another title", actorUserId: theirs ? t.blake : t.avery });
+    });
+    const runs = await t.drain();
+    expect(runs.map(run => [run.status, run.contextSnapshot?.wakeReason])).toEqual([["succeeded", "manual"], ["cancelled", "issue_commented"],
+      ...(theirs ? [["succeeded", "issue_text_changed"]] : [])]);
+  }, 120_000);
+
+  realProcessIt("when both authors press Stop their own waiting words stay returned", async () => {
+    const t = await task();
+    const stopped = await t.commentThenStopWhileStarting(t.avery, t.avery);
+    let blake = "";
+    const avery = await t.comment(t.avery, "Avery's held message", async () => {
+      blake = (await t.comment(t.blake, "Blake's held message", async () => {
+        expect((await t.stop(stopped.id, t.avery)).status).toBe(200);
+        expect((await t.stop(stopped.id, t.blake)).status).toBe(200);
+      })).id;
+    });
+    const runs = await t.drain();
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.resultJson?.personStop).toMatchObject({ returned: expect.arrayContaining([avery.id, blake]) });
+  }, 120_000);
+
+  realProcessIt("a second Stop returns a saved comment even before its wake arrives", async () => {
+    const t = await task();
+    const stopped = await t.commentThenStopWhileStarting(t.avery, t.avery);
+    // The comment route commits before posting its wake. Put the second press in that gap.
+    await t.comment(t.avery, "Leave April out.", async id => {
+      expect((await t.stop(stopped.id, t.avery)).status).toBe(200);
+      const current = (await t.runs()).find(run => run.id === stopped.id)!;
+      expect(current.resultJson?.personStop).toMatchObject({ returned: expect.arrayContaining([id]) });
+    });
+    expect(await t.drain()).toHaveLength(2);
+    await t.comment(t.avery, "Only May, please.");
+    const runs = await t.drain();
+    expect(runs).toHaveLength(3);
+    expect(runs.at(-1)?.status).toBe("succeeded");
+  }, 120_000);
 
   realProcessIt.each(["per_turn", "warm"] as const)(
     "(a) after a person's Stop while the run was starting, that person's next message continues the same conversation (%s Runner)",

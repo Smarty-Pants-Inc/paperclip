@@ -73,6 +73,7 @@ import { actionPermissionMutation } from "./app-detail/action-permissions";
 import { RailwayAccessPanel } from "./app-detail/RailwayAccessPanel";
 import { ReviewPanel } from "./app-detail/ReviewPanel";
 import { AccessRetryBanner } from "./app-detail/AccessRetryBanner";
+import { AccessTakenAwayNote, appAccessRules } from "./app-detail/AccessTakenAwayNote.fork";
 import { CatalogErrorActions, FinishSetupCard } from "./app-detail/DraftAndErrorCards";
 import { StoredContentDeletionRow } from "./app-detail/StoredContentDeletion";
 import {
@@ -389,8 +390,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     catalog,
     onError: error => pushToast({ title: "Couldn't save that", body: describeError(error).body, tone: "error" }),
   });
-  const profile = useMemo(
-    () => (profilesQuery.data?.profiles ?? []).find((p) => p.profileKey === `app:${connectionId}`),
+  const { inForce: profile, missing: missingAccessRules } = useMemo(
+    () => appAccessRules(profilesQuery.data?.profiles, connectionId),
     [profilesQuery.data, connectionId],
   );
   const savedEnabledIds = useMemo(() => enabledCatalogIds(profile), [profile]);
@@ -1118,6 +1119,9 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
         />
       )}
 
+      {!isSetupIncomplete && connection.connectionPurpose === "tool" && catalog.length > 0 && (
+        <AccessTakenAwayNote missing={missingAccessRules} canConfigure={grantsQuery.data?.capabilities.canConfigure === true} />
+      )}
       {activeTab === "review" && (
         isSetupIncomplete
           ? <section className="rounded-lg border border-border bg-muted/40 px-4 py-4 text-sm text-muted-foreground">
