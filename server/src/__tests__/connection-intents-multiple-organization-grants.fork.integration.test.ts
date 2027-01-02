@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
+import { accessService } from "../services/access.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  connectionGrantMembers, connectionGrants, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections,
+  agentWakeupRequests, toolProfileEntries, connectionGrantMembers, connectionGrants, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections,
   toolPolicies, toolProfileBindings, toolProfiles,
 } from "@paperclipai/db";
 import { createRuntimeToolsToken } from "../runtime-tools-token.js";
@@ -277,5 +278,82 @@ describe("1Password connections with several grants", () => {
       reason: "Review identity and access for this agent",
     });
     expect(item.usableConnections).toBeUndefined();
+  });
+
+  async function vaultsOnly() {
+    const f = await fixture();
+    const a = await addOnePasswordConnection(f, "A");
+    const b = await addOnePasswordConnection(f, "B");
+    await db.update(toolProfiles).set({ defaultAction: "deny" }).where(eq(toolProfiles.id, f.profile.id));
+    await db.insert(toolProfileEntries).values([a, b].map(connection => ({
+      companyId: f.companyId, profileId: f.profile.id, selectorType: "catalog_entry" as const,
+      catalogEntryId: connection.catalog[0]!.id, effect: "include" as const,
+    })));
+    return { ...f, a, b };
+  }
+
+  it("never reports an unscoped request ready when neither connection allows the requested tool", async () => {
+    const f = await vaultsOnly();
+    expect(await f.call("connection_request", { service: "1password", toolNames: ["onepassword_list_items"] }))
+      .toMatchObject({ state: "needs_user_action", interactionId: expect.any(String) });
+  });
+
+  it("returns the selected connection when it already allows all requested tools", async () => {
+    const f = await vaultsOnly();
+    expect(await f.call("connection_request", {
+      service: "1password", connectionId: f.b.id, toolNames: ["onepassword_list_vaults"],
+    })).toMatchObject({ state: "ready", connectionId: f.b.id, interactionId: null });
+  });
+
+  it("does not report a blocked tool ready or substitute the other connection", async () => {
+    const f = await fixture();
+    await addOnePasswordConnection(f, "A");
+    const b = await addOnePasswordConnection(f, "B");
+    await db.insert(toolPolicies).values({
+      companyId: f.companyId, name: "Off", policyType: "block", priority: 100,
+      selectors: { connectionId: b.id, catalogEntryId: b.catalog[1]!.id },
+    });
+    const card = await f.call("connection_request", {
+      service: "1password", connectionId: b.id, toolNames: ["onepassword_list_items"],
+    });
+    expect(card.state).toBe("needs_user_action");
+    expect((await f.snapshot()).connectionInteractions).toMatchObject([
+      { id: card.interactionId, payload: { accessRequest: { connectionId: b.id } } },
+    ]);
+  });
+
+  it("does not use a second uninstalled connection to skip the requested tool check", async () => {
+    const f = await vaultsOnly();
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, f.b.id));
+    expect(await f.call("connection_request", { service: "1password", toolNames: ["onepassword_list_items"] }))
+      .toMatchObject({ state: "needs_user_action", interactionId: expect.any(String) });
+  });
+
+  it("keeps the card, acceptance and wake on the requested connection", async () => {
+    const f = await vaultsOnly();
+    const { interactionId, state } = await f.call("connection_request", {
+      service: "1password", connectionId: f.b.id, toolNames: ["onepassword_list_vaults", "onepassword_list_items"],
+    });
+    expect(state).toBe("needs_user_action");
+    expect((await f.snapshot()).connectionInteractions).toMatchObject([
+      { id: interactionId, payload: { accessRequest: { connectionId: f.b.id } } },
+    ]);
+    const user = f.responsibleUserId!;
+    const cookie = await server.humanSession(user);
+    const complete = (connectionId: string) => fetch(server.apiUrl + `/api/connection-intents/${interactionId}/complete`, {
+      method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" },
+      body: JSON.stringify({ connectionId }),
+    });
+    expect((await complete(f.b.id)).status).toBe(403);
+    await accessService(db).ensureRoleDefaultGrants(f.companyId, user, "operator", user);
+    expect((await complete(f.a.id)).status).toBe(409);
+    const response = await complete(f.b.id);
+    const card = await response.json();
+    expect(response.status, card.error).toBe(200);
+    expect(card).toMatchObject({ status: "accepted", result: { outcome: "connected", connectionId: f.b.id } });
+    expect((await f.snapshot()).connectionIntentDeliveries).toMatchObject([{ interactionId, deliveredAt: expect.any(Date) }]);
+    const wakes = await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.idempotencyKey, `connection-intent:${interactionId}:accepted`));
+    expect(wakes).toMatchObject([{ agentId: f.agentId, companyId: f.companyId }]);
   });
 });

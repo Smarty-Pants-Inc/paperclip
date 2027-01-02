@@ -311,6 +311,7 @@ function createConnectionIntentService(db: Db) {
       db.select({
         id: issues.id,
         companyId: issues.companyId,
+        projectId: issues.projectId,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
       }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).then((rows) => rows[0] ?? null),
@@ -511,8 +512,10 @@ function createConnectionIntentService(db: Db) {
       .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   }
 
-  async function usableConnectionForAgent(input: Parameters<typeof usableConnectionsForAgent>[0]) {
-    return (await usableConnectionsForAgent(input, "single"))[0] ?? null;
+  async function usableConnectionForAgent(input: Parameters<typeof usableConnectionsForAgent>[0] & { connectionId?: string | null }) {
+    const selected = !input.purpose && input.serviceSlug !== "github" ? input.connectionId : null;
+    const candidates = await usableConnectionsForAgent(input, selected ? "list" : "single");
+    return selected ? candidates.find(connection => connection.id === selected) ?? null : candidates[0] ?? null;
   }
 
   // An agent's own GitHub grant answers when no repository is named, but its runs
@@ -1317,9 +1320,21 @@ function createConnectionIntentService(db: Db) {
     if (!app.available || app.methods.length === 0) {
       throw unprocessable(`Connection service ${serviceSlug} is not available`);
     }
+    const inventory = options.purpose ? undefined : await connectionInventory(context.run.companyId);
+    const readyInput = {
+      companyId: context.run.companyId,
+      agentId: context.agent.id,
+      responsibleUserId: context.run.responsibleUserId!,
+      serviceSlug: app.slug,
+      purpose: options.purpose,
+      inventory,
+      connectionId: options.connectionId,
+      sourceRunId: context.run.id,
+      ...(options.agentSetup ? { agentSetup: true as const, agentSetupOperationId: options.agentSetupOperationId } : {}),
+    };
+    let ready = await usableConnectionForAgent(readyInput);
     let accessRequest: ConnectionIntentInteraction["payload"]["accessRequest"];
-    if (!options.purpose) {
-      const inventory = await connectionInventory(context.run.companyId);
+    if (inventory) {
       const matching = inventory.connections.filter(connection =>
         sourceSlugForConnection(connection, inventory.applicationsById) === app.slug
         && (!options.connectionId || connection.id === options.connectionId)
@@ -1332,6 +1347,18 @@ function createConnectionIntentService(db: Db) {
           || (grant.kind === "agent" && grant.subjectAgentId === context.agent.id))) ? connection : null;
       }))).filter((connection): connection is ToolConnection => Boolean(connection));
       if (options.connectionId && !eligible.length) throw notFound("The saved connection is not eligible for this request");
+      // A profile can include a tool that policy switches off. Check the gateway
+      // for the selected identity, also when several saved accounts would skip
+      // the single-catalog check below. Ask-first tools still require approval.
+      if (ready && app.slug !== "github" && (options.connectionId || (eligible.length > 1 && options.toolNames))) {
+        const { createToolGatewayService } = await import("./tool-gateway.js");
+        const summary = await createToolGatewayService(db).summarizeConnectionAccessForAgent({
+          companyId: context.run.companyId, connectionId: ready.id, agentId: context.agent.id,
+          heartbeatRunId: context.run.id, issueId: context.issue.id, projectId: context.issue.projectId,
+        });
+        const available = new Set(summary.tools.filter(tool => tool.decision !== "off").map(tool => tool.toolName));
+        if (!available.size || options.toolNames?.some(name => !available.has(name))) ready = null;
+      }
       if (eligible.length === 1) {
         const connection = eligible[0]!;
         const catalog = (await indexedCatalog(connection.id, context.run.companyId)).filter(tool => tool.entryKind === "tool");
@@ -1347,7 +1374,7 @@ function createConnectionIntentService(db: Db) {
         const installed = effective.installedConnections.some(item => item.id === connection.id);
         // Without toolNames the agent is asking whether it can use the service at all.
         // Existing scoped access answers that; only named tools can request more.
-        const missing = !installed || (options.toolNames
+        const missing = !installed || (options.connectionId && app.slug !== "github" && !ready) || (options.toolNames
           ? tools.some(tool => tool && !effective.allowedTools.some(allowed => allowed.id === tool.id))
           : !effective.allowedTools.some(allowed => allowed.connectionId === connection.id));
         if (missing && tools.length && tools.every(tool => Boolean(tool))) {
@@ -1363,16 +1390,6 @@ function createConnectionIntentService(db: Db) {
         }
       }
     }
-    const readyInput = {
-      companyId: context.run.companyId,
-      agentId: context.agent.id,
-      responsibleUserId: context.run.responsibleUserId!,
-      serviceSlug: app.slug,
-      purpose: options.purpose,
-      sourceRunId: context.run.id,
-      ...(options.agentSetup ? { agentSetup: true as const, agentSetupOperationId: options.agentSetupOperationId } : {}),
-    };
-    let ready = await usableConnectionForAgent(readyInput);
     if (ready && options.connectionId && ready.id !== options.connectionId && app.slug === "github") {
       const requested = (await connectionInventory(context.run.companyId)).connections.filter(connection => connection.id === options.connectionId);
       ready = (await usableGitHubConnections(readyInput, ready, requested)).find(connection => connection.id === options.connectionId) ?? ready;
@@ -1873,7 +1890,7 @@ function createConnectionIntentService(db: Db) {
 
       const runtimeConnection = await connectionIntentService(txDb).usableConnectionForAgent({
         companyId: loaded.issue.companyId, agentId: payload.requestingAgentId,
-        responsibleUserId: userId, serviceSlug: payload.serviceSlug,
+        responsibleUserId: userId, serviceSlug: payload.serviceSlug, connectionId: selectedConnection.id,
       });
       if (runtimeConnection?.id !== selectedConnection.id) throw conflict("This identity is not the connection this agent can execute. Resolve conflicting identities before continuing.");
 
