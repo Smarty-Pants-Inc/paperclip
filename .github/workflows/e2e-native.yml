@@ -5,7 +5,7 @@ name: e2e native
 # Stop and transcript journeys, company context and the multi-user suites.
 # Strict configs fail this job; report configs warn with their recorded reason
 # until they pass and are made strict. The listing guard fails on any
-# tests/e2e/playwright-*.config.ts that is in no list. Fork-only: Fix-line CI
+# Playwright config under tests/ that is in no list. Fork-only: Fix-line CI
 # stays a copy of upstream's pull-request suite. A push to a ci/native-e2e/*
 # branch runs it too, to prove a change to this job or its list before it
 # lands (dispatch needs the file on the default branch).

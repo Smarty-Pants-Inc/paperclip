@@ -187,6 +187,10 @@ function main() {
   console.log(say);
   if (result.whole) return;
   if (process.argv.includes('--matrix')) {
+    const preview = [...changed].some(file =>
+      file.startsWith('tests/html-preview/') || file.startsWith('ui/storybook/') ||
+      file === 'ui/src/lib/html-preview.ts' || /^ui\/src\/components\/(HtmlArtifactPreview|SandboxedDocumentFrame)\.tsx$/.test(file));
+    appendFileSync(process.env.GITHUB_OUTPUT, `html_preview=${preview}\n`);
     const { minutes } = list();
     const own = new Set(JSON.parse(read('scripts/run-vitest-stable-fork-native-suites.json')));
     const native = result.run.filter(suite => own.has(suite)), server = result.run.filter(suite => !own.has(suite));

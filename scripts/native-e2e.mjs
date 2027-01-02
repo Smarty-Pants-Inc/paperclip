@@ -5,7 +5,7 @@
 // suite stays visible without blocking until it is fixed and made strict.
 //
 //   node scripts/native-e2e.mjs --check   only the listing guard: every
-//                                         tests/e2e/playwright-*.config.ts
+//                                         Playwright config under tests/
 //                                         is listed, every listed one exists
 //   node scripts/native-e2e.mjs           the guard, then every config
 //   node scripts/native-e2e.mjs --journeys --part=1/2   the guard, then the first
@@ -19,14 +19,13 @@
 // child inherits and cannot run under. Native configs need
 // PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY (doc/composer-stop.md).
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, globSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const E2E = path.join(ROOT, "tests/e2e");
 const LIST = path.join(E2E, "native-configs.json");
-const SHARD_CONFIG = "playwright.config.ts";
 
 function readList() {
   const list = JSON.parse(readFileSync(LIST, "utf8"));
@@ -38,17 +37,23 @@ function readList() {
     if (entry.server && !["local_trusted", "authenticated"].includes(entry.server)) throw new Error(`${entry.config}: unknown server ${entry.server}`);
     if (entry.server && !Number.isInteger(entry.port)) throw new Error(`${entry.config}: a server config needs its port`);
   }
-  return list.configs;
+  return list;
 }
 
-function check(configs) {
-  const listed = configs.map((entry) => entry.config);
-  const present = readdirSync(E2E).filter((name) => /^playwright-.+\.config\.ts$/.test(name));
+function check(configs, otherConfigs) {
+  const listed = [...otherConfigs, ...configs.map((entry) => "e2e/" + entry.config)];
+  const tests = path.join(ROOT, "tests");
+  // Include named configs like connection-reviews.config.ts and the report merger.
+  const present = globSync("**/*.config.{ts,js,mts,cts,mjs,cjs}", {
+    cwd: tests, exclude: ["**/node_modules/**"],
+  }).filter((name) => name.includes("playwright") ||
+    /playwright\/test|PlaywrightTestConfig|\btestDir\s*:/.test(readFileSync(path.join(tests, name), "utf8")))
+    .map((name) => name.split(path.sep).join("/"));
   const problems = [
-    ...present.filter((name) => !listed.includes(name)).map((name) => `${name} is not listed in tests/e2e/native-configs.json, so no CI job runs it`),
+    ...present.filter((name) => !listed.includes(name)).map((name) => `${name} is not listed in tests/e2e/native-configs.json`),
     ...listed.filter((name) => !present.includes(name)).map((name) => `${name} is listed but missing`),
     ...listed.filter((name, i) => listed.indexOf(name) !== i).map((name) => `${name} is listed twice`),
-    ...listed.filter((name) => name === SHARD_CONFIG).map((name) => `${name} belongs to the e2e shards`),
+    ...configs.filter(({ config }) => !/^playwright-[^/]+\.config\.ts$/.test(config)).map(({ config }) => `${config} is not a native config`),
   ];
   for (const problem of problems) console.error(`::error title=native e2e listing::${problem}`);
   return problems.length === 0;
@@ -109,10 +114,10 @@ async function runConfig(entry) {
   return { name, code: result.code, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };
 }
 
-const configs = readList();
-if (!check(configs)) process.exit(1);
+const { configs, otherConfigs } = readList();
+if (!check(configs, otherConfigs)) process.exit(1);
 if (process.argv.includes("--check")) {
-  console.log(`native e2e listing: ${configs.length} configs, none unlisted`);
+  console.log(`native e2e listing: ${configs.length + otherConfigs.length} configs, none unlisted`);
   process.exit(0);
 }
 
