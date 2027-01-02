@@ -12,8 +12,9 @@ import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, principalPermissionGrants, toolConnectionInstalls } from "@paperclipai/db";
+import { agents, approvals, authUsers, companies, companyMemberships, createDb, environments, heartbeatRuns, principalPermissionGrants, toolConnectionInstalls } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
+import { approvalRoutes } from "../routes/approvals.js";
 import { errorHandler } from "../middleware/index.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { accessService } from "../services/access.js";
@@ -56,7 +57,8 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
     const artifact = (file: string) => ({ path: file, sha256: sha(file) });
     const payload = { compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pins: { nodeMinimum: "24.11.0" },
       target: { platform: process.platform, architecture: process.arch }, runnerSourceRevision: "a".repeat(40), distDigest: sha("dist"),
-      pi_rpc: { version: "fixture", runtime: artifact("pi-runtime"), resources: artifact("pi-resources") },
+      pi_rpc: { version: "fixture", runtime: artifact("pi-runtime"), resources: artifact("pi-resources"),
+        chatModels: { anthropic: Object.fromEntries(ANTHROPIC_MODELS.map(id => [id, ["medium"]])) } },
       artifacts: { nodeCommand: artifact("node_modules/node/bin/node"), productionLock: artifact("pnpm-lock.yaml") } };
     await writeFile(path.join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1",
       payload, digest: sha(canonicalProviderPackJson(payload)) }));
@@ -115,7 +117,7 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
         onBehalfOfMemberships: [{ companyId, membershipRole: "owner", status: "active" }] };
       next();
     });
-    asAgent.use("/api", agentRoutes(db)); asAgent.use(errorHandler);
+    asAgent.use("/api", agentRoutes(db)); asAgent.use("/api", approvalRoutes(db)); asAgent.use(errorHandler);
     const asBoard = express(); asBoard.use(express.json());
     asBoard.use((req, _res, next) => { req.actor = { type: "board", userId, companyIds: [companyId], source: "session" }; next(); });
     asBoard.use("/api", agentRoutes(db)); asBoard.use(errorHandler);
@@ -223,6 +225,41 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
       expect(response.status, JSON.stringify(response.body)).toBe(201);
     }
   }, 30_000);
+
+  it("names only models an agent can work with when the provider pack lists them, and counts the others", async () => {
+    const f = await fixture();
+    const [local] = await db.select({ id: environments.id }).from(environments).where(eq(environments.driver, "local"));
+    const environmentId = local?.id ?? (await db.insert(environments).values({ name: "Local", driver: "local", config: {} }).returning())[0]!.id;
+    for (const route of Object.keys(ROUTES) as (keyof typeof ROUTES)[]) {
+      const binding = await f.connect({ models: ["gpt-image-2.5", ...ANTHROPIC_MODELS, "gpt-image-2.6"], ownership: "personal" });
+      const response = await request(f.asAgent).post(`/api/companies/${f.companyId}/${ROUTES[route]}`).send({ name: "Helper", role: "engineer",
+        adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-haiku-5-5", piRpcThinkingLevel: "medium" },
+        defaultEnvironmentId: environmentId, runtimeConfig: { aiConnection: binding } });
+      expect(response.status, JSON.stringify(response.body)).toBe(422);
+      expect(response.body.error).toContain("Models it offers: paperclip/claude-haiku-5-5, paperclip/claude-opus-5-5, paperclip/claude-sonnet-5-5 and 2 more.");
+    }
+  });
+
+  it("checks a hire again that is sent back and submitted with another model", async () => {
+    const f = await fixture();
+    await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, f.companyId));
+    const chosen = await KINDS["personal, installed by the hire"](f, ANTHROPIC_MODELS);
+    const hired = await add(f, "hire", chosen, "paperclip/claude-haiku-5-5");
+    expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+    const approval = hired.body.approval as { id: string; payload: { adapterConfig: Record<string, unknown> } };
+    const revise = () => db.update(approvals).set({ status: "revision_requested" }).where(and(eq(approvals.companyId, f.companyId), eq(approvals.id, approval.id)));
+    const resubmit = (model: string) => request(f.asAgent).post(`/api/approvals/${approval.id}/resubmit`)
+      .send({ payload: { ...approval.payload, adapterConfig: { ...approval.payload.adapterConfig, model } } });
+    const saved = async () => (await db.select().from(approvals).where(and(eq(approvals.companyId, f.companyId), eq(approvals.id, approval.id))))[0]!;
+    await revise();
+    const wrong = await resubmit(OPENAI_MODEL);
+    expect(wrong.status, JSON.stringify(wrong.body)).toBe(422);
+    expect(wrong.body.error).toContain("paperclip/claude-opus-5-5");
+    expect(await saved()).toMatchObject({ status: "revision_requested", payload: { adapterConfig: { model: "paperclip/claude-haiku-5-5" } } });
+    const right = await resubmit("paperclip/claude-opus-5-5");
+    expect(right.status, JSON.stringify(right.body)).toBe(200);
+    expect(await saved()).toMatchObject({ status: "pending", payload: { adapterConfig: { model: "paperclip/claude-opus-5-5" } } });
+  });
 
   it("refuses the hire, naming the model its connection does not serve", async () => {
     const f = await fixture();

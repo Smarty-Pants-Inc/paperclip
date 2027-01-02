@@ -275,12 +275,48 @@ async function getPiGatewaySelection(
 /** How many of a connection's models a refused hire is told. */
 const LISTED_GATEWAY_MODELS = 20;
 
+/** A hire proposal sent back and submitted again with its own model: the check of the hire, against the connection the
+ * proposal names or the waiting agent already has. */
+export async function assertPiGatewayServesResubmittedHire(
+  db: Db,
+  waiting: PiSelectionAgent & { defaultEnvironmentId: string | null },
+  proposal: Record<string, unknown>,
+  responsibleUserId: string | null,
+): Promise<void> {
+  const agent = {
+    adapterType: typeof proposal.adapterType === "string" ? proposal.adapterType : waiting.adapterType,
+    adapterConfig: parseObject(proposal.adapterConfig),
+    defaultEnvironmentId: waiting.defaultEnvironmentId,
+  };
+  if (!isNativePiAgent(agent)) return;
+  const runtimeConfig = proposal.runtimeConfig ? parseObject(proposal.runtimeConfig) : parseObject(waiting.runtimeConfig);
+  const binding = aiRuntimeConnectionBindingSchema.safeParse(runtimeConfig.aiConnection).data;
+  if (!binding || binding.mode === "router") return;
+  const selection = await aiConnectionService(db).select({ companyId: waiting.companyId, agentId: waiting.id, userId: responsibleUserId,
+    adapterType: agent.adapterType, runnerProvider: "pi_rpc", model: agent.adapterConfig.model, binding, allowUninstalledPersonal: true,
+  }).catch(() => null);
+  if (selection) await assertPiGatewayServesNewAgentModel(db, agent, selection); // Approval owns access errors.
+}
+
+/** The gateway's models as a refusal names them: with the pinned pack's chat catalog at hand, only models it lists. A
+ * gateway also serves image and audio models that no agent can work with, and its list does not say which they are. */
+async function namedGatewayModels(models: ReadonlySet<string>, protocol: string | undefined, environmentId: string | null | undefined, sent: string) {
+  const provider = protocol === "responses" ? "openai" : protocol === "messages" ? "anthropic" : null;
+  const catalogs = provider && environmentId
+    ? await Promise.all((["openai", "anthropic"] as const).map(each => readPinnedPiChatModels(each, environmentId))) : [];
+  const known = new Set(catalogs.flatMap(catalog => [...catalog?.keys() ?? []]));
+  // Without a catalog, or with one that knows none of these models, every model is named.
+  const listed = [...models].some(id => known.has(id)) ? [...models].filter(id => id === sent || known.has(id)) : [...models];
+  // The model sent under another prefix (anthropic/<id>) is named first, so the limit cannot cut it.
+  return listed.sort((a, b) => Number(b === sent) - Number(a === sent));
+}
+
 /** A hire or create: the catalog check of a model edit, against the connection already chosen for the new agent. That
  * connection may not be installed for the agent yet, so choosing it again would fail and skip the check. The refusal
  * names what the connection serves, in the form a hire must send. */
 export async function assertPiGatewayServesNewAgentModel(
   db: Db,
-  agent: { adapterType: string; adapterConfig: unknown },
+  agent: { adapterType: string; adapterConfig: unknown; defaultEnvironmentId?: string | null },
   selection: ChosenAiConnection,
 ): Promise<void> {
   const config = parseObject(agent.adapterConfig);
@@ -290,11 +326,10 @@ export async function assertPiGatewayServesNewAgentModel(
   if (!route) return;
   const models = await listGatewayModels(route.url, route.headers, route.connectionId);
   if (!models || models.has(piGatewayModelId(model))) return;
-  // The model sent under another prefix (anthropic/<id>) is named first, so the limit cannot cut it.
-  const sent = model.slice(model.indexOf("/") + 1);
-  const served = [...models].sort((a, b) => Number(b === sent) - Number(a === sent));
-  const more = served.length - LISTED_GATEWAY_MODELS;
-  const listed = served.slice(0, LISTED_GATEWAY_MODELS).map(id => `paperclip/${id}`).join(", ") || "none";
+  const served = (await namedGatewayModels(models, route.protocol, agent.defaultEnvironmentId, model.slice(model.indexOf("/") + 1)))
+    .slice(0, LISTED_GATEWAY_MODELS);
+  const more = models.size - served.length;
+  const listed = served.map(id => `paperclip/${id}`).join(", ") || "none";
   throw unprocessable(`${notOfferedByGateway(model)}. Models it offers: ${listed}${more > 0 ? ` and ${more} more` : ""}.`);
 }
 

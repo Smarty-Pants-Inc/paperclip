@@ -14,6 +14,7 @@ import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
 import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
 import { validate } from "../middleware/validate.js";
+import { assertPiGatewayServesResubmittedHire } from "../adapters/pi-model-selection.js";
 import { logger } from "../middleware/logger.js";
 import {
   approvalService,
@@ -725,6 +726,10 @@ export function approvalRoutes(
 
     if (existing.type === "hire_agent" && req.body.payload) {
       assertMaySetReservedRuns(req, req.body.payload.runtimeConfig, existing.payload.runtimeConfig); // Fork: as on create.
+      const [waiting] = typeof existing.payload.agentId === "string" ? await db.select().from(agents)
+        .where(and(eq(agents.companyId, existing.companyId), eq(agents.id, existing.payload.agentId))) : [];
+      if (waiting) await assertPiGatewayServesResubmittedHire(db, waiting, req.body.payload,
+        waiting.lifecycleOperation?.responsibleUserId ?? (req.actor.type === "agent" ? req.actor.onBehalfOfUserId : req.actor.userId) ?? null);
     }
     const approval = await svc.resubmit(id, req.body.payload);
     const actor = getActorInfo(req);

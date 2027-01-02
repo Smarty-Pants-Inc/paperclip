@@ -6077,7 +6077,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
     const managedBinding = normalizedRuntimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedRuntimeConfig.aiConnection) : undefined;
     const managedConnection = managedBinding && !setupId ? await validateManagedAgentBinding(req, companyId, agentId, createInput.adapterType, normalizedAdapterConfig, managedBinding, createInput.defaultEnvironmentId, "none", true, false,
-      selection => assertPiGatewayServesNewAgentModel(db, { adapterType: createInput.adapterType, adapterConfig: normalizedAdapterConfig }, selection)) : undefined;
+      selection => assertPiGatewayServesNewAgentModel(db, { ...createInput, adapterConfig: normalizedAdapterConfig }, selection)) : undefined;
     // The instructions this agent is written with, composed (and size-checked) before its row exists. A setup-only
     // create writes no instructions.
     const newAgentBundle = setupId ? undefined : await composeNewAgentInstructionsBundle(company, {
