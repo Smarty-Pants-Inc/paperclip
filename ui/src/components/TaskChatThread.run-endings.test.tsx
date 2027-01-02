@@ -275,7 +275,7 @@ describe("TaskChatThread message that no input box took back", () => {
   });
 
   it.each([["the box took it", [], { onRestoreStoppedMessages: async () => true }], ["a later start carries it", [run("next", 5, { wakeCommentIds: ["April"] })], {}],
-    ["she pressed Retry", [run("next", 5, { retriedBy: { kind: "person" } })], {}]] as const)("says nothing when %s", (_name, later, props) => {
+    ["she pressed Retry", [run("next", 5, { retriedBy: { kind: "person", sourceRunId: "stopped" } })], {}]] as const)("says nothing when %s", (_name, later, props) => {
     expect(page([stopped, ...later], props)).not.toContain(line);
   });
 });

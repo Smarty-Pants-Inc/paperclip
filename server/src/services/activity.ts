@@ -104,7 +104,7 @@ export function activityActorFallbackName(actorType: string, actorId: string) {
 /** Wake reasons recorded when a person presses Retry on a failed run or task. */
 const PERSON_RETRY_WAKE_REASONS = new Set(["retry_failed_run", "task_retry"]);
 
-export type RunRetriedBy = { kind: "person"; personName: string; summary: string } | { kind: "automatic"; summary: string };
+export type RunRetriedBy = { kind: "person"; personName: string; summary: string; sourceRunId?: string } | { kind: "automatic"; summary: string };
 
 /**
  * Who started a retry run, in plain words. A run's own invocation fields do
@@ -116,7 +116,7 @@ export type RunRetriedBy = { kind: "person"; personName: string; summary: string
  */
 export function describeRunRetry(
   run: { retryOfRunId: string | null; taskRetryRequestId?: string | null; invocationSource: string | null },
-  wake: { reason: string | null; requestedByActorType: string | null } | null,
+  wake: { reason: string | null; requestedByActorType: string | null; sourceRunId?: string | null } | null,
   personName: string | null,
 ): RunRetriedBy | null {
   if (!run.retryOfRunId && !run.taskRetryRequestId) return null;
@@ -127,7 +127,8 @@ export function describeRunRetry(
   }
   if (wake?.requestedByActorType === "user" && wake.reason && PERSON_RETRY_WAKE_REASONS.has(wake.reason)) {
     const name = personName?.trim() || "A board member";
-    return { kind: "person", personName: name, summary: `${name} pressed Retry on the failed run. Paperclip did not retry it automatically.` };
+    return { kind: "person", personName: name, summary: `${name} pressed Retry on the failed run. Paperclip did not retry it automatically.`,
+      ...(wake.sourceRunId ? { sourceRunId: wake.sourceRunId } : {}) };
   }
   return null;
 }
@@ -464,6 +465,9 @@ export function activityService(db: Db) {
           requestedByActorType: agentWakeupRequests.requestedByActorType,
           requestedByActorId: agentWakeupRequests.requestedByActorId,
           requestedByUserName: authUsers.name,
+          // Fork: a task's Retry leaves retryOfRunId empty. Not the source of one that the server began in the person's name.
+          sourceRunId: sql<string | null>`case when ${agentWakeupRequests.payload}#>'{taskRetry,initiatedBy}' is null
+            then ${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' end`,
         }).from(agentWakeupRequests)
           .leftJoin(
             authUsers,
