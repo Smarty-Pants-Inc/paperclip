@@ -15,6 +15,7 @@ import { documentService } from "../../services/documents.js";
 import { connectionIntentService } from "../../services/connection-intents.js";
 import { initializeRunIdentity } from "../../services/run-identity.js";
 import { startRecoveryPostgres } from "./recovery-postgres.js";
+import { withLiveRunCallAdmission } from "../../http/live-run-call-admission.js";
 import { createApp } from "../../app.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
@@ -32,6 +33,7 @@ export async function startRunnerApiTestServer(options: {
   manualScheduledPosts?: boolean;
   // Fork: opt in only for tests with real browser sessions.
   liveEvents?: boolean;
+  liveRunAdmission?: boolean;
   databaseUrl?: string;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "paperclip-api-eval-"));
@@ -63,7 +65,8 @@ export async function startRunnerApiTestServer(options: {
     keep.delete(DELIVERY_QUEUES.scheduledBoardPosts);
     await app.locals.deliveryWork.stop(keep);
   }
-  const http = createServer(app);
+  const http = createServer();
+  http.on("request", options.liveRunAdmission ? withLiveRunCallAdmission(http, app) : app);
   const sockets = new Set<import("node:net").Socket>();
   http.on("connection", socket => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
   await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
@@ -78,7 +81,7 @@ export async function startRunnerApiTestServer(options: {
   }) : undefined;
   return {
     databaseUrl: temporary.connectionString,
-    db, root, apiUrl, storage,
+    db, root, apiUrl, storage, http,
     async humanSession(userId: string) {
       if (!auth) throw new Error("Enable humanSessions for this fixture");
       if (humanCookies.has(userId)) return humanCookies.get(userId)!;
