@@ -594,6 +594,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       const resumed = Date.now();
       await expect.poll(() => t.heard("Check April."), { timeout: 120_000, interval: 250 }).toBe(1);
       console.info("HEARD AFTER RESUME", { ms: Date.now() - resumed });
+      writeFileSync(process.env.STOP_TRACE ?? "/dev/null", JSON.stringify({ last, heardAfterResumeMs: Date.now() - resumed }) + "\n", { flag: "a" });
       await expect.poll(async () => (await t.runs()).at(-1)!.status, deadline).toBe("succeeded");
       expect((await t.runs()).slice(before).map(run => run.status), "no start failed").toEqual(["succeeded"]);
       expect(await t.heard("Check April.")).toBe(1);
