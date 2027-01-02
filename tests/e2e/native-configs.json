@@ -186,6 +186,12 @@
       "config": "playwright-primary-agent-link-settings.config.ts",
       "mode": "strict",
       "seconds": 45
+    },
+    {
+      "config": "playwright-edited-flow-proof.config.ts",
+      "mode": "report",
+      "reason": "proof only: a new flow without the mark, red on purpose",
+      "seconds": 60
     }
   ]
 }

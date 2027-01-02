@@ -79,3 +79,4 @@ export async function openTask(page: Page, title: string) {
   await goTo(page, "Tasks");
   await page.getByRole("main").getByRole("link", { name: new RegExp(plain(title)) }).first().click(LOAD);
 }
+// Proof only: this line makes the file an edited one.
