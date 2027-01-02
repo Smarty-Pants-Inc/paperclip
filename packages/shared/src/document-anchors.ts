@@ -49,6 +49,8 @@ interface Candidate {
 }
 
 const DEFAULT_CONTEXT_LENGTH = 48;
+/** Without the half of an emoji that a cut may leave at either end: PostgreSQL refuses it in jsonb. */
+const whole = (text: string) => text.replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "");
 
 export function normalizeAnchorText(value: string): string {
   return value.replace(/\s+/g, " ").trim();
@@ -122,8 +124,8 @@ export function createDocumentAnchorSelector(
   return {
     quote: {
       exact: range.text,
-      prefix: projection.text.slice(Math.max(0, range.normalizedStart - contextLength), range.normalizedStart),
-      suffix: projection.text.slice(range.normalizedEnd, range.normalizedEnd + contextLength),
+      prefix: whole(projection.text.slice(Math.max(0, range.normalizedStart - contextLength), range.normalizedStart)),
+      suffix: whole(projection.text.slice(range.normalizedEnd, range.normalizedEnd + contextLength)),
     },
     position: {
       normalizedStart: range.normalizedStart,

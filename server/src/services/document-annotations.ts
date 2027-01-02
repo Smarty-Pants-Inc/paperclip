@@ -48,6 +48,17 @@ const ANNOTATION_QUESTION_WAKE_WINDOW_MS = 10 * 60 * 1000;
 const ANNOTATION_QUESTION_WAKE_MAX_PER_WINDOW = 3;
 const ANNOTATION_QUESTION_REACTION_KEY_PREFIX = "annotation-question-reaction:";
 
+function verifyAnnotationAnchor(markdown: string, selector: CreateDocumentAnnotationThread["selector"]) {
+  const { ok, anchor, reason } = verifyDocumentAnchorSelector({ markdown, selector });
+  // In Unicode mode a surrogate matches only if it is not part of a complete pair.
+  if (!ok || !anchor || /\p{Surrogate}/u.test(anchor.selectedText)) {
+    throw unprocessable("Annotation anchor does not match the current document revision", {
+      reason: ok ? "invalid_range" : reason,
+    });
+  }
+  return { anchor };
+}
+
 type ActorInput = {
   actorType: "agent" | "user";
   actorId: string;
@@ -287,15 +298,7 @@ export function documentAnnotationService(db: Db) {
         });
       }
 
-      const verification = verifyDocumentAnchorSelector({
-        markdown: doc.latestBody,
-        selector: input.selector,
-      });
-      if (!verification.ok || !verification.anchor) {
-        throw unprocessable("Annotation anchor does not match the current document revision", {
-          reason: verification.reason,
-        });
-      }
+      const verification = verifyAnnotationAnchor(doc.latestBody, input.selector);
 
       const now = new Date();
       const linkedIssueComment = await assertLinkedIssueComment(issueId, input.issueCommentId, tx);
@@ -320,7 +323,7 @@ export function documentAnnotationService(db: Db) {
           normalizedEnd: verification.anchor.normalizedEnd,
           markdownStart: verification.anchor.markdownStart,
           markdownEnd: verification.anchor.markdownEnd,
-          anchorSelector: input.selector,
+          anchorSelector: anchorSnapshotToSelector(verification.anchor),
           createdByAgentId: actor.agentId ?? null,
           createdByUserId: actor.userId ?? null,
           createdAt: now,
@@ -374,15 +377,7 @@ export function documentAnnotationService(db: Db) {
         });
       }
 
-      const verification = verifyDocumentAnchorSelector({
-        markdown: doc.latestBody,
-        selector: input.selector,
-      });
-      if (!verification.ok || !verification.anchor) {
-        throw unprocessable("Annotation anchor does not match the current document revision", {
-          reason: verification.reason,
-        });
-      }
+      const verification = verifyAnnotationAnchor(doc.latestBody, input.selector);
 
       const now = new Date();
       const [thread] = await tx
@@ -407,7 +402,7 @@ export function documentAnnotationService(db: Db) {
           normalizedEnd: verification.anchor.normalizedEnd,
           markdownStart: verification.anchor.markdownStart,
           markdownEnd: verification.anchor.markdownEnd,
-          anchorSelector: input.selector,
+          anchorSelector: anchorSnapshotToSelector(verification.anchor),
           createdByAgentId: actor.agentId ?? null,
           createdByUserId: actor.userId ?? null,
           createdAt: now,
