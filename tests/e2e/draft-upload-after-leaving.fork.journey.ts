@@ -125,3 +125,45 @@ test("an upload that ends away from the page before the previous send settles su
     await f.restore();
   }
 });
+
+for (const phone of [false, true]) test.describe(phone ? "phone" : "computer", () => {
+  test.use(phone ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : { viewport: { width: 1280, height: 800 } });
+
+  test("a file whose upload ends late doesn't take the twenty files of a full draft away", async ({ page, request }) => {
+    const f = await setup(request);
+    try {
+      await page.goto(f.route);
+      await box(page).click();
+      await box(page).pressSequentially("Please read all of these.");
+      const input = page.locator('input[type="file"]').last();
+      const text = (name: string) => ({ name, mimeType: "text/plain", buffer: Buffer.from(`made-up ${name}`) });
+      const names = Array.from({ length: 20 }, (_, i) => `offer-${String(i + 1).padStart(2, "0")}.txt`);
+      await input.setInputFiles(names.map(text));
+      const all = async () => { for (const name of names) await expect(files(page).getByText(name)).toHaveCount(1, { timeout: 30_000 }); };
+      await all();
+      await expect.poll(() => page.evaluate(() => Object.entries({ ...sessionStorage, ...localStorage })
+        .some(([key, value]) => key.includes("attachments") && value.includes("offer-20.txt"))), { message: "the draft is saved with its files" }).toBe(true);
+      const upload = await holdPost(page);
+      await input.setInputFiles(text("one-more.txt"));
+      await upload.started;
+      // A way inside the app, so that the upload goes on.
+      await page.getByRole("link", { name: /^Inbox/ }).filter({ visible: true }).first().click();
+      await expect(box(page)).toHaveCount(0);
+      const saved = page.waitForResponse(response => response.request().method() === "POST" && /\/attachments$/.test(response.url()));
+      upload.release();
+      const response = await saved;
+      expect(response.ok()).toBe(true);
+      await response.finished();
+      await page.goBack();
+      await expect(box(page)).toContainText("Please read all of these.");
+      await all();
+      await page.reload();
+      await all();
+      const posted = page.waitForRequest(sent => sent.method() === "POST" && /\/(comments|messages)$/.test(sent.url()));
+      await page.getByTestId("task-chat-composer-send").last().click();
+      expect((await posted).postDataJSON().attachmentIds).toHaveLength(20);
+    } finally {
+      await f.restore();
+    }
+  });
+});
