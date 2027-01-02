@@ -95,14 +95,17 @@ async function startBridge(options: { answer?: (body: string) => Promise<void>; 
     return response.status;
   };
   const spent = () => commands.filter((command) => command !== "empty poll" && command !== "other");
-  return { post, get, asked, bodies, commands, pollsWithText, spent, requests, queued: () => readdirSync(requests).filter((name) => name.endsWith(".json")) };
+  const queued = () => readdirSync(requests).filter((name) => name.endsWith(".json"));
+  // A command is noted once it has ended, and the last one removes the request's file before that.
+  const served = () => until(() => queued().length === 0 && spent().at(-1) === "write");
+  return { post, get, asked, bodies, commands, pollsWithText, spent, requests, queued, served };
 }
 
 describe("what a request on the file bridge costs in commands", () => {
   it("one after the other: a read costs a poll and a write, and the queue is empty after each", async () => {
     const bridge = await startBridge();
     for (const word of ["one", "two", "three"]) expect(await bridge.get(word)).toBe(200);
-    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    expect(await bridge.served()).toBe(true);
     expect(bridge.asked).toEqual(["one", "two", "three"].map((word) => `GET /api/issues/${word}`));
     expect(bridge.spent()).toEqual(["poll", "write", "poll", "write", "poll", "write"]);
   }, 60_000);
@@ -129,7 +132,7 @@ describe("what a request on the file bridge costs in commands", () => {
     const bridge = await startBridge();
     const words = ["first", "zwölf Äpfel 🍏", "third\nwith a line and a tab\t."];
     for (const text of words) expect((await bridge.post(text)).status).toBe(200);
-    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    expect(await bridge.served()).toBe(true);
     expect(bridge.bodies.map((body) => (JSON.parse(body) as { text: string }).text)).toEqual(words);
     expect(bridge.spent()).toEqual(words.flatMap(() => ["poll", "read", "write"]));
   }, 60_000);
@@ -138,7 +141,7 @@ describe("what a request on the file bridge costs in commands", () => {
     const { createBridgeBodyReservation, getBridgeBodyReservedBytesForTest, HTTP2_BRIDGE_MAX_PROCESS_BODY_BYTES } = await import("./http2-bridge-server.js");
     const bridge = await startBridge();
     expect((await bridge.post("before")).status).toBe(200);
-    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    expect(await bridge.served()).toBe(true);
     const others = createBridgeBodyReservation();
     cleanups.push(async () => others.release());
     const next = async () => { const polls = bridge.commands.length; return until(() => bridge.commands.length > polls + 2); };
@@ -146,10 +149,11 @@ describe("what a request on the file bridge costs in commands", () => {
     const taking = setInterval(() => others.reserve(HTTP2_BRIDGE_MAX_PROCESS_BODY_BYTES - getBridgeBodyReservedBytesForTest()), 1);
     try { expect(await next()).toBe(true); } finally { clearInterval(taking); }
     expect((await bridge.post("while it is full")).status).toBe(503);
-    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    expect(await bridge.served()).toBe(true);
     others.release();
     expect(await next()).toBe(true);
     expect(await bridge.get("after")).toBe(200);
+    expect(await bridge.served()).toBe(true);
     expect(bridge.asked).toEqual(["POST /api/issues/one/comments", "GET /api/issues/after"]);
     expect(bridge.pollsWithText).toEqual([true, false, true]);
     expect(bridge.spent()).toEqual(["poll", "read", "write", "poll", "size", "write", "poll", "write"]);
@@ -163,6 +167,7 @@ describe("what a request on the file bridge costs in commands", () => {
     const text = "x".repeat(200_000) + "the end";
     expect(await bridge.post(text)).toEqual({ status: 200, body: { got: JSON.stringify({ text }).length, last: JSON.stringify({ text }).slice(-20) } });
     expect(bridge.bodies).toEqual([JSON.stringify({ text })]);
+    expect(await bridge.served()).toBe(true);
     expect(bridge.spent()).toEqual(["poll", "size", "read", "write"]);
   }, 60_000);
 
