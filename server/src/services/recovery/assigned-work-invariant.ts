@@ -287,7 +287,7 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
 
   // 3. Someone else's move, from the closed list.
   const waiting = waitingReason(facts, now);
-  if (waiting) return { kind: "ok", clause: "waiting", reason: waiting };
+  if (waiting && !stoppedTurnOwesFiles(facts, now)) return { kind: "ok", clause: "waiting", reason: waiting };
 
   // The saved files must be recovered first, and the queue has not reached
   // them in time. A continuation wake would only wait behind the same hold.
@@ -445,6 +445,14 @@ function settlingUntil(facts: AssignedWorkFacts, now: Date): Date | null {
   if (!candidates.length) return null;
   const until = Math.max(...candidates);
   return until > now.getTime() ? new Date(until) : null;
+}
+
+/** Fork: a person's Stop ends the agent's work, not the rescue of the stopped turn's files. Only that Stop holds the task, and the run
+ * failed before its files were saved. Once they are, the task waits for the person. */
+function stoppedTurnOwesFiles(facts: AssignedWorkFacts, now: Date): boolean {
+  const run = facts.latestRun;
+  return Boolean(facts.savedWorkRecovery && run?.operatorStopped) && run!.status !== "succeeded" && run!.status !== "cancelled"
+    && waitingReason({ ...facts, latestRun: { ...run!, operatorStopped: false } }, now) === null;
 }
 
 function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | null {
