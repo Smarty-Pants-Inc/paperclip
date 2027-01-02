@@ -499,7 +499,7 @@ export async function cardHoldsUnsettledInput(db: Pick<Db, "select">, input: { c
 /**
  * Settles what a turn held on its own question once the answer is delivered, in the delivery's transaction. With the answer's wake
  * (`wakeKey`), the input the card is bound to is covered by it and the rest is carried on it (heldInputCarriedByAnswer). With no such
- * wake (the answer went to a live run, or could not be delivered), everything held comes back once. So does what was held too late for the answer's wake
+ * wake (the answer went to a live run, or could not be delivered), what it held comes back once, but not what the question was about, unless something joined the turn. So does what was held too late for the answer's wake
  * to carry it, as the turn ended just while that was made: right behind the answer. Returns the comment ids given back.
  */
 export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; cardId: string; runId: string; wakeKey: string | null; now?: Date }) {
@@ -508,14 +508,26 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
   // The run's row first: its end may be writing the hold at this moment.
   const [run] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
-  if (!input.wakeKey) return giveBack();
+  const result = record(run?.resultJson);
+  const settlements = { ...record(result.cardHoldSettlements) };
+  const saveSettlements = () => tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHoldSettlements: settlements }, updatedAt: now })
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  if (!input.wakeKey) {
+    // The saved answer settles what the question was about, as at the turn's end (releaseUncoveredSteeredWakes): a hanging worker may still send it.
+    const joined = Object.values(record(result.queuedSteeringAcknowledgements)).some(ack => record(ack).status === "acknowledged");
+    const settled = joined ? [] : Object.entries(record(result.cardHolds)).filter(([commentId, value]) => {
+      const hold = record(value);
+      return hold.cardId === input.cardId && hold.covers === true && !hold.settled && !settlements[commentId];
+    });
+    for (const [commentId] of settled) settlements[commentId] = { covered: "saved_answer", cardId: input.cardId, at: now.toISOString() };
+    if (settled.length) await saveSettlements();
+    return giveBack();
+  }
   const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.idempotencyKey, input.wakeKey), standingRequest(sql`${agentWakeupRequests}`)))
     .orderBy(desc(agentWakeupRequests.createdAt)).limit(1);
   const named = record(wake?.payload).carriedQuestionCommentIds;
   const carried = Array.isArray(named) ? named.filter((id): id is string => typeof id === "string") : [];
-  const result = record(run?.resultJson);
-  const settlements = { ...record(result.cardHoldSettlements) };
   let changed = false, tooLate = false;
   for (const [commentId, value] of Object.entries(record(result.cardHolds))) {
     const hold = record(value);
@@ -526,10 +538,7 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
     settlements[commentId] = { ...settled, cardId: input.cardId, at: now.toISOString() };
     changed = true;
   }
-  if (changed) {
-    await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHoldSettlements: settlements }, updatedAt: now })
-      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-  }
+  if (changed) await saveSettlements();
   return tooLate ? giveBack(await waitingAnswer(tx, input.companyId, input.cardId)) : [];
 }
 

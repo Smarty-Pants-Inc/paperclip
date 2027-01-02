@@ -625,9 +625,10 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     }, 60_000);
 
     // A worker hangs in its last try, another one gives the answer up after the lease, and the first one sends it all the same.
-    for (const ends of ["before the last try", "while it hangs", "after the answer was given up"] as const)
+    for (const ends of ["before he answered", "before the last try", "while it hangs", "after the answer was given up"] as const)
       it(`an answer that was given up is sent after all, and the turn ended ${ends} (${shape}): nothing is heard twice`, async () => {
         const turn = await oneTurn(shape), { companyId, issueId, runId } = turn, card = await turn.ask(runId, question), heartbeat = heartbeatService(other);
+        if (ends === "before he answered") await turn.end(runId);
         await issueThreadInteractionService(other).answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id, north, { userId: "person" });
         const refuses = async () => { throw new Error("no wake"); }, heard: string[] = [];
         for (let tries = 0; tries < 4; tries++) await delivers(refuses).deliver(card.id);
@@ -644,7 +645,8 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
         await turn.pass();
         function messages(run: { contextSnapshot: Record<string, unknown> | null }) { return ((run.contextSnapshot?.wakeCommentIds ?? [run.contextSnapshot?.wakeCommentId]) as string[]).map(id => turn.names.get(id)!); }
         expect(heard.filter(name => name === "beans"), "BEANS comes back once").toEqual(["beans"]);
-        expect(heard, "the answer settles PEAS").not.toContain("peas");
+        // With one that joined, HQ has always given PEAS back if the card held it before he answered.
+        if (shape === "both opened it" || ends !== "before he answered") expect(heard, "the answer settles PEAS").not.toContain("peas");
         // The late answer can still name BEANS as read, which shows it to nobody again.
         const left = (await turn.turns()).filter(one => one.decision);
         expect([left.length, left.flatMap(one => one.hears).filter(name => name !== "peas")]).toEqual([1, []]);
