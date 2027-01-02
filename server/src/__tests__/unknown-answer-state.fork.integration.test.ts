@@ -1,0 +1,214 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
+  issueQuestionResponseDeliveries, issueRecoveryActions, issues,
+} from "@paperclipai/db";
+import { heartbeatService } from "../services/heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { issueService } from "../services/issues.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+// A newer server beside this one, or the one that ran before a way back, saves an answer that a person's Stop holds
+// back in a state of its own. What such a state means only that server knows: here the answer is left as it is.
+const notOurs = ["held", "reserved", "a_state_of_tomorrow"];
+
+describe("an answer in a state that this server doesn't know", () => {
+  let db: ReturnType<typeof createDb>;
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("unknown-answer-state-");
+    db = createDb(temporary.connectionString);
+    closeProcessRunAdmission();
+    // The newer schema, also allowing a state neither version knows.
+    await db.execute(sql`alter table issue_question_response_deliveries drop constraint issue_question_response_deliveries_status_check,
+      add column answering_user_id text, add column authorizing_receipt_id uuid, add column held_at timestamptz`);
+  }, 120_000);
+  afterAll(async () => { resetProcessRunAdmissionForTests(); await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
+
+  async function seed(status: string) {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = randomUUID(), sourceRunId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Tester", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Answers", issuePrefix: `Q${companyId.slice(0, 6)}`, defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Assistant", status: "running", role: "engineer",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Choose a tree", status: "in_progress", assigneeAgentId: agentId,
+      responsibleUserId: userId });
+    // Another task's run has the agent's only place: a run that this answer starts stays queued, and no adapter is called.
+    await db.insert(heartbeatRuns).values([
+      { companyId, agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() },
+      { id: sourceRunId, companyId, agentId, status: "succeeded", invocationSource: "on_demand", startedAt: new Date(), finishedAt: new Date(),
+        runtimeMode: "legacy", issueId, contextSnapshot: { issueId, taskId: issueId } },
+    ]);
+    const cards = issueThreadInteractionService(db);
+    const card = await cards.create({ id: issueId, companyId }, { kind: "ask_user_questions", continuationPolicy: "wake_assignee", sourceRunId,
+      payload: { version: 1, questions: [{ id: "tree", prompt: "Which tree?", selectionMode: "single", required: true,
+        options: [{ id: "cedar", label: "Cedar" }, { id: "pine", label: "Pine" }] }] } }, { agentId, runId: sourceRunId });
+    await cards.answerQuestions({ id: issueId, companyId }, card.id, { answers: [{ questionId: "tree", optionIds: ["cedar"] }] }, { userId });
+    const anHourAgo = new Date(Date.now() - 3_600_000);
+    if (notOurs.includes(status)) {
+      await db.execute(sql`update issue_question_response_deliveries set status = ${status === "reserved" ? "held" : status}, answering_user_id = ${userId},
+        held_at = now(), target_run_id = null, target_turn_id = null, authorizing_receipt_id = null, acknowledged_at = null,
+        attempt_count = attempt_count + 1, updated_at = now() where interaction_id = ${card.id}`);
+      if (status === "reserved") {
+        // The carrier fell before the newer server released its reservation. Its receipt can be gone.
+        const [carrier] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "failed", finishedAt: new Date(),
+          contextSnapshot: { issueId, taskId: issueId, stopHeldAnswerIds: [card.id] } }).returning();
+        await db.execute(sql`update issue_question_response_deliveries set status = 'reserved', target_run_id = ${carrier!.id},
+          delivery_mode = 'coalesced', authorizing_receipt_id = ${randomUUID()}, attempt_count = attempt_count + 1, updated_at = now()
+          where interaction_id = ${card.id} and status = 'held'`);
+      }
+    } else await db.update(issueQuestionResponseDeliveries).set({ status, updatedAt: anHourAgo })
+      .where(eq(issueQuestionResponseDeliveries.interactionId, card.id));
+    const heartbeat = heartbeatService(db);
+    const state = async () => ({
+      delivery: await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, card.id)),
+      wakes: await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)),
+      runs: await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, context: heartbeatRuns.contextSnapshot,
+        agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)),
+    });
+    /** The wake of a waiting answer, as the newer server saves it together with a held one. */
+    const saveWake = () => db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+      idempotencyKey: `question-response:${card.id}`,
+      payload: { issueId, interactionId: card.id, mutation: "interaction", interactionKind: "ask_user_questions", interactionStatus: "answered",
+        queuedSteeringReservations: {}, _paperclipWakeContext: { issueId, taskId: issueId, interactionId: card.id, mutation: "interaction",
+          interactionKind: "ask_user_questions", interactionStatus: "answered", sourceRunId, wakeReason: "issue_commented", source: "issue.interaction.respond" },
+        executionWait: { reason: "person_stop_answer", trigger: null, message: "Your answer is saved. The agent gets it when you send a message or continue the task." } } });
+    /** Another run of the task ends, which hands the task to whatever waits. */
+    const endAnotherRun = async (holder = agentId) => {
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: holder, status: "queued", invocationSource: "on_demand", runtimeMode: "legacy",
+        issueId, contextSnapshot: { issueId, taskId: issueId } }).returning();
+      await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, issueId));
+      await heartbeat.cancelRun(run!.id, "The task changed", { suppressImmediateRecovery: true });
+    };
+    /** A message saved behind a run that has ended since. */
+    const saveMessage = async (executionWait?: Record<string, unknown>, sender: string = userId) => {
+      const actor = sender === agentId ? { authorType: "agent" as const, authorAgentId: sender } : { authorType: "user" as const, authorUserId: sender };
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, ...actor, body: "Check May too.",
+        ...(executionWait ? { createdAt: anHourAgo } : {}) }).returning();
+      const context = { issueId, taskId: issueId, commentId: comment!.id, wakeCommentId: comment!.id, wakeCommentIds: [comment!.id],
+        wakeReason: "issue_commented", source: "issue.comment" };
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
+        status: "deferred_issue_execution", requestedByActorType: actor.authorType, requestedByActorId: sender,
+        payload: { issueId, commentId: comment!.id, mutation: "comment", ...(executionWait ? { executionWait } : {}), _paperclipWakeContext: context } });
+      return comment!.id;
+    };
+    return { companyId, issueId, agentId, userId, card, sourceRunId, heartbeat, state, saveWake, saveMessage, endAnotherRun };
+  }
+
+  it.each<[string, string]>([
+    ...["none", "pending", "delivering", "fallback_queued", "delivered", "failed", ...notOurs].map((status): [string, string] => [status, "direct"]),
+    ["held", "unassigned first"], ["held", "twice"], ["held", "two senders"],
+  ])("hands the waiting message to the new holder once: %s, %s", async (status, route) => {
+    const f = await seed(status === "none" ? "pending" : status);
+    const { companyId, issueId, userId } = f;
+    if (status !== "none") await f.saveWake();
+    const before = await f.state();
+    const messages = [[userId, await f.saveMessage()]];
+    if (route === "two senders") {
+      const other = randomUUID();
+      await db.insert(authUsers).values({ id: other, name: "Other", email: `${other}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
+      messages.push([other, await f.saveMessage(undefined, other)]);
+    }
+    const assign = (assigneeAgentId: string | null) => issueService(db).update(issueId, { actorUserId: userId, assigneeAgentId,
+      ...(assigneeAgentId ? {} : { status: "todo" as const }) });
+    const holder = randomUUID(), middle = randomUUID();
+    await db.insert(agents).values([holder, middle].map(id => ({ id, companyId, name: id === holder ? "Last" : "Middle",
+      status: "idle", role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } })));
+    if (route === "unassigned first") await assign(null);
+    if (route === "twice") await assign(middle);
+    await assign(holder);
+
+    // The new holder finishes a turn. A later sweep must not start a second copy.
+    const sweep = async () => {
+      await db.update(agentWakeupRequests).set({ requestedAt: sql`now() - interval '1 minute'`, updatedAt: sql`now() - interval '1 minute'` })
+        .where(and(eq(agentWakeupRequests.agentId, holder), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      await f.heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    };
+    await f.endAnotherRun(holder);
+    for (const [author, id] of messages) {
+      await sweep();
+      const turns = (await f.state()).runs.filter(run => run.status === "queued");
+      expect(turns).toHaveLength(1);
+      const turn = turns[0]!;
+      expect(turn).toMatchObject({ agentId: holder, responsibleUserId: author, context: { wakeCommentIds: [id] } });
+      if (notOurs.includes(status)) {
+        expect(turn.context?.interactionId).toBeUndefined();
+        expect(turn.context?.interactionIds).toBeUndefined();
+      } else if (status !== "none") expect(turn.context?.interactionId).toBe(f.card.id);
+      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, turn.id));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    }
+    await sweep();
+    const after = await f.state();
+    expect(after.runs.filter(run => run.agentId === holder && run.status !== "cancelled")).toHaveLength(messages.length);
+    if (notOurs.includes(status)) {
+      expect(after.delivery).toEqual(before.delivery);
+      expect(after.wakes.filter(w => w.idempotencyKey === before.delivery[0]!.correlationId)).toEqual(before.wakes);
+    }
+  });
+
+  it.each(notOurs)("isn't sent, neither when it is asked for nor by the regular look: %s", async status => {
+    const f = await seed(status);
+    const service = questionResponseDeliveryService(db, { heartbeat: f.heartbeat });
+    const before = await f.state();
+    expect(await service.deliver(f.card.id)).toBeNull();
+    await service.sweepPending();
+    expect(await f.state()).toEqual(before);
+  }, 60_000);
+
+  it.each(notOurs)("its saved wake starts nothing, neither in the regular look nor at the end of a run: %s", async status => {
+    const f = await seed(status);
+    await f.saveWake();
+    const before = await f.state();
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: before.wakes[0]!.id });
+    expect(await f.state()).toEqual(before);
+    await f.endAnotherRun();
+    const { runs, ...unchanged } = await f.state();
+    expect(unchanged).toEqual({ delivery: before.delivery, wakes: before.wakes });
+    expect(runs.map(run => run.status).sort()).toEqual(["cancelled", ...before.runs.map(run => run.status)].sort());
+    // It holds up nobody: a later message on the task is sent, without the answer.
+    await f.saveMessage();
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    const after = await f.state();
+    expect(after.runs).toHaveLength(runs.length + 1);
+    expect(after.delivery).toEqual(before.delivery);
+    expect(after.wakes.find(wake => wake.id === before.wakes[0]!.id)).toEqual(before.wakes[0]);
+  }, 60_000);
+
+  it("doesn't take the turn of a message whose hold is settled", async () => {
+    const f = await seed("held");
+    await f.saveWake();
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      ownerType: "board", status: "resolved", outcome: "restored", resolvedAt: new Date(), cause: "legacy_execution_requires_reconciliation",
+      fingerprint: randomUUID(), nextAction: "Continue.", evidence: { runId: f.sourceRunId } }).returning();
+    const before = await f.state();
+    await f.saveMessage({ reason: "execution_recovery", recoveryActionId: hold!.id, trigger: "reconciler_backstop" });
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    const after = await f.state();
+    expect(after.wakes.filter(wake => wake.id === before.wakes[0]!.id)).toEqual(before.wakes);
+    expect(after.runs).toHaveLength(before.runs.length + 1);
+  }, 60_000);
+
+  it("a state it knows goes on as before", async () => {
+    const waiting = await seed("pending");
+    const service = questionResponseDeliveryService(db, { heartbeat: waiting.heartbeat });
+    expect(await service.deliver(waiting.card.id)).toMatchObject({ status: "fallback_queued", mode: "wake_fallback", targetRunId: expect.any(String) });
+    for (const look of ["regular", "end of a run"]) {
+      const saved = await seed("fallback_queued");
+      await saved.saveWake();
+      if (look === "regular") await saved.heartbeat.resumeDeferredExecutionReceipts({ companyId: saved.companyId });
+      else await saved.endAnotherRun();
+      // The answer has its run. Whether that one has a place already depends on how the server counts the other task's run.
+      expect((await saved.state()).runs.filter(run => run.id !== saved.sourceRunId && run.status !== "cancelled"), look).toHaveLength(1);
+    }
+  }, 60_000);
+});
