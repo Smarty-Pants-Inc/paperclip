@@ -3274,13 +3274,41 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const effective = await svc.getEffectiveProfilesForAgent(companyId, req.params.agentId as string, { view });
     const profileIds = "profileIds" in effective ? effective.profileIds : effective.profiles.map(profile => profile.id);
     const allowedConnectionIds = "allowedConnectionIds" in effective ? effective.allowedConnectionIds : effective.allowedTools.map(tool => tool.connectionId);
-    const connectionIds = [...new Set([...allowedConnectionIds, ...effective.installedConnections.map(connection => connection.id)])];
+    const profileId = typeof req.query.profileId === "string" ? req.query.profileId : null;
+    const missingInstallConnectionIds = profileId && "allowedTools" in effective
+      ? await svc.missingProfileInstalls(await svc.getProfile(profileId, companyId), effective)
+      : undefined;
+    const connectionIds = [...new Set([
+      ...allowedConnectionIds,
+      ...effective.installedConnections.map(connection => connection.id),
+      ...(missingInstallConnectionIds ?? []),
+    ])];
     const [profiles, connections] = await Promise.all([
       profileIds.length === 0 ? [] : filterConnectionManagementRows(db, req, "connections:profiles", profileIds, profileId => ({ profileId })),
       connectionIds.length === 0 ? [] : filterConnectionManagementRows(db, req, "connections:profiles", connectionIds, connectionId => ({ connectionId })),
     ]);
     if (profiles.length !== profileIds.length || connections.length !== connectionIds.length) throw forbidden("Effective profile resources are unavailable to this delegated principal");
-    res.json(effective);
+    if (!missingInstallConnectionIds) {
+      res.json(effective);
+      return;
+    }
+
+    // Probe the agent-only install, not general app configuration. The PUT
+    // still authorizes the actual change against the then-current targets.
+    const management = connectionManagementService(db);
+    const missingInstalls = await Promise.all(missingInstallConnectionIds.map(async (connectionId) => {
+      const decision = await management.capability(req.actor, "connections:profiles", {
+        type: "connection_management",
+        companyId,
+        connectionId,
+        targetAgentId: effective.agentId,
+        operation: "PUT /tool-connections/:connectionId/installs",
+        requestedInstallCompanyIds: [],
+        readOnly: false,
+      }, { mutation: true });
+      return { connectionId, canInstall: decision.allowed };
+    }));
+    res.json({ ...effective, missingInstalls });
   });
 
   router.patch("/tool-profiles/:profileId", managementGuard("connections:profiles", "PATCH /tool-profiles/:profileId", { personal: true }), validate(updateToolProfileWithEntriesSchema), async (req, res) => {

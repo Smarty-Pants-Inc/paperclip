@@ -25,6 +25,7 @@ import {
   type WizardSelections,
 } from "./profile-model";
 import { useProfilesData } from "./useProfilesData";
+import { ProfileAppAccess } from "./ProfileAppAccess";
 import { WizardToolsStep } from "./WizardToolsStep";
 import { readWizardMeta, resumeStep, withWizardMeta, type WizardStep } from "./wizard-draft";
 
@@ -277,6 +278,16 @@ export function ProfileWizard({
             onToggleRoutine={toggleIn(setSelectedRoutineIds)}
             companyDefault={companyDefault}
             onCompanyDefault={setCompanyDefault}
+            appAccess={draftId && [...selectedAgentIds].map((agentId) => (
+              <ProfileAppAccess
+                key={agentId}
+                companyId={companyId}
+                profileId={draftId}
+                agentId={agentId}
+                agentName={data.maps.agentsById.get(agentId) ?? "This agent"}
+                connections={data.maps.connectionsById}
+              />
+            ))}
           />
         ) : null}
       </div>
@@ -568,7 +579,9 @@ export function StepAssign({
   onToggleRoutine,
   companyDefault,
   onCompanyDefault,
+  appAccess,
 }: {
+  appAccess: React.ReactNode;
   agents: AgentMultiSelectOption[];
   projects?: TargetOption[];
   routines?: TargetOption[];
@@ -636,8 +649,9 @@ export function StepAssign({
           }}
         />
         <p className="text-xs text-muted-foreground">
-          If an agent has several profiles, it can use anything any of them allows.
+          A profile only controls tools in apps the agent already has. It doesn't give the agent an app.
         </p>
+        {appAccess}
       </div>
 
       {(projects.length > 0 || routines.length > 0) && onToggleProject && onToggleRoutine ? (

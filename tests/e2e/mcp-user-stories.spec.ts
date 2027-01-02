@@ -43,7 +43,7 @@ async function createScout(request: APIRequestContext, companyId: string): Promi
   return { id: body.id, name: body.name };
 }
 
-function buildGatewayCallScript(connectionId: string, toolName: string, parameters: Json = {}) {
+function gatewayListScript() {
   return `
 const required = ["PAPERCLIP_API_URL", "PAPERCLIP_API_KEY", "PAPERCLIP_RUN_ID"];
 for (const key of required) {
@@ -65,6 +65,11 @@ const toolsRes = await fetch(\`\${process.env.PAPERCLIP_API_URL}/api/tool-gatewa
 });
 if (!toolsRes.ok) throw new Error(\`tools \${toolsRes.status}: \${await toolsRes.text()}\`);
 const tools = await toolsRes.json();
+`;
+}
+
+function buildGatewayCallScript(connectionId: string, toolName: string, parameters: Json = {}) {
+  return gatewayListScript() + `
 const tool = tools.find((entry) =>
   entry.connectionId === ${JSON.stringify(connectionId)}
   && (entry.upstreamToolName === ${JSON.stringify(toolName)} || entry.name === ${JSON.stringify(toolName)})
@@ -117,7 +122,7 @@ async function waitForRun(request: APIRequestContext, runId: string) {
   throw new Error(`Timed out waiting for heartbeat run ${runId}`);
 }
 
-async function startMockMcp(): Promise<MockMcpServer> {
+async function startMockMcp(withFourthTool = false): Promise<MockMcpServer> {
   const captures: MockMcpServer["captures"] = [];
   const server: Server = createServer(async (req, res) => {
     if (req.method !== "POST") {
@@ -141,6 +146,12 @@ async function startMockMcp(): Promise<MockMcpServer> {
         id: payload.id ?? null,
         result: {
           tools: [
+            ...(withFourthTool ? [{
+              name: "sheets:read_cell",
+              title: "Read sheet cell",
+              description: "Read one sheet cell.",
+              inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            }] : []),
             {
               name: "sheets:list_rows",
               title: "List sheet rows",
@@ -202,10 +213,14 @@ async function screenshot(page: Page, storyId: string, step: string) {
   await page.screenshot({ path: `${SCREENSHOT_DIR}/${storyId.toLowerCase()}-${step}.png`, fullPage: true });
 }
 
-async function seedConnectedFixture(request: APIRequestContext, label: string) {
+async function seedConnectedFixture(
+  request: APIRequestContext,
+  label: string,
+  { install = true, withFourthTool = false } = {},
+) {
   const seed = await newCompany(request, label);
   const scout = await createScout(request, seed.companyId);
-  const mock = await startMockMcp();
+  const mock = await startMockMcp(withFourthTool);
   const connect = await json<{
     connectionId: string;
     catalog: Array<{ id: string; toolName: string; riskLevel?: string | null }>;
@@ -220,7 +235,7 @@ async function seedConnectedFixture(request: APIRequestContext, label: string) {
     data: {
       enabledCatalogEntryIds: enabled,
       askFirstCatalogEntryIds: askFirst,
-      access: { agentIds: [scout.id] },
+      access: { agentIds: install ? [scout.id] : [] },
     },
   }));
   return { seed, scout, mock, connectionId: connect.connectionId };
@@ -283,6 +298,63 @@ async function expectAuditEvent(
     ),
   );
   expect(audit.events.length, `expected audit/activity row matching ${options.search}`).toBeGreaterThan(0);
+}
+
+for (const [device, width, height] of [["computer", 1280, 900], ["phone", 390, 844]] as const) {
+  test(`profile assignment distinguishes missing apps on ${device}`, async ({ page, request }) => {
+    test.setTimeout(120_000);
+    await page.setViewportSize({ width, height });
+    const { seed, scout, mock, connectionId } = await seedConnectedFixture(request, "profile", {
+      install: false, withFourthTool: true,
+    });
+    try {
+      const message = page.getByText(`${scout.name} can't use these tools yet: Sheets Fixture profile isn't given to this agent.`, { exact: true });
+      const give = page.getByRole("button", { name: `Give Sheets Fixture profile to ${scout.name}`, exact: true });
+      const gateway = async (expected: string[]) => {
+        await setScoutScript(request, scout, gatewayListScript() + `
+          const names = tools.filter(t => t.connectionId === ${JSON.stringify(connectionId)}).map(t => t.upstreamToolName).sort();
+          (await import("node:assert/strict")).deepEqual(names, ${JSON.stringify(expected)});
+        `);
+        const invoked = await invokeHeartbeat(request, scout.id);
+        await expect.poll(async () => {
+          const run = await json<HeartbeatRun>(await request.get(`/api/heartbeat-runs/${invoked.id}`));
+          return run.status;
+        }, { timeout: 30_000 }).not.toMatch(/^(queued|running)$/);
+        const run = await json<HeartbeatRun>(await request.get(`/api/heartbeat-runs/${invoked.id}`));
+        expect(run.status, run.error ?? "Gateway tool list did not match").toBe("succeeded");
+      };
+      await page.goto(`/${seed.prefix}/apps/advanced/profiles/new`);
+      await page.getByRole("textbox", { name: "Name", exact: true }).fill("Sheet tools");
+      const next = page.getByRole("button", { name: "Continue", exact: true });
+      await next.click();
+      await page.getByRole("checkbox", { name: /^All Sheets Fixture profile tools/ }).click();
+      await expect(page.getByText("Allows 4 of 4 tools")).toBeVisible();
+      await next.click();
+      await page.getByRole("button", { name: "Select agents" }).click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByRole("checkbox", { name: `Allow ${scout.name}` }).click();
+      await dialog.getByRole("button", { name: "Done" }).click();
+      await expect(message).toBeVisible();
+      await expect(give).toBeVisible();
+      await page.getByRole("button", { name: "Save profile" }).click();
+      await expect(page.getByRole("heading", { name: "Who has it" })).toBeVisible();
+      await expect(message).toBeVisible();
+      await gateway([]);
+      await give.click();
+      await expect(message).toHaveCount(0);
+      await expect(give).toHaveCount(0);
+      const four = ["sheets:delete_row", "sheets:list_rows", "sheets:read_cell", "sheets:update_cell"];
+      await gateway(four);
+
+      // Removing just the profile must not revoke the separate app grant.
+      await page.getByRole("button", { name: "Remove", exact: true }).click();
+      await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+      await expect(page.getByText("Not assigned yet", { exact: true })).toBeVisible();
+      await gateway(four);
+    } finally {
+      await mock.close();
+    }
+  });
 }
 
 test.describe.serial("MCP prod Phase 5a user-story harness", () => {

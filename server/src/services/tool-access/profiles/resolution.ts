@@ -687,6 +687,24 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     getConnectionAssignmentsForAgent,
     getEffectiveProfilesForAgent,
 
+    // An assignment can be previewed before it is active. Missing from the
+    // effective list alone doesn't mean the app needs an install (e.g. legacy
+    // connections). Apply the same boundary as the runtime, without binding it.
+    async missingProfileInstalls(
+      profile: ToolProfileWithDetails,
+      effective: ToolProfileEffectiveSummaryView,
+    ) {
+      const catalog = await loadActiveProfileCatalog(profile.companyId);
+      const { allowedCatalogIds } = resolveCatalogAccess([profile], profile.entries, catalog);
+      const available = new Set(effective.allowedTools.map((tool) => tool.id));
+      const candidates = catalog
+        .filter((tool) => allowedCatalogIds.has(tool.id) && !available.has(tool.id))
+        .map((tool) => tool.connectionId);
+      return [...await readBlockedConnectionIds(
+        profile.companyId, effective.agentId, candidates, effective.installedConnections,
+      )];
+    },
+
     getEffectiveToolAssignmentsForAgent: (companyId: string, agentId: string) =>
       resolveEffectiveProfiles(
         companyId,
