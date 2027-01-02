@@ -5849,8 +5849,11 @@ export function recoveryService(
       }
       // Resume can remove the last hold while the pause worker still owns
       // the stop. The subsequent resuming phase already waits in isAgentAwaitingSetup.
-      const waitingForResume = agent?.status === "paused" && agent.companyId === issue.companyId &&
-        ((agent.lifecycleHolds.length === 1 && agent.lifecycleHolds[0] === "manual") ||
+      // An active company's inherited pause can still be on the agent until
+      // the next projection. It does not cancel a person's manual pause.
+      const waitingForResume = company?.status === "active" && agent?.status === "paused" && agent.companyId === issue.companyId &&
+        ((agent.lifecycleHolds.includes("manual") &&
+          agent.lifecycleHolds.every(hold => hold === "manual" || hold === "company_paused")) ||
           (agent.lifecycleState === "pausing" && agent.lifecycleHolds.length === 0));
       // A person paused this agent (or stopped its run) on purpose. Escalating its
       // assigned work to `blocked` while the pause lasts fights that decision and

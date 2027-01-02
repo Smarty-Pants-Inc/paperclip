@@ -9,10 +9,12 @@ import {
   createDb, heartbeatRuns, issues, type Db,
 } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
+import { projectCompanyHolds } from "../modules/agent-lifecycle/adapters/company-policy.js";
 import { createLifecycleStore } from "../modules/agent-lifecycle/adapters/postgres.js";
 import { createLifecycleWorker } from "../modules/agent-lifecycle/application/worker.js";
 import { createAgentLifecycle, createAgentLifecycleEffects } from "../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { companyService } from "../services/companies.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
@@ -161,6 +163,46 @@ describe("assigned work across an agent pause", () => {
     if (phase === "pausing") await f.complete("pausing");
     await f.ready();
     await f.finish(0);
+  });
+
+  it.each(["pausing", "paused"] as const)("keeps manual %s work through an ordinary company resume", async phase => {
+    const f = await fixture(true);
+    if (phase === "paused") await f.complete("pausing");
+    const company = companyService(db);
+    const project = () => projectCompanyHolds(db, createAgentLifecycleEffects(), f.companyId);
+    const agent = () => db.select().from(agents).where(eq(agents.id, f.agentId)).then(rows => rows[0]);
+
+    await company.update(f.companyId, { status: "paused" });
+    await project();
+    await f.pass();
+    expect(await f.status()).toBe("todo");
+
+    // Reactivation commits before the lifecycle worker removes the inherited hold.
+    await company.update(f.companyId, { status: "active" });
+    expect(await agent()).toMatchObject({ lifecycleState: phase, lifecycleHolds: ["manual", "company_paused"] });
+    await f.pass();
+    expect.soft(await f.status()).toBe("todo");
+    expect(await f.runs()).toHaveLength(0);
+
+    await project();
+    expect((await agent())?.lifecycleHolds).toEqual(["manual"]);
+    await lifecycle.resumeAgent(f.agentId);
+    if (phase === "pausing") await f.complete("pausing");
+    await f.ready();
+    await f.finish(0);
+  });
+
+  it.each(["budget", "archive", "termination"] as const)("a manual pause does not mask %s", async stop => {
+    const f = await fixture(true);
+    if (stop === "budget") await lifecycle.pauseAgent(f.agentId, "budget");
+    if (stop === "archive") {
+      await companyService(db).update(f.companyId, { status: "archived" });
+      await projectCompanyHolds(db, createAgentLifecycleEffects(), f.companyId);
+    }
+    if (stop === "termination") await lifecycle.terminateAgent(f.agentId);
+    await f.pass();
+    expect(await f.status()).toBe("blocked");
+    expect(await f.runs()).toHaveLength(0);
   });
 
   it.each(["process", "codex_local"])("keeps a real %s assignment cancelled at execution-start", async type => {
