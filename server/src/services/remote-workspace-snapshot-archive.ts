@@ -807,7 +807,7 @@ export async function workspaceArchive(input: {
   };
   const gitObjectFiles = async (repo: string) => {
     const objects = await gitStatePath(repo, "objects");
-    const files: Array<{ path: string; identity: string[]; times: string }> = [];
+    const files: Array<{ path: string; identity: string[]; place: string }> = [];
     const visit = async (relative: string) => {
       const directory = path.join(objects, relative), entry = await fs.lstat(directory);
       if (!entry.isDirectory() || entry.isSymbolicLink() || await fs.realpath(directory) !== directory) fail("unsafe_git_link");
@@ -825,7 +825,7 @@ export async function workspaceArchive(input: {
           || /^pack\/pack-[a-f0-9]{40}(?:[a-f0-9]{24})?\.(pack|idx|promisor|rev|bitmap|keep)$/u.test(next);
         if (object) {
           if (!stat.isFile()) fail("unsafe_git_link");
-          files.push({ path: next, identity: [stat.dev, stat.ino, stat.size, stat.mode].map(String), times: `${stat.mtimeNs} ${stat.ctimeNs}` });
+          files.push({ path: next, identity: [stat.size, stat.mode].map(String), place: [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs].join(" ") });
         } else if (!stat.isFile()) {
           // The same program leaves an empty folder of this name. Nothing is lost without it.
           if (name === ".claude-sandbox-noreplace" && stat.isDirectory() && !(await fs.readdir(path.join(objects, next))).length) continue;
@@ -1041,15 +1041,16 @@ export async function workspaceArchive(input: {
         ]);
         const objectFiles = stored?.files.map(file => [file.path, file.identity]) ?? null;
         return { state: JSON.stringify([statusOut, refsOut, headOut, indexSays, config, shallow, sparse, objectFiles, operation, fence]),
-          objects: stored?.objects ?? "", times: new Map(stored?.files.map(file => [file.path, file.times])) };
+          objects: stored?.objects ?? "", places: new Map(stored?.files.map(file => [file.path, file.place])) };
       };
       // Git gives a pack or an object a new time without changing it: to compare a sparse index with a file outside the chosen
       // folders, even `git status` makes all folder lists again, and those that are there count as used. The signature runs that
-      // command itself. So a new time alone refuses nothing, but the file must still hold the bytes that were copied from it.
+      // command itself. And a sandbox that is being restored serves its files with changing file numbers, until the real disk
+      // takes over with others. So a new time or number alone refuses nothing, but the file must still hold the copied bytes.
       const assertSourceUnchanged = async (repo: string, relative: string, at: "git_copy" | "git_recheck") => {
         const before = gitSignatures.get(relative)!, now = await signature(repo), copied = copiedObjects.get(relative);
         if (now.state !== before.state) failChanged(at, "signature", relative);
-        await inParallel([...now.times].filter(([name, times]) => before.times.get(name) !== times), async ([name]) => {
+        await inParallel([...now.places].filter(([name, place]) => before.places.get(name) !== place), async ([name]) => {
           if ((await readStableFile(path.join(now.objects, name))).sha256 !== copied?.get(name)) failChanged(at, "signature", relative);
         });
       };
