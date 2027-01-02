@@ -20,8 +20,8 @@ function gate() {
   return { open, opened };
 }
 
-/** The scripted provider: one turn with the final text "Done." and an accepted report. */
-function completingBackend(db: ReturnType<typeof createDb>): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
+/** The scripted provider: one turn with the final text "Done.", if `says` has no other for its run, and an accepted report. */
+function completingBackend(db: ReturnType<typeof createDb>, says: (runId: string) => string): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
   return execution => {
     let identity: NativeRunIdentity;
     let sourceInstanceId = "";
@@ -50,7 +50,7 @@ function completingBackend(db: ReturnType<typeof createDb>): NonNullable<Heartbe
           schemaVersion: 1, priority: 0, emittedAt: new Date().toISOString(), eventType, payload,
         });
         yield event(1, "turn.started", {});
-        yield event(2, "item.completed", { kind: "agentMessage", channel: "final", text: "Done." });
+        yield event(2, "item.completed", { kind: "agentMessage", channel: "final", text: says(identity.runId) });
         turn = Promise.withResolvers<string>();
         yield event(3, "turn.completed", { status: "completed" });
       },
@@ -87,9 +87,10 @@ describe.skipIf(!support.supported)("the answer to a promoted message shows on t
   let onTurn: (runId: string) => Promise<void>;
   let beforeReport: (runId: string) => Promise<void>;
   let waitsFor: "response_wake" | "monitor";
+  let says: (runId: string) => string;
 
   const backend: () => NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = () => (execution, context) => {
-    const scripted = completingBackend(db)(execution, context);
+    const scripted = completingBackend(db, runId => says(runId))(execution, context);
     // A warm session serves the next run too, so the run is the one attached now.
     const script = (session: Awaited<ReturnType<typeof scripted.openSession>>) => ({
       ...session,
@@ -124,6 +125,7 @@ describe.skipIf(!support.supported)("the answer to a promoted message shows on t
     onTurn = async () => {};
     beforeReport = async () => {};
     waitsFor = "response_wake";
+    says = () => "Done.";
     userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Task owner", email: `${userId}@example.invalid`,
       createdAt: new Date(), updatedAt: new Date() });
@@ -246,6 +248,9 @@ describe.skipIf(!support.supported)("the answer to a promoted message shows on t
   // A message that a Stop gave back is saved with the source "issue" (person-stop-before-turn.ts).
   it("answers a message saved after a Stop once", async () => {
     const issueId = await task();
+    // Each turn writes a text of its own, so a text that stands there twice can't pass for the other turn's.
+    let started: string | undefined;
+    says = runId => runId === (started ??= runId) ? "I've started on the report." : "Done.";
     const runId = await promotedBehindARun(issueId, commentId => db.insert(agentWakeupRequests).values({ companyId, agentId,
       source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
       requestedByActorType: "user", requestedByActorId: userId, idempotencyKey: `person-stop-postpress:${randomUUID()}:${commentId}`,
@@ -255,13 +260,14 @@ describe.skipIf(!support.supported)("the answer to a promoted message shows on t
     await heartbeat.resumeDeferredExecutionReceipts({ companyId });
     await quiet();
     // The run before hers had no message to answer. Since it ends waiting, its own closing message shows, too.
-    const replies = await db.select({ runId: issueComments.createdByRunId }).from(issueComments)
-      .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "agent")));
+    const replies = await db.select({ runId: issueComments.createdByRunId, body: issueComments.body }).from(issueComments)
+      .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "agent")))
+      .orderBy(issueComments.createdAt);
     const ran = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
     const [before, ...more] = ran.filter(run => run.id !== runId);
     expect(more, "nothing else ran").toEqual([]);
-    expect(replies.filter(reply => reply.runId === runId), "her message is answered once").toHaveLength(1);
-    expect(replies.filter(reply => reply.runId !== runId)).toEqual([{ runId: before!.id }]);
+    expect(replies, "her message is answered once").toEqual([
+      { runId: before!.id, body: "I've started on the report." }, { runId, body: "Done." }]);
   }, 60_000);
 });

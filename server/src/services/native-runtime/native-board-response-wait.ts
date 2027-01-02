@@ -34,6 +34,16 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+/** Fork: how the server's own report of a wait goes on (`nativeGovernedWaitResult`). A report that an agent wrote never says exactly this. */
+export const SERVER_WAIT_CONTINUATION = "Resume from the resolved interaction response without repeating prior work.";
+
+/** Fork: the card that the server's own report of a wait names. Null for a report that an agent wrote. */
+export function serverWaitCardId(result: unknown): string | null {
+  const continuation = record(record(result).continuation);
+  return continuation.summary === SERVER_WAIT_CONTINUATION
+    ? /^interaction-response:(.+)$/.exec(String(continuation.idempotencyKey))?.[1] ?? null : null;
+}
+
 const COMMENT_WAKE_REASONS = ["issue_commented", "issue_reopened_via_comment"];
 
 /** Match only the wake directly admitted for this run, not copied wake context.

@@ -35,7 +35,8 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { answerCustody } from "../question-response-delivery.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, nativeInteractionResponsePath, pendingNativeGovernance } from "./native-governance.js";
+import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, nativeInteractionResponsePath, pendingNativeGovernance, waitIsOver, waitingTurnPresentsAnswer } from "./native-governance.js";
+import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -1248,6 +1249,9 @@ export async function materializeCommittedSteeredChatReplies(
     () => recoverCommittedNativeChatResponseInScope(db, { ...scope, steeredRepliesOnly: true }));
 }
 
+/** Fork: how long after its end a waiting turn's closing message may still be posted by a server that takes the posting up again. */
+const WAITING_REPLY_WINDOW_MS = 24 * 60 * 60_000;
+
 async function recoverCommittedNativeChatResponseInScope(
   db: Db,
   input: { companyId: string; issueId: string; runId: string; onlyWhenDue?: boolean; steeredRepliesOnly?: boolean },
@@ -1462,22 +1466,26 @@ async function recoverCommittedNativeChatResponseInScope(
       // which a post-result failure such as copy-back can skip.
       const externalChatContext = isExternalChatPresentationContext(run.contextSnapshot);
       const externalChatTaskReply = !conversation && externalChatContext;
-      const boardResponseTaskReply = !conversation && !externalChatContext &&
+      const yieldedTask = !conversation && !externalChatContext &&
         result.reportedWorkDisposition === "yielded" &&
-        terminal.reportedWorkDisposition === "yielded" &&
-        await boardResponseWaitPresentsAnswer({
-          db: tx,
-          companyId: input.companyId,
-          issueId: input.issueId,
-          runId: run.id,
-          agentId: run.agentId,
-          finalizationPhase: coordinator.phase,
-          finalizationReasonCode: decision.reasonCode,
-        });
+        terminal.reportedWorkDisposition === "yielded";
+      const wait = {
+        db: tx,
+        companyId: input.companyId,
+        issueId: input.issueId,
+        runId: run.id,
+        agentId: run.agentId,
+        finalizationPhase: coordinator.phase,
+        finalizationReasonCode: decision.reasonCode,
+      };
+      const boardResponseTaskReply = yieldedTask && await boardResponseWaitPresentsAnswer(wait);
+      // Fork: the same rule for a waiting turn's closing message as on the live path. After a day it would read as said today.
+      const waitingTaskReply = yieldedTask && run.finishedAt.getTime() > Date.now() - WAITING_REPLY_WINDOW_MS &&
+        !nativeRunTurnStopRequested(run.resultJson) && await waitingTurnPresentsAnswer(wait);
       const ordinaryTaskReply = (!conversation || (currentConversation && !externalChatContext)) &&
         ((result.reportedWorkDisposition === "done" && terminal.reportedWorkDisposition === "done") ||
           (!conversation && result.reportedWorkDisposition === "needs_review" && terminal.reportedWorkDisposition === "needs_review") ||
-          boardResponseTaskReply ||
+          boardResponseTaskReply || waitingTaskReply ||
           // A conversation turn can yield while an approval, an execution
           // stage or a blocker holds its task; it still answered the person.
           (currentConversation && result.reportedWorkDisposition === "yielded" && terminal.reportedWorkDisposition === "yielded"));
@@ -1542,7 +1550,7 @@ async function recoverCommittedNativeChatResponseInScope(
         }
         // Like live completion, a done task can answer with its accepted summary alone. Never promote
         // progress or a compatibility field from the interrupted run to the missing final message.
-        if (!finalAgentMessage && !savedTaskAnswer && !blockedTaskReply && !boardResponseTaskReply) return false;
+        if (!finalAgentMessage && !savedTaskAnswer && !blockedTaskReply && !boardResponseTaskReply && !waitingTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
           clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId, deletedAt: issueComments.deletedAt })
           .from(issueComments).where(and(
@@ -1568,6 +1576,10 @@ async function recoverCommittedNativeChatResponseInScope(
             db: tx, ...input, finalizationPhase: coordinator.phase, finalizationReasonCode: decision.reasonCode,
           }),
           boardResponseTurnFinished: boardResponseTaskReply,
+          waitingTurnFinished: waitingTaskReply,
+          waitIsOver: (boardResponseTaskReply || waitingTaskReply) && await waitIsOver({ ...wait, result }),
+          finalTextAsSaved: (boardResponseTaskReply || waitingTaskReply) && finalAgentMessage && mayContainInventedHostLink(finalAgentMessage.text)
+            ? relativizeInventedHostLinks(finalAgentMessage.text, { companyPrefix: issue.identifier?.split("-")[0] ?? null, ownOrigin: instancePublicOrigin() }) : null,
           interactionOwnsResponse: conversation && await hasChatRunOwnedProviderInteraction(tx, input),
           existingComment,
           finalAgentMessage,
@@ -1667,6 +1679,14 @@ async function recoverCommittedNativeChatResponseInScope(
             })}::jsonb`, updatedAt: new Date(),
           }).where(eq(heartbeatRuns.id, run.id));
           settledWithoutReply = true;
+          return false;
+        }
+        if ((boardResponseTaskReply || waitingTaskReply) && resolved.decision.commentAction === "none") {
+          // Fork: a waiting turn that left nothing to post. Recorded once, as on the live path, or every sweep asks again.
+          await tx.update(heartbeatRuns).set({
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: resolved.decision })}::jsonb`,
+            updatedAt: new Date(),
+          }).where(eq(heartbeatRuns.id, run.id));
           return false;
         }
         if (!resolved.text || resolved.decision.commentAction !== "create" || await tooLateToPost()) return false;

@@ -317,6 +317,7 @@ import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, lockNativeRunnerCheckpointOwner, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointError, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, registeredNativeRunnerCheckpointOwner, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { SERVER_WAIT_CONTINUATION } from "./native-board-response-wait.js";
 import { REMOTE_CONTROLLER_LEASE_MS, REMOTE_RUNNER_RECONNECT_GRACE_MS, localRunnerProcessReconnectGraceMs } from "./native-runner-recovery-contract.js";
 import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
 import { basename, dirname, join, posix, resolve } from "node:path";
@@ -4134,8 +4135,7 @@ export function nativeGovernedWaitResult(input: {
     artifacts: [{ kind: "issue_thread_interaction", ref: interactionRef }],
     continuation: {
       kind: "response_wake",
-      summary:
-        "Resume from the resolved interaction response without repeating prior work.",
+      summary: SERVER_WAIT_CONTINUATION,
       idempotencyKey: `interaction-response:${input.interaction.id}`,
     },
   };
