@@ -8024,8 +8024,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             if (admission.kind === "deferred") {
               if (replyUser) await recheckDeferredQuota();
-              // Fork: an open page read the task before this wait was saved. Tell it to read again, so it can say why.
-              if (opts.requestedByActorType === "user" && wakeCommentId) afterTransactionCommit(() => publishQueuedCommentsUpdated(issue.id));
               onReceiptSaved?.();
               return { kind: "deferred" as const, admitted: true };
             }
