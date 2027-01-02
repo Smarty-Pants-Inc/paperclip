@@ -33,7 +33,9 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
   cases.push({ where: "task", next: "allocation timeout, late message" }, { where: "chat", next: "allocation timeout, late message" });
   // Through the real comment route. In a task a comment withdraws the waiting retry and starts a run of its own.
   cases.push({ where: "task", next: "comment" }, { where: "chat", next: "comment" }, { where: "task", next: "comment, then no sandbox" },
-    { where: "task", next: "comment, save lost" }, { where: "task", next: "comment, work recorded" }, { where: "task", next: "comment, save lost at launch" });
+    { where: "task", next: "comment, save lost" }, { where: "task", next: "comment, work recorded" }, { where: "task", next: "comment, save lost at launch" },
+    { where: "task", next: "comment, attempt for other person" }, { where: "task", next: "comment, attempt revoked" },
+    { where: "task", next: "retry stopped, comment" });
   // None of these moves the saved pointer or the task's checkout. Each must still end at the board.
   cases.push({ where: "task", next: "allocation timeout then later run" }, { where: "task", next: "allocation timeout then run at launch" },
     { where: "task", next: "allocation timeout then other person" }, { where: "chat", next: "allocation timeout twice, wake cancelled" });
@@ -153,10 +155,10 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
           if (method === "environmentAcquireLease" && !changed) await invalidate();
         };
       }
-      const comment = next.startsWith("comment"), timeout = comment || next.startsWith("allocation timeout");
+      const comment = next.startsWith("comment") || next === "retry stopped, comment", timeout = comment || next.startsWith("allocation timeout");
       const failures = next.startsWith("allocation timeout twice") ? 2 : timeout ? 1 : 0;
       const withdrawn = next.startsWith("allocation timeout then") || next.endsWith("wake cancelled")
-        || comment && /save lost|work recorded/.test(next);
+        || comment && /save lost|work recorded|attempt/.test(next);
       const loseSave = () => db.update(nativeHarnessBackups).set({ status: "superseded" }).where(eq(nativeHarnessBackups.runId, first!.id));
       const write = async (body: string) => {
         const app = express().use(express.json(), (req, _res, go) => {
@@ -223,8 +225,14 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
           if (next === "comment, work recorded") await db.update(heartbeatRuns).set({
             resultJson: sql`${heartbeatRuns.resultJson} || '{"firstTurnDispatchCommitted":true}'::jsonb`,
           }).where(eq(heartbeatRuns.id, fallen.id));
+          if (next === "comment, attempt for other person") await db.update(heartbeatRuns).set({ responsibleUserId: "someone-else" }).where(eq(heartbeatRuns.id, empty.id));
+          if (next === "comment, attempt revoked") await db.update(heartbeatRuns).set({
+            resultJson: sql`${heartbeatRuns.resultJson} || '{"executionCancellation":{"state":"requested"}}'::jsonb`,
+          }).where(eq(heartbeatRuns.id, empty.id));
+          // A Stop withdrew this retry, no comment did. What comes next owes it nothing.
+          if (next === "retry stopped, comment") await heartbeat.cancelRun(rows[3 + attempt]!.id, "Stopped");
           const before = t.provider.before!;
-          if (next.includes(", then no sandbox") || next.endsWith("at launch")) t.provider.before = async (method, id) => {
+          if (next === "comment, then no sandbox" || next.endsWith("at launch")) t.provider.before = async (method, id) => {
             await before(method, id);
             if (method !== "environmentAcquireLease") return;
             t.provider.before = before;
@@ -264,7 +272,7 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         expect(await t.heard("And May.")).toBe(0);
         expect(await t.heard("Check April too.")).toBe(0);
         if (comment) {
-          // The task isn't a dead end: what the person writes next is the decision. Everything is heard once, in a new conversation.
+          // The task isn't a dead end: what the person writes next is the decision. Everything is heard once.
           await write("And June.");
           await expect.poll(async () => {
             await files();
@@ -272,7 +280,12 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
             await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 120_000));
             return (await t.drain()).at(-1)!.status;
           }, { timeout: 120_000, interval: 1_000 }).toBe("succeeded");
-          expect(await t.turns()).toHaveLength(2);
+          const turns = await t.turns();
+          expect(turns).toHaveLength(2);
+          // With the save whole and no work found, their decision can still go on in the saved conversation. Otherwise a new one starts.
+          const same = next.startsWith("comment, attempt");
+          expect(turns[1]!.before).toBe(same ? 1 : 0);
+          expect(turns[1]!.thread === turns[0]!.thread).toBe(same);
           for (const words of ["Check April too.", "And May.", "And June."]) expect(await t.heard(words)).toBe(1);
         }
         return;

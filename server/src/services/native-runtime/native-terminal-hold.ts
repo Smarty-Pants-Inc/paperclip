@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, inArray, isNull, ne, notExists, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
@@ -173,27 +173,27 @@ async function explicitOpening(db: Db, binding: RunBinding): Promise<KeptPiCrash
 /** A wake can demand an exact resume, but only a committed delivery or explicit message can authorize one.
  * In particular an unrelated wake naming a resolved hold cannot use its predecessor. */
 export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
-  const { allocationRetryChain, onlyStartsSince } = await import("./unadmitted-opening.fork.js");
+  const { allocationRetryChain, onlyStartsSince, withdrawnRetry } = await import("./unadmitted-opening.fork.js");
   const direct = await deliveredCrash(db, binding);
   if (direct) return !direct.stoppedOpening || await onlyStartsSince(db, binding, direct.sourceRunId, [binding.runId]) ? direct : null;
   // A transient failure to get a replacement has no Pi checkpoint. Keep the
   // scheduler's immediate parent for accounting, not as the source of the save.
-  const chain = await allocationRetryChain(db, binding);
-  const first = { ...binding, runId: chain?.at(-1) ?? binding.runId };
-  const delivered = chain && await deliveredCrash(db, first), kept = delivered ?? await boundOpening(db, first);
-  return kept?.stoppedOpening && await onlyStartsSince(db, binding, kept.sourceRunId, chain ?? [binding.runId], !delivered)
-    ? { ...kept, runId: binding.runId } : null;
-}
-
-// The run was bound to this opening when it started (openingToContinue). The mark alone proves nothing.
-async function boundOpening(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
-  const context = heartbeatRuns.contextSnapshot;
-  const [run] = await db.select({ opening: sql<string | null>`${context}->>'stoppedOpeningRunId'` }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.id, binding.runId),
-    isNull(heartbeatRuns.scheduledRetryReason), sql`${context}->'requireSameSession' = 'true'::jsonb and ${context}->>'issueId' = ${binding.issueId}`));
-  if (!run?.opening || await messageOpeningPolicy(db, { ...binding, runId: run.opening }) !== "exact") return null;
-  const kept = await personsPiCrash(db, binding, run.opening);
-  return kept ? { ...kept, stoppedOpening: true } : null;
+  // A comment can withdraw such a retry, and the run in its place can fail the same way. Walk back over both, attempt by attempt.
+  const starts: string[] = [], replacing: string[] = [];
+  let retry: string | null = null;
+  do {
+    const chain: string[] | null = await allocationRetryChain(db, { ...binding, runId: retry ?? binding.runId }, retry !== null);
+    if (retry && !chain) return null;
+    starts.push(...chain ?? [binding.runId]);
+    const first = { ...binding, runId: starts.at(-1)! }, kept = chain && await deliveredCrash(db, first);
+    if (kept) {
+      for (const runId of replacing) if (!await actsForSamePerson(db, { ...binding, runId }, kept.sourceRunId)) return null;
+      return kept.stoppedOpening && await onlyStartsSince(db, binding, kept.sourceRunId, starts) ? { ...kept, runId: binding.runId } : null;
+    }
+    retry = await withdrawnRetry(db, first, first.runId === binding.runId ? ["queued", "claimed"] : ["failed"]);
+    replacing.push(first.runId);
+  } while (retry && replacing.length < 2);
+  return null;
 }
 
 async function deliveredCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
