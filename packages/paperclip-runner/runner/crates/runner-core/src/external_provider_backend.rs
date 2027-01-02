@@ -422,8 +422,10 @@ impl State {
             "commentary"
         };
         // Core selects the final chat reply by kind and channel. Emit one
-        // canonical item for new Grok messages, preserving prior event receipts.
-        let payload = if self.codec()? == ExternalProviderCodec::Grok {
+        // canonical item for every final reply, so a long one is kept whole, and
+        // for new Grok messages, preserving prior event receipts. Muse and Dot
+        // progress stays nested: a progress channel can reach connected chats.
+        let payload = if final_answer || self.codec()? == ExternalProviderCodec::Grok {
             json!({
                 "provider": self.descriptor.kind, "itemId": id, "kind": "agentMessage",
                 "status": "completed", "channel": if final_answer { "final" } else { "progress" },
