@@ -1,5 +1,6 @@
 import { attentionRunHistory } from "../services/attention-provider-limits.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import { finishedWork } from "../services/finished-work.fork.js";
 import { Router, type Request } from "express";
 import type { Db } from "@paperclipai/db";
 import {
@@ -99,6 +100,14 @@ export function attentionRoutes(
     const taskIndex = await svc.taskIndex(companyId, { userId: req.actor.userId, actor: req.actor, timing });
     res.setHeader("Server-Timing", timing.header());
     res.json(taskIndex);
+  });
+
+  router.get("/companies/:companyId/attention/finished", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
+    res.json(await finishedWork(db, companyId, req.actor.userId, await issueReadSqlCondition(db, req.actor)));
   });
 
   router.get("/companies/:companyId/attention/run-history", async (req, res) => {

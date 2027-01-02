@@ -13,6 +13,8 @@ const workers = Number.parseInt(process.env.PAPERCLIP_E2E_WORKERS ?? "", 10)
 const chromium = base.projects?.[0] ?? {};
 // Each invocation in one job gets its own report and results folders: Playwright's HTML reporter
 // empties its folder when a run finishes, and every run empties its outputDir when it starts.
+// Until January 4, 2027, the server would leave out everything finished so far (server/src/services/finished-work.fork.ts).
+process.env.PAPERCLIP_FINISHED_WORK_SINCE ??= "2026-01-01T00:00:00Z";
 const RUN = (process.env.FORK_JOURNEYS_RUN ?? "all").replace(/[^a-z0-9-]/gi, "");
 const reporter = (Array.isArray(base.reporter) ? base.reporter : []).map((entry): ReporterDescription =>
   entry[0] === "html" ? ["html", { open: "never", outputFolder: `./playwright-report-fork-${RUN}` }] : entry);

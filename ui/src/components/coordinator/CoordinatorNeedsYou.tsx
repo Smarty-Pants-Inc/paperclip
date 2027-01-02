@@ -55,6 +55,8 @@ import { CoordinatorReviewPanel, needsYouArtifact, needsYouArtifactLabel, needsY
 import { BlockedTaskCardBody, RecoveryCardBody, ReviewTaskCardBody } from "./NeedsYouCardBodies";
 import { NEEDS_YOU_SECTIONS, NeedsYouAnchor, NeedsYouPanelRow, isPlainPrimaryClick, needsYouSection, type NeedsYouSection } from "./NeedsYouCardKit";
 import { attentionOccurrence, useEndedProblems } from "./useEndedProblems";
+import { ReadyToLookAt } from "./ReadyToLookAt.fork";
+import { useReadyToLookAt } from "@/hooks/useFinishedWork.fork";
 import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskLink, NeedsYouTypeLabel, needsYouTaskRef } from "./NeedsYouCardParts";
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -429,6 +431,9 @@ export function CoordinatorNeedsYou() {
   const agentFilter = agentMap.has(activeAgentId) ? activeAgentId : "";
   const projectFilter = waitingOpen ? waitingFilters.projectId : toolbar.project?.id ?? "";
   const groupBy = toolbar.groupBy;
+  // Fork: finished work the person asked for, above the cards of their own view.
+  const ready = useReadyToLookAt(selectedCompanyId, userId, !historyOpen && !waitingOpen && (view === "mine" || (view === "all" && (!forUserId || forUserId === userId))),
+    { query, agentId: agentFilter, projectId: projectFilter });
   const recentItems = useMemo(() => recentDecisionReceipts(recent.data?.items ?? [], now), [recent.data, now]);
   const settlingIds = useMemo(() => new Set(settling.map(item => `${item.sourceKind}:${item.subject.id}`)), [settling]);
   const pendingItems = useMemo(() => {
@@ -913,6 +918,7 @@ export function CoordinatorNeedsYou() {
       </div>
     </div>
     {folders}
+    <ReadyToLookAt ready={ready} alone={!feedWaiting && currentItems.length === 0} companyId={selectedCompanyId} userId={userId} agentMap={agentMap} />
     {feed.data && !waitingOpen && summarySections.length > 0 ? <p className="text-sm text-muted-foreground" data-needs-you-summary>
       {summarySections.map((section, index) => {
         const label = NEEDS_YOU_SECTIONS[section].title.toLocaleLowerCase();
@@ -922,7 +928,7 @@ export function CoordinatorNeedsYou() {
     {keepsSummaryRoom ? <p className="text-sm" aria-hidden="true">{"\u00a0"}</p> : null}
     {feedWaiting ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Loading decisions…</p> : null}
     {feedView.kind === "error" ? <QueryErrorState error={feedView.error} onRetry={feedView.retry} /> : null}
-    {!feedWaiting && feedView.kind !== "error" && currentItems.length === 0 && (
+    {!feedWaiting && feedView.kind !== "error" && currentItems.length === 0 && (!ready || (ready.tasks?.length === 0 && !ready.error)) && (
       staleItems.length || snoozedItems.length
         ? <p className="py-8 text-center text-sm text-muted-foreground">{staleItems.length ? "No current cards. Stale cards are below." : "No archived cards. Snoozed cards are below."}</p>
         : <EmptyState placement="upper" message={pendingItems.length ? "No open decisions match these filters." : waitingOpen ? "Nothing is waiting." : view === "mine" && feed.data?.waitingCount ? `You’re caught up. ${feed.data.waitingCount} ${feed.data.waitingCount === 1 ? "item is" : "items are"} waiting.` : EMPTY_VIEW_TEXT[view]} />
