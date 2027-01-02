@@ -1,4 +1,4 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, managedAgentProfiles } from "@paperclipai/db";
 
@@ -11,6 +11,7 @@ import {
   computeQualifiedProfileRevision,
   isQualifiedProfileRevision,
 } from "./provider-profile-qualification.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 
 export const CLAUDE_MANAGED_BETA_VERSION = "managed-agents-2026-04-01" as const;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -206,23 +207,22 @@ export function managedAgentProfileService(db: Db) {
       : null;
     assertQualifiedRevisionUnchanged(existing, qualifiedRevision);
 
-    const secret = await db
-      .select({ id: companySecrets.id })
-      .from(companySecrets)
-      .where(and(
-        eq(companySecrets.companyId, companyId),
-        eq(companySecrets.id, apiKeySecretId),
-        eq(companySecrets.scope, "company"),
-        eq(companySecrets.status, "active"),
-        // A connection's sign-in token is named only by that connection, at
-        // its own token path: a profile that held it would keep a reconnect
-        // from rotating it in place, and the token it replaced would outlive
-        // the connection once the profile moved to another key. The key the
-        // profile names already may stay: a connection can have named it since.
-        existing?.apiKeySecretId === apiKeySecretId ? undefined : isNoSignInToken(companySecrets.id, companyId),
-      ))
-      .limit(1);
-    if (!secret[0]) throw unprocessable("Managed Agent API-key secret reference is invalid");
+    const usableSecret = and(
+      eq(companySecrets.companyId, companyId),
+      eq(companySecrets.id, apiKeySecretId),
+      eq(companySecrets.scope, "company"),
+      eq(companySecrets.status, "active"),
+      // A connection's sign-in token is named only by that connection, at
+      // its own token path: a profile that held it would keep a reconnect
+      // from rotating it in place, and the token it replaced would outlive
+      // the connection once the profile moved to another key. The key the
+      // profile names already may stay: a connection can have named it since.
+      existing?.apiKeySecretId === apiKeySecretId ? undefined : isNoSignInToken(companySecrets.id, companyId),
+    );
+    const secret = await db.select({ id: companySecrets.id }).from(companySecrets).where(usableSecret).limit(1);
+    const invalidSecret = () => unprocessable("Managed Agent API-key secret reference is invalid");
+    if (!secret[0]) throw invalidSecret();
+    const [{ id: savedSecretId }] = secret;
 
     const values = {
       companyId,
@@ -235,7 +235,9 @@ export function managedAgentProfileService(db: Db) {
       betaVersion: CLAUDE_MANAGED_BETA_VERSION,
       defaultModel,
       defaultMaxListCostCents,
-      apiKeySecretId,
+      // Asked again by the write itself, which holds the secret until it's saved:
+      // a secret that is being removed by now gives null, which the column refuses.
+      apiKeySecretId: sql<string>`(select ${companySecrets.id} from ${companySecrets} where ${usableSecret} for key share)`,
       enabled: input.enabled,
       retentionAcknowledged: input.retentionAcknowledged,
       qualification,
@@ -251,10 +253,15 @@ export function managedAgentProfileService(db: Db) {
       .values(values)
       .onConflictDoUpdate({
         target: [managedAgentProfiles.companyId, managedAgentProfiles.profileKey],
-        set: values,
+        set: { ...values, apiKeySecretId: sql`excluded.api_key_secret_id` },
       })
-      .returning();
-    return row!;
+      .returning()
+      .catch((error: unknown) => {
+        if (postgresErrorCode(error) === "23502") throw invalidSecret();
+        throw error;
+      });
+    // The id that was just saved. A test's stand-in database gives back the expression above instead.
+    return { ...row!, apiKeySecretId: savedSecretId };
   }
 
   return { list, get, requireQualified, upsert };
