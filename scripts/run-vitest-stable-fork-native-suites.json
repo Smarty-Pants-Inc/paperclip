@@ -139,6 +139,7 @@
   "server/src/__tests__/native-terminal-hold-saved-work-owner.fork.integration.test.ts",
   "server/src/services/native-runtime/ended-sandbox-probe.fork.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-hold.fork.integration.test.ts",
+  "server/src/services/native-runtime/stalled-saving-no-card.fork.integration.test.ts",
   "server/src/services/native-runtime/steer-acceptance-open.fork.integration.test.ts",
   "server/src/services/native-runtime/steer-late-receipt.fork.integration.test.ts",
   "server/src/services/native-runtime/another-model-real-runner.fork.integration.test.ts",

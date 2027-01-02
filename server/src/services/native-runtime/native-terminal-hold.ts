@@ -24,7 +24,26 @@ export const UNVERIFIED_PROVIDER_FAILURE = "provider_failure_meaning_unverified"
 export { NATIVE_PROVIDER_CRASH_HOLD_CAUSE };
 /** A terminal failure whose failure transaction also records the system's save of that run's files. */
 export const NATIVE_SAVED_WORK_HOLD_CAUSES = ["native_provider_terminal_failed", "native_session_retry_exhausted",
-  "native_restart_recovery_blocked"] as const;
+  "native_restart_recovery_blocked", "native_event_replay_conflict"] as const;
+/** The words of the Runner's own error, for a wrapper that kept only its text (native-session-backend.ts, NativeSessionProtocolIntegrityError). */
+const COMMIT_STALLED_TEXT = /\bnative_event_replay_conflict: runner_event_commit_stalled: /;
+/** Fork: the server kept failing to save the Runner's events, so it ended the run. The typed error, or its words, anywhere in the cause chain. */
+function isRunnerEventCommitStalled(error: unknown, depth = 0): boolean {
+  if (!error || typeof error !== "object" || depth > 5) return false;
+  const { code, reason, message, cause } = error as Record<string, unknown>;
+  return (code === "native_event_replay_conflict" && reason === "runner_event_commit_stalled")
+    || (typeof message === "string" && COMMIT_STALLED_TEXT.test(message))
+    || isRunnerEventCommitStalled(cause, depth + 1);
+}
+/**
+ * Whether the hold of this failure stays the system's while its save of the run can act. `native_event_replay_conflict` is the
+ * code of several failures, and only stalled saving is one of these: after a stale backup a person decides, and an event that
+ * came again with other content keeps its card.
+ */
+export function isSavedWorkFailure(failureCode: string, error: unknown): boolean {
+  return (NATIVE_SAVED_WORK_HOLD_CAUSES as readonly string[]).includes(failureCode)
+    && (failureCode !== "native_event_replay_conflict" || isRunnerEventCommitStalled(error));
+}
 /** Evidence of a hold whose run left the task's saved files exactly as they were, so no save was recorded beside it. */
 export const WORKSPACE_UNCHANGED_KEY = "workspaceUnchanged";
 export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
