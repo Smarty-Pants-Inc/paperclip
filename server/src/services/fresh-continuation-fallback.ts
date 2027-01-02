@@ -18,6 +18,7 @@ import { taskHistoryReadsForRun, undeliveredLegacyUserCommentIds, undeliveredPer
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { finalizationEnded, stoppedExecutionProven } from "./superseded-review-stop.js";
@@ -453,9 +454,10 @@ export async function restartInputChangesPerson(db: Db, input: {
 }
 
 // Fork: the no-waiting-input decision and its delivery must see the same receipts.
+// An answer a Stop handed back is none: only its own person's next message takes it, so it continues nothing by itself.
 export function waitingPersonReceipt(companyId: string, issueId: string) {
   return and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`);
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, notStopHeldAnswer);
 }
 
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;

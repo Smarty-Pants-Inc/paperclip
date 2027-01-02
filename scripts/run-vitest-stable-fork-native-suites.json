@@ -68,6 +68,7 @@
   "server/src/services/native-runtime/native-authority-epoch-archive.fork.integration.test.ts",
   "server/src/services/native-runtime/native-failed-first-run-session-continuity.fork.integration.test.ts",
   "server/src/services/heartbeat/restart-recovery-kept-conversation.fork.integration.test.ts",
+  "server/src/services/heartbeat/stop-held-answer-recovery.fork.integration.test.ts",
   "server/src/__tests__/handoff-after-restart.fork.integration.test.ts",
   "server/src/__tests__/per-turn-restart.fork.integration.test.ts",
   "server/src/services/heartbeat/recovery-checkpoint-writer.fork.integration.test.ts",
