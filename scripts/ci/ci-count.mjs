@@ -34,6 +34,9 @@ const JOURNEY_CONFIGS = JSON.parse(readFileSync(new URL('../../tests/e2e/native-
 const GATE = /^(?:suite \/ )?Full-suite plan$/;
 const BROWSER = /^tests\/e2e\/.+\.(?:spec|journey|config)\.ts$/;
 const PLAN = 'ci-count: browser plan ';
+// Count start reserves this nested workflow for advisory comparisons. Only
+// the trial signer reads its results; they cannot supply original evidence.
+const originalJob = job => !job.name.startsWith('suite / repeat / ');
 const changesGate = file => /^\.github\/workflows\/(?:count-start|fix-line-ci|e2e-native)\.yml$/.test(file);
 
 // Count the CI inventory even when the reader runs locally. The gate program and the lists are from the line.
@@ -324,6 +327,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
   // The workflow supplies its gate. By hand, count a full run unless count-start skipped the suite itself.
   const full = !!pr || (process.env.FULL_CI !== 'false' && !jobs.some(job => job.name === 'suite' && job.conclusion === 'skipped'));
   const plan = confirmedPlan(jobs, pr);
+  jobs = jobs.filter(originalJob);
   const off = ownTests.length || jobs.some(job => GATE.test(job.name) && job.log?.includes('ci-count: server plan '))
     ? disabledTests() : new Set();
   const changed = Array.isArray(pr?.files) ? pr.files.filter(file => BROWSER.test(file)) : [];
@@ -502,7 +506,7 @@ async function main() {
     }
   }
   // A file skipped by a general lane can have a real result in a dedicated job, even when that job is green.
-  const wanted = listed.filter(job => job.conclusion === 'failure' || job.conclusion === 'success');
+  const wanted = listed.filter(originalJob).filter(job => job.conclusion === 'failure' || job.conclusion === 'success');
   for (let index = 0; index < wanted.length; index += 6) {
     await Promise.all(wanted.slice(index, index + 6).map(async (job) => {
       job.log = await jobLog(`repos/${repo}/actions/jobs/${job.id}/logs`).catch((error) => { job.logError = String(error.stderr || error.message).trim().slice(0, 120); return ''; });
