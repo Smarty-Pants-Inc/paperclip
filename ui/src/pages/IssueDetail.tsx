@@ -70,6 +70,8 @@ import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTa
 import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromNote";
 import { EmailThreadProvider } from "../components/EmailMessageCard";
 import { TaskTranscriptAgents } from "../components/task-chat/TaskChatBubble";
+import { PersonDeleteContext, type PersonDelete } from "../context/PersonDeleteContext";
+import { useDeleteTask } from "../components/person-delete/useDeleteTask";
 const LazyEmailTaskActivity = lazy(() =>
   import("../components/EmailTaskActivity").then((m) => ({
     default: m.EmailTaskActivity,
@@ -416,6 +418,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Trash2,
   ScanEye,
   Flag,
   FileCode2,
@@ -1333,6 +1336,7 @@ interface InboxMobileToolbarProps {
   onCopy: () => void;
   onProperties: () => void;
   onHide: () => void;
+  onDelete: (() => void) | undefined;
 }
 
 function InboxMobileToolbar({
@@ -1345,6 +1349,7 @@ function InboxMobileToolbar({
   onCopy,
   onProperties,
   onHide,
+  onDelete,
 }: InboxMobileToolbarProps) {
   const navigate = useNavigate();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1421,6 +1426,18 @@ function InboxMobileToolbar({
                 Hide this task
               </button>
             )}
+            {issueIdProp && onDelete ? (
+              <button
+                className="flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-destructive"
+                onClick={() => {
+                  onDelete();
+                  setMenuOpen(false);
+                }}
+              >
+                <Trash2 className="h-3 w-3" />
+                Delete this task
+              </button>
+            ) : null}
           </PopoverContent>
         </Popover>
       </div>
@@ -4580,6 +4597,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     data: attachments,
     isLoading: attachmentsLoading,
     isError: attachmentsError,
+    dataUpdatedAt: attachmentsReadAt,
     refetch: refetchAttachments,
   } = useQuery({
     queryKey: queryKeys.issues.attachments(issueId!),
@@ -6142,6 +6160,18 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     stopRun: stopResponse.mutateAsync,
     invalidateIssueRunState,
   });
+  // On a task only. In a chat "Delete message" takes back a message that still waits for the agent.
+  const mayDelete = Boolean(currentUserId && issue && !issue.conversationAgentId);
+  const deleteTask = useDeleteTask({
+    issue,
+    pageRef: issueId,
+    stopRun: stopResponse.mutateAsync,
+    onDeleted: (here) => {
+      if (selectedCompanyId && issue) removeIssueFromInboxCaches(queryClient, selectedCompanyId, issue.id);
+      invalidateIssueCollections();
+      if (here) navigate("/issues/all", { replace: true });
+    },
+  });
   const cancelTask = useTaskCancellation();
   const stopAndFinalizeRun = useMutation({
     mutationFn: async ({
@@ -7203,16 +7233,24 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       : false));
     return deleted.every(Boolean);
   }, [threadComments, issueId, issue?.id, currentUserId, upsertCommentInCache, acknowledgeRestoredComments]);
+  const deleteOwnComment = useCallback(async (commentId: string) => {
+    const comment = await issuesApi.deleteComment(issueId!, commentId);
+    // A message that still waited for the agent is taken out of its queue, and comes back without a deletion mark.
+    if (comment.deletedAt) await upsertCommentInCache(comment);
+    else await removeCommentFromCache(comment.id);
+    clearCommentHashIfCurrent(comment.id);
+    invalidateIssueDetail();
+    invalidateIssueThreadLazily();
+    invalidateIssueCollections();
+    invalidateIssueDocumentAnnotationState();
+  }, [issueId, upsertCommentInCache, removeCommentFromCache, clearCommentHashIfCurrent, invalidateIssueDetail,
+    invalidateIssueThreadLazily, invalidateIssueCollections, invalidateIssueDocumentAnnotationState]);
+  const personDelete = useMemo<PersonDelete>(() => ({
+    issueId: issue?.id ?? "", deleteMessage: mayDelete ? deleteOwnComment : null, canDeleteFiles: mayDelete, filesReadAt: attachmentsReadAt,
+  }), [issue?.id, mayDelete, deleteOwnComment, attachmentsReadAt]);
   const deleteComment = useMutation({
-    mutationFn: async ({ commentId }: { commentId: string }) =>
-      issuesApi.deleteComment(issueId!, commentId),
-    onSuccess: async (comment) => {
-      await upsertCommentInCache(comment);
-      clearCommentHashIfCurrent(comment.id);
-      invalidateIssueDetail();
-      invalidateIssueThreadLazily();
-      invalidateIssueCollections();
-      invalidateIssueDocumentAnnotationState();
+    mutationFn: ({ commentId }: { commentId: string }) => deleteOwnComment(commentId),
+    onSuccess: () => {
       pushToast({
         title: "Comment deleted",
         body: "The thread now shows a deleted-comment marker.",
@@ -8390,6 +8428,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         { onSuccess: () => navigate("/issues/all") },
       );
     },
+    onDelete: deleteTask.ask,
   });
   inboxToolbarCallbacksRef.current = {
     onArchive: () => {
@@ -8404,6 +8443,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         { onSuccess: () => navigate("/issues/all") },
       );
     },
+    onDelete: deleteTask.ask,
   };
 
   const backHref = sourceBreadcrumb.href ?? "/inbox";
@@ -8429,6 +8469,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         onCopy={() => inboxToolbarCallbacksRef.current.onCopy()}
         onProperties={() => inboxToolbarCallbacksRef.current.onProperties()}
         onHide={() => inboxToolbarCallbacksRef.current.onHide()}
+        onDelete={mayDelete ? () => inboxToolbarCallbacksRef.current.onDelete() : undefined}
       />,
     );
 
@@ -8441,6 +8482,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     issue?.id,
     issueHidden,
     archivePending,
+    mayDelete,
     setMobileToolbar,
   ]);
 
@@ -9048,6 +9090,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return <IssueDetailLoadingState headerSeed={issueHeaderSeed} />;
   if (!issue || (issueView.kind === "error" && isPlaceholderData && !coreIssueQuery.data)) {
     const pageError = accessError ?? error ?? coreIssueQuery.error;
+    // The person deletes this task right now: a read can say so before the delete's own answer, which leads to the list.
+    if (pageError && deleteTask.deleting) return <IssueDetailLoadingState headerSeed={null} />;
     if (pageError) {
       return (
         <QueryErrorState
@@ -9743,6 +9787,18 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   <EyeOff className="h-3 w-3" />
                   Hide this task
                 </button>
+                {mayDelete ? (
+                  <button
+                    className="flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-destructive"
+                    onClick={() => {
+                      deleteTask.ask();
+                      setMoreOpen(false);
+                    }}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Delete this task
+                  </button>
+                ) : null}
               </PopoverContent>
             </Popover>
                 )}
@@ -9975,7 +10031,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         isUnreadForMe={chatIsUnreadForMe}
         initialLastReadAt={chatInitialLastReadAt}
       >
-      <TaskPanelPeekContext.Provider value={pageTaskPeek}><TaskRecordPanelContext.Provider value={taskChatShellEnabled ? handleOpenRecordInPanel : null}><TextAttachmentContext.Provider value={taskChatShellEnabled ? handleOpenTextAttachment : null}><IssueGalleryContext.Provider value={openIssueGallery}>
+      <TaskPanelPeekContext.Provider value={pageTaskPeek}><TaskRecordPanelContext.Provider value={taskChatShellEnabled ? handleOpenRecordInPanel : null}><TextAttachmentContext.Provider value={taskChatShellEnabled ? handleOpenTextAttachment : null}><IssueGalleryContext.Provider value={openIssueGallery}><PersonDeleteContext.Provider value={personDelete}>
         <div
           ref={bindTaskViewport}
           data-task-chat-shell={taskChatShellEnabled ? "" : undefined}
@@ -11053,8 +11109,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             />
           ) : null}
           <ScrollToBottom />
+          {deleteTask.question}
         </div>
-      </IssueGalleryContext.Provider></TextAttachmentContext.Provider></TaskRecordPanelContext.Provider></TaskPanelPeekContext.Provider>
+      </PersonDeleteContext.Provider></IssueGalleryContext.Provider></TextAttachmentContext.Provider></TaskRecordPanelContext.Provider></TaskPanelPeekContext.Provider>
       </AgentChatReadProvider>
     </FileViewerProvider>
     </TaskChatStatusProvider>

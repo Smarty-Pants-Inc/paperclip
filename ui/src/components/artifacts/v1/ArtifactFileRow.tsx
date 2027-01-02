@@ -6,6 +6,7 @@ import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { ImageGalleryModal } from "@/components/ImageGalleryModal";
 import { DataCard } from "@/components/artifacts/RichArtifactCards";
+import { DeleteFileButton } from "@/components/person-delete/DeleteFileButton";
 import { Button } from "@/components/ui/button";
 import { CSV_PREVIEW_MAX_BYTES, loadArtifactCsv } from "@/lib/artifact-card-data";
 import { isTextAttachment } from "@/lib/issue-attachments";
@@ -77,6 +78,7 @@ export function ArtifactFileRow({
           <Download className="h-3 w-3" aria-hidden />
         </a>
       ) : null}
+      {attachmentId ? <DeleteFileButton attachmentId={attachmentId} filename={filename} className={ROW_ACTION_CLASS} /> : null}
     </>
   );
 
