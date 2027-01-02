@@ -1,6 +1,6 @@
 ---
-description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, the instance-admin server metrics snapshot, and the single company holding shared run slot grants; a new exception must be added to this list.
-globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts,server/src/routes/instance-settings.ts,server/src/routes/agent-permission-grants.ts"
+description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, the instance-admin server metrics snapshot, the single company holding shared run slot grants, and the secrets master key record; a new exception must be added to this list.
+globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts,server/src/routes/instance-settings.ts,server/src/routes/agent-permission-grants.ts,packages/db/src/schema/secrets_master_keys.ts,server/src/secrets/master-key-startup.fork.ts,server/src/secrets/master-key-servers.fork.ts"
 alwaysApply: false
 ---
 
@@ -36,6 +36,12 @@ company scope here.
   an instance admin can read it, it is off unless `PAPERCLIP_SERVER_METRICS` is
   set, and it returns numbers and a build revision only: no SQL, names, IDs or
   hostnames. It persists nothing and changes nothing.
+- **The secrets master key record** (`secrets_master_keys`, `secrets_master_key_servers`)
+  holds the short names of the instance's master keys and which server process
+  encrypts with which. Company scope does not fit, because one key serves every
+  company. It holds no key and no company data, and no route reads it. Before
+  its first row, and when the key is missing, the server tries whether its keys
+  open encrypted values of any company. It keeps none of them and shows none.
 
 - **Model run slots** limit a shared instance queue. An instance admin may delegate only those settings to agents of one company at a time. Each agent needs its own company-scoped `run_slots:manage` grant with `instanceWide: true`. The admin grant path checks for another company holding grants without revealing it. Calls still check the agent's company, active membership and trust, and record changes in its company. This grants no access to another company's data or other General settings.
 

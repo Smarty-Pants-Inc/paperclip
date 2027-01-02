@@ -222,7 +222,41 @@ npx paperclipai secrets doctor --company-id <company-id>
 |----------|-------------|
 | `PAPERCLIP_SECRETS_MASTER_KEY` | 32-byte key as base64, hex, or raw string |
 | `PAPERCLIP_SECRETS_MASTER_KEY_FILE` | Custom key file path |
+| `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY` | Keys that only open what they encrypted, separated by commas (base64 or hex). Used while the master key is changed |
 | `PAPERCLIP_SECRETS_STRICT_MODE` | Set to `true` to enforce secret refs |
+
+## Changing the Master Key
+
+You can change the master key while the instance runs. From then on two keys are in use: the new one encrypts, and both
+open. This release does not encrypt older values again. They stay under the old key.
+
+**Keep the old key for good.** The servers need it for everything from before the change, and so do database backups.
+
+Each encrypted value names its key by a short fingerprint. Once a change has begun, a server logs the names of its keys
+when it starts (`Secrets master keys of this server`), and it refuses to start without a key that has data.
+
+**Before you begin,** set `PAPERCLIP_TOOL_ACTION_SIGNING_SECRET` if it is not set. Without it, servers sign waiting tool
+calls with a secret derived from the master key, and recognise a repeated call by it. Let running turns and waiting calls
+finish, stop all servers, set it, and start them. Otherwise a waiting call is cancelled, or a turn that repeats a call
+sends it twice. A server with a second key refuses to start without it.
+
+1. **Let every server read the new key.** Put it in `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY` and restart each server.
+   The old key still encrypts. Go on only when every server runs this release and logs the same two names. Look on the
+   machines themselves that no server of an older release is left. An idle one can be invisible in the database.
+2. **Swap the two.** The new key goes in `PAPERCLIP_SECRETS_MASTER_KEY`, the old one in
+   `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY`. Restart the servers one after another.
+3. **Look.** With the servers' environment and `DATABASE_URL`, this program shows which key each running server encrypts
+   with. Exit code 0 means that all use the new one. It changes nothing.
+
+   ```sh
+   node server/dist-runtime/secrets-master-key.mjs
+   ```
+
+**To go back,** swap the two settings again and restart the servers. Keep both keys: values from the time in between are
+under the new one. An older release knows one key only, and can't open those.
+
+**A key that is lost for good.** What it encrypted can't be opened any more. To let the servers start without it, stop
+them, and delete its row: `delete from secrets_master_keys where key_id = '<its name in the message>'`.
 
 ## Strict Mode
 
