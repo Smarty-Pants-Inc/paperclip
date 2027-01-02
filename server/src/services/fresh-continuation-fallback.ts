@@ -54,7 +54,7 @@ import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture, stoppedWriterOwesSave } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
-import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, PAUSE_WAIT_REASONS, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
 import { commentGoesFirst, commentsOfFallenOpening, goingWithAPerson, saveCommentsAgain } from "./native-runtime/comment-after-crash.fork.js";
 import { transferRetryAt } from "./native-runtime/transfer-retry-at.fork.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
@@ -699,7 +699,7 @@ function holdRunId(evidence: Record<string, unknown>): string | null {
 
 /** Task-level waits that belong to a person. Read under the task lock. */
 async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
-  run: typeof heartbeatRuns.$inferSelect }): Promise<string | null> {
+  run: typeof heartbeatRuns.$inferSelect; besideQuestion?: boolean }): Promise<string | null> {
   const { companyId, issue, run } = input;
   const [approval] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
     eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, companyId),
@@ -709,7 +709,7 @@ async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: ty
   const [question] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
     eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
-  if (question) return "question_pending";
+  if (question && !input.besideQuestion) return "question_pending";
   const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState }).from(agents)
     .where(and(eq(agents.companyId, companyId), eq(agents.id, run.agentId)));
   if (!agent || ["paused", "terminated", "pending_approval"].includes(agent.status) || agent.lifecycleState !== "ready")
@@ -1313,13 +1313,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (holds.some(hold => blocksExecution(hold) && isHumanGate(hold) && !hold.evidence.executionReconciliation)
     || holds.some(hold => hold.ownerUserId || hold.evidence.ownerGoneAttestation || hold.evidence.explicitUserContinuation))
     return { kind: "person_owned", reason: "operator_decision_recorded" };
-  const taskWait = await personOwnedTaskWait(tx, { companyId, issue, run });
+  // Fork: a question that is open does not keep a comment from the agent. Whether the agent and the company are there is asked all the same.
+  const taskWait = await personOwnedTaskWait(tx, { companyId, issue, run, besideQuestion: again !== null });
   // A person's refused Git-state Retry still restores the last saved files while
   // the agent's question or an approval waits: restoring starts no turn and
   // leaves that wait for the person (R53).
   const restoreBesideWait = gitStateRetry && (taskWait === "question_pending" || taskWait === "approval_pending");
-  // Fork: nor does a question that is open keep a comment from the agent.
-  if (taskWait && !restoreBesideWait && !(again && taskWait === "question_pending")) return { kind: "person_owned", reason: taskWait };
+  if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
   const setupHold = run.runtimeMode === "native" && failedBeforeTurn(run) && owned.find(hold =>
     hold.cause === "native_continuation_requires_reconciliation" && hold.status === "resolved" && hold.outcome === "blocked"
     && hold.evidence.runId === run.id && object(hold.evidence.automaticRecovery).replay === "blocked");
@@ -1881,16 +1881,17 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   const [row] = await db.select({ evidence: issueRecoveryActions.evidence, cause: issueRecoveryActions.cause, status: issues.status }).from(issueRecoveryActions)
     .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId))).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
-  // Fork: a comment on a task in review waits only until its paused agent goes on.
-  if (result.kind === "person_owned" && result.reason === "agent_not_available" && row?.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && row.status === "in_review")
-    nextCheckAt = now.getTime() + EXACT_RECOVERY_RECHECK_MS;
   const prior = object(row?.evidence[FRESH_CONTINUATION_CHECK_KEY]);
+  // Fork: a comment on a task in review waits only until its paused agent or company goes on (native-terminal-hold.ts, waitsForPauseEnd).
+  const pauseWait = (check: { kind?: unknown; reason?: unknown }) => check.kind === "person_owned" && PAUSE_WAIT_REASONS.some(reason => reason === check.reason)
+    && row?.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && row.status === "in_review";
+  if (pauseWait(result)) nextCheckAt = now.getTime() + EXACT_RECOVERY_RECHECK_MS;
   const same = prior.kind === result.kind;
   const checks = same && typeof prior.checks === "number" ? prior.checks + 1 : 1;
   const firstPendingAt = result.kind === "exact_recovery_pending"
     ? (same && typeof prior.firstPendingAt === "number" ? prior.firstPendingAt : now.getTime()) : null;
-  // Fork: when the task stopped waiting for another one. The system's time for the hold begins then.
-  const waitedUntil = result.kind === "dependency_wait" ? undefined : prior.kind === "dependency_wait" ? now.getTime()
+  // Fork: when the task stopped waiting for another one, or for the end of a pause. The system's time for the hold begins then.
+  const waitedUntil = result.kind === "dependency_wait" || pauseWait(result) ? undefined : prior.kind === "dependency_wait" || pauseWait(prior) ? now.getTime()
     : typeof prior.waitedUntil === "number" ? prior.waitedUntil : undefined;
   const marker = { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt,
     ...(waitedUntil !== undefined ? { waitedUntil } : {}),

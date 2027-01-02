@@ -5,8 +5,10 @@ import { LEGACY_LAUNCH_UNPREPARED_FAILURE, RESTART_CLASS_FAILURE_CODES, isLegacy
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { continueFreshInTransaction, PROVIDER_CRASH_BOARD_REASONS, recordFreshContinuationCheck } from "./fresh-continuation-fallback.js";
 import { logActivityAfterCommit } from "./activity-log.js";
+import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { logRecoveryAssignment } from "./issue-recovery-actions.js";
 import { issueService } from "./issues.js";
+import { COMMENT_UNHEARD_KEY, commentsOfFallenOpening } from "./native-runtime/comment-after-crash.fork.js";
 import { returnOthersInputOfStoppedFall } from "./native-runtime/crash-start-returned.fork.js";
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
@@ -43,7 +45,12 @@ export async function handOffProviderCrash(tx: Db, candidate: typeof issueRecove
       resolutionNote: "A newer task decision superseded the provider crash." }).where(eq(issueRecoveryActions.id, action.id));
     return;
   }
-  await blockForProviderCrash(tx, task, action, runId, reason, now);
+  // Fork: on a task in review a comment stays unheard here. Its card stays beside another person's run (comment-after-crash.fork.ts), and whoever
+  // waited for this decision goes on now.
+  const [run] = task.status === "in_review" ? await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))) : [];
+  const unheard = run !== undefined && await commentsOfFallenOpening(tx, run, issueId) !== null;
+  await blockForProviderCrash(tx, task, unheard ? { ...action, evidence: { ...action.evidence, [COMMENT_UNHEARD_KEY]: true } } : action, runId, reason, now);
+  if (unheard) await notifyDeferredWakesForIssue(tx, { companyId, issueId });
 }
 
 /** A delivered keep has consumed its one attempt. If the adapter changed, return

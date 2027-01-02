@@ -127,9 +127,13 @@ export async function takeCrashedConversation(tx: Db, run: Run, issueId: string)
   Object.assign(run, { contextSnapshot, retryOfRunId: crashedId, responsibleUserId: fallen.person });
 }
 
-/** Whether this hold asks a person about such a comment, which fell twice. Another person's run does not answer that. */
+/** On the hold of a crash: the server could not bring its comment back in time, for example at the limit an hour, and asked a person. */
+export const COMMENT_UNHEARD_KEY = "commentUnheard";
+
+/** Whether this hold asks a person about such a comment, which fell twice or never came back. Another person's run does not answer that. */
 export async function asksAboutFallenComment(db: Db, hold: Pick<typeof issueRecoveryActions.$inferSelect, "companyId" | "cause" | "ownerType" | "evidence">): Promise<boolean> {
   if (hold.cause !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE || hold.ownerType !== "board") return false;
+  if (hold.evidence[COMMENT_UNHEARD_KEY] === true) return true;
   const [fell] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, hold.companyId),
     sql`${heartbeatRuns.id}::text = ${hold.evidence.runId}`, sql`${heartbeatRuns.contextSnapshot}->${COMMENT_AGAIN_KEY}::text is not null`));
   return fell !== undefined;

@@ -25,7 +25,9 @@ import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import { aiConnectionService } from "../../services/ai-connections.js";
-import { configureAgentLifecycle } from "../../services/agent-lifecycle.js";
+import { applyAgentPolicyHoldsInTransaction } from "../../modules/agent-lifecycle/index.js";
+import { configureAgentLifecycle, createAgentLifecycleEffects } from "../../services/agent-lifecycle.js";
+import { companyService } from "../../services/companies.js";
 import { createLifecycleDriver } from "../../services/agent-lifecycle-driver.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
@@ -512,6 +514,13 @@ export async function crashScene(stage: Stage) {
     // Each is over when the server's own worker for that has carried it out.
     pauses: async () => { ok(await admin().post(`/api/agents/${agentId}/pause`).send({})); await lifecycle().process(agentId); },
     resumes: async () => { ok(await admin().post(`/api/agents/${agentId}/resume`).send({})); await lifecycle().process(agentId); },
+    /** The company is paused, or goes on, and with it this agent. */
+    companyIs: async (status: "paused" | "active") => {
+      await companyService(db).update(companyId, { status });
+      await db.transaction(tx => applyAgentPolicyHoldsInTransaction(tx as unknown as Db, createAgentLifecycleEffects(), companyId, agentId, { companyStatus: status }));
+      await lifecycle().process(agentId);
+    },
+    ends: async () => { ok(await admin().post(`/api/agents/${agentId}/terminate`).send({})); await lifecycle().process(agentId); },
     /** So many times in this hour the server has gone on with the task by itself. */
     wentOnByItself: async (times: number) => {
       for (let time = 0; time < times; time++) await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "heartbeat", action: ASSIGNED_WORK_CONTINUED_ACTION,
