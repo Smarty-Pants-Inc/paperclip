@@ -7,6 +7,8 @@ export function canonicalProviderPackJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+export type PinnedPiProvider = "openai" | "anthropic" | "paperclip-chat";
+
 export type ProviderPackIdentity = {
   schema: string;
   digest: string;
@@ -16,7 +18,7 @@ export type ProviderPackIdentity = {
       version: string;
       runtime: { path: string; sha256: string };
       resources: { path: string; sha256: string };
-      chatModels?: Partial<Record<"openai" | "anthropic", Record<string, readonly string[]>>>;
+      chatModels?: Partial<Record<PinnedPiProvider, Record<string, readonly string[]>>>;
     };
     contractDigest?: string;
     acpxProfileDigests?: Record<string, string>;

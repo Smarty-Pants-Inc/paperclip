@@ -580,7 +580,7 @@ function readStringFromRecord(record: unknown, key: string) {
     : null;
 }
 
-async function resolveResponsibleUserIdForIssueCreate(
+export async function resolveResponsibleUserIdForIssueCreate(
   reader: DbReader,
   companyId: string,
   input: {
@@ -8685,6 +8685,19 @@ const issueParentIdStatement = preparedStatement((db: Db) =>
     .prepare("issue_parent_id_by_id"),
 );
 
+// Gateway checks run outside the transaction. Don't combine a checked edit with another edit's holder or model.
+type TaskModelState = Pick<IssueRow, "assigneeAgentId" | "assigneeAdapterOverrides" | "responsibleUserId" | "executionWorkspaceSettings">;
+
+export function assertTaskModelCurrent(checked: TaskModelState, locked: TaskModelState) {
+  const model = (task: TaskModelState) => parseObject(parseObject(task.assigneeAdapterOverrides).adapterConfig).model;
+  if (checked.assigneeAgentId !== locked.assigneeAgentId || model(checked) !== model(locked) ||
+      checked.responsibleUserId !== locked.responsibleUserId ||
+      checked.executionWorkspaceSettings?.environmentId !== locked.executionWorkspaceSettings?.environmentId) {
+    throw conflict("The task's assignee or model settings changed. Read the task again before retrying.",
+      { code: "task_model_selection_changed" });
+  }
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -13807,6 +13820,7 @@ export function issueService(db: Db) {
          * check) is rejected instead of released; a lock released meanwhile is fine.
          */
         expectedExecutionLock?: { executionRunId: string | null; checkoutRunId: string | null; keepUntilSettlement?: boolean };
+        checkedTaskModel?: TaskModelState;
         /** Defaults to `flatten` for parent changes. Board-user routes pass `allow_nested`. */
         parentDepthPolicy?: IssueParentDepthPolicy;
         /**
@@ -13922,6 +13936,7 @@ export function issueService(db: Db) {
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         expectedExecutionLock,
+        checkedTaskModel,
         parentDepthPolicy: _parentDepthPolicy,
         expectedParentId: _expectedParentId,
         // Creation provenance never changes after create.
@@ -14182,6 +14197,7 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        if (checkedTaskModel) assertTaskModelCurrent(checkedTaskModel, receiptExisting);
         // A descriptor-only PATCH may have validated while a release was
         // uncommitted. Its action belongs only on a still-blocked task.
         if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {
@@ -15322,6 +15338,7 @@ export function issueService(db: Db) {
         continuationState?: { lastStatusDecisionId: string | null; statusVersion: number; status?: string };
         savedRun?: typeof heartbeatRuns.$inferSelect;
         removal?: typeof agentWakeupRequests.$inferSelect;
+        checkedTaskModel?: TaskModelState;
         actorUserId?: string | null;
         companyId?: string;
         includeLabels?: boolean;
@@ -15442,9 +15459,11 @@ export function issueService(db: Db) {
             throw conflict("Issue checkout conflict");
           }
         }
-        const checkoutPrevious = options.actorUserId
+        const checkoutPrevious = options.actorUserId || options.checkedTaskModel
           ? await tx
               .select({
+                assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
+                executionWorkspaceSettings: issues.executionWorkspaceSettings,
                 assigneeAgentId: issues.assigneeAgentId,
                 assigneeUserId: issues.assigneeUserId,
                 responsibleUserId: issues.responsibleUserId,
@@ -15457,7 +15476,8 @@ export function issueService(db: Db) {
               .for("update")
               .then((rows) => rows[0] ?? null)
           : null;
-        const claimedResponsibleUserId = checkoutPrevious
+        if (options.checkedTaskModel && checkoutPrevious) assertTaskModelCurrent(options.checkedTaskModel, checkoutPrevious);
+        const claimedResponsibleUserId = checkoutPrevious && options.actorUserId
           ? resolveResponsibleUserIdForAssignmentUpdate({
               previousAssigneeAgentId: checkoutPrevious.assigneeAgentId,
               previousAssigneeUserId: checkoutPrevious.assigneeUserId,
@@ -15675,8 +15695,9 @@ export function issueService(db: Db) {
           }
           const staleExecutionRunId = current.executionRunId;
           const adopted = await db.transaction(async tx => {
-            await tx.execute(sql`select ${issues.id} from ${issues} where ${issues.id} = ${id}
-              and ${issues.companyId} = ${companyId} for update`);
+            const [locked] = await tx.select().from(issues).where(and(eq(issues.id, id), eq(issues.companyId, companyId))).for("update");
+            if (!locked) return null;
+            if (options.checkedTaskModel) assertTaskModelCurrent(options.checkedTaskModel, locked);
             if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
               { companyId, runId: staleExecutionRunId, issueId: id })) return null;
             await Promise.all([

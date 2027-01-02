@@ -473,6 +473,7 @@ import {
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS,
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
+  resolveResponsibleUserIdForIssueCreate,
 } from "../services/issues.js";
 import {
   loadParentChainWith,
@@ -542,6 +543,7 @@ import {
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "../services/trust-preset-resolver.js";
+import { assertTaskModelConnection, checkInheritedTaskModel, taskModel, type TaskModelPlacement } from "../services/task-model-protocol.fork.js";
 import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-trust-boundary.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
@@ -5879,6 +5881,23 @@ export function issueRoutes(
     // Under a deployment model policy, the agent names both choices for a native Pi assignee (none inherited).
     assertAgentTaskModelPolicy(assignee, overrides, point);
     if (overrides != null) assertAgentPiTaskLevel(assignee, overrides);
+  }
+
+  async function assertNewTaskChoice(req: Request, companyId: string, assigneeId: string | null | undefined, overrides: unknown,
+    task: TaskModelPlacement) {
+    if (!assigneeId) return;
+    if (taskModel(overrides)) {
+      const agent = await agentsSvc.getById(assigneeId);
+      if (agent?.companyId === companyId) {
+        const userId = await resolveResponsibleUserIdForIssueCreate(db, companyId, {
+          actorResponsibleUserId: authenticatedActorResponsibleUserId(req), actorRunId: req.actor.runId,
+          parentId: task.parentId, createdByUserId: req.actor.userId,
+        });
+        await assertTaskModelConnection(db, req.actor, agent, userId, overrides, task);
+      }
+    }
+    await assertAgentTaskPiLevel(req, companyId, assigneeId, overrides);
+    await assertAgentTaskInAssigneeTrustBoundary(db, req.actor, companyId, assigneeId, task);
   }
 
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, tx: Db) {
@@ -15580,12 +15599,9 @@ export function issueRoutes(
       // replays. A keyed request this check refuses goes to the service with the refusal: a replay returns its stored
       // task as before, a new task is refused there before any insert, and the named channel below is created only
       // after the service replays (smarty-dev#22761).
-      const piLevelRefusalForNewIssue = await assertAgentTaskPiLevel(req, companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides)
-        .then(() => assertAgentTaskInAssigneeTrustBoundary(db, req.actor, companyId, createBody.assigneeAgentId, {
-          projectId: createAssignmentScope.projectId,
-          parentId: createAssignmentScope.parentIssueId,
-          executionPolicy: createBody.executionPolicy,
-        }))
+      const piLevelRefusalForNewIssue = await assertNewTaskChoice(req, companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides,
+        { projectId: createAssignmentScope.projectId, parentId: createAssignmentScope.parentIssueId,
+          executionPolicy: createBody.executionPolicy, environmentId: createBody.executionWorkspaceSettings?.environmentId })
         .then(() => null, (error: unknown) => {
           if (!(error instanceof HttpError && error.status === 422 && createBody.idempotencyKey?.trim())) throw error;
           return error;
@@ -16059,8 +16075,8 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
-      await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
-      await assertAgentTaskInAssigneeTrustBoundary(db, req.actor, parent.companyId, createBody.assigneeAgentId, {
+      await assertNewTaskChoice(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides, {
+        environmentId: createBody.executionWorkspaceSettings?.environmentId,
         projectId: childAssignmentScope.projectId,
         parentId: childAssignmentScope.parentIssueId ?? parent.id,
         executionPolicy: createBody.executionPolicy,
@@ -16338,12 +16354,9 @@ export function issueRoutes(
             assigneeUserId: childBody.assigneeUserId ?? null,
           });
         }
-        piLevelRefusalForNewClaim ??= await assertAgentTaskPiLevel(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides)
-          .then(() => assertAgentTaskInAssigneeTrustBoundary(db, req.actor, sourceIssue.companyId, childBody.assigneeAgentId, {
-            projectId: childBody.projectId ?? sourceIssue.projectId ?? null,
-            parentId: placedChildParentId,
-            executionPolicy: childBody.executionPolicy,
-          }))
+        piLevelRefusalForNewClaim ??= await assertNewTaskChoice(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides,
+          { projectId: childBody.projectId ?? sourceIssue.projectId ?? null, parentId: placedChildParentId,
+            executionPolicy: childBody.executionPolicy, environmentId: childBody.executionWorkspaceSettings?.environmentId })
           .then(() => null, (error: unknown) => {
             if (!(error instanceof HttpError && error.status === 422)) throw error;
             return error;
@@ -17374,28 +17387,31 @@ export function issueRoutes(
               rawChannelPatch,
             )
           : null;
-      const modelAssigneeId = normalizedAssigneeAgentId === undefined
-        ? existing.assigneeAgentId : normalizedAssigneeAgentId;
-      let endPiHeldTurn = false;
-      // A submitted override is judged against the holder this request will actually produce: the participant a
-      // stage transition selects, else the body's assignee, else the current one. The policy transition is pure:
-      // it is previewed here with the inputs the route gives it below, before any write or stop, and is still
-      // applied below in its own order. Resending the stored level keys unchanged to the same holder is no new
-      // level choice (other keys such as the model may change), so unrelated edits and comments work as before
-      // (smarty-dev#22761).
-      // A new holder chosen by an agent: under a deployment model policy, the request names both choices for a
-      // native Pi assignee, checked before anything is saved, woken or stopped.
-      if (req.actor.type === "agent" && typeof normalizedAssigneeAgentId === "string"
-        && normalizedAssigneeAgentId !== existing.assigneeAgentId) {
-        const newHolder = await agentsSvc.getById(normalizedAssigneeAgentId);
-        if (newHolder?.companyId === existing.companyId) {
-          assertAgentTaskModelPolicy(newHolder, updateFields.assigneeAdapterOverrides, "task_reassign");
-        }
-      }
-      if (req.actor.type === "agent" && updateFields.assigneeAdapterOverrides !== undefined
-        && piTaskLevelUnchosen(updateFields.assigneeAdapterOverrides)) {
-        // For an agent, the route below adds status "todo" only to a commented reopen/resume of a closed task or
-        // of a blocked one that may leave (the human-comment and scheduled-retry moves are for users).
+      const previousExecutionPolicy = normalizeIssueExecutionPolicy(existing.executionPolicy ?? null);
+      const nextExecutionPolicy = req.body.executionPolicy !== undefined
+        ? applyActorMonitorScheduledBy(normalizeIssueExecutionPolicy(req.body.executionPolicy), actor.actorType)
+        : previousExecutionPolicy;
+      const monitorChanged = !monitorPoliciesEqual(previousExecutionPolicy, nextExecutionPolicy);
+      const transitionFor = (requestedStatus?: string): ReturnType<typeof applyIssueExecutionPolicyTransition> =>
+        expectedStatusVersion !== undefined ? { patch: {} } : applyIssueExecutionPolicyTransition({
+          issue: existing, policy: nextExecutionPolicy, previousPolicy: previousExecutionPolicy, requestedStatus,
+          requestedAssigneePatch: {
+            assigneeAgentId: normalizedAssigneeAgentId,
+            assigneeUserId: req.body.assigneeUserId === undefined ? undefined : (req.body.assigneeUserId as string | null),
+          },
+          actor: { agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null },
+          allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
+          commentBody, reviewRequest,
+          monitorExplicitlyUpdated: (req.body.executionPolicy !== undefined && nextExecutionPolicy?.monitor != null) || monitorChanged,
+        });
+
+      // Preview the same pure transition the write uses. A stage can change the holder without an explicit handoff.
+      const nextOverrides = updateFields.assigneeAdapterOverrides === undefined
+        ? existing.assigneeAdapterOverrides : updateFields.assigneeAdapterOverrides;
+      const checkLevel = req.actor.type === "agent" && updateFields.assigneeAdapterOverrides !== undefined
+        && piTaskLevelUnchosen(updateFields.assigneeAdapterOverrides);
+      let modelAssigneeId = normalizedAssigneeAgentId === undefined ? existing.assigneeAgentId : normalizedAssigneeAgentId;
+      if (checkLevel || (!existing.conversationAgentId && taskModel(nextOverrides))) {
         let previewStatus = typeof updateFields.status === "string" ? updateFields.status : undefined;
         if (previewStatus === undefined && commentBody && (reopenRequested || resumeRequested === true) && (isClosed || isBlocked)
           && !isAssigneeSelfCommentOnTerminalIssue({ hasCommentBody: true, resumeRequested: resumeRequested === true,
@@ -17404,35 +17420,30 @@ export function issueRoutes(
             || (await svc.getDependencyReadiness(existing.id)).unresolvedBlockerCount > 0))) {
           previewStatus = "todo";
         }
-        const previewPreviousPolicy = normalizeIssueExecutionPolicy(existing.executionPolicy ?? null);
-        const previewPolicy = req.body.executionPolicy !== undefined
-          ? applyActorMonitorScheduledBy(normalizeIssueExecutionPolicy(req.body.executionPolicy), actor.actorType)
-          : previewPreviousPolicy;
-        let resultingHolderAgentId: string | null = null;
-        try {
-          const { patch } = applyIssueExecutionPolicyTransition({
-            issue: existing,
-            policy: previewPolicy,
-            previousPolicy: previewPreviousPolicy,
-            requestedStatus: previewStatus,
-            requestedAssigneePatch: {
-              assigneeAgentId: normalizedAssigneeAgentId,
-              assigneeUserId: req.body.assigneeUserId === undefined ? undefined : (req.body.assigneeUserId as string | null),
-            },
-            actor: { agentId: actor.agentId ?? null, userId: actor.actorType === "user" ? actor.actorId : null },
-            allowBoardOverride: false,
-            commentBody,
-            reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
-            monitorExplicitlyUpdated: (req.body.executionPolicy !== undefined
-              && normalizeIssueExecutionPolicy(req.body.executionPolicy)?.monitor != null)
-              || monitorPoliciesEqual(previewPreviousPolicy, previewPolicy) === false,
-          });
-          resultingHolderAgentId = (patch.assigneeAgentId !== undefined ? patch.assigneeAgentId
-            : normalizedAssigneeAgentId !== undefined ? normalizedAssigneeAgentId : existing.assigneeAgentId) as string | null;
-        } catch {
-          // The route refuses this transition below with its own error, so no holder results.
+        const { patch } = transitionFor(previewStatus);
+        if (patch.assigneeAgentId !== undefined) modelAssigneeId = patch.assigneeAgentId as string | null;
+      }
+      const changedHolder = modelAssigneeId !== existing.assigneeAgentId;
+      const modelAgent = modelAssigneeId && (updateFields.assigneeAdapterOverrides !== undefined
+        || (changedHolder && (taskModel(nextOverrides) || req.actor.type === "agent")))
+        ? await agentsSvc.getById(modelAssigneeId) : null;
+      if (modelAgent?.companyId === existing.companyId) {
+        if (!existing.conversationAgentId && taskModel(nextOverrides)
+          && (changedHolder || taskModel(nextOverrides, modelAgent) !== taskModel(existing.assigneeAdapterOverrides, modelAgent))) {
+          await assertTaskModelConnection(db, req.actor, modelAgent, existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null,
+            nextOverrides, { id: existing.id, projectId: updateFields.projectId === undefined ? existing.projectId : updateFields.projectId,
+              parentId: updateFields.parentId === undefined ? existing.parentId : updateFields.parentId,
+              executionPolicy: nextExecutionPolicy,
+              environmentId: (updateFields.executionWorkspaceSettings === undefined
+                ? existing.executionWorkspaceSettings : updateFields.executionWorkspaceSettings)?.environmentId });
         }
-        const storedLevelsResent = resultingHolderAgentId === existing.assigneeAgentId && isDeepStrictEqual(
+        if (req.actor.type === "agent" && typeof normalizedAssigneeAgentId === "string" && changedHolder) {
+          assertAgentTaskModelPolicy(modelAgent, updateFields.assigneeAdapterOverrides, "task_reassign");
+        }
+      }
+      let endPiHeldTurn = false;
+      if (checkLevel) {
+        const storedLevelsResent = modelAssigneeId === existing.assigneeAgentId && isDeepStrictEqual(
           piTaskLevelFields(updateFields.assigneeAdapterOverrides), piTaskLevelFields(existing.assigneeAdapterOverrides));
         // Stock refuses an agent work update without a valid run of this agent in this company (no, malformed or
         // unknown run id) with its run-context 403 in the cross-issue check below, which writes nothing for it. Such a
@@ -17441,14 +17452,14 @@ export function issueRoutes(
         if (!storedLevelsResent && req.actor.agentId && piCheckRunId && isUuidLike(piCheckRunId) && (await db.select({ id: heartbeatRuns.id })
           .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, piCheckRunId), eq(heartbeatRuns.companyId, existing.companyId),
             eq(heartbeatRuns.agentId, req.actor.agentId))).limit(1)).length > 0) {
-          await assertAgentTaskPiLevel(req, existing.companyId, resultingHolderAgentId, updateFields.assigneeAdapterOverrides, "task_reassign");
+          await assertAgentTaskPiLevel(req, existing.companyId, modelAssigneeId, updateFields.assigneeAdapterOverrides, "task_reassign");
         }
       }
       if (updateFields.assigneeAdapterOverrides !== undefined && modelAssigneeId) {
-        const modelAgent = await agentsSvc.getById(modelAssigneeId);
         if (modelAgent?.companyId === existing.companyId) {
           updateFields.assigneeAdapterOverrides = normalizePiIssueModelSelection(modelAgent, updateFields.assigneeAdapterOverrides);
-          await validatePiGatewayModelSelection(db, modelAgent,
+          // Tasks checked the explicit choice above. Clearing it is not a new choice of the agent's default.
+          if (existing.conversationAgentId) await validatePiGatewayModelSelection(db, modelAgent,
             existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides,
             req.actor.type === "board" && req.actor.userId === existing.conversationUserId
               ? { id: existing.id, environmentId: () => managedPiSelectionEnvironment(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId) }
@@ -17866,19 +17877,7 @@ export function issueRoutes(
           }
         }
       }
-      if (req.body.executionPolicy !== undefined) {
-        updateFields.executionPolicy = applyActorMonitorScheduledBy(
-          normalizeIssueExecutionPolicy(req.body.executionPolicy),
-          actor.actorType,
-        );
-      }
-      const previousExecutionPolicy = normalizeIssueExecutionPolicy(
-        existing.executionPolicy ?? null,
-      );
-      const nextExecutionPolicy =
-        updateFields.executionPolicy !== undefined
-          ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
-          : previousExecutionPolicy;
+      if (req.body.executionPolicy !== undefined) updateFields.executionPolicy = nextExecutionPolicy;
       if (
         req.body.executionPolicy !== undefined &&
         req.actor.type !== "board" &&
@@ -17895,12 +17894,6 @@ export function issueRoutes(
       if (normalizedAssigneeAgentId !== undefined) {
         updateFields.assigneeAgentId = normalizedAssigneeAgentId;
       }
-      const monitorChanged =
-        monitorPoliciesEqual(previousExecutionPolicy, nextExecutionPolicy) ===
-        false;
-      const monitorPresentInBody =
-        req.body.executionPolicy !== undefined &&
-        normalizeIssueExecutionPolicy(req.body.executionPolicy)?.monitor != null;
       await assertCanManageIssueMonitor(
         access,
         req,
@@ -17909,32 +17902,7 @@ export function issueRoutes(
         req.body.executionPolicy !== undefined && monitorChanged,
       );
 
-      const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
-        ? { patch: {} }
-        : applyIssueExecutionPolicyTransition({
-        issue: existing,
-        policy: nextExecutionPolicy,
-        previousPolicy: previousExecutionPolicy,
-        requestedStatus:
-          typeof updateFields.status === "string"
-            ? updateFields.status
-            : undefined,
-        requestedAssigneePatch: {
-          assigneeAgentId: normalizedAssigneeAgentId,
-          assigneeUserId:
-            req.body.assigneeUserId === undefined
-              ? undefined
-              : (req.body.assigneeUserId as string | null),
-        },
-        actor: {
-          agentId: actor.agentId ?? null,
-          userId: actor.actorType === "user" ? actor.actorId : null,
-        },
-        allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
-        commentBody,
-        reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
-        monitorExplicitlyUpdated: monitorPresentInBody || monitorChanged,
-      });
+      const transition = transitionFor(typeof updateFields.status === "string" ? updateFields.status : undefined);
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
         const nextExecutionState = transition.patch.executionState;
@@ -18617,6 +18585,7 @@ export function issueRoutes(
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
+        ...((assigneeWillChange || updateFields.assigneeAdapterOverrides !== undefined) ? { checkedTaskModel: existing } : {}),
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
@@ -20280,6 +20249,7 @@ export function issueRoutes(
           assigneeAgentId: req.body.agentId,
           assigneeUserId: null,
         });
+        await checkInheritedTaskModel(db, req.actor, issue, req.body.agentId);
       }
 
       const closedExecutionWorkspace =
@@ -20328,20 +20298,10 @@ export function issueRoutes(
       });
       const actor = getActorInfo(req);
       try {
-        updated = actor.actorType === "user"
-          ? await svc.checkout(
-              id,
-              req.body.agentId,
-              req.body.expectedStatuses,
-              checkoutRunId,
-              { actorUserId: actor.actorId },
-            )
-          : await svc.checkout(
-              id,
-              req.body.agentId,
-              req.body.expectedStatuses,
-              checkoutRunId,
-            );
+        updated = await svc.checkout(id, req.body.agentId, req.body.expectedStatuses, checkoutRunId, {
+          checkedTaskModel: issue,
+          ...(actor.actorType === "user" ? { actorUserId: actor.actorId } : {}),
+        });
       } catch (error) {
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
           res.status(409).json({

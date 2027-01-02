@@ -47,12 +47,12 @@ import { TaskChatComposer } from "./task-chat/TaskChatComposer";
 import { ComposerWorktreePicker } from "./task-chat/ComposerWorktreePicker";
 import { sandboxLabel } from "./task-chat/ComposerAddMenu";
 import { TaskChatPresentationProvider } from "./task-chat/presentation-mode";
-import { mergeComposerRunSettings, type ComposerRunSettings } from "./task-chat/composer-run-settings";
+import { DEFAULT_COMPOSER_RUN_SETTINGS, mergeComposerRunSettings, type ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { useSidebar } from "../context/SidebarContext";
 import { InlineBanner } from "./InlineBanner";
 import { PendingSendNotice } from "./PendingSendNotice";
 import { useBackgroundSubmitQueue } from "../hooks/useBackgroundSubmitQueue";
-import { describeError, isClientError, type ErrorDescription } from "../api/errors";
+import { describeError, errorCodes, isClientError, type ErrorDescription } from "../api/errors";
 import { clearPendingSend, pendingSendKeyFor, readPendingSend, writePendingSend, PendingSendAccountChangedError, type PendingSend } from "../lib/pending-send";
 import { useDraftOwner, useDraftOwnerReader } from "../hooks/useDraftOwner";
 import { InlineEntitySelector, type InlineEntityOption } from "./InlineEntitySelector";
@@ -828,6 +828,12 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         ...(payload.data as { companyId: string }),
         stagedFiles: stagedFiles ?? [],
         idempotencyKey,
+      }).catch(error => {
+        // Recover the draft, but not the refused model (including a remembered choice).
+        if (payload.draft && errorCodes(error).includes("task_model_connection_mismatch")) {
+          payload.draft.composerSettings = DEFAULT_COMPOSER_RUN_SETTINGS;
+        }
+        throw error;
       });
       if (payload.draft && stagedFiles?.length) {
         await writeStagedIssueFiles(stagedFilesStorageKey(idempotencyKey, payload.data.companyId), [], stagedFiles.map(file => file.id)).catch(() => {});

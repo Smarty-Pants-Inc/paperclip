@@ -47,9 +47,10 @@ import { executionWorkspaceService } from "./execution-workspaces.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { notFound } from "../errors.js";
 import { issueService } from "./issues.js";
+import { assertTaskModelConnection, taskModel } from "./task-model-protocol.fork.js";
 import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
 import { HttpError } from "../errors.js";
-import { isModelPolicyConfigured, type ModelPolicyPoint } from "./model-policy.js";
+import type { ModelPolicyPoint } from "./model-policy.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { goalService } from "./goals.js";
 import { documentService } from "./documents.js";
@@ -871,20 +872,23 @@ export function buildHostServices(
     assigneeAgentId: unknown,
     overrides: unknown,
     point: Exclude<ModelPolicyPoint, "hire">,
+    task: { userId?: string | null; parentId?: string | null; environmentId?: unknown;
+      existing?: Pick<typeof issuesTable.$inferSelect, "assigneeAgentId" | "assigneeAdapterOverrides"> },
   ): Promise<void> => {
-    if (typeof assigneeAgentId !== "string" || !assigneeAgentId || !isModelPolicyConfigured() || !hasPiTaskModelChoice(overrides)) return;
-    const [assignee] = await db.select({
-      id: agentsTable.id,
-      role: agentsTable.role,
-      adapterConfig: agentsTable.adapterConfig,
-      adapterType: agentsTable.adapterType, runtimeConfig: agentsTable.runtimeConfig,
-    }).from(agentsTable).where(and(eq(agentsTable.companyId, companyId), eq(agentsTable.id, assigneeAgentId)));
+    if (typeof assigneeAgentId !== "string" || !assigneeAgentId || !hasPiTaskModelChoice(overrides)) return;
+    const [assignee] = await db.select().from(agentsTable).where(and(eq(agentsTable.companyId, companyId), eq(agentsTable.id, assigneeAgentId)));
+    if (!assignee) return;
     try {
-      assertAgentTaskModelPolicy(assignee ?? null, overrides, point);
+      const model = taskModel(overrides, assignee);
+      if (model && (assignee.id !== task.existing?.assigneeAgentId || model !== taskModel(task.existing.assigneeAdapterOverrides, assignee))) {
+        await assertTaskModelConnection(db, null, assignee, task.userId ?? null, overrides,
+          { parentId: task.parentId ?? null, projectId: null, environmentId: task.environmentId });
+      }
+      assertAgentTaskModelPolicy(assignee, overrides, point);
     } catch (error) {
       if (error instanceof HttpError) {
         const code = (error.details as { code?: unknown } | undefined)?.code;
-        if (code === "model_policy_required" || code === "model_policy_unavailable") {
+        if (code === "model_policy_required" || code === "model_policy_unavailable" || code === "task_model_connection_mismatch") {
           // The worker bridge logs host errors; don't forward the original message or details.
           throw new HttpError(error.status, code, { code });
         }
@@ -2211,8 +2215,9 @@ export function buildHostServices(
             await requirePluginReadableIssue(sourceRun.issueId, companyId);
           }
         }
-        await assertPluginTaskModelPolicy(companyId, issueInput.assigneeAgentId, issueInput.assigneeAdapterOverrides, "task_create");
         await assertPluginOriginMayControlAgent(companyId, issueInput.assigneeAgentId, "tasks:assign", actorUserId);
+        await assertPluginTaskModelPolicy(companyId, issueInput.assigneeAgentId, issueInput.assigneeAdapterOverrides, "task_create",
+          { userId: actorUserId, parentId: issueInput.parentId, environmentId: issueInput.executionWorkspaceSettings?.environmentId });
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
           originKind: normalizedOriginKind,
@@ -2264,10 +2269,15 @@ export function buildHostServices(
           // Omission carries the saved override to a new assignee; an explicit clear does not.
           const overrides = patch.assigneeAdapterOverrides !== undefined
             ? patch.assigneeAdapterOverrides : existing.assigneeAdapterOverrides;
-          await assertPluginTaskModelPolicy(companyId, assigneeAgentId, overrides, "task_reassign");
+          const settings = patch.executionWorkspaceSettings === undefined ? existing.executionWorkspaceSettings : patch.executionWorkspaceSettings;
+          await assertPluginTaskModelPolicy(companyId, assigneeAgentId, overrides, "task_reassign", {
+            existing, userId: existing.responsibleUserId, parentId: existing.parentId,
+            environmentId: isRecord(settings) ? settings.environmentId : null,
+          });
         }
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
+          checkedTaskModel: patch.assigneeAdapterOverrides !== undefined || assigneeAgentId !== existing.assigneeAgentId ? existing : undefined,
           actorAgentId,
           actorUserId,
         })) as Issue;

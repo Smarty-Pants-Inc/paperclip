@@ -9,6 +9,8 @@ import {
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { badRequest, forbidden, notFound, unauthorized } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { assertTaskModelCurrent } from "../services/issues.js";
+import { checkInheritedTaskModel, taskModel } from "../services/task-model-protocol.fork.js";
 import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-trust-boundary.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
@@ -390,6 +392,21 @@ export function headlessQueuesEventsRoutes(
     res.json(result);
   });
 
+  function assignmentOptions(req: Request, issue: Awaited<ReturnType<typeof resolveIssueByIdOrIdentifier>>) {
+    return {
+      heartbeat,
+      preflightTarget: async (agentId: string) => {
+        if (issue.assigneeAgentId === agentId || !taskModel(issue.assigneeAdapterOverrides)) return;
+        await assertCanAssignTask(db, req, issue, agentId);
+        await checkInheritedTaskModel(db, req.actor, issue, agentId);
+      },
+      authorizeTargetAssignee: async (tx: Parameters<typeof assertCanAssignTask>[0], agentId: string | null, locked: typeof issue) => {
+        await assertCanAssignTask(tx, req, locked, agentId);
+        if (agentId) assertTaskModelCurrent(issue, locked);
+      },
+    };
+  }
+
   router.post("/issues/:id/assign", async (req, res) => {
     const { issue, actor } = await resolveIssueAndActor(
       db,
@@ -398,11 +415,7 @@ export function headlessQueuesEventsRoutes(
       deploymentMode,
       "tasks.assign",
     );
-    const result = await assignTask(db, issue.id, actor, req.body, {
-      heartbeat,
-      authorizeTargetAssignee: (tx, targetAgentId) =>
-        assertCanAssignTask(tx, req, issue, targetAgentId),
-    });
+    const result = await assignTask(db, issue.id, actor, req.body, assignmentOptions(req, issue));
     res.json(result);
   });
 
@@ -420,11 +433,7 @@ export function headlessQueuesEventsRoutes(
       actor,
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
-      {
-        heartbeat,
-        authorizeTargetAssignee: (tx, targetAgentId) =>
-          assertCanAssignTask(tx, req, issue, targetAgentId),
-      },
+      assignmentOptions(req, issue),
     );
     res.json(result);
   });

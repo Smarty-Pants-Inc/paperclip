@@ -229,7 +229,7 @@ export async function piChatCatalogModels(environmentId: string) {
 async function getPiGatewaySelection(
   db: Db,
   agent: PiSelectionAgent,
-  responsibleUserId: string | null,
+  responsibleUserId: string | null | (() => Promise<string | null>),
   overrides: unknown,
 ) {
   const saved = parseObject(agent.adapterConfig);
@@ -243,7 +243,8 @@ async function getPiGatewaySelection(
   // server-owned gateway connection to consult.
   if (!binding || binding.mode === "router") return;
   const service = aiConnectionService(db);
-  const selection = await service.select({ companyId: agent.companyId, agentId: agent.id, userId: responsibleUserId,
+  const userId = typeof responsibleUserId === "function" ? await responsibleUserId() : responsibleUserId;
+  const selection = await service.select({ companyId: agent.companyId, agentId: agent.id, userId,
     adapterType: agent.adapterType, runnerProvider: "pi_rpc", model: config.model, binding,
     allowLegacyValidation: true,
   }).catch(() => null);
@@ -259,10 +260,12 @@ async function getPiGatewaySelection(
 }
 
 /** Start a refresh on chat open without holding up the response. */
-export async function warmPiGatewayModelCatalog(db: Db, agent: PiSelectionAgent, userId: string, overrides: unknown) {
+export async function warmPiGatewayModelCatalog(db: Db, agent: PiSelectionAgent, userId: string | null, overrides: unknown) {
   const selection = await getPiGatewaySelection(db, agent, userId, normalizePiIssueModelSelection(agent, overrides));
   if (selection) await listGatewayModels(selection.url, selection.headers, selection.connectionId);
 }
+
+export { getPiGatewaySelection };
 
 async function piChatHasRun(db: Db, companyId: string, chatId: string) {
   const [earlier] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
