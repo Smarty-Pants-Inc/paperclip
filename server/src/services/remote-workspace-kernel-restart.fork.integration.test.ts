@@ -57,7 +57,12 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
       await t.holdNextTurn();
       const said = t.say(words, {}, wakeup);
       await held();
-      for (const [name, text] of Object.entries(files)) await writeFile(join(await folder(), name), text);
+      for (const [name, text] of Object.entries(files)) {
+        await writeFile(join(await folder(), name), text);
+        // Just below a full second: a time that is rounded when it comes back is in the next one.
+        const time = Math.floor(Date.now() / 1000) - 0.0003;
+        await utimes(join(await folder(), name), time, time);
+      }
       await t.releaseTurn();
       await said;
       const run = (await t.drain()).at(-1)!;

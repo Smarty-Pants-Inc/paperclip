@@ -25,7 +25,7 @@ export type RestartLook = { boot?: string; files?: "whole" | "hurt" | "unread" }
 /** In-box, for a capture: `recent` holds [change time in ns, path] of the folder's files. Without a list the next start does not compare. */
 export const NOTE_LAST_WRITES = String.raw`const noteLastWrites=async(root,recent,id,at)=>{const crypto=require('node:crypto'),files=[];let room=${MAX_BYTES};
   for(const [,name] of recent.sort((a,b)=>a[0]<b[0]?1:-1).slice(0,${MAX_FILES})){const file=path.join(root,name),s=await fs.lstat(file);
-   if(s.isFile()&&s.size<=room){room-=s.size;files.push([name,s.size,crypto.createHash('sha256').update(await fs.readFile(file)).digest('hex'),Math.floor(s.mtimeMs/1000)]);}}
+   if(s.isFile()&&s.size<=room){room-=s.size;files.push([name,s.size,crypto.createHash('sha256').update(await fs.readFile(file)).digest('hex'),Math.round(s.mtimeMs)]);}}
   const list=path.join(root,'.paperclip-runtime','${LIST}'),temp=list+'.'+crypto.randomUUID()+'.tmp';
   await fs.writeFile(temp,JSON.stringify({id,files}),{mode:0o600,flag:'wx'});await fs.rename(temp,list);
   return {id,at,boot:(await fs.readFile('${BOOT_ID}','utf8')).trim()};};`;
@@ -39,9 +39,10 @@ const FILES = String.raw`const fs=require('node:fs/promises'),path=require('node
 const was=JSON.parse(process.argv[1]),runtime=path.join(was.root,'.paperclip-runtime'),listFile=path.join(runtime,'${LIST}');
 const readList=()=>fs.readFile(listFile,'utf8').then(text=>{const list=JSON.parse(text);return list.id===was.id?list:null;}).catch(e=>e.code==='ENOENT'?undefined:null);
 const onSameDisk=async()=>{for(const name of ['workspace-restored.json','workspace-ready.json']){const s=await fs.lstat(path.join(runtime,name)).catch(()=>null);if(s?.ctimeMs<=was.at)return true;}return false;};
-const asSaved=(s,same,second)=>s.isFile()&&s.mtimeMs<=was.at&&!(same&&s.ctimeMs>was.at)&&(second===undefined||Math.floor(s.mtimeMs/1000)===second);
-const damaged=async([name,size,sha,second],same)=>{const file=path.join(was.root,name),s=await fs.lstat(file).catch(()=>null);
- return Boolean(s)&&asSaved(s,same,second)&&(s.size!==size||crypto.createHash('sha256').update(await fs.readFile(file)).digest('hex')!==sha);};
+// A provider can round the time when it brings a disk back.
+const asSaved=(s,same,time)=>s.isFile()&&!(same&&s.ctimeMs>was.at)&&(time===undefined?s.mtimeMs<=was.at:Math.abs(s.mtimeMs-time)<=1000);
+const damaged=async([name,size,sha,time],same)=>{const file=path.join(was.root,name),s=await fs.lstat(file).catch(()=>null);
+ return Boolean(s)&&asSaved(s,same,time)&&(s.size!==size||crypto.createHash('sha256').update(await fs.readFile(file)).digest('hex')!==sha);};
 const each=(items,act)=>Promise.all(Array.from({length:16},async()=>{while(items.length)await act(items.pop());}));`;
 
 /** In-box, on another boot than the save's: whether a file on the save's list is damaged. */
@@ -60,7 +61,7 @@ export const PUT_BACK = FILES + String.raw`const putBack=async(beside,only)=>{
  const open=async dir=>{await fs.chmod(dir,0o700);for(const entry of await fs.readdir(dir,{withFileTypes:true}))if(entry.isDirectory())await open(path.join(dir,entry.name));};
  const old=await fs.lstat(beside).catch(()=>null);if(old){if(!old.isDirectory()||await fs.realpath(beside)!==beside)throw Error('unsafe_root');await open(beside);}
  if(only==='clear')return fs.rm(beside,{recursive:true,force:true});
- const read=await readList(),list=read??{id:was.id,files:[]},same=await onSameDisk(),seconds=new Map(list.files.map(file=>[file[0],file[3]]));
+ const read=await readList(),list=read??{id:was.id,files:[]},same=await onSameDisk(),times=new Map(list.files.map(file=>[file[0],file[3]]));
  // What a kernel lost is empty, cut off, or zeros where the save has something else. Anything else is somebody's work.
  const lost=async(file,saved)=>{const [a,b]=await Promise.all([fs.open(file),fs.open(saved)]);try{const x=Buffer.alloc(65536),y=Buffer.alloc(65536);
    const size=(await a.stat()).size,whole=(await b.stat()).size;let differs=size!==whole;if(size>whole)return false;
@@ -71,7 +72,7 @@ export const PUT_BACK = FILES + String.raw`const putBack=async(beside,only)=>{
  const walk=async dir=>{for(const entry of await fs.readdir(path.join(beside,dir),{withFileTypes:true})){const name=dir?dir+'/'+entry.name:entry.name;
   if(name==='.paperclip-runtime')continue;if(entry.isDirectory())await walk(name);else if(entry.isFile())names.push(name);}};await walk('');
  await each(names,async name=>{const file=path.join(was.root,name),saved=path.join(beside,name),s=await fs.lstat(file).catch(()=>null);
-  if(s&&asSaved(s,same,seconds.get(name))&&await lost(file,saved).catch(()=>false))found.push([file,saved,s]);});
+  if(s&&asSaved(s,same,times.get(name))&&await lost(file,saved).catch(()=>false))found.push([file,saved,s]);});
  if(found.length){list.put=(list.put??0)+found.length;const temp=listFile+'.'+crypto.randomUUID()+'.tmp';
   await fs.writeFile(temp,JSON.stringify(list),{mode:0o600,flag:'wx',flush:true});await fs.rename(temp,listFile);}
  let left=read||list.put?0:1;
