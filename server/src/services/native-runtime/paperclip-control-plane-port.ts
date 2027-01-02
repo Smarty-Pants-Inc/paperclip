@@ -700,7 +700,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     const pendingObservation = this.#deferredEventObservers.get(observerKey);
     const persisted = await appendHeartbeatRunEvent(this.#db, input)
       .catch((error: unknown) => { this.#noticeOwnerLost(error); throw error; });
-    if (event.eventType === "usage.reported" && event.sourceKind === "runner"
+    if (event.sourceKind === "runner"
+      && (event.eventType === "usage.reported" || (event.eventType === "item.completed" && event.payload.kind === "usage"))
       && event.payload.provider === "pi_rpc" && typeof event.payload.model === "string" && event.payload.model.trim()) {
       // Pi's upgraded proxy puts only message_end.responseModel in params.model.
       // Other providers can synthesize a usage model from launch config (Codex

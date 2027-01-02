@@ -34,12 +34,13 @@ export function piConversationFixture(externalRunner?: ExternalRunner, beforeFir
   // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
   let leave: (() => Promise<void>) | null = null;
   afterEach(async () => { await leave?.(); leave = null; });
-  async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
+  async function task(duringCrash?: DuringCrash | "default-handover", taskDirectory = false, warm = false, firstFault?: Fault) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     if (crossProcessWorkEnabled()) leave ??= await joinSplitServers(db, temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "pi-proxy"), report = join(root, "reply.json");
+    const usage = join(root, "usage.json");
     const calls = join(root, "calls"), mode = join(root, "mode"), turns = join(root, "turns"), asked = join(root, "asked-models"), refusal = join(root, "refusal.json"), inputs = join(root, "inputs");
     await mkdir(root);
     await writeFile(turns, "");
@@ -58,6 +59,12 @@ const requests = new Map();
 let threadId;
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
+  if (frame.method === 'thread/tokenUsage/updated' && existsSync(${JSON.stringify(usage)})) {
+    for (const report of JSON.parse(readFileSync(${JSON.stringify(usage)}, 'utf8'))) {
+      process.stdout.write(JSON.stringify({ method: frame.method, params: { ...frame.params, ...report } })+'\\n');
+    }
+    return;
+  }
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
     const code = 'provider_policy_refusal', message = 'Provider declined this request.';
@@ -209,9 +216,12 @@ child.on('exit', code => process.exit(code ?? 0));
       duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void>;
       beforeResume?: (execution: NativeExecutionInput) => Promise<void>; everyTurnLeavesOpen?: boolean } = {};
     const heartbeat = heartbeatService(db, {
-      runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
-      beforeRunAttempt: async () => edits.beforeCheckout?.(),
-      beforeNativeRuntimeSelection: async () => edits.beforeDispatch?.(),
+      // Only the fault scenarios need hooks to hold a claim or interrupt admission.
+      ...(duringCrash === "default-handover" ? {} : {
+        runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
+        beforeRunAttempt: async () => edits.beforeCheckout?.(),
+        beforeNativeRuntimeSelection: async () => edits.beforeDispatch?.(),
+      }),
       nativeSessionBackendFactory: execution => {
       const backend = driver(execution);
       return { descriptor: async () => {
@@ -301,6 +311,7 @@ child.on('exit', code => process.exit(code ?? 0));
     return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, holds, checkpoint, closed, transports, driver,
       resume: `thread/resume:${checkpoint.sessionId}`, drain, runs, edits, root, calls, turns, mode, wake,
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n"), earlyPass: () => earlyPass,
+      reportUsage: (reports: { model?: string; tokenUsage: Record<string, unknown> }[]) => writeFile(usage, JSON.stringify(reports)),
       /** What the provider says of the refusal, and the calls a refused turn finishes first. */
       refusing: (how: { category?: string; answeredBy?: string; calls?: string[] }) => writeFile(refusal, JSON.stringify(how)),
       /** The message of each turn. */
