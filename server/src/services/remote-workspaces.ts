@@ -61,6 +61,7 @@ import { preserveRemoteWorkspacePreparationFailure } from "./native-runtime/nati
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./native-runtime/provider-attempt-outcome.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-proof.js";
+import { REPOSITORIES_BOUNDARY } from "./remote-workspace-unchanged-baseline.js";
 import {
   isSavedWorkspaceRepository, persistRunReference, releaseUnchangedRemoteWorkspaceWriter,
   releaseUnchangedRemoteWorkspaceWriterById, remoteWorkspaceRunReference as reference,
@@ -518,7 +519,7 @@ function publishedWorkspaceDirectory(workspace: Workspace & Pick<typeof executio
 async function isRetiredOwnAllocation(db: Db, workspace: Workspace, lease: EnvironmentLease, remoteRoot: string, epoch: number) {
   if (!lease.environmentId || !lease.providerLeaseId) return false;
   const rows = await db.select({ id: workspaceOperations.id, phase: workspaceOperations.phase, status: workspaceOperations.status,
-    metadata: workspaceOperations.metadata }).from(workspaceOperations).where(and(
+    metadata: workspaceOperations.metadata, runId: workspaceOperations.heartbeatRunId }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
     inArray(workspaceOperations.phase, ["remote_workspace_snapshot", "remote_workspace_restore"]),
     sql`${workspaceOperations.metadata}->'exportCleanup'->>'environmentId' = ${lease.environmentId}`,
@@ -532,6 +533,16 @@ async function isRetiredOwnAllocation(db: Db, workspace: Workspace, lease: Envir
   const lastUse = rows.filter(row => epochOf(row.metadata) === last);
   const saves = lastUse.filter(row => row.phase === "remote_workspace_snapshot" && object(row.metadata?.retiredSave).schema !== RETIRED_SAVE_SCHEMA);
   if (saves.some(row => row.status !== "succeeded" && row.status !== "failed")) return false;
+  // Fork: a start that ended before its turn saved at most the repositories that it had added itself. Its run says that the folder went
+  // on from a saved version as unchanged (releaseUnchangedRemoteWorkspaceWriter), so this root has nothing that nobody saved.
+  if (saves.every(row => String(row.metadata?.boundary).startsWith(REPOSITORIES_BOUNDARY)
+    && readSaveWork(row.metadata)?.unknown === false && !readSaveWork(row.metadata)!.activeIds.length)) {
+    const [run] = lastUse[0]!.runId ? await db.select({ reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, lastUse[0]!.runId))) : [];
+    const handedOn = remoteWorkspaceRunReferenceSchema.safeParse(run?.reference);
+    return handedOn.success && handedOn.data.state === "saved" && handedOn.data.workspaceId === workspace.id
+      && handedOn.data.epoch === last && handedOn.data.remoteCwd === remoteRoot;
+  }
   const generation = (row: typeof rows[number]) => Number(row.metadata?.generation);
   const final = saves.filter(row => row.status === "succeeded").sort((a, b) => generation(b) - generation(a))[0];
   const work = readSaveWork(final?.metadata);
@@ -1645,7 +1656,10 @@ export async function saveRemoteWorkspace(input: {
       ].map(repository => [repository.id, repository])).values()]
         .filter(repository => !repository.readOnly && capturedDirectories.has(repository.relativePath));
       // Only a synchronous preparation still owns an unexposed folder at publication.
-      const initialBaseline: UnchangedBaseline | undefined = boundary === "initial" && current.snapshotId === null
+      // Fork: so does a start that added repositories to a folder it had otherwise left as it was. This save has all of it.
+      const before = boundary.startsWith(REPOSITORIES_BOUNDARY) ? readUnchangedBaseline(workspace.metadata) : null;
+      const initialBaseline: UnchangedBaseline | undefined = (boundary === "initial" && current.snapshotId === null
+        || before && !before.releasedAt && before.epoch === current.epoch && before.runId === input.runId && before.snapshotId === current.snapshotId)
         && current.writerRunId === input.runId
         ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: current.epoch, runId: input.runId, snapshotId: saved.id } : undefined;
       await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority,

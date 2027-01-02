@@ -14,7 +14,7 @@ import { nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runne
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
 import { attachmentNeverLeft } from "./native-runtime/undelivered-attachment.fork.js";
 import { inheritedSessionId } from "./native-runtime/refused-turn-follower.js";
-import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
+import { readUnchangedBaseline, REPOSITORIES_BOUNDARY, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
 
 export { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA, type UnchangedBaseline };
@@ -37,6 +37,13 @@ export type UnchangedProofRefusal =
   | "baseline_missing" | "authority_mismatch" | "writer_not_ended" | "writer_owner_live" | "workspace_recovery_required"
   | "process_recorded" | "reference_mismatch" | "provider_session_started" | "execution_recorded" | "result_recorded"
   | "runner_commanded" | "workspace_operation_recorded" | "repository_unsaved" | "predecessor_save_unsettled";
+
+/** Fork: the save that a start makes after it added repositories, when it ended like this: failed on top of a saved version, or made one. */
+function repositoriesSave(status: "failed" | "succeeded", version: "parentSnapshotId" | "snapshotId", snapshotId: string) {
+  return sql`coalesce(${workspaceOperations.phase} = 'remote_workspace_snapshot' and ${workspaceOperations.status} = ${status}
+    and starts_with(${workspaceOperations.metadata}->>'boundary', ${REPOSITORIES_BOUNDARY})
+    and ${workspaceOperations.metadata}->>${version} = ${snapshotId}, false)`;
+}
 
 /**
  * The executor's own durable record that this run's controller never acquired
@@ -167,6 +174,14 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
         exportCleanup: authority.location, saveWork: { unknown: false } })}::jsonb`,
       sql`${workspaceOperations.metadata}#>'{saveWork,activeIds}' = '[]'::jsonb`,
       sql`${workspaceOperations.metadata}#>>'{saveWork,quiescedAt}' is not null`)) : [];
+  // Fork: a start lays out the repositories that the task asked for and then saves the folder with them, before its turn. When that
+  // fails, the folder holds the saved version and, beside it, what the server itself fetched: no turn ever saw it. The next start goes
+  // on there. But if the last start from this saved version fell in the same way, the folder itself can be the reason. Then it is
+  // given up, so that the task goes on.
+  const [, again] = baseline.snapshotId === null ? [] : await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+    eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+    repositoriesSave("failed", "parentSnapshotId", baseline.snapshotId))).limit(2);
+  const addedOnly = baseline.snapshotId !== null && !again;
   // Provisioning and saves record their operation before they touch files.
   const [operation] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
@@ -186,6 +201,9 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
       and ${workspaceOperations.status} = 'succeeded' and ${workspaceOperations.metadata}->>'boundary' = 'initial'
       and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
       and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []),
+    // Fork: a save of a folder to which this start added repositories only reads it. Either it failed, or it made the baseline version.
+    ...(addedOnly ? [sql`not ${repositoriesSave("failed", "parentSnapshotId", baseline.snapshotId!)}`,
+      sql`not ${repositoriesSave("succeeded", "snapshotId", baseline.snapshotId!)}`] : []),
     // Fork: the first save of a folder whose save was missing only reads it, whether it was finished or not.
     ...(baseline.snapshotId === null ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot' and ${workspaceOperations.metadata}->>'boundary' = 'initial')`] : []))).limit(1);
   if (operation) return { proven: false, reason: "workspace_operation_recorded" };
@@ -197,7 +215,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   }
   // A requested repository is cloned before its save is recorded. Only
   // repositories already in the saved version are proven untouched.
-  const repositories = await tx.select().from(executionWorkspaceRepositories).where(and(
+  // Fork: and those that this start or one before it laid out itself, as above.
+  const repositories = addedOnly ? [] : await tx.select().from(executionWorkspaceRepositories).where(and(
     eq(executionWorkspaceRepositories.companyId, workspace.companyId),
     eq(executionWorkspaceRepositories.executionWorkspaceId, workspace.id)));
   if (repositories.some(row => !row.pinnedCommit || !input.isSavedRepository({ id: row.id, relativePath: row.relativePath,

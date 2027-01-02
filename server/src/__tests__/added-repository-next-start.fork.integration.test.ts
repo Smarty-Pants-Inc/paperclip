@@ -3,13 +3,14 @@
 // folder it was saved in. The server is its own process here, with its real Runner, a real database and a store. A sandbox is a folder of
 // this machine in which the server's own commands really run. The model is scripted, and it says at each open which turns it finds.
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, vi } from "vitest";
-import { executionWorkspaceRepositories, workspaceOperations } from "@paperclipai/db";
+import { agents, environmentLeases, executionWorkspaceRepositories, workspaceOperations } from "@paperclipai/db";
 import { realProcessIt, waitForCondition } from "./helpers/native-restart.js";
 import { restartedServer, type RestartedServer } from "./helpers/restarted-server.fork.js";
 
@@ -99,6 +100,12 @@ exec '${realGit}' "$@"
       .catch(async error => { throw new Error(`${error.message}: ${JSON.stringify((await task.runs()).map(row => [row.run.status, row.run.errorCode, row.run.error]))}`); });
     return (await task.runs()).filter(row => row.run.status !== "cancelled").at(-1)!.run;
   }
+  /** Start number `count` that fell has ended, for this reason. */
+  const fell = async (task: Task, count: number, error: RegExp, code = "setup_failed") => {
+    const fallen = async () => (await task.runs()).filter(row => row.run.status === "failed" && !row.owner).map(row => row.run);
+    await waitForCondition(`start ${count} falls`, async () => (await fallen()).length >= count, STEP_MS);
+    expect((await fallen()).map(run => [run.errorCode, run.error])).toEqual(Array(count).fill([code, expect.stringMatching(error)]));
+  };
   /** One conversation in one folder, which the last open found with all these turns, and the added repositories in it. */
   async function oneConversation(task: Task, turns: string[], added = ["plans"]) {
     const seen = await opens(task), folder = seen[0]!.cwd;
@@ -112,6 +119,7 @@ exec '${realGit}' "$@"
   }
   const STAGED = "echo more >> more; \"$git\" add more";
   const WAIT = "touch \"$tools/waits\"; while [ ! -f \"$tools/go\" ]; do sleep 0.1; done";
+  const CHANGED = /^remote_workspace_archive_changed: check=git_copy key=signature$/;
 
   realProcessIt("is saved at the first try when only times and file numbers change meanwhile", async () => {
     const task = await firstTurn();
@@ -140,6 +148,100 @@ for file in .git/objects/pack/*; do cp "$file" "$file.copy" && mv -f "$file.copy
     expect(execFileSync("git", ["-C", join(folder, (await repositories(task))[0]!.relativePath), "status", "--porcelain"], { encoding: "utf8" })).toBe("A  more\n");
   }, CASE_MS);
 
+  realProcessIt.each([[true], [false]])("falls when the folder never holds still, and the next start goes on in the same conversation and folder (used-again sandbox: %s)", async reuseLease => {
+    const task = await firstTurn({ reuseLease });
+    await add(task);
+    await duringSaves(100, STAGED);
+    await task.say("two");
+    await fell(task, 1, CHANGED);
+    expect(await happened()).toBe(3);
+    await calm();
+    await task.say("three");
+    expect((await answered(task, "three")).status).toBe("succeeded");
+    await oneConversation(task, ["first"]);
+    await task.say("four");
+    expect((await answered(task, "four")).status).toBe("succeeded");
+    await oneConversation(task, ["first", "three"]);
+  }, CASE_MS);
+
+  realProcessIt.each([
+    ["couldn't fetch the repository", "refuse", /remote_workspace_repository_failed: stage=clone git=network/, "provider_transport_failed"],
+    ["was cut off while it fetched the repository", "cut", /operation=repository signal=SIGKILL/, "setup_failed"],
+  ] as const)("goes on in the same conversation and folder after a start that %s", async (_name, how, error, code) => {
+    const task = await firstTurn();
+    await add(task);
+    await writeFile(inTools(how), "");
+    await task.say("two");
+    await fell(task, 1, error, code);
+    await calm();
+    await task.say("three");
+    expect((await answered(task, "three")).status).toBe("succeeded");
+    const folder = await oneConversation(task, ["first"]);
+    // Nothing of the unfinished copy is left.
+    expect(await readdir(join(folder, PLACE))).toEqual([basename((await repositories(task))[0]!.relativePath)]);
+  }, CASE_MS);
+
+  realProcessIt("goes on in the same conversation and folder after Retry", async () => {
+    const task = await firstTurn();
+    await add(task);
+    await duringSaves(100, STAGED);
+    await task.say("two");
+    await fell(task, 1, CHANGED);
+    await calm();
+    await server.api("POST", `/issues/${task.issueId}/retry`, { observedRunId: (await task.runs()).at(-1)!.run.id, idempotencyKey: randomUUID() });
+    expect((await answered(task, "two")).status).toBe("succeeded");
+    await oneConversation(task, ["first"]);
+  }, CASE_MS);
+
+  realProcessIt.each([["while the folder is being saved"], ["when the folder is saved and the turn hasn't begun"]])("goes on in the same conversation and folder after a Stop %s", async when => {
+    const task = await firstTurn(), saving = when.startsWith("while");
+    await add(task);
+    const stop = async () => { await server.api("POST", `/heartbeat-runs/${(await task.runs()).at(-1)!.run.id}/cancel`, {}); };
+    if (saving) {
+      await duringSaves(1, WAIT);
+      await task.say("two");
+      await waitForCondition("the save is under way", async () => existsSync(inTools("waits")), STEP_MS);
+      await stop();
+      await writeFile(inTools("go"), "");
+    } else {
+      // After the save the server notes that the repository is there. That write waits for the lock that the case holds.
+      const query = (text: string) => server.db.$client.unsafe(text), holder = await server.db.$client.reserve();
+      await holder.unsafe("select pg_advisory_lock(4711)");
+      await query(`create function wait_for_the_case() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(4711); return new; end $$;
+        create trigger wait_for_the_case before update on execution_workspace_repositories for each row when (new.state = 'ready') execute function wait_for_the_case()`);
+      try {
+        await task.say("two");
+        await waitForCondition("the folder is saved", async () => (await query("select 1 from pg_locks where locktype = 'advisory' and objid = 4711 and not granted")).length > 0, STEP_MS);
+        await stop();
+      } finally {
+        await holder.unsafe("select pg_advisory_unlock(4711)");
+        holder.release();
+        await query("drop trigger wait_for_the_case on execution_workspace_repositories; drop function wait_for_the_case()");
+      }
+    }
+    const stopped = (await task.runs()).at(-1)!.run;
+    await waitForCondition("the stopped start has let its sandbox go", async () => (await server.db.select({ status: environmentLeases.status }).from(environmentLeases)
+      .where(eq(environmentLeases.heartbeatRunId, stopped.id))).every(lease => lease.status === "released"), STEP_MS);
+    expect((await task.runs()).map(row => row.run.status)).toEqual(["succeeded", "cancelled"]);
+    await calm();
+    await task.say("three");
+    expect((await answered(task, "three")).status).toBe("succeeded");
+    await oneConversation(task, ["first"]);
+  }, CASE_MS);
+
+  realProcessIt("goes on in the same conversation and folder when the server ends while the folder is being saved", async () => {
+    const task = await firstTurn();
+    await add(task);
+    await duringSaves(1, WAIT);
+    await task.say("two");
+    await waitForCondition("the save is under way", async () => existsSync(inTools("waits")), STEP_MS);
+    await server.kill();
+    await writeFile(inTools("go"), "");
+    await server.start();
+    expect((await answered(task, "two")).status).toBe("succeeded");
+    await oneConversation(task, ["first"]);
+  }, CASE_MS);
+
   realProcessIt("lays out a repository that was added while the turn's files were being saved", async () => {
     const task = await firstTurn();
     await add(task, "tides");
@@ -158,5 +260,47 @@ for file in .git/objects/pack/*; do cp "$file" "$file.copy" && mv -f "$file.copy
     await task.say("four");
     expect((await answered(task, "four")).status).toBe("succeeded");
     await oneConversation(task, ["first", "two", "three"], ["tides", "plans"]);
+  }, CASE_MS);
+
+  realProcessIt("gives the folder up after the second such fall, so the task never stands still", async () => {
+    const task = await firstTurn();
+    await add(task);
+    await duringSaves(100, STAGED);
+    for (const [index, word] of ["two", "three"].entries()) { await task.say(word); await fell(task, index + 1, CHANGED); }
+    await calm();
+    await task.say("four");
+    expect((await answered(task, "four")).status).toBe("succeeded");
+    const seen = await opens(task);
+    expect(seen.map(entry => entry.method)).toEqual(["thread/start", "thread/start"]);
+    expect(basename(seen[1]!.cwd)).not.toBe(basename(seen[0]!.cwd));
+  }, CASE_MS);
+
+  realProcessIt.each([["at its save"], ["while it fetched"]])("comes back to its sandbox when the start before fell there %s and another sandbox has had the folder since", async where => {
+    const task = await firstTurn(), first = (await task.runs())[0]!.run.agentId;
+    const [worker] = await server.db.select().from(agents).where(eq(agents.id, first));
+    const environment = await server.api("POST", `/companies/${worker!.companyId}/environments`, { name: `Other sandboxes ${worker!.companyId}`, driver: "sandbox",
+      config: { provider: "loopback", reuseLease: true, runnerLifecycleMode: "per_turn" } });
+    const [other] = await server.db.insert(agents).values({ companyId: worker!.companyId, name: "Other worker", role: "engineer", status: "active",
+      adapterType: worker!.adapterType, adapterConfig: worker!.adapterConfig, runtimeConfig: worker!.runtimeConfig, permissions: {},
+      defaultEnvironmentId: environment.id }).returning({ id: agents.id });
+    /** The task goes to this agent, and its start ends like this. Every agent has a sandbox of its own. */
+    const give = async (assigneeAgentId: string, status: string) => {
+      const count = (await task.runs()).length;
+      await server.api("PATCH", `/issues/${task.issueId}`, { assigneeAgentId, status: "todo" });
+      await waitForCondition(`the start ends (${status})`, async () => {
+        const rows = await task.runs();
+        return rows.length > count && rows.every(row => !["queued", "running", "scheduled_retry"].includes(row.run.status) && !row.owner);
+      }, STEP_MS);
+      const last = (await task.runs()).at(-1)!.run;
+      expect([last.agentId, last.status], last.error ?? "").toEqual([assigneeAgentId, status]);
+    };
+    await give(other!.id, "succeeded");
+    await add(task);
+    if (where === "at its save") await duringSaves(100, STAGED); else await writeFile(inTools("cut"), "");
+    await give(first, "failed");
+    await calm();
+    await give(other!.id, "succeeded");
+    await give(first, "succeeded");
+    expect(new Set((await opens(task)).map(entry => basename(entry.cwd))).size).toBe(1);
   }, CASE_MS);
 });

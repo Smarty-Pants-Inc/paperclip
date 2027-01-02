@@ -1,5 +1,6 @@
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { prepareRemoteWorkspaceRepository, saveRemoteWorkspace, remoteWorkspaceSaveFailure, readRemoteWorkspaceAuthority } from "./remote-workspaces.js";
+import { REPOSITORIES_BOUNDARY } from "./remote-workspace-unchanged-baseline.js";
 import { currentMissingSave } from "./remote-workspace-missing-save.fork.js";
 import { isRemoteWorkspaceCloneRefusedError } from "./remote-workspace-transport.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -502,7 +503,7 @@ export function executionWorkspaceRepositoryService(db: Db) {
         const { remoteLease, remoteTarget } = input;
         try {
           await saveAddedRepositories(() => saveRemoteWorkspace({ db, workspace, runId: input.runId, lease: remoteLease,
-            target: remoteTarget, boundary: `repositories:${prepared.map(row => `${row.id}:${row.pinnedCommit}`).sort().join(",")}`,
+            target: remoteTarget, boundary: `${REPOSITORIES_BOUNDARY}${prepared.map(row => `${row.id}:${row.pinnedCommit}`).sort().join(",")}`,
             repositories: prepared.map(row => ({ id: row.id, relativePath: row.relativePath, repoUrl: row.repoUrl,
               ref: rows.find(source => source.id === row.id)!.requestedRef, pinnedCommit: row.pinnedCommit })),
             assertOwned: async () => { for (const verify of verifications) await verify(); } }));

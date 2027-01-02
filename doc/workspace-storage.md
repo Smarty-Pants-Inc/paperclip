@@ -543,7 +543,13 @@ they cannot claim coverage from an older archive. No schema migration is needed.
 A repository that a task asked for (`prepare_repository`) is laid out when the
 task's next turn starts, and that start saves the whole folder before the turn
 (boundary `repositories:<id>:<commit>`). If the folder changed while it was
-read, the start saves it again, up to three times in all.
+read, the start saves it again, up to three times in all. A start that ends
+before its turn, because of this save, the fetch, a Stop or anything else, leaves
+the last saved version and beside it only what the server fetched. So the next
+start goes on in the same folder, and with it in the same conversation: a
+conversation only opens in the folder it was saved in. After the second failed
+save on top of the same saved version the folder itself can be the reason. Then
+it is given up, and the task goes on in a new folder from its last save.
 
 `workspace_operations` journals preparation, save, restore, and local import;
 large file bodies stay outside the database. Ledger identities deliberately

@@ -855,7 +855,11 @@ export async function prepareRemoteRepository(input: {
    if(!staged.isDirectory()||staged.isSymbolicLink()||await fs.realpath(input.stagedClone)!==input.stagedClone)throw Error('unsafe_repository');
    await fs.rename(input.stagedClone,root);}
   else{if(input.verifyOnly||input.savedArchive)throw Error('repository_missing');if(input.probeOnly){process.stdout.write(JSON.stringify({cloneRequired:true}));return;}
-   stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');try{
+   stage='stage';
+   // Fork: a fetch that was cut off can leave its unfinished copy. The next start goes on in the same folder, so it goes first.
+   const own=path.basename(root)+'.preparing-';
+   for(const name of await fs.readdir(path.dirname(root)))if(name.startsWith(own)&&/^[A-Za-z0-9]{6}$/.test(name.slice(own.length)))await fs.rm(path.join(path.dirname(root),name),{recursive:true,force:true}).catch(()=>{});
+   const staged=await fs.mkdtemp(root+'.preparing-');try{
     stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),...(input.ref?['--no-checkout']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
     const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
     stage='checkout_ref';

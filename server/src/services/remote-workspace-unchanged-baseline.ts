@@ -29,3 +29,6 @@ export function readUnchangedBaseline(metadata: Record<string, unknown> | null |
     || (value.releasedAt !== undefined && typeof value.releasedAt !== "string")) return null;
   return value as UnchangedBaseline;
 }
+
+/** Fork: how the save is named that a start makes right after it laid out the repositories its task asked for, before any turn. */
+export const REPOSITORIES_BOUNDARY = "repositories:";
