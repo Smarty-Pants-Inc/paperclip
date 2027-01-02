@@ -81,6 +81,8 @@ const MAX_GOVERNED_ACCOUNTING_DRAIN_MS = 30_000;
 // Text delta receipts a turn may leave unsettled before it waits for them.
 const MAX_PENDING_DELTA_RECEIPTS = 256;
 const DEFAULT_NATIVE_CHECKPOINT_TIMEOUT_MS = 30_000;
+/** Fork: a first message whose turn is reserved waits at most this long for the task's history. */
+const HISTORY_WAIT_MS = 5_000;
 /**
  * A retained cleanup owner can only still hold resources it was bound to.
  * `key` names the backend (company, backend kind/name, optional remote
@@ -368,6 +370,8 @@ export interface ExecuteNativeSessionOptions {
    * returns user messages that arrived while the run was preparing.
    */
   getFirstTurnQueuedInput?: () => Promise<string | null>;
+  /** Fork: a recovered conversation without a turn gets its first message without the history, which could not be read. */
+  onHistoryLeftOut?: (error: unknown) => void;
   prepareWakeAttachmentPrompt?: () => Promise<string>;
   /** Server-selected, redacted current wake for a clipped internal Pi Agent Chat turn. Never launch input. */
   clippedChatWakeComment?: { id: string; body: string };
@@ -2798,6 +2802,9 @@ export async function executeNativeSession(
       persistedSession.identity.sessionId !== input.session.normalizedSessionId)
   )
     throw new Error("native_session_checkpoint_binding_mismatch");
+  // Fork: the host's own copy of a checkpoint can be older than the saved one. Only the saved one tells that no turn was sent.
+  const saved = persistedSession?.awaitingFirstTurn ? await options.controlPlane.loadSessionCheckpoint?.() : null;
+  const openedWithoutTurn = saved?.awaitingFirstTurn === true && saved.sessionId === persistedSession?.sessionId;
   const piMaintenance = input.provider.kind === "pi_rpc" ? options.sessionCompaction : undefined;
   const existingIdentity = options.existingSession?.identity() ?? null;
   if (
@@ -2878,6 +2885,9 @@ export async function executeNativeSession(
     providerFailedStage?: NativeSessionRecoveryResult["providerFailedStage"];
   } | null = null;
   let reconciledRecoveryCheckpoint: PersistedNativeSession | null = null;
+  // Fork: read beside the recovery and used after the reservation, so that the first turn is reserved no later than without it.
+  const history = openedWithoutTurn ? options.getFreshSessionHandoff?.() : undefined;
+  void history?.catch(() => undefined);
   const checkpointedInterruption = persistedSession && nativeRestartInterruptedTurnId(persistedSession);
   if (persistedSession && (checkpointedInterruption || nativeRestartContinuationInFlight(persistedSession))) {
     // The turn failed because its process vanished; the conversation is still
@@ -3188,6 +3198,8 @@ export async function executeNativeSession(
     throw error;
   }
   sessionOriginRunnerInstances.set(session, options.runnerInstanceId);
+  // Fork: whether a checkpoint of this process says that its conversation waits for its first turn. So far it is the saved conversation.
+  let awaitingFirstTurn = openedWithoutTurn;
   let sessionClosePromise: Promise<void> | null = null;
   let sessionQuarantined = false;
   const quarantineSession = (reason: string) => {
@@ -3305,6 +3317,8 @@ export async function executeNativeSession(
       const {
         dispositionRecoveryTurnId: _staleDispositionTurnId,
         dispositionRecoveryRunId: _staleDispositionRunId,
+        // Fork: the mark of a recovered checkpoint. It is added again below, but only while it still holds.
+        awaitingFirstTurn: _staleFirstTurnMark,
         ...baseSnapshot
       } = snapshot;
       const activeDispositionTurnId =
@@ -3312,6 +3326,8 @@ export async function executeNativeSession(
       return persistCheckpointWithin({
         snapshot: {
           ...baseSnapshot,
+          // Fork: a driver's snapshot is built anew each time and knows nothing of the mark.
+          ...(awaitingFirstTurn && { awaitingFirstTurn }),
           ...(piMaintenance && { runStartCursor }),
           ...(governedWait ? { governedWait } : {}),
           ...(activeDispositionTurnId
@@ -3334,6 +3350,8 @@ export async function executeNativeSession(
     if (reconciledRecoveryCheckpoint !== null) {
       await persistCheckpoint(reconciledRecoveryCheckpoint);
     }
+    // Fork: from here on it is the conversation that is open. One that replaced the saved one has had no turn, whatever that one had.
+    awaitingFirstTurn ||= !recovered;
     const checkpoint = async (signal?: AbortSignal, sourceSeq?: number, options?: { clearAwaitingProviderTurn?: boolean }) => {
       const snapshot = await session.snapshot(signal ? { signal, ...(sourceSeq === undefined ? {} : { sourceSeq }) } : undefined);
       signal?.throwIfAborted();
@@ -3742,6 +3760,8 @@ export async function executeNativeSession(
       // abandoned consumer will reject when its stream closes. Without a handler
       // that later rejection becomes process-fatal under Node's strict policy.
       void consuming.catch(() => undefined);
+      // Fork: a turn or a goal can be sent from here on. The saved checkpoint goes on saying that none was, until the host reserves one.
+      awaitingFirstTurn = false;
       try {
         const shouldStartFreshTurn = !prior?.terminal && !governedWait && (
           !recovered ||
@@ -3799,7 +3819,8 @@ export async function executeNativeSession(
         } else if (shouldStartFreshTurn && recovered && checkpointedInterruption) {
           await startRestartContinuation();
         } else if (shouldStartFreshTurn) {
-          let modelEnvelope = recovered
+          // Fork: a recovered conversation that never had a turn gets the whole first message too.
+          let modelEnvelope = recovered && !openedWithoutTurn
             ? buildNativeModelEnvelope(input, { resumedSession: true })
             : buildNativeModelEnvelope(input);
           if (!recovered && options.getFreshSessionHandoff && "task" in modelEnvelope) {
@@ -3843,6 +3864,12 @@ export async function executeNativeSession(
             } else if (supplemental && "events" in modelEnvelope) {
               modelEnvelope.events = `${modelEnvelope.events}\n\n${supplemental}`;
             }
+          }
+          if (recovered && history && "task" in modelEnvelope) {
+            // Fork: it went on without the history before, so a history that can't be read, or not in time, stops no start here.
+            const handoff = await runAbortableOperationWithin({ timeoutMs: HISTORY_WAIT_MS, timeoutMessage: "native_history_read_timed_out",
+              operation: () => history }).catch((error: unknown) => { options.onHistoryLeftOut?.(error); return null; });
+            if (handoff) modelEnvelope.task.prompt = `${handoff}\n\n${modelEnvelope.task.prompt}`;
           }
           // A recovered session is shared provider state: prove ownership with
           // the fenced checkpoint right before the submit. A new session's
