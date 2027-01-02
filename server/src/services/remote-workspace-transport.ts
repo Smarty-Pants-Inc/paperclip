@@ -404,6 +404,7 @@ function remoteWorkspaceTreeSizeLimit() {
  * clean index entries), because a change in the same clock tick could leave the times unchanged. A later
  * save whose fingerprint matches returns that receipt without reading the files; the server then accepts it
  * only if it names the committed parent snapshot exactly. Any other case runs the full capture.
+ * A v1 record is not read: it could pair the tree with the copy of another save that lacked one of its files.
  */
 const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
 const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
@@ -431,7 +432,7 @@ const readCaptureCache=async root=>{const dir=captureCacheDir(root),record=path.
   const st=await fs.lstat(dir).catch(()=>null);if(!st||st.isSymbolicLink()||!st.isDirectory())return null;
   const r=await fs.lstat(record).catch(()=>null),m=await fs.lstat(manifest).catch(()=>null);
   if(!r?.isFile()||r.isSymbolicLink()||r.size>16384||!m?.isFile()||m.isSymbolicLink())return null;
-  const value=JSON.parse(await fs.readFile(record,'utf8'));if(value?.schema!=='paperclip.workspace-capture-cache.v1'||value.manifestBytes!==m.size)return null;
+  const value=JSON.parse(await fs.readFile(record,'utf8'));if(value?.schema!=='paperclip.workspace-capture-cache.v2'||value.manifestBytes!==m.size)return null;
   return {...value,manifestPath:manifest};};
 const writeCaptureCache=async(root,fingerprint,receipt,archive)=>{const dir=await ensureCaptureCacheDir(root),crypto=require('node:crypto');
   await fs.rm(path.join(dir,'record.json'),{force:true});const handle=await fs.open(archive,'r');let manifestBytes;
@@ -440,7 +441,7 @@ const writeCaptureCache=async(root,fingerprint,receipt,archive)=>{const dir=awai
    if(crypto.createHash('sha256').update(body).digest('hex')!==receipt.manifestDigest)throw Error('invalid');
    const temp=path.join(dir,'manifest.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,Buffer.concat([head,body]),{mode:0o600,flag:'wx'});
    await fs.rename(temp,path.join(dir,'manifest.pcws'));manifestBytes=10+size;}finally{await handle.close();}
-  const temp=path.join(dir,'record.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,JSON.stringify({schema:'paperclip.workspace-capture-cache.v1',
+  const temp=path.join(dir,'record.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,JSON.stringify({schema:'paperclip.workspace-capture-cache.v2',
    fingerprint:fingerprint.digest,manifestBytes,receipt:{manifestDigest:receipt.manifestDigest,sha256:receipt.sha256,byteSize:receipt.byteSize,entries:receipt.entries}}),{mode:0o600,flag:'wx'});
   await fs.rename(temp,path.join(dir,'record.json'));};`;
 
@@ -1114,12 +1115,13 @@ async function captureSandboxWorkspaceArchive(input: {
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
-    await fs.writeFile(receipt,JSON.stringify(JSON.parse(captured.stdout)),{mode:0o600,flag:'wx'});
+    const own=JSON.parse(captured.stdout);await fs.writeFile(receipt,JSON.stringify(own),{mode:0o600,flag:'wx'});
     await readPair(attempt,'captured',true);
     try{await fs.rename(attempt,canonical);attempt=undefined}catch(e){if(!['EEXIST','ENOTEMPTY'].includes(e.code))throw e;}
     result=await readPair(canonical,'captured',true);if(!result)throw Error('capture_missing');
-    // Keep this receipt for a later save of the same, unchanged tree. Failing to keep it costs nothing.
-    if(before?.settled){const after=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null);
+    // Keep this receipt for a later save of the same, unchanged tree. Failing to keep it costs nothing. Another save of this
+    // operation may have published first: its copy can lack a file that this tree has, so it must list what this one packed.
+    if(before?.settled&&result.manifestDigest===own.manifestDigest){const after=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null);
      if(after?.digest===before.digest)await writeCaptureCache(root,before,result,path.join(canonical,'workspace.pcws')).catch(()=>{});}
    }
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;

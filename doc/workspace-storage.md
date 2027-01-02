@@ -226,7 +226,9 @@ its manifest and a fingerprint of the tree's metadata in
 `.paperclip-runtime/workspace-capture-cache`. The fingerprint records every
 entry's path, mode, size, modification and change times, device, inode, link
 count and link target, Git internals included. It is kept only if no entry
-changed in the 2 seconds before the capture. The next save fingerprints the tree
+changed in the 2 seconds before the capture, and only with a receipt that lists
+the files this capture packed: when two saves of one operation run at once, the
+later one can end with the earlier one's copy. The next save fingerprints the tree
 again. On an exact match it offers the kept receipt, and the server accepts it
 only when it names the committed parent snapshot exactly: same manifest digest,
 archive hash and size. That save then reuses the parent snapshot without a
