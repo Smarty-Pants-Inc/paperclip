@@ -866,6 +866,9 @@ export interface PluginEnvironmentLeaseObservation {
   creationCleanup?: import("./environment-creation-cleanup.js").PluginEnvironmentCreationCleanup;
   providerLeaseId: string;
   state: "active" | "stopped" | "destroyed" | "unknown";
+  /** With `destroyed`: the provider confirmed that these credentials belong to the account that the
+   * allocation was made in. Without it, "not found" can also mean another account's credentials. */
+  accountVerified?: boolean;
 }
 
 export interface PluginEnvironmentRealizeWorkspaceParams extends PluginEnvironmentDriverBaseParams {

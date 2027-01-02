@@ -1,6 +1,7 @@
 import { replacedBoxAwaitsSave } from "../native-runtime/obsolete-box-owner.fork.js";
 import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
 import { stopSandboxesOpenedInDoubt } from "../sandbox-open-in-doubt-stop.fork.js";
+import { REPLACED_CLEANUP_KEY, removedCleanupKeyPaths } from "../removed-cleanup-key.fork.js";
 import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
@@ -1993,6 +1994,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
      * asked to delete it with its sandboxes. It bypasses the cooldown in the
      * same way as `explicitRetry`, and never takes over an in-flight attempt. */
     environmentRetry?: { environmentId: string; actorId: string };
+    /** Fork: one cleanup attempt now for each sandbox of this environment that a saved key has just opened in place of a
+     * removed one. It discards nothing that an ordinary attempt would keep. */
+    replacedKeyRetry?: { environmentId: string; actorId: string };
   }): Promise<{
     swept: number;
     destroyed: number;
@@ -2001,7 +2005,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     const backoffMs = opts?.backoffMs ?? 0;
     const now = new Date();
     const cutoff = new Date(now.getTime() - backoffMs);
-    const manualRetry = Boolean(opts?.explicitRetry || opts?.environmentRetry);
+    const manualRetry = Boolean(opts?.explicitRetry || opts?.environmentRetry || opts?.replacedKeyRetry);
 
     let deferredFlushFailed = false;
     // Flush the in-process orphan-cleanup buffer first. A failed acquire buffers
@@ -2060,6 +2064,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           opts?.explicitRetry ? eq(environmentLeases.companyId, opts.explicitRetry.companyId) : undefined,
           opts?.explicitRetry ? eq(environmentLeases.heartbeatRunId, opts.explicitRetry.runId) : undefined,
           opts?.environmentRetry ? eq(environmentLeases.environmentId, opts.environmentRetry.environmentId) : undefined,
+          opts?.replacedKeyRetry ? and(eq(environmentLeases.environmentId, opts.replacedKeyRetry.environmentId),
+            sql`${environmentLeases.metadata} ? ${REPLACED_CLEANUP_KEY}`) : undefined,
           pendingCleanupRetryDueSql(manualRetry),
           backoffMs > 0 ? or(lte(environmentLeases.updatedAt, cutoff), recoveredCleanupFirstAttemptSql()) : undefined,
         ),
@@ -2135,7 +2141,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       }
 
       // Fork: a replaced box is not taken down before the warm session in it is closed, which saves it.
-      if (!manualRetry && !hasStopOnlyCleanup(lease) && reusableSandboxRetired(lease) && await replacedBoxAwaitsSave(db, lease)) {
+      if ((!manualRetry || opts?.replacedKeyRetry) && !hasStopOnlyCleanup(lease) && reusableSandboxRetired(lease) && await replacedBoxAwaitsSave(db, lease)) {
         await deferPendingCleanupLease(row.id, Math.min(deferMs, 30_000));
         return;
       }
@@ -2186,6 +2192,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           companyId: row.companyId, actorType: "user", actorId: opts.environmentRetry.actorId,
           action: "environment_lease.cleanup_retried", entityType: "environment_lease", entityId: row.id,
           runId: row.heartbeatRunId ?? undefined, details: { attempt: attempts + 1, reason: "environment_deleted" },
+        });
+        else if (opts?.replacedKeyRetry) await logActivity(db, {
+          companyId: row.companyId, actorType: "user", actorId: opts.replacedKeyRetry.actorId,
+          action: "environment_lease.cleanup_retried", entityType: "environment_lease", entityId: row.id,
+          runId: row.heartbeatRunId ?? undefined, details: { attempt: attempts + 1, reason: "key_replaced" },
         });
         if (useRecordedTeardown) {
           // Tear the sandbox down from the recorded provider config and the
@@ -2269,8 +2280,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if (metadata[PENDING_CLEANUP_CAP_WARNED_METADATA_KEY] !== true) {
           const warned = await claimPendingCleanupCapWarning(row.id, providerStopFailure?.terminal === true);
           if (warned) {
+            // Fork: this one can't get better by itself. Somebody has to save another key in the environment.
+            const keyRemoved = (await removedCleanupKeyPaths(db, lease).catch(() => [])).length > 0;
             logger.warn(
-              { leaseId: row.id, environmentId: row.environmentId, attempts,
+              { leaseId: row.id, environmentId: row.environmentId, attempts, ...(keyRemoved ? { providerKeyRemoved: true } : {}),
                 ...(providerStopFailure?.terminal ? { providerStopFailure: providerStopFailure.reason } : {}) },
               "environment lease needs operator attention; automatic cleanup continues with backoff",
             );

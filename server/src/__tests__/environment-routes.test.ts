@@ -1963,6 +1963,7 @@ describe("environment routes", () => {
     };
     mockEnvironmentService.getById.mockResolvedValue(environment);
     mockEnvironmentService.hasUnresolvedPendingCleanupLeases.mockResolvedValue(true);
+    mockEnvironmentService.listLeases.mockResolvedValue([]);
     const app = createApp(localBoardActor("admin-1"));
 
     const res = await request(app)
