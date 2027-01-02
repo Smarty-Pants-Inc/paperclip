@@ -8,6 +8,7 @@ const UNSTARTED_SUPERSEDED_RUN_CODES = [
   "issue_blocked",
   "issue_execution_lock_changed",
   "issue_disposition_repair_superseded",
+  "native_status_retry_superseded",
 ];
 export const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed"; // Fork: also read by legacy-execution-recovery.ts
 /** A conversation's completion-report turn that the heartbeat cancels before dispatch because the report it was woken

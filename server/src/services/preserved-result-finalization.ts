@@ -1,10 +1,10 @@
 import { notifyNativeFinalizationWork } from "./native-finalization-notifications.js";
-import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-accepted-outcome.js";
-import { and, desc, eq, gte, ne, or, sql } from "drizzle-orm";
+import { nativeEffectiveRunTerminalStateSql, nativeSuccessfulTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
+import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { readSystemRecovery } from "./system-recovery-state.js";
-import { preservedResultHasStop } from "./native-runtime/preserved-native-result-finalization.js";
-import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
+import { preservedResultHasStop, stoppedByCompanyOnly } from "./native-runtime/preserved-native-result-finalization.js";
+import { completedWorkspaceRecoveryCondition, readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 
@@ -19,7 +19,7 @@ function isLockNotAvailable(error: unknown): boolean {
 /** The durable facts that let a terminal run's accepted result be applied once
  * its files are saved: the coordinator names an accepted, succeeded result of
  * this run; the run's own saved-work recovery completed with a verified receipt;
- * nobody stopped the run; and no newer run, owner or applied generation exists.
+ * no personal Stop; and no newer run, owner or applied generation exists.
  * Any missing or contradicting fact returns null, so callers keep their existing
  * behaviour. `lock` takes the row locks that resumption needs. */
 type Lock = false | "nowait" | "wait";
@@ -31,12 +31,16 @@ async function readPreservedResult(db: Db, companyId: string, runId: string, loc
   const [action] = await db.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
     sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`,
+    run.status === "cancelled" ? and(eq(issueRecoveryActions.kind, "active_run_watchdog"),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.cause, coordinator.failureCode!),
+      completedWorkspaceRecoveryCondition(runId)) : undefined,
   )).orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
   const recovery = readSystemRecovery(action?.evidence);
   const workspace = readWorkspaceRecovery(action?.evidence ?? null);
   if (recovery?.state !== "complete" || recovery.sourceRunId !== run.id || !recovery.preservationOperationIds.length
-    || workspace?.status !== "recovered" || workspace.runId !== run.id
-    || !await verifiedWorkspaceRepairReceipt(db, run)) return null;
+    || workspace?.status !== "recovered" || workspace.runId !== run.id) return null;
+  const receipt = await verifiedWorkspaceRepairReceipt(db, run);
+  if (!receipt || (run.status === "cancelled" && !recovery.preservationOperationIds.includes(receipt))) return null;
   const [intent] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.reason, "task_retry"),
@@ -63,7 +67,7 @@ export async function newerResultAttempt(db: Db, companyId: string, issueId: str
 }
 
 /** The facts that do not depend on the saved-work proof: an accepted, succeeded
- * result held by a terminal coordinator, no Stop, no newer run, and the same
+ * result held by a terminal coordinator, no personal Stop, no newer run, and the same
  * agent owner with no current execution. */
 async function readApplicableResult(db: Db, companyId: string, runId: string, lock: Lock) {
   // The finalizer and owner-stop confirmation lock the coordinator before the
@@ -83,15 +87,20 @@ async function readApplicableResult(db: Db, companyId: string, runId: string, lo
   const runQuery = db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   const [run] = lock === "nowait" ? await runQuery.for("update", { noWait: true })
     : lock ? await runQuery.for("update") : await runQuery;
-  if (!issue || !run || run.status === "cancelled" || preservedResultHasStop(run.resultJson)
-      || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId || ["done", "cancelled"].includes(issue.status) ||
+  if (!issue || !run) return null;
+  if (run.status === "cancelled") {
+    if (!stoppedByCompanyOnly(run) || run.runtimeMode !== "native" || run.nativeIssueId !== issue.id || !run.completionContractId
+      || !["native_workspace_sync_out_retry_exhausted", "native_workspace_sync_out_unrecoverable"].includes(coordinator.failureCode ?? "")) return null;
+  } else if (preservedResultHasStop(run.resultJson)) return null;
+  if (issue.assigneeAgentId !== run.agentId || issue.assigneeUserId || ["done", "cancelled"].includes(issue.status) ||
       issue.executionRunId || issue.checkoutRunId) return null;
   if (await newerResultAttempt(db, companyId, issue.id, run)) return null;
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
     eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issue.id),
     eq(nativeRunResults.runId, runId), eq(nativeRunResults.id, coordinator.resultId),
     eq(nativeRunResults.schemaStatus, "accepted"),
-    sql`${nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson)} = 'succeeded'`,
+    run.status === "cancelled" ? and(eq(nativeRunResults.completionContractId, run.completionContractId!),
+      nativeSuccessfulTerminalCondition(nativeRunResults.resultJson)) : sql`${nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson)} = 'succeeded'`,
   ));
   return result ? { coordinator, issue, run, result } : null;
 }

@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { setImmediate as immediate } from "node:timers/promises";
 import * as runState from "../services/heartbeat/run-state.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { isPendingCleanupInFlight, nextEnvironmentCleanupAt } from "../services/environment-cleanup-state.js";
+import { registerEnvironmentCleanupWork } from "../services/environment-cleanup-work.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { hasConfirmedSandboxStopAndRetain } from "../services/sandbox-stop-and-retain.js";
+import { requireSandboxProvider } from "../services/sandbox-provider-runtime.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -524,6 +530,189 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
     },
   );
+
+  describe("a reusable sandbox still stopping after a failed start", () => {
+    const ordinary = 5 * 60_000;
+    const sweep = () => heartbeat.sweepPendingCleanupLeases({ backoffMs: ordinary });
+
+    const provider = requireSandboxProvider("fake"), originalStop = provider.stopLease!;
+    afterEach(() => { provider.stopLease = originalStop; vi.restoreAllMocks(); vi.useRealTimers(); });
+
+    async function stopping(waiter: "retry" | "message" | "none", downAfter = Infinity) {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID(), runId = randomUUID(), id = randomUUID(), providerLeaseId = `sandbox://fake/${id}`;
+      await db.insert(issues).values({ id: issueId, companyId, title: "Finish the edit", status: "todo", assigneeAgentId: agentId });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, scopeKind: "issue", status: "failed", runtimeMode: "native",
+        nativeIssueId: issueId, invocationSource: "assignment", contextSnapshot: { issueId }, finishedAt: new Date() });
+      await db.insert(environmentLeases).values({ id, companyId, issueId, heartbeatRunId: runId, provider: "fake", providerLeaseId,
+        status: "active", leasePolicy: "reuse_by_environment", acquiredAt: new Date(Date.now() - 60_000),
+        metadata: { driver: "sandbox", provider: "fake", image: "ubuntu:24.04", reuseLease: true } });
+      const next = waiter === "retry" ? await seedQueuedRun({ companyId, agentId, issueId, wakeReason: "issue_assigned",
+        scheduledRetryReason: "interrupted_preparation" }) : null;
+      if (next) await db.update(heartbeatRuns).set({ retryOfRunId: runId }).where(eq(heartbeatRuns.id, next.runId));
+      if (waiter === "message") await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+        reason: "issue_execution_deferred", requestedByActorType: "user", requestedByActorId: "responsible-user",
+        status: "deferred_issue_execution", payload: { issueId } });
+
+      const release = vi.spyOn(provider, "releaseLease"), destroy = vi.spyOn(provider, "destroyLease");
+      const resume = vi.spyOn(provider, "resumeLease");
+      const first = Date.now();
+      // Only the provider knows when the physical stop completes. Repeated calls don't restart that clock.
+      const stop = vi.fn<typeof originalStop>(async input => {
+        if (Date.now() - first < downAfter) throw new Error("Still stopping");
+        return originalStop.call(provider, input);
+      });
+      provider.stopLease = stop;
+      const lease = async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]!;
+      await environmentRuntimeService(db).releaseRunLeases(runId, "failed", undefined, "stop_and_retain");
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(await lease()).toMatchObject({ status: "pending_cleanup", failureReason: "sandbox_stop_pending" });
+      return { first, issueId, next, lease, providerLeaseId, stop, release, destroy, resume };
+    }
+
+    it("wakes for a stop finished 17 seconds later and dispatches the queued retry within 30 seconds", async () => {
+      // Let setup and the first dispatch use real timers. Only advance the cleanup worker's clock.
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = await stopping("retry", 17_000);
+      const id = f.next!.runId;
+      mockAdapterExecute.mockImplementation(async () => {
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+        return { exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Done" };
+      });
+      await heartbeat.resumeQueuedRuns();
+      expect(await heartbeat.getRun(id)).toMatchObject({ status: "queued", startedAt: null });
+      expect(await nextEnvironmentCleanupAt(db)).toBe(f.first + 5_000);
+      // A new worker must reconstruct the deadline, even with the normal 30s burst spacing.
+      vi.useRealTimers();
+      vi.useFakeTimers({ now: f.first, toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const errors: unknown[] = [];
+      const work = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+      const worker = registerEnvironmentCleanupWork(db, work, { canRun: () => true,
+        sweepPending: backoffMs => heartbeat.sweepPendingCleanupLeases({ backoffMs }) });
+      try {
+        await worker.ready;
+        expect(work.nextWakeAt()).toBe(f.first + 5_000);
+        for (const offset of [5_000, 10_000, 20_000]) {
+          // A check's own writes are hints, too. The worker gathers them for a second and looks once more, without another check.
+          await vi.waitFor(async () => {
+            const look = work.nextWakeAt()! - f.first;
+            if (look < offset) await vi.advanceTimersByTimeAsync(Math.max(0, f.first + look - Date.now()));
+            expect(work.nextWakeAt()! - f.first).toBeGreaterThanOrEqual(offset);
+          }, { interval: 1, timeout: 10_000 });
+          const wake = work.nextWakeAt()!;
+          expect(wake - f.first).toBeGreaterThanOrEqual(offset);
+          expect(wake - f.first).toBeLessThan(offset + 1_000);
+          expect(countExecuteCallsForRun(id)).toBe(0);
+          expect(hasConfirmedSandboxStopAndRetain(await f.lease())).toBe(false);
+          await vi.advanceTimersByTimeAsync(wake - Date.now());
+          await vi.waitFor(() => {
+            if (offset < 20_000) expect(work.nextWakeAt()).toBeGreaterThan(wake);
+            else expect(countExecuteCallsForRun(id)).toBe(1);
+          }, { interval: 1, timeout: 10_000 });
+        }
+        const settled = await f.lease();
+        expect(hasConfirmedSandboxStopAndRetain(settled)).toBe(true);
+        expect(settled.releasedAt!.getTime() - f.first).toBeLessThanOrEqual(30_000);
+        expect((await heartbeat.getRun(id))!.startedAt!.getTime() - f.first).toBeLessThanOrEqual(30_000);
+        expect(f.stop.mock.calls.map(([input]) => input.providerLeaseId)).toEqual(Array(4).fill(f.providerLeaseId));
+        expect(f.release).not.toHaveBeenCalled(); expect(f.destroy).not.toHaveBeenCalled(); expect(f.resume).not.toHaveBeenCalled();
+        await heartbeat.drainActiveRunExecutions();
+        expect(errors).toEqual([]);
+        expect(await nextEnvironmentCleanupAt(db)).toBeNull();
+      } finally { worker.stop(); await work.stop(); }
+    }, 30_000);
+
+    it("fences a second worker while a message's stop check is at the provider", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = await stopping("message");
+      vi.setSystemTime(f.first + 5_000);
+      let enter!: () => void, finish!: () => void;
+      const entered = new Promise<void>(resolve => { enter = resolve; });
+      const blocked = new Promise<void>(resolve => { finish = resolve; });
+      f.stop.mockImplementationOnce(async () => { enter(); await blocked; throw new Error("Still stopping"); });
+      const first = sweep();
+      try {
+        await Promise.race([entered, first]);
+        expect(f.stop).toHaveBeenCalledTimes(2);
+        expect(isPendingCleanupInFlight((await f.lease()).metadata)).toBe(true);
+        expect(await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 0 })).toMatchObject({ swept: 0 });
+        expect(f.stop).toHaveBeenCalledTimes(2);
+      } finally { finish(); await first; }
+      expect(await nextEnvironmentCleanupAt(db)).toBe(f.first + 10_000);
+    });
+
+    it("only repeats the same stop if the stopped sandbox's answer is lost", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = await stopping("message", 1_000);
+      const intent = (await f.lease()).metadata!.sandboxStopAndRetain;
+      f.stop.mockImplementationOnce(async input => {
+        await originalStop.call(provider, input);
+        throw new Error("Lost reply");
+      });
+      vi.setSystemTime(f.first + 5_000);
+      expect(await sweep()).toMatchObject({ swept: 1, destroyed: 0 });
+      expect((await f.lease()).metadata!.sandboxStopAndRetain).toEqual(intent);
+      expect(hasConfirmedSandboxStopAndRetain(await f.lease())).toBe(false);
+      vi.setSystemTime(f.first + 10_000);
+      await sweep();
+      expect(hasConfirmedSandboxStopAndRetain(await f.lease())).toBe(true);
+      expect(f.stop.mock.calls.map(([input]) => input.providerLeaseId)).toEqual(Array(3).fill(f.providerLeaseId));
+      expect(f.release).not.toHaveBeenCalled(); expect(f.destroy).not.toHaveBeenCalled(); expect(f.resume).not.toHaveBeenCalled();
+    });
+
+    it("keeps the first ordinary try at five minutes after six slow refusals", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = await stopping("retry", 200_000);
+      for (const seconds of [5, 14, 28, 52, 96, 180]) {
+        const due = f.first + seconds * 1_000;
+        expect(await nextEnvironmentCleanupAt(db)).toBe(due);
+        vi.setSystemTime(due);
+        f.stop.mockImplementationOnce(async () => {
+          vi.setSystemTime(due + 4_000);
+          throw new Error("Still stopping");
+        });
+        await sweep();
+      }
+      expect(await nextEnvironmentCleanupAt(db)).toBe(f.first + ordinary);
+      vi.setSystemTime(f.first + ordinary);
+      await sweep();
+      expect(hasConfirmedSandboxStopAndRetain(await f.lease())).toBe(true);
+    });
+
+    it("keeps all five ordinary attempts, the first at its usual time, after the six unanswered stop checks", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = await stopping("retry");
+      for (const [ms, next] of [[5_000, 10_000], [10_000, 20_000], [20_000, 40_000], [40_000, 80_000], [80_000, 160_000], [160_000, ordinary]] as const) {
+        expect(await nextEnvironmentCleanupAt(db)).toBe(f.first + ms);
+        vi.setSystemTime(f.first + ms);
+        expect(await sweep()).toMatchObject({ swept: 1, capped: 0 });
+        expect((await f.lease()).metadata).toMatchObject({ pendingCleanupRetryAttempts: 0, pendingCleanupRetryCapWarned: false,
+          pendingCleanupController: { countedAttempt: false }, pendingCleanupRetryAfterMs: f.first + next });
+      }
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        const due = attempt === 1 ? f.first + ordinary : Date.now() + ordinary;
+        expect(await nextEnvironmentCleanupAt(db)).toBe(due);
+        vi.setSystemTime(due);
+        expect(await sweep()).toMatchObject({ swept: 1, capped: attempt === 5 ? 1 : 0 });
+        expect((await f.lease()).metadata).toMatchObject({ pendingCleanupRetryAttempts: attempt, pendingCleanupRetryCapWarned: attempt === 5 });
+      }
+      expect(f.stop).toHaveBeenCalledTimes(12);
+      expect(await nextEnvironmentCleanupAt(db)).toBe(Date.now() + 30 * 60_000);
+      expect(await heartbeat.getRun(f.next!.runId)).toMatchObject({ status: "queued", startedAt: null });
+    }, 20_000);
+
+    it("leaves an unwatched sandbox on the ordinary five-minute schedule", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = await stopping("none", 17_000);
+      expect(await nextEnvironmentCleanupAt(db)).toBe(f.first + ordinary);
+      vi.setSystemTime(f.first + ordinary - 1);
+      expect(await sweep()).toMatchObject({ swept: 0 });
+      vi.setSystemTime(f.first + ordinary);
+      expect(await sweep()).toMatchObject({ swept: 1 });
+      expect(hasConfirmedSandboxStopAndRetain(await f.lease())).toBe(true);
+      expect(f.stop).toHaveBeenCalledTimes(2);
+    });
+  });
 
   it("skips generic timer wakes with no actionable assigned work before adapter execution", async () => {
     const { agentId } = await seedCompanyAndAgent({

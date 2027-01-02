@@ -1,4 +1,5 @@
-import { test, expect, type APIResponse } from "@playwright/test";
+import { test, expect, type APIResponse, type Page } from "@playwright/test"; // Fork design difference (Ruling C, signed)
+const titleField = (page: Page) => page.getByRole("dialog").getByRole("textbox", { name: "Task title" }); // Fork design difference (Ruling C, signed)
 
 async function json(response: APIResponse) {
   const body = await response.text();
@@ -31,9 +32,9 @@ test("a task title survives an outage and saves after server recovery", async ({
       await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "tenant_app_unavailable" }) });
     });
     await header.getByRole("heading", { name: issue.title, exact: true }).click();
-    const title = header.locator("textarea");
+    const title = titleField(page); // Fork design difference (Ruling C, signed)
     await title.fill("A title retained through the outage");
-    await title.press("Enter");
+    await page.keyboard.press("Escape"); // Fork design difference (Ruling C, signed)
     await expect.poll(() => failedWrites).toBeGreaterThan(0);
     await expect(page.locator('[data-connection-status="reconnecting"]')).toBeVisible();
     expect((await json(await request.get(`/api/issues/${issue.id}`))).title).toBe(issue.title);
@@ -72,17 +73,17 @@ test("two cached tasks keep separate title saves while the browser is offline", 
     await page.context().setOffline(true);
     await expect(page.locator('[data-connection-status="offline"]')).toBeVisible();
     await header.getByRole("heading", { name: first.title, exact: true }).click();
-    await header.locator("textarea").fill("First title retained offline");
-    await header.locator("textarea").press("Enter");
+    await titleField(page).fill("First title retained offline"); // Fork design difference (Ruling C, signed)
+    await page.keyboard.press("Escape"); // Fork design difference (Ruling C, signed)
     await secondLink.focus();
     await secondLink.press("Enter", { timeout: 5_000 });
     await expect(page).toHaveURL(new RegExp(`/issues/(?:${second.id}|${second.identifier})$`));
     await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
     await expect(header.getByRole("heading", { name: second.title, exact: true })).toBeVisible();
     await header.getByRole("heading", { name: second.title, exact: true }).click();
-    await expect(header.locator("textarea")).toHaveValue(second.title);
-    await header.locator("textarea").fill("Second title retained offline");
-    await header.locator("textarea").press("Enter");
+    await expect(titleField(page)).toHaveValue(second.title); // Fork design difference (Ruling C, signed)
+    await titleField(page).fill("Second title retained offline"); // Fork design difference (Ruling C, signed)
+    await page.keyboard.press("Escape"); // Fork design difference (Ruling C, signed)
     expect((await json(await request.get(`/api/issues/${first.id}`))).title).toBe(first.title);
     expect((await json(await request.get(`/api/issues/${second.id}`))).title).toBe(second.title);
     await page.context().setOffline(false);
@@ -140,8 +141,8 @@ test("a cold task waits for the first session and retains a title saved during a
     await page.evaluate(() => window.dispatchEvent(new Event("offline")));
     await expect(page.locator('[data-connection-status="offline"]')).toBeVisible();
     await header.getByRole("heading", { name: issue.title, exact: true }).click();
-    await header.locator("textarea").fill(savedTitle);
-    await header.locator("textarea").press("Enter");
+    await titleField(page).fill(savedTitle); // Fork design difference (Ruling C, signed)
+    await page.keyboard.press("Escape"); // Fork design difference (Ruling C, signed)
     expect((await json(await request.get(`/api/issues/${issue.id}`))).title).toBe(issue.title);
     await expect.poll(() => page.evaluate(({ owner, title }) => Object.keys(localStorage).some(key =>
       key.startsWith(`paperclip:inline-draft:v2:${owner}:`) && JSON.parse(localStorage.getItem(key) ?? "null")?.draft === title),
@@ -221,14 +222,16 @@ for (const delayWorkspacePreference of [false, true]) test(delayWorkspacePrefere
     await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
     const header = page.getByTestId("issue-detail-header");
     await header.getByRole("heading", { name: issue.title, exact: true }).click();
-    await header.locator("textarea").fill("Saved after session recovery");
+    await titleField(page).fill("Saved after session recovery"); // Fork design difference (Ruling C, signed)
     saving = true;
-    await header.locator("textarea").press("Enter");
+    await page.keyboard.press("Escape"); // Fork design difference (Ruling C, signed)
     await expect.poll(() => failedAfterSave).toBeGreaterThan(0);
     if (delayWorkspacePreference) {
       // Identity is still unknown: retain the unowned edit in memory until the
       // first verified session, then prove it survives the presentation remount.
-      await expect(header.locator("textarea")).toHaveValue("Saved after session recovery");
+      await header.getByRole("heading", { name: "Saved after session recovery", exact: true }).click(); // Fork design difference (Ruling C, signed)
+      await expect(titleField(page)).toHaveValue("Saved after session recovery"); // Fork design difference (Ruling C, signed)
+      await page.keyboard.press("Escape"); // Fork design difference (Ruling C, signed)
       expect((await json(await request.get(`/api/issues/${issue.id}`))).title).toBe(issue.title);
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(null))));
     }
@@ -273,10 +276,10 @@ test("a reload right after a title is saved does not save it again or reopen it"
       await route.fulfill({ response });
     });
     await header.getByRole("heading", { name: issue.title, exact: true }).click();
-    await header.locator("textarea").fill("Title after the edit");
+    await titleField(page).fill("Title after the edit"); // Fork design difference (Ruling C, signed)
     const savedDraft = await readStored("paperclip:inline-draft:");
     expect(savedDraft).toHaveLength(1);
-    await header.locator("textarea").press("Enter");
+    await page.keyboard.press("Escape"); // Fork design difference (Ruling C, signed)
     await expect.poll(async () => (await json(await request.get(`/api/issues/${issue.id}`))).title).toBe("Title after the edit");
     await page.addInitScript((entries) => {
       for (const [key, value] of entries) localStorage.setItem(key, value);
@@ -297,10 +300,14 @@ test("a reload right after a title is saved does not save it again or reopen it"
 
     await expect(header.getByRole("heading", { name: "Title after the edit", exact: true })).toBeVisible();
     await expect(header.locator("textarea")).toHaveCount(0);
+    await expect(page.getByRole("dialog")).toHaveCount(0); // Fork design difference (Ruling C, signed)
+    await expect(header.getByText("Draft", { exact: true })).toHaveCount(0); // Fork design difference (Ruling C, signed)
     await page.evaluate(() => (window as unknown as { releasePageReads: () => void }).releasePageReads());
     await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
     await expect(header.getByRole("heading", { name: "Title after the edit", exact: true })).toBeVisible();
     await expect(header.locator("textarea")).toHaveCount(0);
+    await expect(page.getByRole("dialog")).toHaveCount(0); // Fork design difference (Ruling C, signed)
+    await expect(header.getByText("Draft", { exact: true })).toHaveCount(0); // Fork design difference (Ruling C, signed)
     expect(saves).toBe(1);
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });

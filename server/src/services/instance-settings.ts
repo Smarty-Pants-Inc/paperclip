@@ -3,7 +3,7 @@ import { retryDeadlockedTransactionOnce } from "./transient-lock-contention.js";
 import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
-import { notifyRunDispatch } from "./run-dispatch-notifications.js";
+import { notifyQueuedRunDispatch, notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyMuseContactVerification, notifyExternalAgentSettlement } from "../modules/external-agents/index.js";
@@ -64,7 +64,7 @@ import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
-import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
+import { announceInstanceSettingsChange, peekInstanceSettings, readChildInstanceSettings, readThroughInstanceSettings } from "./instance-settings-cache.js";
 import { primaryAgentLinkSettingsAfterCommitHook, primaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -235,6 +235,16 @@ export async function resolveWorktreeRunExecutionActivationState(options: {
   }
 }
 
+function mergeModelSlots(current: InstanceGeneralSettings["runSlotsByModel"], patch: NonNullable<PatchInstanceGeneralSettings["runSlotsByModel"]>) {
+  const result = { ...current };
+  for (const key of ["claude", "gpt", "claudeHelpers"] as const) {
+    const value = patch[key];
+    if (value === null) delete result[key];
+    else if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
 function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
   // Fork: the lists of models are read apart, so that a damaged one costs no other setting.
   const { modelAfterRefusal: savedLists, ...others } = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
@@ -249,10 +259,12 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
       uiTheme: parsed.data.uiTheme ?? null,
+      productName: parsed.data.productName ?? null,
       // Fork: absent => Inline; only carry through an explicit default.
       ...(parsed.data.reasoningDisplayDefault ? { reasoningDisplayDefault: parsed.data.reasoningDisplayDefault } : {}),
       // Fork: see model-after-refusal.fork.ts.
       ...(listedCompanies.length ? { modelAfterRefusal: Object.fromEntries(listedCompanies) } : {}),
+      ...(parsed.data.runSlotsByModel ? { runSlotsByModel: parsed.data.runSlotsByModel } : {}),
     };
   }
   return {
@@ -260,8 +272,13 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
     feedbackDataSharingPreference: DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
     backupRetention: DEFAULT_BACKUP_RETENTION,
     uiTheme: null,
+    productName: null,
   };
 }
+
+/** The product name last read from the settings, for text the server writes without waiting on the database. */
+let lastReadProductName: string | null = null;
+export const currentProductName = () => lastReadProductName;
 
 export function normalizeExperimentalSettings(raw: unknown): InstanceExperimentalSettings {
   const parsed = instanceExperimentalSettingsStorageSchema.safeParse(raw ?? {});
@@ -287,6 +304,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAzureFoundry: parsed.data.enableAzureFoundry ?? false,
       enableOpenAiDot: parsed.data.enableOpenAiDot ?? false,
       enableMuse: parsed.data.enableMuse ?? false,
+      // Left out while it is off.
+      ...(parsed.data.enableOwnComputer ? { enableOwnComputer: true } : {}),
       enableGrokBot: parsed.data.enableGrokBot ?? false,
       enableChatConnectors: parsed.data.enableChatConnectors ?? false,
       // GitHub review bots graduated from Experimental; ignore historical off values.
@@ -329,6 +348,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableSandboxDuplexBridge: parsed.data.enableSandboxDuplexBridge ?? false,
       enableMcpTasks: parsed.data.enableMcpTasks ?? false,
       enableAntigravitySwarm: parsed.data.enableAntigravitySwarm ?? false,
+      enableAssistantQuestionCards: parsed.data.enableAssistantQuestionCards ?? false,
       enableRunnerPreviewIngress: parsed.data.enableRunnerPreviewIngress ?? false,
       enableWorktreeRunExecution: parsed.data.enableWorktreeRunExecution ?? false,
       enableInteractiveDecisionViews: parsed.data.enableInteractiveDecisionViews ?? false,
@@ -665,7 +685,9 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       readOptions?: { db?: InstanceSettingsWriteDb; withLinkSwitches?: boolean },
     ): Promise<InstanceGeneralSettings> => {
       const row = await getCachedRow(readOptions?.db);
-      return toGeneralView(readOptions?.withLinkSwitches ? { ...row, ...await readLinkSwitches(readOptions.db) } : row);
+      const general = toGeneralView(readOptions?.withLinkSwitches ? { ...row, ...await readLinkSwitches(readOptions.db) } : row);
+      lastReadProductName = general.productName ?? null;
+      return general;
     },
 
     getExperimentalReadOnly: async (runner: Pick<Db, "select"> = db): Promise<InstanceExperimentalSettingsWithManaged> => {
@@ -681,14 +703,29 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return toExperimentalView(readOptions?.withLinkSwitches ? { ...row, ...await readLinkSwitches(readOptions.db) } : row);
     },
 
-    updateGeneral: async (patch: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
+    getChildWorkspaceDecision: async (tx: InstanceSettingsTransaction) => {
+      const row = await readChildInstanceSettings(db, () => getOrCreateRow(tx));
+      return toExperimentalView(row).enableIsolatedWorkspaces;
+    },
+
+    /** The experimental settings if this process still remembers them, else undefined. Asks nothing, so it is safe while locks are held. */
+    peekExperimental: (): InstanceExperimentalSettingsWithManaged | undefined => {
+      const row = peekInstanceSettings<EverydayRow>(db);
+      return row && projectExperimental(row);
+    },
+
+    updateGeneral: async (patch: PatchInstanceGeneralSettings,
+      audit?: (tx: Db, previous: InstanceGeneralSettings, updated: InstanceSettings) => Promise<void>,
+    ): Promise<InstanceSettings> => {
       // Fork: the settings are one object, so a save writes only over the settings that it read. One that another save overtook
       // starts again in a transaction with the row locked, and neither is lost.
       const save = async (runner: InstanceSettingsWriteDb): Promise<InstanceSettings> => {
       const inTransaction = runner !== db;
       const consumers = Object.hasOwn(patch, "executionMode")
         ? await lockHeldNativeSettingsConsumers(runner as Db) : undefined;
-      const current = await getOrCreateRow(runner, inTransaction);
+      // Every General writer replaces one JSON object, even if it only changes an unrelated field.
+      // Read it under the row lock. The first writer's upsert takes the same lock when there was no row.
+      const current = await getOrCreateRow(runner, true);
       const storedGeneral = normalizeGeneralSettings(current.general);
       // A full-GET echo carries the overlaid operator value for a field the
       // user never chose; stripping it keeps the overlay strictly read-time,
@@ -697,15 +734,23 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         storedGeneral,
         normalizeGeneralSettings({ ...storedGeneral, ...patch,
           // Fork: a save names the companies it changes; the others keep their lists.
-          ...(patch.modelAfterRefusal ? { modelAfterRefusal: { ...storedGeneral.modelAfterRefusal, ...patch.modelAfterRefusal } } : {}) }),
+          ...(patch.modelAfterRefusal ? { modelAfterRefusal: { ...storedGeneral.modelAfterRefusal, ...patch.modelAfterRefusal } } : {}),
+          ...(patch.runSlotsByModel ? { runSlotsByModel: mergeModelSlots(storedGeneral.runSlotsByModel, patch.runSlotsByModel) } : {}),
+        }),
         operatorDefaults,
       );
       const switchesBefore = Object.hasOwn(patch, "primaryAgentLinksStopped") ? await readLinkSwitches(runner, true) : null;
+      // Raising or removing a model limit can free a place without a run ending.
+      const slotsChanged = patch.runSlotsByModel
+        && JSON.stringify(storedGeneral.runSlotsByModel ?? {}) !== JSON.stringify(nextGeneral.runSlotsByModel);
+      if (slotsChanged) await notifyQueuedRunDispatch(runner);
       const now = new Date();
+      // Storage only: keep the last effective change across clears, no-op patches and unrelated saves.
+      const runSlotsByModelChangedAt = slotsChanged ? now.getTime() : current.general.runSlotsByModelChangedAt;
       const [updated] = await runner
         .update(instanceSettings)
         .set({
-          general: { ...nextGeneral },
+          general: { ...nextGeneral, ...(typeof runSlotsByModelChangedAt === "number" ? { runSlotsByModelChangedAt } : {}) },
           // Written only by a save that names it: no other save, and no older build, touches the kill switch.
           ...(Object.hasOwn(patch, "primaryAgentLinksStopped") ? { primaryAgentLinksStopped: patch.primaryAgentLinksStopped === true } : {}),
           updatedAt: now,
@@ -724,6 +769,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         if (!is(runner, PgTransaction)) await publishDatabaseWorkHint(runner, DELIVERY_QUEUES.feedback).catch(() => undefined);
       }
       const settings = toInstanceSettings(updated ?? current);
+      if (audit) await audit(runner as Db, storedGeneral, settings);
       if (Object.hasOwn(patch, "executionMode")) {
         await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);
       }
@@ -739,8 +785,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       // Only a real change of the links' kill switch is passed on, after the commit; saving its value again is not.
       let linkSwitch: { kind: "kill_switch"; on: boolean } | null = null;
       // Execution-policy writes commit with held-turn retirement; the links' kill switch with the links' stop history.
-      const saved = await (Object.hasOwn(patch, "executionMode") || Object.hasOwn(patch, "primaryAgentLinksStopped")
-        ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db));
+      const saved = await retryDeadlockedTransactionOnce(() => db.transaction(save));
       const afterCommit = primaryAgentLinkSettingsAfterCommitHook();
       if (linkSwitch && afterCommit) await afterCommit(db as Db, linkSwitch);
       return saved;
@@ -820,7 +865,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
-        if (currentView.enableMuse !== nextView.enableMuse || currentView.enableNativeRunner !== nextView.enableNativeRunner) await notifyMuseContactVerification(tx);
+        if (currentView.enableMuse !== nextView.enableMuse || currentView.enableOwnComputer !== nextView.enableOwnComputer || currentView.enableNativeRunner !== nextView.enableNativeRunner) await notifyMuseContactVerification(tx);
         if (patch.enableExternalObjects !== undefined) await notifyExternalObjectRefresh(tx);
         if (patch.enableWorktreeRunExecution !== undefined) await notifyScheduledRetryCancellation(tx);
         if (patch.enableWorktreeRunExecution !== undefined) {

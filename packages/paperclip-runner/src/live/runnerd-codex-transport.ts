@@ -187,6 +187,9 @@ const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
 /** Fork: the wait for the run.attach that reopens a saved conversation on a cold Runner: Pi's cold admission, and Codex's too. */
 const COLD_REOPEN_TIMEOUT_MS = 60_000;
+/** The budget sent to the Runner. Tests of a silent provider can shorten its
+ * clock without racing the controller's own admission deadline. */
+export const coldProviderStart = { waitMs: COLD_REOPEN_TIMEOUT_MS };
 /** Fork: the same wait while the sandbox's own disk is still being brought back and the provider and its conversation are read
  * through a stand-in: up to three minutes were seen. Only for a Runner that hears a Stop meanwhile. */
 const RESTORING_REOPEN_TIMEOUT_MS = 162_000;
@@ -5934,6 +5937,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     );
   }
 
+  /**
+   * Fork. The signal lives as long as its registration. A listener written inside the handover would keep all of that
+   * handover, the release of the run before it included, and so chain every finished run of a warm session together.
+   */
+  #failWithRegistration(registration: ControlPlaneRegistration | null): void {
+    void registration?.failure?.catch((error: unknown) => {
+      this.#failTransport(error instanceof Error ? error : new Error(String(error)));
+    });
+  }
+
   async #registerControlPlane(
     core: DurablePrpControlPlane,
     identity?: DurableRecoveryIdentity,
@@ -6498,13 +6511,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       });
       const runRegistrationActivate = () => measureAttachStep("runner.attach.registration_activate", async () => {
         await registration?.activate?.();
-        if (registration?.failure) {
-          void registration.failure.catch((error: unknown) => {
-            this.#failTransport(
-              error instanceof Error ? error : new Error(String(error)),
-            );
-          });
-        }
+        this.#failWithRegistration(registration);
         await this.#awaitRegistrationReady(registration?.ready, assertHandoverOpen);
       });
       if (needsPhysicalProof && registration?.connection?.mode === "listen") {
@@ -9066,17 +9073,27 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       (this.options.releaseResume?.releasedSource !== undefined ||
         (this.#authorityRunId() !== undefined &&
           this.#authorityRunId() !== desiredIdentity.runId));
-    const recoveryProbeCommandId =
-      warmRecovery === null && exactAuthority && runAttachment === null
+    // On takeover the outstanding opening is itself the barrier. A second drain would lose its answer
+    // and cut the promised wait to the ordinary live-adoption deadline.
+    const last = core.store.state.commands.at(-1);
+    const adoptedOpening = this.options.adoptExistingRunner && exactAuthority && !warmRecovery && !sourceAttachmentTarget
+      && provider === "pi_rpc" && last?.status === "pending" && last.payload.providerStartWaitMs === COLD_REOPEN_TIMEOUT_MS
+      && (last.type === "session.open" || (last.type === "runner.drain" && last.commandId.startsWith("command_resume_probe_")))
+      ? last : null;
+    // A completed attachment opened Pi in the previous process. Without a fresh barrier the first
+    // snapshot would have to reopen it with the ordinary command timeout.
+    const recoveryProbeCommandId = adoptedOpening?.commandId ?? (
+      warmRecovery === null && exactAuthority && (runAttachment === null ||
+        (runAttachment.status === "completed" && provider === "pi_rpc" && !this.options.adoptExistingRunner))
         ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
-        : null;
+        : null);
+    const probeType = sourceAttachmentTarget || adoptedOpening?.type === "session.open" ? "session.open" : "runner.drain";
     if (recoveryProbeCommandId !== null) {
       this.#openingCommandId = recoveryProbeCommandId;
-      this.#deferredRecoveryProbeUnqueued = deferRecoveryProbeUntilAdoptedConnection;
-      if (!deferRecoveryProbeUntilAdoptedConnection) {
+      this.#deferredRecoveryProbeUnqueued = deferRecoveryProbeUntilAdoptedConnection && !adoptedOpening;
+      if (!deferRecoveryProbeUntilAdoptedConnection && !adoptedOpening) {
         // Fork: on a relaunched Runner this barrier reopens the conversation, so it carries the same wait as run.attach.
-        core.queueCommand(sourceAttachmentTarget ? "session.open" : "runner.drain",
-          sourceAttachmentTarget ? {} : this.#coldStartWaits(), recoveryProbeCommandId);
+        core.queueCommand(probeType, sourceAttachmentTarget ? {} : this.#coldStartWaits(), recoveryProbeCommandId);
       }
     }
     // A controller retry can open the exact authority after run.attach has
@@ -9485,17 +9502,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         adoptedRunner,
         newTransitionRegistration?.ready ?? registration?.ready,
       ));
-      if (deferRecoveryProbeUntilAdoptedConnection && recoveryProbeCommandId !== null) {
+      if (deferRecoveryProbeUntilAdoptedConnection && recoveryProbeCommandId !== null && !adoptedOpening) {
         core.queueCommand("runner.drain", {}, recoveryProbeCommandId, true);
         this.#deferredRecoveryProbeUnqueued = false;
       }
     }
-    // Only a replacement executor can be restoring a cold Pi process. Share
-    // one deadline across every recovery barrier; live adoption stays at 30 s.
+    // Share a deadline across recovery barriers. Live adoption keeps its ordinary wait
+    // unless the prior controller already promised a cold start more time.
     // Compute after registration readiness so remote runtime staging does not
     // spend the cold recovery admission budget.
     let admissionDeadline = this.#sourceAttachmentDeadline === null
-      ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
+      ? this.#coldAdmissionDeadline(adoptedRunner === undefined || adoptedOpening !== null)
       : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     // Fork: a cold Codex reopens its conversation inside run.attach, and the Runner itself waits 30 s for each answer. The
     // plain 30 s wait ended first, so the Runner's own report never came. Only the command that reopens gets the longer wait:
@@ -9578,7 +9595,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     if (recoveryProbeCommandId !== null) {
       await measureResumeStep("runner.resume.recovery_probe", async () => {
-        await this.#waitCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", recoveryProbeCommandId!, attachDeadline, true, restoringExtraMs);
+        await this.#waitCommand(probeType, recoveryProbeCommandId!, attachDeadline, true, restoringExtraMs);
         afterReopening();
         if (this.#checkpointProviderIdentityExpectation !== null) {
           // A replacement runner can restore the exact provider while its fresh
@@ -10267,7 +10284,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #coldStartWaits(): { providerStartWaitMs?: number; providerStartRestoringWaitMs?: number } {
     const provider = this.options.provider ?? "codex";
     if (this.options.adoptExistingRunner || (provider !== "codex" && provider !== "pi_rpc")) return {};
-    return { providerStartWaitMs: COLD_REOPEN_TIMEOUT_MS,
+    return { providerStartWaitMs: coldProviderStart.waitMs,
       ...(this.#sandboxDiskRestoring() ? { providerStartRestoringWaitMs: RESTORING_REOPEN_TIMEOUT_MS } : {}) };
   }
 

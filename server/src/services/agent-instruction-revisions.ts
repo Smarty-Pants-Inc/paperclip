@@ -1,13 +1,15 @@
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { requestHeldNativeConfigurationEnd } from "./native-runtime/held-native-turn.js";
+import { HeldNativeRunBusyError, requestHeldNativeConfigurationEnd } from "./native-runtime/held-native-turn.js";
 import { extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
 import { adoptAgentFiles, agentFileToken, isAgentFileSaveRecorded } from "./agent-file-store.js";
 import { createDurableGenerationCache, hasLocalAgentFileProjection, readDurableAgentFileBytes, readDurableAgentRoot, resolveDurableAgentFileEntry, tagSnapshotDurableGeneration, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
-import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, inArray, is, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import {
   activityLog,
   agents,
@@ -44,6 +46,7 @@ import {
   authorizeInstructionRead,
 } from "./agent-instruction-authorization.js";
 import type { AuthorizationActor } from "./authorization.js";
+import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Revision = typeof revisions.$inferSelect;
@@ -89,6 +92,7 @@ function headOwner(target: InstructionTarget, entryFile: string) {
 }
 
 type SaveRecord = typeof activityLog.$inferSelect;
+const SAVE_ATTEMPTS = 20;
 const SAVE_RECORD_CACHE_TTL_MS = 300_000;
 const SAVE_RECORD_EMPTY_TTL_MS = 30_000;
 const getSaveRecordCache = createDurableGenerationCache<SaveRecord | undefined>();
@@ -410,12 +414,20 @@ export function agentInstructionRevisionService(db: Db) {
   ): Promise<AgentInstructionCommitReceipt> {
     instructionPath(input.entryFile);
     const bytes = "content" in input ? instructionBytes(input.content) : null;
-    const result = await db.transaction(async (tx) => {
+    // Fork: a run's event holds the run's row and then waits for the agent's row. A save that waits for the run with the agent's
+    // row in hand ends in a deadlock. So a save marks the runs without waiting; when one is taken, it rolls back, which lets the
+    // event through, and starts over. The last attempt waits. A caller's own transaction would keep the agent's row through a
+    // savepoint's rollback, so in there the first attempt is the last one.
+    const attempts = is(db, PgTransaction) ? 1 : SAVE_ATTEMPTS;
+    let attempt = 0, writing = false;
+    const save = () => db.transaction(async (tx) => {
+      attempt += 1;
       // Only a legacy revision can restore new bytes. A save or the current ETag
       // restores the current bytes, which resolveRevision checks under the lock.
       const [restoredInput] = "restoreRevisionId" in input
         ? await tx.select().from(revisions).where(and(owner(input, input.entryFile), eq(revisions.id, input.restoreRevisionId))) : [];
       const submittedContent = (bytes ?? (restoredInput ? Buffer.from(restoredInput.contentBase64, "base64") : Buffer.alloc(0))).toString("utf8");
+      await lockAgentChange(tx, input.agentId);
       await assertAgentInteraction(tx, { companyId: input.companyId, actorAgentId: actor.type === "agent" ? actor.agentId : null,
         operation: "configure", targetAgentId: input.agentId, lockAgentIds: extractAgentMentionIds(submittedContent), lock: "update" });
       const state = await lockTarget(tx, input, actor.type === "plugin" ? undefined : actor);
@@ -503,7 +515,9 @@ export function agentInstructionRevisionService(db: Db) {
           },
         );
       }
-      await requestHeldNativeConfigurationEnd(tx as unknown as Db, input);
+      await requestHeldNativeConfigurationEnd(tx as unknown as Db, input, { noWait: attempt < attempts });
+      // From here on another attempt would find the new text in place, take it for saved and tell no run.
+      writing = true;
       await invalidateAgentFileProjection(state.root);
       await materializeInstructionBytes(state.root, state.entryFile, candidate);
       await persistDurableAgentFiles(tx, state.agent, state.root);
@@ -511,6 +525,11 @@ export function agentInstructionRevisionService(db: Db) {
       row.createdAt = await recordSave(row, false);
       await bindEntry();
       return { row, changed: true };
+    });
+    // The random pauses add up to at most about three seconds.
+    const result = await retryTransientLockContention(save, attempts, {
+      shouldRetry: error => !writing && (error instanceof HeldNativeRunBusyError || postgresErrorCode(error) === "40P01"),
+      backoffMs: failed => 10 + Math.random() * 15 * failed,
     });
     if (result.changed) {
       saveRecordCache.invalidateAgent(input.companyId, input.agentId);

@@ -7,6 +7,7 @@ import request from "supertest";
 import { expect, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -21,7 +22,7 @@ type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 describeEmbeddedPostgres("a person's Stop while no file leaves the box after the answer", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
   let t: Task;
   const idleRetryMs = warmIdleCloseRetryTiming.retryMs;
   let letGo = () => {}, stopServer = async () => {};

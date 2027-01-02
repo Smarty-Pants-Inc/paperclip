@@ -11,6 +11,7 @@ import { databaseWorkScopeKey, signalDatabaseWork, subscribeDatabaseWork } from 
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
+import { postgresErrorCode } from "../transient-lock-contention.js";
 
 export const HELD_NATIVE_CONFIGURATION_TOPIC = "native-held-configuration";
 
@@ -23,17 +24,29 @@ export const HELD_NATIVE_CONFIGURATION_TOPIC = "native-held-configuration";
 const admittedNativeRun = sql`(not (coalesce(${heartbeatRuns.usageJson}->'budgetDispatch', '{}'::jsonb) ? 'admittedAt')
   or ${heartbeatRuns.usageJson} #>> '{budgetDispatch,handedOffAt}' is not null)`;
 
-export async function requestHeldNativeConfigurationEnd(tx: Db, scope: { companyId: string; agentId: string; issueId?: string; runId?: string }) {
+/** Fork: another transaction has one of the runs or tasks that a request with `noWait` needs. */
+export class HeldNativeRunBusyError extends Error {}
+
+/** Fork: with `noWait`, one statement finds the runs and locks them and their tasks, or throws HeldNativeRunBusyError. The
+ * rest uses exactly these runs, so a run that starts meanwhile can't make the caller wait. */
+export async function requestHeldNativeConfigurationEnd(tx: Db, scope: { companyId: string; agentId: string; issueId?: string; runId?: string },
+  options: { noWait?: boolean } = {}) {
   const running = and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.agentId, scope.agentId),
     scope.issueId ? eq(heartbeatRuns.nativeIssueId, scope.issueId) : undefined,
     scope.runId ? eq(heartbeatRuns.id, scope.runId) : undefined, admittedNativeRun,
     eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "running"));
-  const runs = await tx.select({ id: heartbeatRuns.id, issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(running);
+  const columns = { id: heartbeatRuns.id, issueId: heartbeatRuns.nativeIssueId };
+  const runs = await (options.noWait
+    ? tx.select(columns).from(heartbeatRuns)
+      .innerJoin(issues, and(eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId)))
+      .where(running).for("no key update", { noWait: true })
+      .catch((error) => { throw postgresErrorCode(error) === "55P03" ? new HeldNativeRunBusyError("held_native_run_busy", { cause: error }) : error; })
+    : tx.select(columns).from(heartbeatRuns).where(running));
   const issueIds = [...new Set(runs.flatMap(run => run.issueId ? [run.issueId] : []))].sort();
   if (!issueIds.length) return;
   // Checkout/publication own issue -> run. Lock ALL affected issues in stable
   // order before updating only these sampled runs; never introduce run -> issue.
-  await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, scope.companyId),
+  if (!options.noWait) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, scope.companyId),
     inArray(issues.id, issueIds))).orderBy(issues.id).for("no key update");
   await signalDatabaseWork(tx, HELD_NATIVE_CONFIGURATION_TOPIC, JSON.stringify(scope));
   await tx.update(heartbeatRuns).set({

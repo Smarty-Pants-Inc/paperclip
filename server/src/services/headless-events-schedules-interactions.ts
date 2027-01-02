@@ -61,6 +61,7 @@ import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
 import { assertPublicPeerCommentSource, listIssueDependencyReadinessMap } from "./issues.js";
 import { logger } from "../middleware/logger.js";
+import { questionChoices, readableQuestionPayload } from "./written-question.fork.js";
 import {
   allowsUnchanneledScope,
   appendBoardEvent,
@@ -78,6 +79,7 @@ import {
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 import { beforeCardDecision } from "./message-credential.js";
+import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, decisionGoesWithHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 import { withholdHeldAnswers } from "./held-answer-reads.js";
@@ -133,10 +135,7 @@ function serializeInteractionRow(
     if (firstQ?.prompt) {
       prompt = firstQ.prompt;
     }
-    const optionLabels = (firstQ?.options ?? []).map((o) => o.label).filter(Boolean);
-    if (optionLabels.length > 0) {
-      choices = optionLabels;
-    }
+    choices = questionChoices(payload);
   } else {
     const payload = row.payload as RequestConfirmationPayload;
     if (payload?.prompt) {
@@ -256,6 +255,8 @@ export async function askOnIssue(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
+  /** Fork: the agent's run that asks. */
+  actorRunId?: string | null,
 ): Promise<InteractionView> {
   enforceHeadlessScopes(actor, { action: "interactions.create" });
   const input = OneLineAskSchema.parse(rawInput ?? {});
@@ -329,6 +330,8 @@ export async function askOnIssue(
         status: issue.status,
       });
     }
+    // Fork: the task is locked here, and this card blocks it. Whoever has claimed the task is at work on it.
+    if (actor.principalType === "agent" && issue.claimTokenHash === null) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { status: "blocked" }, actorRunId ?? null);
 
     const addresseeAgentId = input.agent
       ? await resolveAddresseeAgentId(tx, issue.companyId, input.agent)
@@ -348,6 +351,7 @@ export async function askOnIssue(
     const payload: AskUserQuestionsPayload = {
       version: 1,
       title: null,
+      supersedeOnUserComment: false, // Fork: the default, as on every other way to ask
       questions: [
         {
           id: "q1",
@@ -394,7 +398,8 @@ export async function askOnIssue(
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.agentId ? null : (actor.userId ?? null),
         addresseeAgentId,
-        payload: payload as IssueThreadInteractionPayload,
+        // Without choices it is a written question.
+        payload: readableQuestionPayload(payload) as IssueThreadInteractionPayload,
       })
       .returning();
 
@@ -504,6 +509,8 @@ export async function confirmOnIssue(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
+  /** Fork: the agent's run that asks. */
+  actorRunId?: string | null,
 ): Promise<InteractionView> {
   enforceHeadlessScopes(actor, { action: "interactions.create" });
   const input = OneLineConfirmSchema.parse(rawInput ?? {});
@@ -570,6 +577,8 @@ export async function confirmOnIssue(
         status: issue.status,
       });
     }
+    // Fork: the task is locked here, and this card blocks it. Whoever has claimed the task is at work on it.
+    if (actor.principalType === "agent" && issue.claimTokenHash === null) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { status: "blocked" }, actorRunId ?? null);
 
     const isClaimedPoolTask =
       issue.claimTokenHash !== null && issue.assigneeAgentId === null;

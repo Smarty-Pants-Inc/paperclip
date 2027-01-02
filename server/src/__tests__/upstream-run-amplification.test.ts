@@ -310,9 +310,10 @@ describeDb("upstream run & control-plane amplification fixes", () => {
     const runBurstTest = async () => {
       const sweepPending = vi.fn().mockResolvedValue(undefined);
       let registeredOnSettled: (() => void) | undefined;
-      let registeredRun: (() => Promise<unknown>) | undefined;
+      let registeredRun: ((signal: AbortSignal) => Promise<unknown>) | undefined;
+      const { signal } = new AbortController();
       const fakeCoordinator = {
-        register: (_queue: unknown, task: { onSettled?: () => void; run: () => Promise<unknown> }) => {
+        register: (_queue: unknown, task: { onSettled?: () => void; run: (signal: AbortSignal) => Promise<unknown> }) => {
           registeredOnSettled = task.onSettled;
           registeredRun = task.run;
           return { ready: Promise.resolve(), wake: () => undefined, reschedule: () => undefined, stop: async () => undefined };
@@ -326,14 +327,14 @@ describeDb("upstream run & control-plane amplification fixes", () => {
       });
 
       // Initial sweep executes once and records lastDeadlineCheckAt.
-      await registeredRun!();
+      await registeredRun!(signal);
       expect(sweepPending).toHaveBeenCalledTimes(1);
 
       // 10 rapid wakes inside the 5s rate-limit window must emit 0 DB statements.
       const before = meter.read().statements;
       for (let i = 0; i < 10; i += 1) {
         registeredOnSettled!();
-        await registeredRun!();
+        await registeredRun!(signal);
       }
       const delta = meter.read().statements - before;
       expect(sweepPending).toHaveBeenCalledTimes(1);

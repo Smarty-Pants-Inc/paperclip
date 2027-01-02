@@ -161,6 +161,35 @@ function connectionCredentialRefsMatch(
   return sql`exists (select 1 from jsonb_array_elements(${refs}) as ref where ref->>'secretId' in (${ids})${pathFilter})`;
 }
 
+/**
+ * The secrets among `secretIds` that a connection or a connection grant of the
+ * company, in any status, names at a sign-in token path.
+ */
+export async function findConnectionOAuthTokenSecretIdsIn(
+  source: Pick<Db | DbTransaction, "select">,
+  companyId: string,
+  secretIds: string[],
+): Promise<Set<string>> {
+  const ids = [...new Set(secretIds)];
+  const found = new Set<string>();
+  if (ids.length === 0) return found;
+  const paths: readonly string[] = CONNECTION_OAUTH_TOKEN_CONFIG_PATHS;
+  const collect = (rows: Array<{ refs: ToolCredentialSecretRef[] }>) => {
+    for (const row of rows) {
+      for (const ref of row.refs) {
+        if (ids.includes(ref.secretId) && paths.includes(ref.configPath)) found.add(ref.secretId);
+      }
+    }
+  };
+  collect(await source.select({ refs: toolConnections.credentialSecretRefs }).from(toolConnections)
+    .where(and(eq(toolConnections.companyId, companyId),
+      connectionCredentialRefsMatch(toolConnections.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
+  collect(await source.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+    .where(and(eq(connectionGrants.companyId, companyId),
+      connectionCredentialRefsMatch(connectionGrants.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
+  return found;
+}
+
 type ResolutionConsumer = { consumerType: string; consumerId: string } | undefined;
 
 function isConnectionConsumer(consumer: { consumerType: string; consumerId: string }): boolean {
@@ -1166,6 +1195,8 @@ export type RemoveSecretOptions = {
   /** Runs after the secret is marked deleted and before its row is removed. */
   beforeDelete?: (secret: typeof companySecrets.$inferSelect) => Promise<void>;
   expectedVersion?: number;
+  /** Asked with the secret locked, when no new binding to it can commit: true leaves the secret as it is, because something else names it by now. */
+  stillUsed?: (tx: DbTransaction) => Promise<boolean>;
   protectConnectionSignIn?: boolean;
 };
 
@@ -1283,6 +1314,9 @@ function setBoundedLruEntry<V>(map: Map<string, V>, key: string, value: V, maxEn
 }
 
 const secretServiceCache = new WeakMap<object, ReturnType<typeof createSecretService>>();
+
+/** How many access records the page of one secret gets. */
+export const SECRET_ACCESS_EVENT_LIST_LIMIT = 500;
 
 export function secretService(db: Db | DbTransaction) {
   if (db && typeof db === "object") {
@@ -1844,24 +1878,7 @@ function createSecretService(db: Db | DbTransaction) {
     secretIds: string[],
     source: Pick<Db | DbTransaction, "select"> = db,
   ): Promise<Set<string>> {
-    const ids = [...new Set(secretIds)];
-    const found = new Set<string>();
-    if (ids.length === 0) return found;
-    const paths: readonly string[] = CONNECTION_OAUTH_TOKEN_CONFIG_PATHS;
-    const collect = (rows: Array<{ refs: ToolCredentialSecretRef[] }>) => {
-      for (const row of rows) {
-        for (const ref of row.refs) {
-          if (ids.includes(ref.secretId) && paths.includes(ref.configPath)) found.add(ref.secretId);
-        }
-      }
-    };
-    collect(await source.select({ refs: toolConnections.credentialSecretRefs }).from(toolConnections)
-      .where(and(eq(toolConnections.companyId, companyId),
-        connectionCredentialRefsMatch(toolConnections.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
-    collect(await source.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
-      .where(and(eq(connectionGrants.companyId, companyId),
-        connectionCredentialRefsMatch(connectionGrants.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
-    return found;
+    return findConnectionOAuthTokenSecretIdsIn(source, companyId, secretIds);
   }
 
   async function lockCompanySecretsForBindings(
@@ -4773,6 +4790,7 @@ function createSecretService(db: Db | DbTransaction) {
         .where(eq(companySecrets.id, secretId)).for("update", { noWait: true });
       if (!secret || (options.expectedVersion !== undefined &&
         (secret.deletedAt != null || secret.latestVersion !== options.expectedVersion))) return null;
+      if (await options.stillUsed?.(tx)) return null;
 
       const bindings = scope === "company" ? await listSecretRuntimeBindings(tx, companyId, secretId) : [];
       if (bindings.length) {
@@ -5865,12 +5883,15 @@ function createSecretService(db: Db | DbTransaction) {
       }));
     },
 
+    // Newest first and never all: a sandbox's key is read so often that one secret can have tens of millions of records,
+    // and the whole list in memory would bring the server down.
     listAccessEvents: (companyId: string, secretId: string) =>
       db
         .select()
         .from(secretAccessEvents)
         .where(and(eq(secretAccessEvents.companyId, companyId), eq(secretAccessEvents.secretId, secretId)))
-        .orderBy(desc(secretAccessEvents.createdAt)),
+        .orderBy(desc(secretAccessEvents.createdAt))
+        .limit(SECRET_ACCESS_EVENT_LIST_LIMIT),
 
     listUserSecretDefinitions: (companyId: string, options?: { includeCoverage?: boolean }) =>
       options?.includeCoverage

@@ -46,11 +46,10 @@ describeEmbeddedPostgres("the log entry of a person's edit of a task", () => {
     await patch(edited.id, { description: `Waits for ${other.identifier}.`, ...also });
     const entry = await entryOf(edited.id);
     expect(entry.addedReferencedIssues).toEqual([expect.objectContaining({ id: other.id, identifier: other.identifier })]);
-    expect(ids(entry.currentReferencedIssues)).toEqual([other.id]);
     expect(entry.removedReferencedIssues).toBeUndefined();
   });
 
-  it("names the task that a new text no longer mentions, and keeps the ones that the title and a comment name", async () => {
+  it("names the task that a new text no longer mentions, and not the ones that the title and a comment still name", async () => {
     const [removed, titled, commented] = [await task(), await task(), await task()];
     const edited = await task({ title: `Follows ${titled.identifier}`, description: `Waits for ${removed.identifier}.` });
     await request(http).post(`/api/issues/${edited.id}/comments`).send({ body: `See ${commented.identifier} and ${titled.identifier}.` }).expect(201);
@@ -58,8 +57,7 @@ describeEmbeddedPostgres("the log entry of a person's edit of a task", () => {
     const entry = await entryOf(edited.id);
     expect(ids(entry.removedReferencedIssues)).toEqual([removed.id]);
     expect(entry.addedReferencedIssues).toBeUndefined();
-    // The one that is named twice comes first.
-    expect(ids(entry.currentReferencedIssues)).toEqual([titled.id, commented.id]);
+    expect(JSON.stringify(entry)).not.toMatch(new RegExp(`${titled.id}|${commented.id}`));
   });
 
   it("says that the comment reopened a done task", async () => {

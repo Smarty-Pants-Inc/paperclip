@@ -1,7 +1,11 @@
 import { and, eq, isNotNull, isNull, type SQL } from "drizzle-orm";
 import { controllerInstances, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { CONTROLLER_LEASE_RENEW_MS, proveControllerInstance } from "../controller-instance-lease.js";
-import { readControllerProcess } from "../controller-process-identity.js";
+import { currentControllerBootId, readControllerProcess } from "../controller-process-identity.js";
+import { LEGACY_LIVE_OWNER_SETTLE_GRACE_MS } from "../legacy-controller-lease.js";
+import { proveOwnerGone } from "../owner-proof.js";
+import { RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../run-activity-clock.js";
+import { preparingControllerOwnerStamp } from "./native-owner-stamps.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 
@@ -39,4 +43,23 @@ export async function nativePreparationRetryAt(
   if (state === "stopped" || state === "fenced") return null;
   const now = Date.now();
   return preparation.expiresAt && preparation.expiresAt.getTime() > now ? preparation.expiresAt : new Date(now + CONTROLLER_LEASE_RENEW_MS);
+}
+
+/**
+ * Fork: servers that do not share their work serve together during every upgrade. Until the executor claims a native
+ * run, the run carries the PID of the turn before, which says nothing about this one. As in the sweep of active runs,
+ * the recorded server process proves its owner alive, for as long as that owner may take to claim it.
+ */
+export async function nativePreparationHeldByPeerUntil(
+  db: Pick<Db, "select">,
+  run: Pick<Run, "id" | "companyId" | "runtimeMode" | "status" | "controllerProcess" | "nativePhaseUpdatedAt" | "updatedAt">,
+): Promise<Date | null> {
+  const bootId = nativePreparationClaimBootId(run), owner = readControllerProcess(run.controllerProcess);
+  if (!bootId || !owner || bootId === currentControllerBootId()) return null;
+  // updated_at trails the run's output by up to RUN_ACTIVITY_TOUCH_INTERVAL_MS (run-activity-clock.ts).
+  const claimBy = (run.nativePhaseUpdatedAt?.getTime() ?? run.updatedAt.getTime() + RUN_ACTIVITY_TOUCH_INTERVAL_MS) + LEGACY_LIVE_OWNER_SETTLE_GRACE_MS;
+  const now = Date.now();
+  if (claimBy <= now || !(await selectUnreleasedNativePreparation(db, run, bootId))[0]) return null;
+  return (await proveOwnerGone(preparingControllerOwnerStamp(owner))).verdict === "alive"
+    ? new Date(Math.min(claimBy, now + CONTROLLER_LEASE_RENEW_MS)) : null;
 }

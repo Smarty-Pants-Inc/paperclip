@@ -2141,16 +2141,16 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       return res.status === 202 ? 202 : [res.status, res.body.error];
     };
     const submit = { action: "submit", response: { schema: "paperclip.question_response.v1", answers: { next: ["Approve what waits."] } } };
-    const HIS_ALONE = [403, "Only the conversation owner can respond to chat interactions"];
+    const HIS_ALONE = [403, "Only the conversation owner can respond to chat interactions"], UNSEEN = [404, "Heartbeat run not found"];
     await ask(sp.runId, w.SP, "ask-1", "runtime");
     await ask(sp.runId, w.SP, "ask-2", "user_input");
     await ask(sp.runId, w.SP, "ask-3", "elicitation");
     expect([await resolve(asAdmin, sp.runId, "ask-1", submit), await resolve(asAdmin, sp.runId, "ask-2", { action: "decline" }),
       await resolve(asAdmin, sp.runId, "ask-3", { action: "cancel" })]).toEqual([HIS_ALONE, HIS_ALONE, HIS_ALONE]);
     expect(sent).toEqual([]);
-    // The same when only the run's context names the chat.
+    // A run that names the chat only in its context isn't shown to the admin at all.
     await ctx.db.update(heartbeatRuns).set({ issueId: null }).where(eq(heartbeatRuns.id, sp.runId));
-    expect(await resolve(asAdmin, sp.runId, "ask-1", submit)).toEqual(HIS_ALONE);
+    expect(await resolve(asAdmin, sp.runId, "ask-1", submit)).toEqual(UNSEEN);
     await ctx.db.update(heartbeatRuns).set({ issueId: w.pChat }).where(eq(heartbeatRuns.id, sp.runId));
     // The question is still open: P answers it, and his agent then answers his card and his approval.
     expect(await resolve(w.asP, sp.runId, "ask-1", submit)).toBe(202);
@@ -5038,7 +5038,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       "issue.connection_content_deleted", "issue.connection_content_deletion_incomplete", "issue.connection_intent_connected",
       "issue.connection_intent_declined", "issue.context_compaction_requested", "issue.continued_from_saved_work",
       "issue.conversation_opened", "issue.conversation_session_started", "issue.created", "issue.deleted",
-      "issue.dependencies_changed", "issue.disposition_repair_escalated", "issue.disposition_repair_fingerprint_reset",
+      "issue.dependencies_changed", "issue.earlier_settings_removed", "issue.retry_expired", "issue.disposition_repair_escalated", "issue.disposition_repair_fingerprint_reset",
       "issue.disposition_repair_resolved", "issue.disposition_repair_scheduled", "issue.document_annotation_comment_added",
       "issue.document_annotation_comment_reaction_added", "issue.document_annotation_comment_reaction_removed",
       "issue.document_annotation_remapped", "issue.document_annotation_thread_created",
@@ -5155,7 +5155,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       chat_slack: "${action}",
       cloud_trial: "agents_migrated issue_held",
       // An Emergency Stop also ends the person's own agent's turn.
-      company: "branding_updated emergency_stopped onboarding_seed_applied skill_audited skill_catalog_installed skill_catalog_updated skill_comment_created "
+      company: "agent_secret_binding_policy_updated branding_updated emergency_stopped onboarding_seed_applied skill_audited skill_catalog_installed skill_catalog_updated skill_comment_created "
         + "skill_comment_deleted skill_comment_updated skill_created skill_deleted skill_file_deleted skill_file_updated skill_forked skill_policy_replaced "
         + "skill_policy_reset skill_reconstructed_from_stored_content skill_renamed skill_reset skill_source_checked skill_source_disconnected "
         + "skill_source_refreshed skill_source_settings_updated skill_source_unavailable skill_starred skill_test_input_created skill_test_input_deleted "
@@ -5178,7 +5178,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       fast_response: "configured",
       folder: "created item_moved moved",
       goal: "updated",
-      instance: "durable_data_migration.pass ephemeral_enrollment.prepared task_drain.started task_drain.stopped",
+      instance: "durable_data_migration.pass ephemeral_enrollment.prepared run_slots_by_model.updated settings.general_updated task_drain.started task_drain.stopped",
       invite: "created created_by_plugin",
       issue: "antigravity_swarm_requested blocked_by_person continued_automatically cross_issue_influence_cap_rejected cross_issue_influence_observed "
         + "native_review_pinned native_review_rewoken previous_run_files_lost previous_run_files_waiting retry_requested_by_agent tree_resume_wake_skipped",
@@ -5186,6 +5186,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       join: "approved request_replayed requested",
       muse: "${c.command}",
       native: "runner_lineage_reaped",
+      own_computer: "connected",
       plugin: "config.updated disabled enabled installed local_folder.configured managed_routine.created managed_routine.reset managed_skill.reconciled "
         + "managed_skill.reset uninstalled upgraded",
       primary_agent_link: "made reissued remade restarted stopped",
@@ -5207,7 +5208,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       routine: "created event_trigger_deleted event_trigger_upserted revision_created revision_restored run_skipped standing_check_reported updated",
       runner: "api_completed api_received api_released",
       schedule: "cancelled created",
-      secret: "proposal.${outcome.status} proposal.${status} proposal.approved proposal.created proposal.rejected",
+      secret: "proposal.${outcome.status} proposal.${status} proposal.approved proposal.created proposal.rejected proposal.waiting proposal.waiting_ended",
       sidebar_preferences: "pins_updated",
       status_card: "created deleted query_written recompile_requested refresh_requested summary_written updated",
       subscription: "linked",

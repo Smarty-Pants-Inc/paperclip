@@ -15,6 +15,7 @@ import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createCapabilityRunnerdCodexTransport } from "@paperclipai/paperclip-runner/live";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import { createRemoteRunnerProcessLauncher } from "../services/native-runtime/native-session-executor.js";
 import { createPluginRunnerTaskOwner } from "../services/native-runtime/plugin-runner-task.js";
 import { connectRunnerPrpIngress, type RunnerPrpOutboundHandle } from "./runner-prp-outbound.js";
@@ -26,7 +27,7 @@ const SHUT_OUT_MS = 65_000;
 type Edge = "rate_limited" | "retry_after" | "retry_late" | "retry_soon" | "retry_too_late" | "retry_far" | "retry_date" | "held" | "dripping" | "starting";
 const RETRY_AFTER_S: Partial<Record<Edge, number>> = { retry_after: 7, retry_soon: 2, retry_late: 13, retry_too_late: 600, retry_far: 100_000 };
 const retryAfter = (edge: Edge) => edge === "retry_date" ? new Date(Date.now() + 118_000).toUTCString() : RETRY_AFTER_S[edge];
-type Dial = { at: number; outcome: "refused" | "held" | "forwarded" | "not_listening" };
+type Dial = { at: number; outcome: "refused" | "held" | "forwarded" | "not_listening" | "not_found" };
 
 describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dial through a provider shut-out", () => {
   let scratch: string, blind: string, key: Buffer, cert: Buffer, oldCAs: string[] = [], oldAgent = https.globalAgent;
@@ -61,13 +62,18 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
    * the Runner's port, and answers 502 while nothing listens there yet. */
   async function sandboxAddress(edge: Edge, runnerPort: number, shutOutMs: number) {
     const dials: Dial[] = [], sockets = new Set<Duplex>();
-    let openedAt: number | null = null;
+    let openedAt: number | null = null, pass = "pass-0";
     const server = https.createServer({ key, cert });
     server.on("connection", socket => { sockets.add(socket); socket.once("close", () => sockets.delete(socket)); });
     server.on("upgrade", (request, socket, head) => {
       const at = Date.now();
       openedAt ??= at + shutOutMs;
       socket.on("error", () => undefined);
+      // As a real provider's edge does: any pass but the present one gets a 404, never a 401.
+      if (request.headers["x-fixture-pass"] !== undefined && request.headers["x-fixture-pass"] !== pass) {
+        dials.push({ at, outcome: "not_found" });
+        return void socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      }
       if (at < openedAt) {
         const held = edge === "held" || edge === "dripping";
         dials.push({ at, outcome: held ? "held" : "refused" });
@@ -105,6 +111,9 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     return { dials, url: (path: string) => `wss://127.0.0.1:${port}${path}`,
       /** Drops every connection and shuts out again, from now. */
       openAt: (at: number) => { openedAt = at; },
+      pass: () => pass,
+      /** The port was closed and opened anew: the pass given out before is worth nothing now. */
+      replacePass: () => { pass = `pass-${randomUUID()}`; },
       shut: () => { dials.length = 0; openedAt = Date.now() + shutOutMs; for (const socket of sockets) socket.destroy(); },
       close: async () => {
         for (const socket of sockets) socket.destroy();
@@ -134,8 +143,10 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     return launch && box.answers === false ? new Promise(() => undefined) : result;
   };
 
-  type Tune = { box?: Box; stopAfterMs?: number; startupDeadlineMs?: number; recoveryGraceMs?: number; dropOnceLive?: boolean; listensAfterMs?: number };
-  async function start(edge: Edge, shutOutMs: number, { box, stopAfterMs, dropOnceLive, listensAfterMs, ...waits }: Tune = {}) {
+  type Tune = { box?: Box; stopAfterMs?: number; startupDeadlineMs?: number; recoveryGraceMs?: number; dropOnceLive?: boolean; listensAfterMs?: number;
+    /** What a renewal brings once the pass was replaced: the present pass, or none that works because the port stays closed. */
+    replacedPass?: "renewed" | "port_closed" };
+  async function start(edge: Edge, shutOutMs: number, { box, stopAfterMs, dropOnceLive, listensAfterMs, replacedPass, ...waits }: Tune = {}) {
     const stateDirectory = await mkdtemp(join(scratch, "runner-"));
     const runnerPort = await freePort();
     const address = await sandboxAddress(edge, runnerPort, shutOutMs);
@@ -145,8 +156,11 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     let outbound: RunnerPrpOutboundHandle | null = null, launches = 0, activatedAt = 0;
     // The Runner listens only on its own run's path, as the product's endpoint names it.
     const runId = randomUUID(), listenPath = `/api/runner/v1/connect/${runId}`;
-    const endpoint = { kind: "authenticated_websocket" as const, websocketUrl: address.url(listenPath), secretHeaders: [],
-      generation: "generation-1", refresh: async () => endpoint, close: async () => undefined };
+    let renewals = 0;
+    const endpointWith = (pass: string): RunnerIngressEndpoint => ({ kind: "authenticated_websocket", websocketUrl: address.url(listenPath),
+      secretHeaders: replacedPass ? [{ name: "x-fixture-pass", value: pass }] : [], generation: "generation-1",
+      refresh: async () => { renewals += 1; return endpointWith(replacedPass === "port_closed" ? pass : address.pass()); }, close: async () => undefined });
+    const endpoint = endpointWith(address.pass());
     const runnerInstanceId = `runner-${randomUUID()}`;
     let started: () => void = () => undefined;
     const processStarted = box ? new Promise<void>(done => { started = done; }) : null;
@@ -199,6 +213,7 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     let live: { thread: string | null; error: string | null; ms: number } | null = null;
     if (dropOnceLive) {
       const from = Date.now(), connected = states.filter(state => state === "authenticated").length;
+      if (replacedPass) address.replacePass();
       address.shut();
       while (states.filter(state => state === "authenticated").length === connected && !states.includes("failed")
         && Date.now() - from < 40_000) await new Promise(done => setTimeout(done, 25));
@@ -216,7 +231,7 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     await address.close();
     if (runnerPid) try { process.kill(runnerPid, "SIGKILL"); } catch { /* It already exited. */ }
     const first = address.dials[0]?.at ?? startedAt;
-    return { ...outcome, elapsedMs, stopMs, dialsAfterStop, runnerAlive, live, states, launches, refusals,
+    return { ...outcome, elapsedMs, stopMs, dialsAfterStop, runnerAlive, live, states, launches, refusals, renewals,
       firstDialMs: first - activatedAt, reachedMs: (address.dials.find(dial => dial.outcome === "forwarded")?.at ?? NaN) - activatedAt, dials: address.dials.map(dial => ({ ...dial, at: dial.at - first })) };
   }
 
@@ -302,6 +317,22 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1, live: { error: null, thread: "codex-thread-1" } });
     expect(o.dials.filter(dial => dial.outcome === "refused").length).toBeGreaterThanOrEqual(1);
   }, 90_000);
+
+  it("brings a live run back to the same Runner when its pass was replaced, with one renewal", async () => {
+    const o = await start("starting", 0, { recoveryGraceMs: 12_000, dropOnceLive: true, replacedPass: "renewed" });
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1, renewals: 1, live: { error: null, thread: "codex-thread-1" } });
+    expect(o.dials.map(dial => dial.outcome)).toEqual(["not_found", "forwarded"]);
+  }, 60_000);
+
+  it("asks for a new pass only once while the port stays closed, and still ends at its deadline", async () => {
+    const o = await start("starting", 0, { recoveryGraceMs: 6_000, dropOnceLive: true, replacedPass: "port_closed" });
+    expect(o).toMatchObject({ error: null, launches: 1, renewals: 1 });
+    expect(o.states).toContain("failed");
+    // The dial after the renewal comes at once; the others keep the ordinary, growing waits.
+    expect(o.dials.length).toBeGreaterThanOrEqual(3);
+    expect(o.dials.length).toBeLessThanOrEqual(8);
+    expect(o.dials.every(dial => dial.outcome === "not_found")).toBe(true);
+  }, 60_000);
 
   it("reports a refused dial as reconnecting, so an owner checks whether the Runner is still there", async () => {
     const address = await sandboxAddress("rate_limited", await freePort(), 60_000);
