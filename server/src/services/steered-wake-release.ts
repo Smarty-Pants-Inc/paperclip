@@ -668,7 +668,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const cut = isRunCutByPause({ status: run.status, errorCode: run.errorCode, resultJson: result });
     // A manual Pause of the agent that ended only the turn: the run succeeded, and its unanswered messages are put off the same way.
     // With a person's Stop beside it, what that person had written before the press stays theirs.
-    const paused = !cut && Boolean(result.pauseTurnStop || (stopped && result.pauseTurnRequest)) && !result.treeHoldTurnStop;
+    const paused = !cut && Boolean(result.pauseTurnStop || record(result.pauseTurnRequest).endedTurn || (stopped && result.pauseTurnRequest)) && !result.treeHoldTurnStop;
     const presses = stopped && paused ? effectivePersonStopPresses({ id: run.id, resultJson: result }) : [];
     const executionWait = cut || paused ? deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
       { status: "paused", reason: "paused", savedAtPauseStop: true }) : undefined;

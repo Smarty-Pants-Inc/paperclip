@@ -1,6 +1,7 @@
 import { withdrawContinuationOfStoppedRun } from "./cap-start.fork.js";
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
+import { pauseSentAt } from "../person-stop-clock.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
@@ -2448,8 +2449,8 @@ export async function finalizeNativeRun(input: {
     }
     // Seam 0237 (+0269): the comment ids our Pi driver handed back at a person's Stop arrive as the runner's provider notice
     // (category pi_stop_returned_input, details returnedCommentIds) and ride the run's personStop mark (the page restores them).
-    // A manual Pause's turn stop (pauseTurnStop) gets them back too; they wait for its Resume (tracker #25601).
-    const returned = !nativeRunTurnStopRequested(savedStop) ? [] : await input.db.select({ payload: heartbeatRunEvents.payload })
+    // A manual Pause gets them back too, also from a turn that had reported its result before; they wait for its Resume (tracker #25601).
+    const returned = !nativeRunTurnStopRequested(savedStop) && !pauseSentAt(savedStop) ? [] : await input.db.select({ payload: heartbeatRunEvents.payload })
       .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "provider.notice.recorded"),
         sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,category}' = 'pi_stop_returned_input'`));
     const returnedDetails = returned.flatMap(event => {

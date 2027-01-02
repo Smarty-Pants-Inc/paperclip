@@ -1,4 +1,5 @@
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
+import { acceptPausedTurn } from "./native-pause-turn-delivery.js";
 import { checkpointProfileForRun } from "../tool-access/connections/content-cleaning.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
@@ -1290,7 +1291,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         nativePhase: "workspace_finalizing",
         nativePhaseUpdatedAt: new Date(),
         resultJson: {
-          ...record(run.resultJson),
+          ...await acceptPausedTurn(tx as unknown as Db, this.#binding, value.turnId, record(run.resultJson), validated.result),
           // Publish the accepted contract with its durable receipt. Recovery
           // may settle this run without the original adapter ever returning.
           nativeTerminal: value.terminal,

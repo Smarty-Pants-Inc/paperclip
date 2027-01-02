@@ -36,6 +36,7 @@
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unreachable.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-writers.fork.integration.test.ts",
   "server/src/__tests__/runner-program-by-environment.fork.integration.test.ts",
+  "server/src/__tests__/pause-two-servers.fork.integration.test.ts",
   "server/src/__tests__/person-block-during-run.fork.integration.test.ts",
   "server/src/__tests__/startup-stop-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/start-without-journal.fork.integration.test.ts",

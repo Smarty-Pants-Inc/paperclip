@@ -4,16 +4,23 @@ import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { crossProcessWorkEnabled, registerCrossProcessWorkTopic } from "../cross-process-work.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "../delivery-work-notifications.js";
 
-export async function readActiveNativeTurn(db: Pick<Db, "select">, companyId: string, runId: string) {
-  const activeEvents = ["turn.started", "turn.accepted"];
+const activeTurnEvents = ["turn.started", "turn.accepted"];
+
+/** The run's last word about a turn. `active`: that turn is still open, otherwise `type` is the event with which it ended. */
+export async function readLastNativeTurn(db: Pick<Db, "select">, companyId: string, runId: string) {
   const [event] = await db.select({ type: heartbeatRunEvents.eventType,
-    turnId: sql<string | null>`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId'`,
+    turnId: sql<string>`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId'`,
   }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
-    inArray(heartbeatRunEvents.eventType, [...activeEvents, "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]),
+    inArray(heartbeatRunEvents.eventType, [...activeTurnEvents, "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]),
     sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' is not null`,
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-  return event && activeEvents.includes(event.type) ? event.turnId : null;
+  return event && { ...event, active: activeTurnEvents.includes(event.type) };
+}
+
+export async function readActiveNativeTurn(db: Pick<Db, "select">, companyId: string, runId: string) {
+  const turn = await readLastNativeTurn(db, companyId, runId);
+  return turn?.active ? turn.turnId : null;
 }
 
 export type NativeCommandOwner = { bootId: string; generation: number };

@@ -51,12 +51,14 @@ describe("manual Pause on another controller", () => {
       }
       clearInterval(visits);
       await lifecycle?.stop();
+      // Nobody is left to confirm the stop of an agent whose server this case has ended. Its visits would hold up the next case's.
+      await db?.update(agents).set({ lifecycleState: "paused", lifecycleOperation: null }).where(eq(agents.lifecycleState, "pausing"));
       await stop?.();
       vi.unstubAllEnvs();
     }
   });
 
-  async function turn(label: string, takeover = false, hang = false) {
+  async function turn(label: string, takeover = false, hang = false, silent = false) {
     const { companyId, runtimeRoot } = fixture.current;
     const agentId = randomUUID();
     await db.insert(agents).values({ id: agentId, companyId, name: "Helper", status: "running", lifecycleState: "ready",
@@ -82,7 +84,7 @@ describe("manual Pause on another controller", () => {
       .where(eq(heartbeatRuns.id, runId));
     if (takeover) await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1_000, eventType: "turn.started",
       payload: { prpEvent: { turnId: "turn-1" } } });
-    owner.send({ runId, takeover, hang });
+    owner.send({ runId, takeover, hang, silent });
     if (takeover) await heard("attaching:" + runId, 30_000);
     else await expect.poll(() => readActiveNativeTurn(db, companyId, runId), { timeout: 30_000 }).toBe("turn-1");
     const read = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
@@ -202,5 +204,65 @@ describe("manual Pause on another controller", () => {
     await t.cancelled();
     expect(events).not.toContain("person_stop:" + t.runId);
     expect(events).toContain("scanned");
+  }, 90_000);
+
+  const stopOf = async (t: Awaited<ReturnType<typeof turn>>) =>
+    ((await t.read()).resultJson?.personStopAttempts as { state: string; fallback?: string }[])[0]!;
+
+  // An earlier server has sent a Pause to this turn and is gone. Somebody has pressed Stop since.
+  it.each([["stopped", "pending", "acknowledged"], ["stopped while it wrote", "pending", "acknowledged"], ["finished", "pending", "no_turn"],
+    ["still running", "acknowledged", "acknowledged"], ["still running", "pending", "unconfirmed"]])(
+    "h) after a takeover a Stop is settled by how the turn ended, not by the earlier Pause: %s, its answer %s", async (end, answer, state) => {
+      const t = await turn(`look ${end} ${answer}`, true);
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('pauseTurnRequest',
+        ${JSON.stringify({ id: randomUUID(), turnId: "turn-1", state: answer, dispatchedBy: { bootId: randomUUID(), generation: 1 } })}::jsonb
+        || jsonb_build_object('requestedAt', clock_timestamp(), 'dispatchedAt', clock_timestamp()))` }).where(eq(heartbeatRuns.id, t.runId));
+      const admitted = await admitPersonStop(db, await t.read(), { pressedAt: new Date().toISOString(), userId: randomUUID(), requestId: null });
+      expect(admitted).toMatchObject({ kind: "turn", state: "pending" });
+      const event = (seq: number, eventType: string, prpEvent: object) => db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: t.runId,
+        agentId: t.agentId, seq, eventType, payload: { prpEvent: { turnId: "turn-1", ...prpEvent } } });
+      const over = end !== "still running";
+      if (over) {
+        await event(1_001, "item.completed", end === "stopped"
+          ? { itemId: "turn-1:stopped", payload: { kind: "agentMessage", channel: "final", text: "Stopped." } }
+          : end === "stopped while it wrote" ? { itemId: "answer", payload: { kind: "agentMessage", channel: "final", text: "There are\n\nStopped." } }
+          : { itemId: "answer", payload: { kind: "agentMessage", channel: "final", text: "There are nine.", answers: [] } });
+        await event(1_002, "turn.completed", {});
+      }
+      owner.send({ deliver: true });
+      await heard("scanned");
+      if (!over) {
+        // Nothing can be said about the turn before this server has its session.
+        expect((await stopOf(t)).state).toBe("pending");
+        owner.send({ release: true });
+      }
+      await expect.poll(async () => (await stopOf(t)).state, { timeout: 15_000 }).toBe(state);
+      expect((await stopOf(t)).fallback).toBe(state === "unconfirmed" ? "cancel_run" : undefined);
+      expect(events).not.toContain("person_stop:" + t.runId);
+    }, 90_000);
+
+  it.each(["a start that is being cancelled", "another start on the same server"])("i) sends no Pause into %s", async other => {
+    const t = await turn(other);
+    await t.pause();
+    if (other.startsWith("another")) await db.update(nativeRunFinalizations).set({ leaseOwner: randomUUID() }).where(eq(nativeRunFinalizations.runId, t.runId));
+    else await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"startupCancellation":{}}'::jsonb` })
+      .where(eq(heartbeatRuns.id, t.runId));
+    owner.send({ deliver: true });
+    await heard("scanned");
+    await new Promise(resolve => setTimeout(resolve, 2_000)); // Nothing is to come, so there is nothing to wait for.
+    expect(events).not.toContain("person_stop:" + t.runId);
+    expect((await t.read()).resultJson?.pauseTurnRequest).not.toHaveProperty("dispatchedAt");
+  }, 90_000);
+
+  it("j) a turn that left no answer is not marked as paused", async () => {
+    const t = await turn("without words", false, false, true);
+    owner.send({ deliver: true });
+    await heard("scanned");
+    await t.pause();
+    await heard("person_stop:" + t.runId);
+    await expect.poll(async () => events.some(event => event.startsWith("ended:")), { timeout: 20_000 }).toBe(true);
+    const run = await t.read();
+    expect(run.resultJson?.pauseTurnRequest).toMatchObject({ turnId: "turn-1", dispatchedAt: expect.any(String) });
+    expect(run.resultJson?.pauseTurnStop).toBeUndefined();
   }, 90_000);
 });

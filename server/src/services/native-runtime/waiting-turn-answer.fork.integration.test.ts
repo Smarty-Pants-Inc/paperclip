@@ -219,7 +219,7 @@ describe.skipIf(!support.supported)("the closing message of a turn that ends wai
         // As the Pause button does it. The stop is answered by the turn's end, so it isn't waited for here.
         await createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) }).pauseAgent(agentId);
         pause = heartbeat.cancelActiveForAgent(agentId);
-        await waitForCondition("the stop to reach the turn", async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.resultJson?.pauseTurnStop !== undefined);
+        await waitForCondition("the stop to reach the turn", async () => ((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.resultJson?.pauseTurnRequest as { dispatchedAt?: string } | undefined)?.dispatchedAt !== undefined);
       }
     };
     const assigned = given.by === "an assignment", person = given.by === "a person";

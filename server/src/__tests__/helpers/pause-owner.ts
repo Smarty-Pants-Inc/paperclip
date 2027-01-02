@@ -21,7 +21,7 @@ const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => tru
   onError: e => report("error:" + String(e)) });
 
 const attach = Promise.withResolvers<void>();
-async function run(runId: string, takeover: boolean, hang: boolean) {
+async function run(runId: string, takeover: boolean, hang: boolean, silent: boolean) {
   const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   const execution = row!.runnerProfileJson!.nativeExecutionInput as NativeExecutionInputV1;
   const leaseOwner = controller.bootId;
@@ -52,7 +52,7 @@ async function run(runId: string, takeover: boolean, hang: boolean) {
     async *notifications() {
       if (await Promise.race([closed.promise.then(() => false), interrupted.promise.then(() => true)])) {
         // Pi answers a gentle Stop with a final reply, not a bare terminal.
-        yield { method: "item/completed", params: { threadId: thread.id, turnId: turn.id,
+        if (!silent) yield { method: "item/completed", params: { threadId: thread.id, turnId: turn.id,
           item: { id: "turn-1:stopped", type: "agentMessage", phase: "final_answer", text: "Stopped." } } };
         yield { method: "turn/completed", params: { threadId: thread.id, turn: { ...turn, status: "completed" } } };
         await closed.promise;
@@ -67,9 +67,9 @@ async function run(runId: string, takeover: boolean, hang: boolean) {
   report("exitCode=" + reply.exitCode + ":" + runId);
 }
 
-process.on("message", async ({ runId, takeover, hang, deliver, release }) => {
+process.on("message", async ({ runId, takeover, hang, silent, deliver, release }) => {
   if (release) attach.resolve();
-  if (runId) void run(runId, takeover, hang).catch(e => report("ended:" + String(e)));
+  if (runId) void run(runId, takeover, hang, silent).catch(e => report("ended:" + String(e)));
   if (deliver) {
     await registerNativeCancellationDelivery(db, coordinator).ready;
     report("scanned");

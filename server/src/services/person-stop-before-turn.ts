@@ -1,4 +1,4 @@
-import { advancePress, stopPress } from "./person-stop-clock.js";
+import { advancePress, pauseSentAt, stopPress } from "./person-stop-clock.js";
 import { claimCancellationRequest } from "./native-runtime/native-cancellation-request.js";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations,
@@ -348,7 +348,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     // tracker #25601: a manual Pause interrupts the turn with Stop's interrupt, so Pi hands the steered
     // messages back too. Pause is not Stop: none goes back to the input box. Each person message waits as
     // one the paused agent refused (as native-predispatch-input.ts saves), and the Resume sends it once.
-    const paused = typeof stop?.requestedAt !== "string" && typeof asRecord(current?.resultJson?.pauseTurnStop)?.requestedAt === "string";
+    const pausedAt = typeof stop?.requestedAt !== "string" ? pauseSentAt(current?.resultJson) : null, paused = pausedAt !== null;
     if (!current || (typeof stop?.requestedAt !== "string" && !paused)) return;
     const ids = [...new Set(returnedIds.filter(isUuidLike))];
     const comments = ids.length ? await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId, typed: typedInPaperclip(),
@@ -459,7 +459,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     // An answer that rode a returned message comes back with it: held for the message's next admission.
     // A readmitted carrier (such as another person's Stop) keeps its original hold date so the readmitted
     // message still authorizes its answer on promotion.
-    const handedBackAt = paused ? asRecord(current.resultJson?.pauseTurnStop)?.requestedAt : stop?.requestedAt;
+    const handedBackAt = pausedAt ?? stop?.requestedAt;
     if (typeof handedBackAt === "string" && ids.length) {
       await answerCustody.hold(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id }, handedBackAt, ids,
         paused ? { pause: true } : { readmitted: readmit.map(comment => comment.id) });

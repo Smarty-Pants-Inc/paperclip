@@ -63,8 +63,7 @@ import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
 import { conversationsGoBack, opensSameSandboxSave, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
-import { reportsOnlyProviderMessage } from "./own-question-wait.js";
-import { recordPausedReply } from "./native-pause-turn-delivery.js";
+import { pauseEndedTurn } from "./native-pause-turn-delivery.js";
 import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { recordRunnerLaunch, startsSince } from "./undelivered-attachment.fork.js";
@@ -15652,6 +15651,12 @@ function awaitStoppedTurn(runId: string, active: ActiveNativeSession, turnId: st
   setTimeout(end, confirmedStop.endsWithinMs).unref();
 }
 
+/** The turn that the session attached here has open: null for none, undefined before one is attached. */
+export async function attachedNativeTurn(runId: string): Promise<string | null | undefined> {
+  const active = activeNativeSessions.get(runId);
+  return active ? (await active.session.snapshot()).activeTurnId ?? null : undefined;
+}
+
 /** `claim` records the attempt as sent, under the caller's ownership fence,
  * only once this session is attached; false means another owner holds it. */
 export async function interruptAttachedPersonTurn(runId: string, expectedTurnId: string, claim: () => Promise<boolean>) {
@@ -18869,12 +18874,6 @@ async function executePaperclipNativeSessionAttempt(
           if (event.eventType === "item.completed") active.holdPendingItems?.delete(event.itemId);
         }
         if (event.eventType === "run.result.proposed") {
-          // Runnerd can synthesize a report from Pi's short final instead
-          // of asking resolveMissingResult for it.
-          if (input.execution.provider.kind === "pi_rpc" && reportsOnlyProviderMessage(event.payload)) {
-            await recordPausedReply(input.db, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
-              owner: { bootId: controller.bootId, generation: controllerGeneration } }, event.turnId);
-          }
           const at = Date.now();
           await trace.record({name:"completion.tool_accepted",parentName:"native.session.execute",startedAtMs:at,endedAtMs:at});
         }
@@ -20843,17 +20842,17 @@ async function executePaperclipNativeSessionAttempt(
               // A person's Stop (seam 0233) owes no task result: its short final reply ends the turn.
               const [stopRun] = await input.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
                 .where(eq(heartbeatRuns.id, input.execution.binding.runId)).limit(1);
-              const paused = await recordPausedReply(input.db, { companyId: input.execution.binding.companyId,
-                runId: input.execution.binding.runId, owner: { bootId: controller.bootId, generation: controllerGeneration } },
-                terminalEvent.turnId, stopRun?.resultJson?.pauseTurnRequest);
-              const isConversation = paused || conversation?.agentId === input.execution.binding.agentId
+              // So does the one of a turn that a manual Pause ended. Nothing is recorded here: the reply is checked first, and its
+              // acceptance marks the run.
+              const paused = await pauseEndedTurn(input.db, input.execution.binding, terminalEvent.turnId, stopRun?.resultJson);
+              const isConversation = conversation?.agentId === input.execution.binding.agentId
                 || (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true)
                 || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
                 || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined;
               // Held finals are durable before turn.completed. A replacement
               // controller may resume past them, so its in-memory observation
               // (including duplicate replay) is not proof that no reply exists.
-              if (isConversation && terminalEvent.turnId && !nativeConversationReplyResult({
+              if ((isConversation || paused) && terminalEvent.turnId && !nativeConversationReplyResult({
                 conversation: true, terminalEvent, replyEvent: completedConversationReply,
                 completionContract: input.execution.completionContract.contract,
               })) {

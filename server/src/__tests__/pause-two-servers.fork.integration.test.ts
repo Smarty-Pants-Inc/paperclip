@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import request from "supertest";
-import { agents, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, toolMcpGatewayTokens } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
@@ -19,11 +19,13 @@ import { externalObjectService } from "../services/external-objects.js";
 import { agentRoutes } from "../routes/agents.js";
 import { applyAgentBudgetHoldInTransaction, configureAgentLifecycle, createAgentLifecycle, createAgentLifecycleEffects } from "../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { AGENT_LIFECYCLE_STOP_REASON } from "../services/governance-pause-stop.js";
+import { deferManualPauseForAcceptedResult } from "../services/pause-turn-before-cancel.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { readActiveNativeTurn } from "../services/native-runtime/native-command-delivery.js";
-import { deliverOwnedPauseTurnStops } from "../services/native-runtime/native-pause-turn-delivery.js";
+import { deliverOwnedPauseTurnStops, type PauseTurnRequest } from "../services/native-runtime/native-pause-turn-delivery.js";
 import { cancelNativeSession, confirmedStop } from "../services/native-runtime/native-session-executor.js";
 import { piConversationFixture } from "./helpers/pi-crash-continuation.fork.js";
 import { joinSplitServers } from "./helpers/split-server.fork.js";
@@ -80,7 +82,7 @@ describe("a manual Pause carried out by a server without the run", () => {
     const scenario = (name: string) => writeFile(file("scenario"), name);
     const release = () => writeFile(file("release"), "");
     const interrupts = () => readFile(file("interrupts"), "utf8").catch(() => "");
-    const natural = mode === "natural" || mode === "racing";
+    const natural = ["natural", "racing", "saving"].includes(mode) || mode.startsWith("reported");
     await rename(file("pi-proxy"), file("model"));
     await writeFile(file("pi-proxy"), `#!${process.execPath}\n` +
       await readFile(new URL("./fixtures/pause-provider.cjs", import.meta.url), "utf8"), { mode: 0o700 });
@@ -109,7 +111,7 @@ describe("a manual Pause carried out by a server without the run", () => {
       const row = await read();
       if (row?.status !== "running") return row?.status;
       if (!await readActiveNativeTurn(db, companyId, row.id)) return "starting";
-      return !natural || existsSync(file("ready")) ? "live" : "working";
+      return !natural || mode.startsWith("reported") || existsSync(file("ready")) ? "live" : "working";
     }, { timeout: 60_000 }).toBe("live");
     const runId = (await read()).id;
     const lifecycle = createAgentLifecycle(db);
@@ -165,12 +167,35 @@ describe("a manual Pause carried out by a server without the run", () => {
     expect((await t.inputs()).at(-1)).toContain("Check the violet ledger");
   }
 
-  it.each(["natural", "racing"])("keeps a %s finish and Resume does not start it again", async mode => {
+  async function steer(t: Awaited<ReturnType<typeof live>>, { userId, id }: Awaited<ReturnType<typeof message>>) {
+    const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    const refs = issueReferenceService(t.db);
+    const queue = createQueuedCommentQueue(t.db, { syncCommentReferences: refs.syncComment,
+      deleteCommentReferenceSource: refs.deleteCommentSource, syncCommentExternalObjectsSafely: externalObjectService(t.db).syncCommentSafely });
+    const actor = { actorType: "user", actorId: userId, agentId: null, agentApiKeyId: null, runId: null } as const;
+    const board = await queue.readBoardQueue({ executor: t.db, issue: issue!, actor, activeRun: await t.heartbeat.getRunIssueControl(t.runId) });
+    await writeFile(join(t.root, "message"), id);
+    return queue.steerQueuedComment({ issue: issue!, actor, commentId: id, queueId: board.queueId!,
+      revision: board.revision, targetRunId: t.runId }, { userId, source: "session" }).then(() => true, () => false);
+  }
+
+  const requestOf = async (t: Awaited<ReturnType<typeof live>>) => (await t.read()).resultJson?.pauseTurnRequest as PauseTurnRequest | undefined;
+  /** The provider has had its ten seconds with the interrupt. */
+  const pastRefusal = (t: Awaited<ReturnType<typeof live>>) => t.db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+    '{pauseTurnRequest,dispatchedAt}', to_jsonb(clock_timestamp() - interval '11 seconds'))` }).where(eq(heartbeatRuns.id, t.runId));
+
+  it.each(["natural", "racing", "answered", "saving"])("keeps a %s finish and Resume does not start it again", async mode => {
     const t = await live(mode);
     deliver = mode !== "natural";
     await t.pause();
-    if (mode === "natural") await t.release();
-    else await t.sent();
+    if (mode !== "natural") await t.sent();
+    if (mode === "saving") {
+      // The refusal is stored and the turn is still open: this look must leave it its time.
+      await expect.poll(async () => (await requestOf(t))?.state, { timeout: 15_000 }).toBe("unconfirmed");
+      await t.visit();
+      expect((await t.read()).resultJson?.nativeCancellation).toBeUndefined();
+    }
+    if (mode === "natural" || mode === "saving") await t.release();
     await t.drain();
     deliver = true;
     expect((await t.read()).status).toBe("succeeded");
@@ -178,6 +203,91 @@ describe("a manual Pause carried out by a server without the run", () => {
     expect((await t.read()).resultJson?.pauseTurnStop).toBeUndefined();
     expect(await t.resume()).toEqual([]);
     expect(await t.interrupts()).toBe(mode === "natural" ? "" : "I");
+  }, 180_000);
+
+  // The agent had called its report when the message came, and the Pause ends the turn before it is answered.
+  it.each(["reported", "reported, read", "reported, early Resume"])("a message in a turn whose task is done already gets one answer after Resume: %s", async mode => {
+    const t = await live(mode);
+    const waiting = await message(t, true);
+    expect(await steer(t, waiting)).toBe(true);
+    await expect.poll(() => existsSync(join(t.root, "ready")), { timeout: 15_000 }).toBe(true);
+    await t.pause();
+    await t.sent();
+    if (mode === "reported, early Resume") {
+      await createAgentLifecycle(t.db).resumeAgent(t.agentId);
+      await t.release();
+    }
+    await t.drain();
+    expect((await t.read()).status).toBe("succeeded");
+    expect(await t.status()).toBe("done");
+    await oneAnswer(t, waiting.id);
+  }, 180_000);
+
+  // No turn is left to interrupt, and its result is on the way. The server with the run is held just before it saves it.
+  it.each(["routed", "local", "waiting message"])("leaves a turn that has ended the time to save its result: %s", async order => {
+    const t = await live("natural");
+    const waiting = order === "waiting message" ? await message(t, true) : null;
+    const ended = Promise.withResolvers<void>(), save = Promise.withResolvers<void>();
+    let held = false;
+    t.edits.afterSnapshot = async () => {
+      if (held || await readActiveNativeTurn(t.db, t.companyId, t.runId)) return;
+      held = true;
+      ended.resolve();
+      await save.promise;
+    };
+    try {
+      await t.release();
+      await ended.promise;
+      if (order === "local") await t.localPause();
+      else await t.pause().catch(error => expect(String(error)).toContain("controller_step_failed"));
+      expect((await t.read()).resultJson?.nativeCancellation).toBeUndefined();
+      expect((await t.read()).resultJson?.pauseTurnRequest).toMatchObject({ turnId: null, state: "pending" });
+    } finally { save.resolve(); }
+    await t.drain();
+    expect((await t.read()).status).toBe("succeeded");
+    expect((await t.read()).resultJson?.nativeCancellation).toBeUndefined();
+    expect((await t.read()).resultJson?.pauseTurnStop).toBeUndefined();
+    expect(await t.status()).toBe("done");
+    if (waiting) await oneAnswer(t, waiting.id);
+    else expect(await t.resume()).toEqual([]);
+    expect(await t.interrupts()).toBe("");
+  }, 180_000);
+
+  it("writes no cancellation on a run whose result is committed and that is about to end", async () => {
+    const t = await live("pause");
+    const { id } = await message(t, true);
+    // The run's keys are taken back after the commit and before the run ends. Another reader of that table makes this wait.
+    const locked = Promise.withResolvers<void>(), end = Promise.withResolvers<void>();
+    const reader = t.db.transaction(async tx => {
+      await tx.execute(sql`lock table ${toolMcpGatewayTokens} in share mode`);
+      locked.resolve();
+      await end.promise;
+    });
+    try {
+      await locked.promise;
+      await t.pause();
+      await t.sent();
+      await expect.poll(async () => (await t.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, t.runId)))[0]!.phase, { timeout: 30_000 }).toBe("committed");
+      expect((await t.read()).status).toBe("running");
+      let looked = false;
+      const look = t.visit().catch(error => expect(String(error)).toContain("controller_step_failed")).finally(() => { looked = true; });
+      await expect.poll(async () => looked || Boolean((await t.read()).resultJson?.nativeCancellation), { timeout: 15_000 }).toBe(true);
+      expect((await t.read()).resultJson?.nativeCancellation).toBeUndefined();
+      await look;
+      // The wait has an end: 30 s from the decision, because saving the files can take longer than that after the result.
+      const waits = () => deferManualPauseForAcceptedResult(t.db, t.runId, AGENT_LIFECYCLE_STOP_REASON);
+      const older = sql`clock_timestamp() - interval '31 seconds'`;
+      await t.db.update(nativeRunResults).set({ createdAt: older }).where(eq(nativeRunResults.runId, t.runId));
+      expect(await waits()).toBe(true);
+      await t.db.update(statusDecisions).set({ createdAt: older }).where(eq(statusDecisions.runId, t.runId));
+      expect(await waits()).toBe(false);
+      end.resolve();
+    } finally { end.resolve(); await reader; }
+    await t.drain();
+    expect((await t.read()).status).toBe("succeeded");
+    expect((await t.read()).resultJson?.nativeCancellation).toBeUndefined();
+    await oneAnswer(t, id);
   }, 180_000);
 
   it.each(["routed", "local", "early Resume", "waiting message"])("interrupts the turn on the server that has it, then Resume gets one answer: %s", async order => {
@@ -205,7 +315,11 @@ describe("a manual Pause carried out by a server without the run", () => {
     const t = await live("refused");
     await t.pause();
     await t.sent();
-    await expect.poll(async () => JSON.stringify((await t.read()).resultJson).includes("unconfirmed"), { timeout: 15_000 }).toBe(true);
+    await expect.poll(async () => (await requestOf(t))?.state, { timeout: 15_000 }).toBe("unconfirmed");
+    // The provider can be ending the turn. That is over after the ten seconds of an interrupt.
+    await t.visit();
+    expect((await t.read()).resultJson?.nativeCancellation).toBeUndefined();
+    await pastRefusal(t);
     await t.visit().catch(error => expect(String(error)).toContain("controller_step_failed"));
     await t.drain();
     expect((await t.read()).status).toBe("cancelled");
@@ -259,17 +373,9 @@ describe("a manual Pause carried out by a server without the run", () => {
 
   it.each(["before", "after"])("a Steer received %s Stop during an unsent Pause gets one answer", async order => {
     const t = await live("steer");
-    const { db, issueId, runId, companyId } = t;
+    const { db, runId, companyId } = t;
     const { userId, id } = await message(t, true);
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    const refs = issueReferenceService(db);
-    const queue = createQueuedCommentQueue(db, { syncCommentReferences: refs.syncComment,
-      deleteCommentReferenceSource: refs.deleteCommentSource, syncCommentExternalObjectsSafely: externalObjectService(db).syncCommentSafely });
-    const actor = { actorType: "user", actorId: userId, agentId: null, agentApiKeyId: null, runId: null } as const;
-    const board = await queue.readBoardQueue({ executor: db, issue: issue!, actor, activeRun: await t.heartbeat.getRunIssueControl(runId) });
-    await writeFile(join(t.root, "message"), id);
-    const steering = queue.steerQueuedComment({ issue: issue!, actor, commentId: id, queueId: board.queueId!,
-      revision: board.revision, targetRunId: runId }, { userId, source: "session" }).then(() => true, () => false);
+    const steering = steer(t, { userId, id });
     await expect.poll(() => existsSync(join(t.root, "steering")), { timeout: 10_000 }).toBe(true);
     deliver = false;
     await t.pause();
@@ -317,6 +423,28 @@ describe("a manual Pause carried out by a server without the run", () => {
     await t.release();
     await t.drain();
     expect(await t.interrupts()).toBe("");
+    expect(await t.status()).toBe("done");
+  }, 180_000);
+
+  it("sends nothing any more once the server with the run begins to stop", async () => {
+    const t = await live("natural");
+    deliver = false;
+    await t.pause();
+    const stopping = new AbortController();
+    let pass: Promise<void> | undefined;
+    await t.db.transaction(async tx => {
+      await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, t.runId)).for("update");
+      pass = deliverOwnedPauseTurnStops(t.db, [t.runId], currentControllerBootId(), stopping.signal);
+      // It has found the request and waits for the lock under which it checks once more.
+      await expect.poll(async () => (await tx.execute(sql`select exists(select 1 from pg_locks
+        where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))) as waiting`))[0]!.waiting, { timeout: 10_000 }).toBe(true);
+      stopping.abort();
+    });
+    await pass;
+    expect((await requestOf(t))?.dispatchedAt).toBeUndefined();
+    expect(await t.interrupts()).toBe("");
+    await t.release();
+    await t.drain();
     expect(await t.status()).toBe("done");
   }, 180_000);
 

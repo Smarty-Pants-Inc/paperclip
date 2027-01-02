@@ -219,8 +219,17 @@ child.on('exit', code => process.exit(code ?? 0));
       } });
     }
     const edits: { /** The provider refuses every text sent to this model, and answers on any other. */ refusedModel?: string; holdClaim?: boolean; awaitReview?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
-      duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void>;
+      duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterSnapshot?: () => Promise<void>; afterResume?: () => Promise<void>;
       beforeResume?: (execution: NativeExecutionInput) => Promise<void>; everyTurnLeavesOpen?: boolean } = {};
+    // The server asks the session for its state between the end of a turn and the save of its result.
+    const watch = (session: Awaited<ReturnType<ReturnType<typeof createNativeSessionBackend>["openSession"]>>) => {
+      const snapshot = session.snapshot.bind(session);
+      session.snapshot = async options => {
+        const state = await snapshot(options);
+        await edits.afterSnapshot?.();
+        return state;
+      };
+    };
     const heartbeat = heartbeatService(db, {
       runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
       beforeRunAttempt: async () => edits.beforeCheckout?.(),
@@ -233,12 +242,14 @@ child.on('exit', code => process.exit(code ?? 0));
         return descriptor;
       }, openSession: async input => {
         const session = await (await backend).openSession(input);
+        watch(session);
         await edits.afterOpen?.();
         return session;
       },
         recoverSession: async (session, options) => {
           await edits.beforeResume?.(execution);
           const result = await (await backend).recoverSession!(session, options);
+          if (result.session) watch(result.session);
           if (result.recovered) await edits.afterResume?.();
           if (result.failureClass === "provider_process_crashed" && (duringCrash === "publication" || duringCrash === "reset")) {
             // Hold just this wake, not the issue or the session. failRun waits in setWakeupStatus

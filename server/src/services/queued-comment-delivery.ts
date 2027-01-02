@@ -304,7 +304,7 @@ export function authoredReportReplySql(run: { id: SQL; companyId: SQL; agentId: 
 // consume that wake, in either the passive settlement or the Resume drain.
 function answeredAfterPause(run: SQL, enteredAt: SQL) {
   const result = sql`${run}.result_json`, comment = sql`${issueComments.id}::text`;
-  return sql`(not coalesce(${result} ? 'pauseTurnStop' or ${result} ?& array['pauseTurnRequest','personStop'], false)
+  return sql`(not coalesce(${result} ? 'pauseTurnStop' or ${result} ?& array['pauseTurnRequest','personStop'] or ${result}->'pauseTurnRequest' ? 'endedTurn', false)
     or exists (select 1 from jsonb_each(${result}->'continuousReplies') receipt where receipt.value->'questionCommentIds' ? ${comment})
     or ${steeredReplyCoversSql({ companyId: sql`${run}.company_id`, issueId: sql`${issueComments.issueId}`,
       runId: sql`${run}.id`, agentId: sql`${run}.agent_id`, commentId: comment, ackAt: enteredAt })})`;

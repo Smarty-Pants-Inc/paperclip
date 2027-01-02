@@ -227,6 +227,41 @@ describe("a manual Pause during a person's Stop", () => {
       expect(result?.personStop).toBeUndefined();
     }, 60_000);
 
+  // Nothing has to be interrupted when the turn is over by itself, and its result is still to be saved.
+  it.each(["completed", "completed, no result in time", "completed, owner gone", "completed, run being cancelled", "failed"] as const)(
+    "a manual Pause after the end of the turn waits for its result, but not forever: %s", async stage => {
+      const f = await stopped("none", "no stop");
+      await f.settle!(stage === "failed" ? "turn.failed" : "turn.completed");
+      if (stage === "completed, owner gone") await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1000) }).where(eq(nativeRunFinalizations.runId, f.runId));
+      if (stage === "completed, run being cancelled") await db.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { scope: "run" } } }).where(eq(heartbeatRuns.id, f.runId));
+      await createAgentLifecycle(db).pauseAgent(f.agentId);
+      const visit = () => deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON);
+      const waits = stage === "completed" || stage === "completed, no result in time";
+      expect(await visit()).toBe(waits);
+      if (waits) expect((await f.readRun()).resultJson?.pauseTurnRequest).toMatchObject({ turnId: null, state: "pending" });
+      else expect((await f.readRun()).resultJson?.pauseTurnRequest).toBeUndefined();
+      if (stage === "completed, no result in time") {
+        await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+          '{pauseTurnRequest,requestedAt}', to_jsonb(clock_timestamp() - interval '31 seconds'))` }).where(eq(heartbeatRuns.id, f.runId));
+        expect(await visit()).toBe(false);
+      }
+    }, 60_000);
+
+  it.each(["ended before the Pause", "ended after it, by itself"])("a manual Pause asks about the next turn when the run goes on, in the time it has: the turn before %s", async order => {
+    const f = await stopped("none", "no stop");
+    if (order === "ended before the Pause") await f.settle!("turn.completed");
+    await createAgentLifecycle(db).pauseAgent(f.agentId);
+    const visit = () => deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON);
+    const request = async () => (await f.readRun()).resultJson?.pauseTurnRequest as { requestedAt: string };
+    expect(await visit()).toBe(true);
+    const first = await request();
+    if (order !== "ended before the Pause") await f.settle!("turn.completed");
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 5,
+      eventType: "turn.started", payload: { prpEvent: { turnId: "turn-2" } } });
+    expect(await visit()).toBe(true);
+    expect(await request()).toMatchObject({ turnId: "turn-2", state: "pending", requestedAt: first.requestedAt });
+  }, 60_000);
+
   // The real Runner and the lifecycle controller carry these orders through
   // Resume in pause-two-servers. Here check the handoff before any answer.
   it.each([["queued", ""], ["none", ""], ["queued", "then Stop"], ["none", "then Stop"]] as const)(

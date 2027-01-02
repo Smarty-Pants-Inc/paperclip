@@ -43,6 +43,14 @@ export function turnStopped(result: Record<string, unknown> | null | undefined) 
   return typeof stop?.requestedAt === "string" && stop.byCancel !== true;
 }
 
+/** When a manual Pause's interrupt went to the turn. The run is not marked as paused if the agent had reported its result before,
+ * but what Pi had not read by then comes back all the same. */
+export function pauseSentAt(result: Record<string, unknown> | null | undefined) {
+  const at = (result?.pauseTurnStop as { requestedAt?: unknown } | undefined)?.requestedAt
+    ?? (result?.pauseTurnRequest as { dispatchedAt?: unknown } | undefined)?.dispatchedAt;
+  return typeof at === "string" ? at : null;
+}
+
 // Merge inside the same guarded write, never a stale read followed by a second update.
 export function advancePress(at: string, userId: string | null) {
   const last = sql`${heartbeatRuns.resultJson}#>>'{personStop,lastPressedAt}'`;

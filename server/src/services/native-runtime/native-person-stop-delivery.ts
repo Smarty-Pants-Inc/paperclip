@@ -9,6 +9,7 @@ import type { heartbeatService } from "../heartbeat.js";
 import { logger } from "../../middleware/logger.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { cancellationIntentId } from "./native-cancellation-request.js";
+import { readTurnEnding } from "./native-pause-turn-delivery.js";
 import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, waitForNativeCommandAck,
   type NativeCommandOwnerTarget } from "./native-command-delivery.js";
 
@@ -391,8 +392,15 @@ async function payOwedCancellation(db: Db, cancellation: PersonStopRunCancellati
     }, paid => paid.status === "cancelled" && object(object(paid.resultJson).nativeCancellation).intentId === cancellationIntentId(requestId)));
 }
 
-async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attempt) {
+/** `pause`: a manual Pause was sent to the same turn. Sent by this owner, its interrupt is joined on the session. Sent by an
+ * earlier one (`elsewhere`), nothing is sent again, but how the turn ended is looked up all the same. True: look again. */
+async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attempt, pause?: { elsewhere: boolean; acknowledged: boolean }) {
   const { companyId, runId } = target;
+  // The turn closed with the words of a stopped one: the Pause's interrupt landed, and the two presses share it.
+  if (pause && await readTurnEnding(db, { companyId, runId, turnId: attempt.turnId }) === "stopped") {
+    await settlePersonStopAttempt(db, target, attempt, "acknowledged");
+    return;
+  }
   if (await db.transaction(tx => settleOvertakenPersonStop(tx, companyId, runId, attempt))) return;
   // A turn.interrupted for this turn is the provider's own record that the
   // interrupt landed, for example before a predecessor could settle it.
@@ -400,6 +408,14 @@ async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attemp
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.interrupted"),
     sql`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}' = ${attempt.turnId}`)).limit(1);
   if (interrupted) { await settlePersonStopAttempt(db, target, attempt, "acknowledged"); return; }
+  if (pause?.elsewhere) {
+    const { attachedNativeTurn } = await import("./native-session-executor.js");
+    const live = await attachedNativeTurn(runId).catch(() => attempt.turnId);
+    if (live === undefined) return; // No session yet: its attachment wakes this queue again.
+    if (live !== attempt.turnId) return true; // The turn is over. Its end is stored next, and says how.
+    await settlePersonStopAttempt(db, target, attempt, pause.acknowledged ? "acknowledged" : "unconfirmed");
+    return;
+  }
   const { interruptAttachedPersonTurn } = await import("./native-session-executor.js");
   const claimFailures: unknown[] = [];
   // Recorded as sent by this generation before the provider call.
@@ -484,13 +500,9 @@ export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: 
     const current = await read();
     const pause = object(current?.pauseTurnRequest), sender = object(pause.dispatchedBy);
     for (const attempt of readRecords(current, row.id).attempts) if (attempt.state === "pending") {
-      // A local Stop joins the in-flight Pause on the session. A replacement
-      // cannot join (or resend) its predecessor's RPC. Honour a recorded ACK;
-      // otherwise the ordinary unconfirmed Stop owes cancellation.
-      if (pause.turnId === attempt.turnId && pause.dispatchedAt &&
-          (sender.bootId !== bootId || sender.generation !== row.generation)) {
-        await settlePersonStopAttempt(db, target, attempt, pause.state === "acknowledged" ? "acknowledged" : "unconfirmed");
-      } else await deliverPersonStopInterrupt(db, target, attempt);
+      const sent = pause.turnId === attempt.turnId && Boolean(pause.dispatchedAt);
+      if (await deliverPersonStopInterrupt(db, target, attempt, sent ? { acknowledged: pause.state === "acknowledged",
+        elsewhere: sender.bootId !== bootId || sender.generation !== row.generation } : undefined)) again = true;
     }
     if (cancellation) for (const attempt of readRecords(await read(), row.id).attempts) {
       if (attempt.fallback === "cancel_run" && !await payOwedCancellation(db, cancellation, target, attempt)) again = true;
