@@ -33,6 +33,7 @@ import type { NativeContinuationReadState } from "./native-runtime/native-turn-b
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.js";
 import { ANSWERING_RUNS_LOOKED_AT, answersByRun, isPersonMessage, readOpeningHistory } from "./native-runtime/opening-history-receipt.js";
+import { ownComputerPerson } from "../modules/external-agents/index.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
@@ -399,6 +400,9 @@ export async function buildExecutionContinuation(input: {
       asc(issueThreadInteractions.createdAt),
       asc(issueThreadInteractions.id),
     );
+  const computerOwnerId = await ownComputerPerson(db, companyId, input.agentId);
+  const answeredByOther = (row: { resolvedByUserId: string | null }) => computerOwnerId !== null
+    && row.resolvedByUserId !== null && row.resolvedByUserId !== computerOwnerId;
   const triggerInteraction = interactions.find(
     (row) => !row.withheld && row.id === input.context.interactionId,
   );
@@ -1148,11 +1152,13 @@ export async function buildExecutionContinuation(input: {
     objective: latestRequest?.body ?? issue.description ?? issue.title,
     objectiveSource,
     messages,
+    // On a person's own computer only that person decides. Somebody else's answer, such as one from before the computer
+    // was connected, is not handed over as a decision.
     humanResponses: visibleInteractions.flatMap(row => {
       // Keep every outcome in history, but don't tell this turn to apply an acceptance that isn't its
       // order: one that is still to come, that waits for another person's turn, or that had its turn.
       if (notItsOrder.has(row.id)) return [];
-      const response = projectHumanInteractionResponse(row);
+      const response = answeredByOther(row) ? null : projectHumanInteractionResponse(row);
       return response ? [response] : [];
     }),
     interactionOutcomes: [...visibleInteractions
@@ -1161,7 +1167,8 @@ export async function buildExecutionContinuation(input: {
         id: row.id,
         kind: row.kind,
         status: row.status,
-        result: row.withheld ? { summaryMarkdown: "Answered; arrives with the person’s next message." } : row.result,
+        result: row.withheld ? { summaryMarkdown: "Answered; arrives with the person’s next message." }
+          : answeredByOther(row) ? { summaryMarkdown: "Answered by somebody else. Ask again if you need a decision." } : row.result,
       })), ...await childReviewOutcomes(db, companyId, issueId, { type: "agent", agentId: input.agentId, companyId, onBehalfOfUserId: issue.responsibleUserId })],
     // Low-trust evidence only: renderPaperclipWakePrompt removes completedWork
     // from requestContext and encodes it in the fenced, non-authoritative

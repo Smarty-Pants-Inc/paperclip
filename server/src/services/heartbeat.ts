@@ -443,6 +443,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { isOwnComputerAgent } from "../modules/external-agents/index.js";
 import {
   ISSUE_BLOCKER_STALLED_WAKE_REASON,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
@@ -3616,7 +3617,8 @@ export function heartbeatService(
       const assignedToAnother = taskSession != null && await assignedToAnotherPerson(db, { companyId: agent.companyId, agentId: agent.id,
         lastRunId: taskSession.lastRunId, person: responsibleUserId, wakeReason: context.wakeReason,
         repeats: run.retryOfRunId ?? context.previousRunId });
-      const requestedAiBinding = preconfiguredHome || sshAuthentication === "host" ? undefined : persistedRouterPoolId ? { mode: "router" as const, connectionId: persistedRouterPoolId } : agent.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(agent.runtimeConfig.aiConnection) : undefined;
+      // A resumed run can have a saved pool selection even after the agent changed runtime.
+      const requestedAiBinding = isOwnComputerAgent(agent) || preconfiguredHome || sshAuthentication === "host" ? undefined : persistedRouterPoolId ? { mode: "router" as const, connectionId: persistedRouterPoolId } : agent.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(agent.runtimeConfig.aiConnection) : undefined;
       let aiBinding = requestedAiBinding?.mode === "router" ? undefined : requestedAiBinding;
       const originalAiIssueOverrides = issueAssigneeOverrides;
       if (requestedAiBinding?.mode === "router") {
@@ -4456,7 +4458,7 @@ export function heartbeatService(
           probeElisionRuntime = resolveHeartbeatNativeRuntimeMode({
             persisted: run,
             enabled: resolvedInstanceSettings.experimental.enableNativeRunner === true,
-            museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+            museEnabled: (isOwnComputerAgent(agent) ? resolvedInstanceSettings.experimental.enableOwnComputer : resolvedInstanceSettings.experimental.enableMuse) === true,
             grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
             dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
             runtimeConfig: agent.runtimeConfig,
@@ -4802,7 +4804,7 @@ export function heartbeatService(
           persisted: run,
           enabled:
             resolvedInstanceSettings.experimental.enableNativeRunner === true,
-          museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
+          museEnabled: (isOwnComputerAgent(agent) ? resolvedInstanceSettings.experimental.enableOwnComputer : resolvedInstanceSettings.experimental.enableMuse) === true,
           grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
           dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
           runtimeConfig: agent.runtimeConfig,
