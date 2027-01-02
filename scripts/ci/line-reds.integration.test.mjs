@@ -102,7 +102,12 @@ function play({ more, old = [OLD], now, again = now, change = () => ({}) }) {
 const twoLanes = (id, log) => () => ({ [`actions/runs/${id}/jobs`]: { jobs: [job(id * 10, 'server (1/2)'), job(id * 10 + 1, 'server (2/2)')] }, ...(log === undefined ? {} : { [`actions/jobs/${id * 10 + 1}/logs`]: log }) });
 const stopped = alone(GREEN).split('\n').filter((row) => !/Test Files|Tests /.test(row)).join('\n');
 
-const failedSuite = lane([named('a suite')]).replace(/^(\S+ )(?= FAIL)/m, '$1⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯\n$1');
+const SUITE = named('a suite');
+const failedSuite = lane([SUITE]).replace(/^(\S+ )(?= FAIL)/m, '$1⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯\n$1');
+/** The same suite, and then a test of the same title with the same error. */
+const suiteAndCase = failedSuite.replace(/^(\S+ )(?= Test Files +1 failed)/m, `$1⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯\n${stamp(failure('@example/pkg src/broken.test.ts > a suite', ...BROKEN.slice(1)))}\n$1`);
+/** The file again: a test with the suite's title is green, and the suite's own case is skipped. */
+const besideSuite = [['broken', '', '', { only: 'a suite', skippedToo: 'a suite > waits for a reply' }]];
 
 /** Each of these is one new red that somebody has to look at: it stands in the list, and the step is red. */
 const LISTED = {
@@ -118,6 +123,12 @@ const LISTED = {
   'a case of a file that failed as a whole before': { given: { old: [[...BROKEN, { whole: true }]], now: [BROKEN] }, why: /commit: red; its whole file or suite failed in the older run, so this case can be older$/ },
   'a suite that failed before its cases': { given: { now: [], change: () => ({ 'actions/jobs/20/logs': failedSuite }) }, why: /; a whole file or suite failed, so its cases may not have run$/ },
   'a case of a suite that failed before its cases in the older run': { given: { now: [named('a suite > works')], change: () => ({ 'actions/jobs/10/logs': failedSuite }) }, why: /commit: red; its whole file or suite failed in the older run, so this case can be older$/ },
+  'a suite that failed, where a test of the same title was red before': { given: { old: [SUITE], now: [], change: () => ({ 'actions/jobs/20/logs': failedSuite }) }, why: /no result; a whole file or suite failed/ },
+  'a test, where a suite of the same title failed before': { given: { now: [SUITE], change: () => ({ 'actions/jobs/10/logs': failedSuite }) }, why: /commit: red; its whole file or suite failed in the older run/ },
+  'a suite that failed beside a red test of the same title': { given: { old: [SUITE], now: [], change: () => ({ 'actions/jobs/20/logs': suiteAndCase }) }, why: /no result; a whole file or suite failed/ },
+  'a suite, where only a test of the same title is green in the repeat': { given: { now: [], again: besideSuite, change: () => ({ 'actions/jobs/20/logs': failedSuite }) }, why: /no result; a whole file or suite failed/ },
+  'a suite that fails again with the same error': { given: { now: [], change: () => ({ 'actions/jobs/20/logs': failedSuite, ...watched([SUITE]), 'actions/jobs/90/logs': alone([SUITE]).replace(/^(\S+ \| )(?= FAIL)/m, '$1⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯\n$1') }) }, why: /commit: red; a whole file or suite failed/ },
+  'a test, where only a suite of the same title fails in the repeat': { given: { now: [SUITE], change: () => ({ 'actions/jobs/90/logs': alone([SUITE]).replace(/^(\S+ \| )(?= FAIL)/m, '$1⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯\n$1') }) }, why: /commit: no result$/ },
   'its file did not run in the older run': { given: { now: [BROKEN], change: () => ({ 'actions/jobs/10/logs': lane([OLD]).replace(/^.*broken\.test.*\n/m, '') }) }, why: /commit: red; this file did not run in the older run$/ },
   'an error outside any test': { given: { now: [OLD], change: twoLanes(2, stamp('⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯⎯\nError: socket closed\n Test Files  3 passed (3)\n     Errors  1 error')) }, why: /^not run again: it can't run alone here$/, lane: '2/2' },
 };
@@ -138,6 +149,11 @@ test('reds that were all green when run again stay in the list, and call nobody'
   assert.deepEqual([status, open.length], [0, 1]);
   assert.match(text, /red by chance: green when run again[^\n]*by chance in 1 full run: 2/);
   assert.doesNotMatch(text, /::error/);
+});
+
+test('a suite that failed in both full runs is not new', () => {
+  const { status, open } = play({ now: [], change: () => ({ 'actions/jobs/10/logs': failedSuite, 'actions/jobs/20/logs': failedSuite }) });
+  assert.deepEqual([status, open], [0, []]);
 });
 
 test('one that is red again is not hidden by one that was green', () => {

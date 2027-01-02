@@ -82,9 +82,28 @@ const keyOf = (name, { error, at }) => failureKey({ title: name,
   error: (error ?? '').replace(/\b[0-9a-f]{8}-[0-9a-f-]{3,}/g, '#').replace(/ \| (?:detail|diff) [0-9a-f]{20}.*$/, ''), at: (at ?? '').replace(/^\d+(?:: |$)|:\d+$/g, '') });
 const only = (list) => [...new Set(list.filter(Boolean))];
 
-/** The case without the package's name in front: a full run prints it, a run of single files doesn't. */
-function nameOf({ title, file }) {
-  return /\.test\.\w+(?: |$)/.test(title) && file && !title.startsWith('[') ? [file, ...title.split(' > ').slice(1)].join(' > ') : title;
+/**
+ * The case without the package's name in front: a full run prints it, a run of single files doesn't. A file or suite that failed
+ * as a whole is no case: a test can have its very title. Its name begins with words that no test's name begins with.
+ */
+const WHOLE = 'whole file or suite: ';
+function nameOf({ title, file, suite }) {
+  if (!/\.test\.\w+(?: |$)/.test(title) || !file || title.startsWith('[')) return title;
+  const steps = title.split(' > ').slice(1);
+  return `${suite || !steps.length ? WHOLE : ''}${[file, ...steps].join(' > ')}`;
+}
+
+/** The count gives one entry for each title. So the failed suites are read apart from the failed tests. */
+function failuresOf(log, dirs) {
+  const without = (kind) => {
+    let part = '';
+    return log.split('\n').filter((line) => {
+      const bare = line.replace(/\x1b\[[0-9;]*m/g, '');
+      part = /⎯+ Failed (Suites|Tests) \d+ ⎯+\s*$/.exec(bare)?.[1] ?? (/^\S+ +Test Files /.test(bare) ? '' : part);
+      return part !== kind;
+    }).join('\n');
+  };
+  return [...readFailures(without('Suites'), dirs), ...readFailures(without('Tests'), dirs).filter((failure) => failure.suite)];
 }
 
 const packageDirs = () => Object.fromEntries(git('ls-files', 'package.json', '*/package.json').split('\n')
@@ -114,9 +133,9 @@ async function readRun(id, known, dirs) {
     for (const file of filesRun(log, dirs)) run.ran.add(file);
     if (job.conclusion === 'success' || known.summaryJobs?.includes(job.name)) return;
     const before = added;
-    for (const failure of readFailures(log, dirs)) {
+    for (const failure of failuresOf(log, dirs)) {
       const name = nameOf(failure);
-      for (const shown of failure.errors) add(name, { title: failure.title, file: failure.file, whole: failure.suite || name === failure.file, ...shown, job: job.name, link: job.html_url });
+      for (const shown of failure.errors) add(name, { title: failure.title, file: failure.file, whole: name.startsWith(WHOLE), ...shown, job: job.name, link: job.html_url });
     }
     for (const error of outsideErrors(log)) add(`outside any test: ${errorShape(error)}`, { title: '', file: '', error, at: '', job: job.name, link: job.html_url });
     for (const part of redParts(log)) {
@@ -153,7 +172,7 @@ function ageOf(last) {
 }
 
 /** Vitest files can run alone. Browser flows, Rust tests and whole jobs can't yet. */
-const canRepeat = (red) => /\.test\.[cm]?[jt]sx?$/.test(red.file) && red.name.startsWith(red.file) && !red.file.startsWith('tests/runner-e2e/');
+const canRepeat = (red) => /\.test\.[cm]?[jt]sx?$/.test(red.file) && (red.whole || red.name.startsWith(red.file)) && !red.file.startsWith('tests/runner-e2e/');
 function machines(sha, files) {
   const there = new Set(git('ls-tree', '--name-only', sha, '--', ...files).split('\n'));
   const list = files.filter((file) => there.has(file));
@@ -177,7 +196,7 @@ function checkRun(run, line) {
 /** Where the older run says nothing about this case: then it can have been red there already. */
 function unseenBefore(then, { file, name, whole }) {
   if (!file || whole) return null;
-  if ([...then.reds.values()].some((old) => old.whole && (name === old.name || name.startsWith(`${old.name} > `)))) return 'its whole file or suite failed in the older run, so this case can be older';
+  if ([...then.reds.values()].some((old) => old.whole && `${WHOLE}${name} > `.startsWith(`${old.name} > `))) return 'its whole file or suite failed in the older run, so this case can be older';
   return then.ran.has(file) ? null : 'this file did not run in the older run';
 }
 
@@ -225,7 +244,7 @@ function readAlone(log, dirs) {
     const file = /run-selected-vitest\.mjs .* \/home\/runner\/work\/[^/\s]+\/[^/\s]+\/(\S+)/.exec(chunk)?.[1];
     if (!file) continue;
     const pass = { file, red: new Map(), green: new Set(), skipped: new Set(), lines: new Map() };
-    for (const failure of readFailures(chunk, dirs)) for (const shown of failure.errors) {
+    for (const failure of failuresOf(chunk, dirs)) for (const shown of failure.errors) {
       const name = nameOf({ ...failure, file });
       pass.red.set(name, [...(pass.red.get(name) ?? []), keyOf(name, shown)]);
     }
@@ -244,7 +263,10 @@ function readAlone(log, dirs) {
   return passes;
 }
 
-/** How one case ended when its file ran again. Red is only the very failure of the full run. */
+/**
+ * How one case ended when its file ran again. Red is only the very failure of the full run. A whole file or suite is never green:
+ * the repeat prints a line for each case, and none for the suite around them.
+ */
 function outcome(red, passes) {
   const mine = passes.filter((pass) => pass.file === red.file);
   // The names are compared without times and retries in them. Where two cases then read the same, neither says anything.
