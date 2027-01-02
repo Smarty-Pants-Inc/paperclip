@@ -2774,7 +2774,7 @@ describe("native warm session supervision", () => {
     const { sandbox, finishedDb, current } = await startRetainedWarmOwner(name, close, {});
     state.persistActivity.mockClear();
     expect(await closeWarmNativeSessionsForEnvironment({ environmentId: name, reason: "environment deleted",
-      forceStopUnsettled: true, db: finishedDb })).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+      forceStopUnsettled: true, db: finishedDb })).toEqual({ closed: 0, letGo: 1, busy: 0, failed: 0, failures: [] });
     expect(close).toHaveBeenCalledOnce();
     expect(sandbox.signals).toEqual(["TERM"]);
     expect(sandbox.alive).toBe(false);
@@ -2814,7 +2814,7 @@ describe("native warm session supervision", () => {
     const close = vi.fn<() => Promise<void>>(async () => { throw failure(); });
     const { sandbox } = await startRetainedWarmOwner(`warm-suspended-in-failed-close-${label.replaceAll(" ", "-")}`, close, { lifecycle: "suspended" });
     sandbox.alive = false;
-    expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+    expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 0, letGo: 1, busy: 0, failed: 0, failures: [] });
     expect(close).toHaveBeenCalledOnce();
     expect(sandbox.signals).toEqual([]);
     expect(readNativeSessionIdleWork()).toBe("none");
@@ -2838,7 +2838,7 @@ describe("native warm session supervision", () => {
     expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
     expect(readNativeSessionIdleWork()).toBe("present");
     sandbox.answers = true;
-    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1, failed: 0 });
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, letGo: 1, failed: 0 });
     expect(readNativeSessionIdleWork()).toBe("none");
   });
 

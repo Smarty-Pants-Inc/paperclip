@@ -14351,7 +14351,7 @@ describe("native warm session supervision", () => {
     await expect(executePaperclipNativeSession({ db: leaseDb(current), execution: current, runnerInstanceId: name }))
       .resolves.toMatchObject({ exitCode: 0 });
     expect(close).not.toHaveBeenCalled();
-    expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+    expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 0, letGo: 1, busy: 0, failed: 0, failures: [] });
     expect(close).toHaveBeenCalledOnce();
     expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
   });
@@ -14510,7 +14510,7 @@ describe("native warm session supervision", () => {
     const { sandbox, finishedDb, current } = await startRetainedWarmOwner(name, close, {});
     state.persistActivity.mockClear();
     expect(await closeWarmNativeSessionsForEnvironment({ environmentId: name, reason: "environment deleted",
-      forceStopUnsettled: true, db: finishedDb })).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+      forceStopUnsettled: true, db: finishedDb })).toEqual({ closed: 0, letGo: 1, busy: 0, failed: 0, failures: [] });
     expect(close).toHaveBeenCalledOnce();
     expect(sandbox.signals).toEqual(["TERM"]);
     expect(sandbox.alive).toBe(false);
@@ -14582,7 +14582,7 @@ describe("native warm session supervision", () => {
     });
     const { sandbox } = await startRetainedWarmOwner(name, close, { lifecycle: "suspended" });
     sandbox.alive = false;
-    expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+    expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 0, letGo: 1, busy: 0, failed: 0, failures: [] });
     expect(sandbox.signals).toEqual([]);
   });
 
@@ -16109,7 +16109,7 @@ describe("native warm session supervision", () => {
             companyId: base.binding.companyId, runId: "pending-cleanup-run", leaseId: "lease-gone", provider: "daytona",
             providerLeaseId: "gone-sandbox", state: receipt, confirmedAt: new Date().toISOString() } } };
         const where = vi.fn(async () => [lease]);
-        const db = { select: () => ({ from: () => ({ where }) }) } as never;
+        const db = { select: () => ({ from: () => ({ where }) }), update: () => ({ set: () => ({ where: async () => [] }) }) } as never;
         try {
           await executePaperclipNativeSession({ db: leaseDb(base), execution: base, runnerInstanceId: "runner",
             instructionWorkingCopy: { hasChanges: async () => false, collectStopped: async () => {}, retirementFailed },
@@ -16117,7 +16117,7 @@ describe("native warm session supervision", () => {
               sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "gone-sandbox" } } });
           const deleted = await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "environment deleted", forceStopUnsettled: true, db });
           if (receipt === "destroyed") {
-            expect(deleted).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+            expect(deleted).toEqual({ closed: 0, letGo: 1, busy: 0, failed: 0, failures: [] });
             expect(await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "environment deleted", forceStopUnsettled: true, db }))
               .toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
           } else {
@@ -16132,11 +16132,11 @@ describe("native warm session supervision", () => {
     );
 
     it.each([
-      { lease: "released-stop-receipt", closed: 1 },
-      { lease: "pending_cleanup", closed: 0 },
-      { lease: "released-without-receipt", closed: 0 },
-      { lease: "stop-receipt-for-another-run", closed: 0 },
-    ] as const)("reads the warm owner's own lease rows at controller restart: $lease", async ({ lease: kind, closed }) => {
+      { lease: "released-stop-receipt", letGo: 1 },
+      { lease: "pending_cleanup", letGo: undefined },
+      { lease: "released-without-receipt", letGo: undefined },
+      { lease: "stop-receipt-for-another-run", letGo: undefined },
+    ] as const)("reads the warm owner's own lease rows at controller restart: $lease", async ({ lease: kind, letGo }) => {
       const { base } = fixture(`restart-lease-${kind}`);
       const environmentId = `restart-lease-env-${kind}`, providerLeaseId = `restart-lease-sandbox-${kind}`;
       const close = vi.fn(async (): Promise<void> => { throw new Error("owned close not yet confirmed"); });
@@ -16166,7 +16166,7 @@ describe("native warm session supervision", () => {
           runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, remoteCwd: `/tmp/${environmentId}`,
             sandboxLeaseAcquisition: { outcome: "created", providerLeaseId } } });
         leaseRows = [row];
-        expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed, failed: 1 - closed });
+        expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: letGo ? 0 : 1, ...(letGo ? { letGo } : {}) });
       } finally {
         close.mockResolvedValue(undefined);
         await closeIdleWarmNativeSessionsForRestart();

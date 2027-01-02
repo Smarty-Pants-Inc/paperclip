@@ -14,6 +14,9 @@ import type { HomeLeftOut } from "./native-runtime/native-home-limit.fork.js";
 export const HOME_LEFT_OUT_KEY = "nativeHomeLeftOut";
 /** `since`: when this very list came about. `until`: the sandbox is kept for it. */
 type Mark = { session: string; paths: HomeLeftOut; savedAt: string; since: string; until?: string };
+/** A warm session was let go without the close that collects what its agent changed in its own files. Nobody can say whether there is such a
+ * change, so the lease of its sandbox says the same as for folders that a save left out: stopped, for a time, and not destroyed. */
+export const WARM_SESSION_LET_GO_KEY = "warmSessionLetGo";
 type Box = { companyId: string; providerLeaseId: string | null };
 type Save = { sourceProviderLeaseId: string; normalizedSessionId: string; completedAt: string; homeLeftOut?: HomeLeftOut };
 
@@ -21,9 +24,10 @@ const field = (name: keyof Mark) => sql`${environmentLeases.metadata}->${HOME_LE
 const onBox = (box: Box, session?: string) => and(eq(environmentLeases.companyId, box.companyId), eq(environmentLeases.providerLeaseId, box.providerLeaseId ?? ""),
   sql`${environmentLeases.metadata} ? ${HOME_LEFT_OUT_KEY}`, session === undefined ? undefined : sql`${field("session")} = ${session}`);
 
-/** Whether the lease's sandbox still has folders that a save left out, of any session, on whichever of its rows that is written. */
+/** Whether the lease's sandbox still has folders that a save left out, or was let go, of any session, on whichever of its rows that is written. */
 export const homeLeftOutHeldSql = (now?: Date) => sql`(exists (select 1 from environment_leases home_row where home_row.company_id = ${environmentLeases.companyId}
-    and home_row.provider_lease_id = ${environmentLeases.providerLeaseId} and (home_row.metadata->${HOME_LEFT_OUT_KEY}->>'until')::timestamptz > ${now ? sql`${now.toISOString()}::timestamptz` : sql`now()`})
+    and home_row.provider_lease_id = ${environmentLeases.providerLeaseId} and greatest((home_row.metadata->${HOME_LEFT_OUT_KEY}->>'until')::timestamptz,
+      (home_row.metadata->${WARM_SESSION_LET_GO_KEY}->>'until')::timestamptz) > ${now ? sql`${now.toISOString()}::timestamptz` : sql`now()`})
   and not exists (select 1 from environment_leases gone_row where gone_row.company_id = ${environmentLeases.companyId}
     and gone_row.provider_lease_id = ${environmentLeases.providerLeaseId} and gone_row.metadata#>>'{remoteExecutionTermination,state}' = 'destroyed'))`;
 
@@ -38,6 +42,15 @@ export async function holdSandboxForHome(db: Pick<Db, "update">, lease: { id: st
   await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || jsonb_build_object(${HOME_LEFT_OUT_KEY}::text,
     ${JSON.stringify({ saving: session })}::jsonb || coalesce(${environmentLeases.metadata}->${HOME_LEFT_OUT_KEY}, '{}'::jsonb) || ${JSON.stringify({ until })}::jsonb)` })
     .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId)));
+}
+
+/** Before a session is let go: any server that is to destroy the sandbox later reads this. It stands on the run's own row, or on the sandbox's
+ * newest one. A later save takes it back only for folders of the home: it says nothing about the files that were not collected here. */
+export async function holdSandboxLetGo(db: Pick<Db, "update">, box: Box, runId: string): Promise<void> {
+  const at = new Date(), mark = { runId, at: at.toISOString(), until: new Date(at.getTime() + KEPT_SANDBOX_MS).toISOString() };
+  await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [WARM_SESSION_LET_GO_KEY]: mark })}::jsonb` })
+    .where(sql`${environmentLeases.id} = (select own.id from environment_leases own where own.company_id = ${box.companyId} and own.provider_lease_id = ${box.providerLeaseId}
+      order by (own.heartbeat_run_id::text is not distinct from ${runId}) desc, own.acquired_at desc, own.id desc limit 1)`);
 }
 
 /** What the stamp of a save adds to its lease. A save that was brought from another sandbox says nothing about this one. */
@@ -60,9 +73,11 @@ export async function homeSavedWhole(db: Pick<Db, "update">, box: Box, save: Sav
   } catch (error) { logger.warn({ ...boundedErrorFields(error), companyId: box.companyId }, "a sandbox stays kept for folders that a later save holds; the next whole save tries again"); }
 }
 
-/** An operator discards the sandbox, or its provider sees it destroyed: it is not kept for its folders. What was left out stays named. */
+/** An operator discards the sandbox, or its provider sees it destroyed: it is not kept for its files. What was left out stays named. */
 export async function letHomeLeftOutGo(db: Pick<Db, "update">, box: Box): Promise<void> {
-  await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} #- ${`{${HOME_LEFT_OUT_KEY},until}`}::text[]` }).where(onBox(box));
+  await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} #- ${`{${HOME_LEFT_OUT_KEY},until}`}::text[] #- ${`{${WARM_SESSION_LET_GO_KEY},until}`}::text[]` })
+    .where(and(eq(environmentLeases.companyId, box.companyId), eq(environmentLeases.providerLeaseId, box.providerLeaseId ?? ""),
+      sql`${environmentLeases.metadata} ?| array[${HOME_LEFT_OUT_KEY}, ${WARM_SESSION_LET_GO_KEY}]::text[]`));
 }
 
 /** Asked before every destroy. True: this sandbox is stopped instead, and destroyed as a retained orphan when its time is over. The stop
@@ -71,7 +86,10 @@ export async function keepSandboxForHomeLeftOut(db: Db, lease: { id: string }, c
   if (!await homeLeftOutHeld(db, lease)) return false;
   await db.transaction(async tx => {
     const [row] = await tx.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
-    if (row) await prepareOwedWarmSandboxStop(tx as unknown as Db, row, { claimAttemptId });
+    // A sandbox can start again by itself after its stop was recorded, and the destroy would have ended that too. So the first time it is
+    // stopped in any case, and after that nobody has a reason to wake it.
+    const stopAgain = (row?.metadata?.[ORPHANED_SANDBOX_RECOVERY_KEY] as { homeLeftOut?: unknown } | undefined)?.homeLeftOut !== true;
+    if (row) await prepareOwedWarmSandboxStop(tx as unknown as Db, row, { claimAttemptId, stopAgain });
     await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [ORPHANED_SANDBOX_RECOVERY_KEY]: {
       homeLeftOut: true, runId: row?.heartbeatRunId, recoveredAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.id, lease.id));
   });

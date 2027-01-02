@@ -217,6 +217,13 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
       expect(owned()).toBe(!retained);
       // No failed close deletes or rewrites a stored record of the run; it only records its failure.
       const afterRetries = await readStoredTaskRecords(db, { companyId, issueId });
+      // A session that was let go without a close says so on the lease of its sandbox, and only there.
+      const marked = afterRetries.leases.filter(lease => (lease.metadata as Record<string, unknown> | null)?.warmSessionLetGo);
+      expect(marked).toHaveLength(retained ? 1 : 0);
+      for (const lease of marked) {
+        expect(lease.metadata).toEqual({ warmSessionLetGo: { runId: fixture.runId, at: expect.any(String), until: expect.any(String) } });
+        lease.metadata = null;
+      }
       expect(withoutWarmCloseFailureRecords(afterRetries, fixture.runId)).toEqual(withoutWarmCloseFailureRecords(stored, fixture.runId));
 
       // The fault is fixed. A restart reads the journal as it was last saved: the run is there, settled.

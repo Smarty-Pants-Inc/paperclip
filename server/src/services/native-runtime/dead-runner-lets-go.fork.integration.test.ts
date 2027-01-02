@@ -87,7 +87,7 @@ describeEmbeddedPostgres("a warm conversation whose Runner ended without suspend
       const closing = tryToClose();
       if (ms === null) await closing; else await new Promise(resolve => setTimeout(resolve, ms));
       await expectTakenUpAtOnce(first);
-      expect(await closing).toMatchObject({ closed: 1, failed: 0 });
+      expect(await closing).toMatchObject({ closed: 0, letGo: 1, failed: 0 });
     }, 300_000);
 
     boxIt("is let go by the next run on the same server, which is the first to close it", async () => {
@@ -114,7 +114,7 @@ describeEmbeddedPostgres("a warm conversation whose Runner ended without suspend
         return seen.length > 0 && Math.min(...seen) > started;
       }, { timeout: 30_000 }).toBe(true);
       await killRunner();
-      if (closeFirst) expect(await tryToClose()).toMatchObject({ closed: 1, failed: 0 });
+      if (closeFirst) expect(await tryToClose()).toMatchObject({ closed: 0, letGo: 1, failed: 0 });
       await expectTakenUpAtOnce(first);
       expect(await inBox(`pgrep -x -f '${SERVICE}' | wc -l`), "nobody stopped a service").toBe("3");
     }, 300_000);
@@ -131,7 +131,7 @@ describeEmbeddedPostgres("a warm conversation whose Runner ended without suspend
       const folder = await runnerFolder();
       await killRunner();
       await rm(folder, { recursive: true, force: true });
-      expect(await tryToClose()).toMatchObject({ closed: 1, failed: 0 });
+      expect(await tryToClose()).toMatchObject({ closed: 0, letGo: 1, failed: 0 });
       const { last, runs, seen } = await write();
       expect(last.status, seen).toBe("succeeded");
       expect(runs.map(run => run.errorCode), seen).not.toContain("native_predecessor_retirement_unproven");
@@ -146,7 +146,7 @@ describeEmbeddedPostgres("a warm conversation whose Runner ended without suspend
       expect(await tryToClose()).toMatchObject({ closed: 0, failed: 1 });
       expect(kept()).toHaveLength(1);
       await writeFile(path, text);
-      expect(await tryToClose()).toMatchObject({ closed: 1, failed: 0 });
+      expect(await tryToClose()).toMatchObject({ closed: 0, letGo: 1, failed: 0 });
     }, 300_000);
   });
 });

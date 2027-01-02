@@ -572,7 +572,7 @@ import { compareCloseJournal, compareSampledClose, isLineageRecord, keepTurnEndB
   countKeptClose, sampleIsDue, storeStillHolds, TURN_END_ONLY, type TurnEndBackup } from "./native-turn-end-backup.js";
 import { answerAbsentWarmOwner, releaseBoxHeldForOwner } from "../unsaved-session-box.fork.js";
 import { homeExcludeEntries, isExactExcludeName, measureHome, piHomeDirectory, type HomeLeftOut } from "./native-home-limit.fork.js";
-import { holdSandboxForHome, homeLeftOutMark, homeSavedWhole } from "../home-left-out.fork.js";
+import { holdSandboxForHome, holdSandboxLetGo, homeLeftOutMark, homeSavedWhole } from "../home-left-out.fork.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -1800,6 +1800,8 @@ export type WarmNativeSessionCloseFailure = {
 
 export type WarmNativeSessionCloseResult = {
   closed: number;
+  /** Fork: sessions that are not held any more, but were not closed: nothing was collected from their sandbox. Left out when there are none. */
+  letGo?: number;
   busy: number;
   failed: number;
   failures: WarmNativeSessionCloseFailure[];
@@ -2332,7 +2334,7 @@ async function retireWarmPredecessorSteps(
       }
       // Fork: the close failed, and the sandbox proves that the session is over all the same: this run goes on from what is there.
       // It stops nothing for that: a Runner that still lives is left alone.
-      if (await warmCloseFailureProvesOwnerGone(entry, rejection, entry.sandboxLeaseDb, false, holdsItsSandbox ? "requested" : "bounded")) {
+      if (await mayLetWarmSessionGo(entry, rejection, entry.sandboxLeaseDb, false, holdsItsSandbox ? "requested" : "bounded")) {
         logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null },
           "warm native session's Runner or sandbox is gone; released its owner");
         entry.retirementUnproven = undefined;
@@ -2780,7 +2782,7 @@ async function letGoWhenProvenGone(sessionId: string, entry: WarmNativeSession):
 }
 
 async function letGoWhenDatabaseProves(sessionId: string, entry: WarmNativeSession): Promise<boolean> {
-  if (!await warmCloseFailureProvesOwnerGone(entry, entry.lastCloseFailure, undefined, false, "database")
+  if (!await mayLetWarmSessionGo(entry, entry.lastCloseFailure, undefined, false, "database")
     || warmNativeSessions.get(sessionId) !== entry || entry.busy) return false;
   if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
   logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId, providerLeaseId: entry.providerLeaseId ?? null },
@@ -3266,6 +3268,23 @@ async function leaveSandboxToNewerStart(entry: WarmNativeSession): Promise<boole
 
 const REQUESTED_LOOK_TIMEOUT_MS = 20_000;
 
+/** Fork: whether this session may be let go although its close failed. Its sandbox can have the only copy of what the agent changed in its own
+ * files after the last save, and a server that destroys the sandbox later knows nothing of this one's memory. So the lease says it first.
+ * When that can't be written, the session stays held, and the next try asks again. */
+async function mayLetWarmSessionGo(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb,
+  ...look: [allowUnsettledStop?: boolean, probe?: "bounded" | "requested" | "database"]): Promise<boolean> {
+  if (!await warmCloseFailureProvesOwnerGone(entry, error, db, ...look)) return false;
+  if (!db || !entry.providerLeaseId) return true;
+  try {
+    await holdSandboxLetGo(db, { companyId: entry.companyId, providerLeaseId: entry.providerLeaseId }, entry.runId);
+    return true;
+  } catch (markError) {
+    logger.warn({ ...boundedErrorFields(markError), runId: entry.runId, providerLeaseId: entry.providerLeaseId },
+      "kept a warm session whose Runner is gone: its sandbox could not be marked to be kept");
+    return false;
+  }
+}
+
 /** A failed close is complete when its Runner is proven gone, its sandbox is destroyed, the run's own sandbox lease has a stop receipt, or a later run launched its own Runner on the same sandbox. */
 async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb,
   allowUnsettledStop = true, probe: "bounded" | "requested" | "database" = "bounded"): Promise<boolean> {
@@ -3513,6 +3532,7 @@ async function closeIdleWarmNativeSessions(input: {
   db?: Db;
 }): Promise<WarmNativeSessionCloseResult> {
   let closed = 0;
+  let letGo = 0;
   let busy = 0;
   let failed = 0;
   const failures: WarmNativeSessionCloseFailure[] = [];
@@ -3554,7 +3574,7 @@ async function closeIdleWarmNativeSessions(input: {
           busy += 1;
           return;
         }
-        if (!detach && await warmCloseFailureProvesOwnerGone(entry, error, input.db ?? entry.sandboxLeaseDb,
+        if (!detach && await mayLetWarmSessionGo(entry, error, input.db ?? entry.sandboxLeaseDb,
           input.forceStopUnsettled !== false)) {
           logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
             providerLeaseId: entry.providerLeaseId ?? null, reason: input.reason, ...warmCloseFailureFields(error) },
@@ -3562,7 +3582,7 @@ async function closeIdleWarmNativeSessions(input: {
           forgetWarmNativeSession(sessionId, entry);
           noteFilesLeftInSandbox(entry);
           rememberProvenWarmOwnerClose(entry); // Fork: as after an idle close
-          closed += 1;
+          letGo += 1;
           return;
         }
         failed += 1;
@@ -3657,7 +3677,7 @@ async function closeIdleWarmNativeSessions(input: {
   }
   if (failures.length > 0) logger.warn({ reason: input.reason, failures: failureLogs }, "idle warm native sessions did not close");
   for (const [sessionId, entry] of retryIdleCloseAfterSweep) armWarmIdleCloseRetry(sessionId, entry);
-  return { closed, busy, failed, failures };
+  return { closed, ...(letGo > 0 ? { letGo } : {}), busy, failed, failures };
 }
 
 function readBoundedNativeFile(
@@ -14162,7 +14182,7 @@ function armWarmNativeSessionIdleTimer(
         // A handover is demand, not polling. closeAgainWhenAsked bounds those requests separately.
         const probe = armOrigin === "asked_again" ? "requested"
           : !repeated || (current.idleCloseRetries ?? 0) <= WARM_IDLE_CLOSE_MAX_RETRIES ? "bounded" : "database";
-        return warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop, probe).then(gone => {
+        return mayLetWarmSessionGo(current, error, undefined, !current.forbidUnsettledStop, probe).then(gone => {
           if (gone) {
             logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
               providerLeaseId: current.providerLeaseId ?? null },

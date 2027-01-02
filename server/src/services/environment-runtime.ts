@@ -5859,7 +5859,7 @@ export function environmentRuntimeService(
                   forceStopUnsettled: false,
                   retryIdleCloseOnFailure: true,
                 })
-                .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
+                .catch(() => ({ closed: 0, letGo: 0, busy: 0, failed: 1, failures: [] }));
               // A busy or failed close keeps the lease for the deferred release retry, for at
               // most WARM_CLOSE_HOLD_MS from the mark (never renewed); then the sandbox is
               // stopped and kept, never destroyed: the session stays on its disk and its close
@@ -5871,7 +5871,7 @@ export function environmentRuntimeService(
               const holdLeft = owed ? Date.parse(owed.since) + WARM_CLOSE_HOLD_MS - Date.now() : 0;
               const stopRequested = (warmSessions.busy > 0 || closeFailed) && !borrowedClose && await runStopRequested(db, heartbeatRunId);
               // Counts only: a close failure's text can carry paths or provider output.
-              const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed,
+              const counts = { closed: warmSessions.closed, letGo: warmSessions.letGo, busy: warmSessions.busy, failed: warmSessions.failed,
                 runnerCleanupPending: runnerCleanupPending(), failedCloses, holdLeftMs: Math.max(0, holdLeft), stopRequested };
               // Fork: the next run waits for this sandbox. Not for a turn that failed and that no later close saves.
               const nothingToSave = closeFailed && warmSessions.busy === 0 && !borrowedClose && !runnerCleanupPending() && await failedTurnStaysUnsaved(db, leaseRow);
@@ -5890,8 +5890,8 @@ export function environmentRuntimeService(
                 logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, ...counts },
                   "stopping and keeping the sandbox before its warm native session closed");
               }
-              if (warmSessions.closed > 0 || owed) {
-                // A close's save can stamp this lease (a successor's lease after a hand-off).
+              if (warmSessions.closed > 0 || warmSessions.letGo || owed) {
+                // A close's save can stamp this lease (a successor's lease after a hand-off). So does a session that was only let go.
                 // Stop from the stamped row, only while its status, run, allocation and
                 // cleanup intent are the ones selected above.
                 const [fresh] = await db.select().from(environmentLeases).where(and(
@@ -6347,13 +6347,16 @@ export function environmentRuntimeService(
             })
             .catch((err) => {
               logger.warn({ err, leaseId: leaseRow.id }, "failed to close warm native sessions before reusable lease destruction");
-              return { closed: 0, busy: 0, failed: 1, failures: [] };
+              return { closed: 0, letGo: 0, busy: 0, failed: 1, failures: [] };
             });
           if (warmSessions.busy > 0 || warmSessions.failed > 0) {
             logger.warn({ leaseId: leaseRow.id, failureReason, warmNativeSessions: warmSessions },
               "kept reusable sandbox lease until its warm native session closes");
             continue;
           }
+          // Fork: its lease now says so, and the destroy below becomes a stop (keepSandboxForHomeLeftOut), like every later one.
+          if (warmSessions.letGo) logger.warn({ leaseId: leaseRow.id, failureReason, warmNativeSessions: warmSessions },
+            "the warm native session was only let go; its reusable sandbox is stopped and kept instead of destroyed");
         }
         const stillTerminal = !input.leaseId ? undefined : input.issueId
           ? sql`EXISTS (SELECT 1 FROM ${issues} WHERE ${issues.id} = ${input.issueId}

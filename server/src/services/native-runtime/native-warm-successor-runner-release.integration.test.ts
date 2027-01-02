@@ -171,7 +171,7 @@ describeEmbeddedPostgres("idle warm owner superseded by a successor's Runner", (
     try {
       const closed = await closeIdleWarmNativeSessionsForRestart();
       expect(owner.closeFailures).toEqual(["Error: native_runner_checkpoint_owner_lost"]);
-      if (released) expect(closed).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+      if (released) expect(closed).toEqual({ closed: 0, letGo: 1, busy: 0, failed: 0, failures: [] });
       else expect(closed).toMatchObject({ closed: 0, busy: 0, failed: 1 });
       expect(readNativeSessionIdleWork()).toBe(released ? "none" : "present");
       expect(await owner.ownerCheckpoints()).toEqual([]);
