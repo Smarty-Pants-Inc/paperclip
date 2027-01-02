@@ -24,6 +24,7 @@ import { STORAGE_OUTAGE_WAIT } from "../../storage/storage-unavailable.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -258,7 +259,21 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
 
   boxIt.each([["refused", "refuses to give out"], ["gone", "the storage itself probably has a fault"]] as const)(
     "does the same when this server's own copy of the conversation is broken too, with this answer of the store: %s", async (status, reason) => {
-    if (status === "gone") await neighbour();
+    if (status === "gone") {
+      await neighbour();
+      await open();
+      // No good save is left, so the start asks for the sandbox again, and it is there after all: the conversation goes on in it.
+      const usual = { ...onlyCopyWait };
+      Object.assign(onlyCopyWait, { ms: 60_000, everyMs: 1_000 });
+      try { await sendWith(status, false, "expired, own copy broken"); } finally { Object.assign(onlyCopyWait, usual); }
+      const runs = await story("IN THE SAME SANDBOX");
+      expect((await t.runs()).map(run => run.status), runs).toEqual(["succeeded", "succeeded"]);
+      expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+      expect((await t.opens()).filter(open => open.event === "start"), runs).toHaveLength(1);
+      expect(await t.heard(WORDS), "the message reaches the model once").toBe(1);
+      expect(t.boxes.size, "no new sandbox").toBe(1);
+      return;
+    }
     await open();
     await sendWith(status, false, "expired, own copy broken");
     await expectWaiting(reason);

@@ -327,10 +327,12 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await expect.poll(async () => (await pass()).length, { timeout: 60_000 }).toBe(3);
     await expectSameConversation(first, 2);
     if (!what.includes("before that turn")) await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
-    for (const box of t.boxes.values()) box.halt();
+    // A halted box still takes orders, so this server would start a new Runner in it. A lost one is gone altogether.
+    for (const [id, box] of t.boxes) {
+      if (elsewhere) box.halt();
+      else { t.boxes.delete(id); await box.stop(); }
+    }
     t.provider.refuse = () => false;
-    const [old] = t.boxes.keys();
-    if (!elsewhere) t.provider.resume = box => box === old ? "expired" : undefined;
     await t.say(NEXT, {}, other?.wakeup);
     await expect.poll(async () => {
       // The other server's start asks again whether this one still holds the conversation.
@@ -436,11 +438,15 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(await readFile(await ownCopy(), "utf8"), "the server's own copy").toBe(whole);
     if (then === "shows the whole conversation again") await writeFile(file, whole);
     if (then === "is gone") {
-      // Only after what the fallen start left behind in it is dealt with, the task's own files too.
-      let gone = false;
-      t.provider.before = async method => { gone ||= method === "environmentResumeLease" && (await t.holds()).some(h => h.evidence.runId === fallen.id
-        && (h.evidence.systemRecovery as { state?: string } | undefined)?.state === "complete"); };
-      t.provider.resume = box => gone && box === sandbox ? "expired" : undefined;
+      // Only after what the fallen start left behind in it is dealt with, the task's own files too. No start comes before that:
+      // one that still finds the older version begins a new conversation, as in the first two cases.
+      const before = (await t.runs()).length;
+      await expect.poll(async () => {
+        await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 20 * 60_000));
+        return (await t.holds()).filter(h => h.evidence.runId === fallen.id).map(h => (h.evidence.systemRecovery as { state?: string } | undefined)?.state);
+      }, { timeout: 60_000 }).toContain("complete");
+      expect(await t.runs(), "no start yet").toHaveLength(before);
+      t.provider.resume = box => box === sandbox ? "expired" : undefined;
     }
     await expect.poll(async () => { await pass(20, other?.wakeup as never); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
     const last = (await t.turns()).at(-1)!, [opened] = await t.opens();
