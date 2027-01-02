@@ -1,6 +1,6 @@
 {
   "id": "f63aee0d-b7b3-43f6-8e6c-2c27caf521f6",
-  "prevId": "6144ba02-eeac-450c-bb47-a7f207a88248",
+  "prevId": "7f6269d9-ab89-4c8a-95c0-da7a0666f19b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -11955,28 +11955,6 @@
           "method": "btree",
           "with": {}
         },
-        "chat_actions_github_check_company_work_idx": {
-          "name": "chat_actions_github_check_company_work_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"chat_actions\".\"kind\" = 'github_review_check' and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
         "chat_actions_github_task_publications_idx": {
           "name": "chat_actions_github_task_publications_idx",
           "columns": [
@@ -12089,6 +12067,44 @@
           "method": "btree",
           "with": {}
         },
+        "chat_actions_github_ack_work_idx": {
+          "name": "chat_actions_github_ack_work_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_response_comment'\n      and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true'\n      and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_actions_github_check_company_work_idx": {
+          "name": "chat_actions_github_check_company_work_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_review_check' and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "chat_actions_github_terminal_company_work_idx": {
           "name": "chat_actions_github_terminal_company_work_idx",
           "columns": [
@@ -12113,6 +12129,34 @@
           ],
           "isUnique": false,
           "where": "\"chat_actions\".\"kind\" = 'github_response_comment' and \"chat_actions\".\"status\" = 'processed' and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_actions_github_ack_company_work_idx": {
+          "name": "chat_actions_github_ack_company_work_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_actions\".\"kind\" = 'github_response_comment' and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true' and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -12145,50 +12189,6 @@
           ],
           "isUnique": false,
           "where": "\"chat_actions\".\"kind\" = 'github_response_comment'",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "chat_actions_github_ack_work_idx": {
-          "name": "chat_actions_github_ack_work_idx",
-          "columns": [
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"chat_actions\".\"kind\" = 'github_response_comment'\n      and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true'\n      and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "chat_actions_github_ack_company_work_idx": {
-          "name": "chat_actions_github_ack_company_work_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "conversation_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"chat_actions\".\"kind\" = 'github_response_comment' and \"chat_actions\".\"delivery_id\" is not null and coalesce(\"chat_actions\".\"result\"->>'final', 'false') <> 'true' and (\"chat_actions\".\"status\" = 'received' or (\"chat_actions\".\"status\" = 'failed' and \"chat_actions\".\"result\"->>'retryable' = 'true'))",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -12982,40 +12982,6 @@
           "method": "btree",
           "with": {}
         },
-        "chat_deliveries_lifecycle_provider_message_idx": {
-          "name": "chat_deliveries_lifecycle_provider_message_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "endpoint_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "conversation_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "(\"normalized_event\"->'message'->>'providerMessageId')",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"chat_deliveries\".\"state\" = 'processed' and \"chat_deliveries\".\"event_kind\" in ('message_updated', 'message_deleted', 'message_restored')",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
         "chat_deliveries_company_conversation_created_idx": {
           "name": "chat_deliveries_company_conversation_created_idx",
           "columns": [
@@ -13110,6 +13076,40 @@
           ],
           "isUnique": false,
           "where": "(\"chat_deliveries\".\"normalized_event\"->'githubAutomatic'->'context'->>'deliveryId') is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_deliveries_lifecycle_provider_message_idx": {
+          "name": "chat_deliveries_lifecycle_provider_message_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"normalized_event\"->'message'->>'providerMessageId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_deliveries\".\"state\" = 'processed' and \"chat_deliveries\".\"event_kind\" in ('message_updated', 'message_deleted', 'message_restored')",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -20075,6 +20075,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "agent_secret_binding_policy": {
+          "name": "agent_secret_binding_policy",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'approval'"
+        },
         "primary_agents_cross_company_enabled": {
           "name": "primary_agents_cross_company_enabled",
           "type": "boolean",
@@ -20126,6 +20133,10 @@
         "companies_ai_billing_policy_check": {
           "name": "companies_ai_billing_policy_check",
           "value": "\"companies\".\"ai_billing_policy\" in ('allow_paid', 'subscription_only')"
+        },
+        "companies_agent_secret_binding_policy_check": {
+          "name": "companies_agent_secret_binding_policy_check",
+          "value": "\"companies\".\"agent_secret_binding_policy\" in ('automatic', 'approval')"
         }
       },
       "isRLSEnabled": false
@@ -21158,6 +21169,18 @@
           "primaryKey": false,
           "notNull": true
         },
+        "requested_on_issue_id": {
+          "name": "requested_on_issue_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "requested_for_user_id": {
+          "name": "requested_for_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "interaction_id": {
           "name": "interaction_id",
           "type": "uuid",
@@ -21166,6 +21189,36 @@
         },
         "resolved_by_user_id": {
           "name": "resolved_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "resolved_by_policy": {
+          "name": "resolved_by_policy",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "waits_for": {
+          "name": "waits_for",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "approval_waits_for": {
+          "name": "approval_waits_for",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_config_path": {
+          "name": "source_config_path",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_version_selector": {
+          "name": "source_version_selector",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -21450,6 +21503,18 @@
         "company_secret_proposals_projection_check": {
           "name": "company_secret_proposals_projection_check",
           "value": "\"company_secret_proposals\".\"projection_class\" = 'unclassified'"
+        },
+        "company_secret_proposals_resolved_by_policy_check": {
+          "name": "company_secret_proposals_resolved_by_policy_check",
+          "value": "\"company_secret_proposals\".\"resolved_by_policy\" is null or \"company_secret_proposals\".\"resolved_by_policy\" = 'automatic'"
+        },
+        "company_secret_proposals_waits_for_check": {
+          "name": "company_secret_proposals_waits_for_check",
+          "value": "\"company_secret_proposals\".\"waits_for\" is null or \"company_secret_proposals\".\"waits_for\" = 'target_conversations'"
+        },
+        "company_secret_proposals_approval_waits_for_check": {
+          "name": "company_secret_proposals_approval_waits_for_check",
+          "value": "\"company_secret_proposals\".\"approval_waits_for\" is null or \"company_secret_proposals\".\"approval_waits_for\" = 'target_conversations'"
         },
         "company_secret_proposals_shape_check": {
           "name": "company_secret_proposals_shape_check",
@@ -36169,22 +36234,6 @@
           "method": "btree",
           "with": {}
         },
-        "environment_leases_failed_status_id_idx": {
-          "name": "environment_leases_failed_status_id_idx",
-          "columns": [
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"environment_leases\".\"status\" = 'failed'",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
         "environment_leases_retained_orphan_candidate_idx": {
           "name": "environment_leases_retained_orphan_candidate_idx",
           "columns": [
@@ -36213,6 +36262,22 @@
           ],
           "isUnique": false,
           "where": "(\"environment_leases\".\"status\" = 'active' or \"environment_leases\".\"cleanup_status\" = 'failed')\n        and \"environment_leases\".\"environment_id\" is not null\n        and \"environment_leases\".\"provider_lease_id\" is not null\n        and jsonb_typeof(\"environment_leases\".\"metadata\"->'adapterLoginSessionId') = 'string'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "environment_leases_failed_status_id_idx": {
+          "name": "environment_leases_failed_status_id_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"environment_leases\".\"status\" = 'failed'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -44658,46 +44723,6 @@
           "method": "btree",
           "with": {}
         },
-        "heartbeat_runs_company_revision_wait_retry_of_idx": {
-          "name": "heartbeat_runs_company_revision_wait_retry_of_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "retry_of_run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "agent_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": false,
-              "nulls": "first"
-            },
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": false,
-              "nulls": "first"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"heartbeat_runs\".\"scheduled_retry_reason\" = 'runner_revision_wait' AND \"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
         "heartbeat_runs_company_live_recovery_action_idx": {
           "name": "heartbeat_runs_company_live_recovery_action_idx",
           "columns": [
@@ -44860,6 +44885,46 @@
           ],
           "isUnique": false,
           "where": "CASE WHEN jsonb_typeof(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') > 0 ELSE false END",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_revision_wait_retry_of_idx": {
+          "name": "heartbeat_runs_company_revision_wait_retry_of_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "retry_of_run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"scheduled_retry_reason\" = 'runner_revision_wait' AND \"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -49028,24 +49093,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "answering_user_id": {
-          "name": "answering_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "authorizing_receipt_id": {
-          "name": "authorizing_receipt_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_at": {
-          "name": "held_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "correlation_id": {
           "name": "correlation_id",
           "type": "text",
@@ -49116,6 +49163,24 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "answering_user_id": {
+          "name": "answering_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "authorizing_receipt_id": {
+          "name": "authorizing_receipt_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "held_at": {
+          "name": "held_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -65419,12 +65484,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "source_trust": {
-          "name": "source_trust",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -65438,6 +65497,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "source_trust": {
+          "name": "source_trust",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -70090,468 +70155,6 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.smart_documents": {
-      "name": "smart_documents",
-      "schema": "",
-      "columns": {
-        "document_id": {
-          "name": "document_id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "storage_version": {
-          "name": "storage_version",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "seed_state": {
-          "name": "seed_state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "seed_connection_id": {
-          "name": "seed_connection_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_by_user_id": {
-          "name": "created_by_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "smart_documents_company_idx": {
-          "name": "smart_documents_company_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "smart_documents_document_id_documents_id_fk": {
-          "name": "smart_documents_document_id_documents_id_fk",
-          "tableFrom": "smart_documents",
-          "tableTo": "documents",
-          "columnsFrom": [
-            "document_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "smart_documents_company_id_companies_id_fk": {
-          "name": "smart_documents_company_id_companies_id_fk",
-          "tableFrom": "smart_documents",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.smart_files": {
-      "name": "smart_files",
-      "schema": "",
-      "columns": {
-        "document_id": {
-          "name": "document_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "key": {
-          "name": "key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "attachment_id": {
-          "name": "attachment_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_by_user_id": {
-          "name": "created_by_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "smart_files_attachment_idx": {
-          "name": "smart_files_attachment_idx",
-          "columns": [
-            {
-              "expression": "attachment_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "smart_files_document_id_smart_documents_document_id_fk": {
-          "name": "smart_files_document_id_smart_documents_document_id_fk",
-          "tableFrom": "smart_files",
-          "tableTo": "smart_documents",
-          "columnsFrom": [
-            "document_id"
-          ],
-          "columnsTo": [
-            "document_id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "smart_files_attachment_id_issue_attachments_id_fk": {
-          "name": "smart_files_attachment_id_issue_attachments_id_fk",
-          "tableFrom": "smart_files",
-          "tableTo": "issue_attachments",
-          "columnsFrom": [
-            "attachment_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "smart_files_pk": {
-          "name": "smart_files_pk",
-          "columns": [
-            "document_id",
-            "key"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.smart_snapshots": {
-      "name": "smart_snapshots",
-      "schema": "",
-      "columns": {
-        "document_id": {
-          "name": "document_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "part": {
-          "name": "part",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "state": {
-          "name": "state",
-          "type": "bytea",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "upto_seq": {
-          "name": "upto_seq",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "byte_size": {
-          "name": "byte_size",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "structs": {
-          "name": "structs",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "sv": {
-          "name": "sv",
-          "type": "bytea",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "deletes": {
-          "name": "deletes",
-          "type": "bytea",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "smart_snapshots_document_id_smart_documents_document_id_fk": {
-          "name": "smart_snapshots_document_id_smart_documents_document_id_fk",
-          "tableFrom": "smart_snapshots",
-          "tableTo": "smart_documents",
-          "columnsFrom": [
-            "document_id"
-          ],
-          "columnsTo": [
-            "document_id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "smart_snapshots_pk": {
-          "name": "smart_snapshots_pk",
-          "columns": [
-            "document_id",
-            "part"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.smart_updates": {
-      "name": "smart_updates",
-      "schema": "",
-      "columns": {
-        "seq": {
-          "name": "seq",
-          "type": "bigserial",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "document_id": {
-          "name": "document_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "part": {
-          "name": "part",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "update": {
-          "name": "update",
-          "type": "bytea",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "sha256": {
-          "name": "sha256",
-          "type": "bytea",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "actor_user_id": {
-          "name": "actor_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "connection_id": {
-          "name": "connection_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "op_id": {
-          "name": "op_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "yjs_client_ids": {
-          "name": "yjs_client_ids",
-          "type": "numeric[]",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "byte_size": {
-          "name": "byte_size",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "received_at": {
-          "name": "received_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "smart_updates_part_seq_idx": {
-          "name": "smart_updates_part_seq_idx",
-          "columns": [
-            {
-              "expression": "document_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "part",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "seq",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "smart_updates_document_id_smart_documents_document_id_fk": {
-          "name": "smart_updates_document_id_smart_documents_document_id_fk",
-          "tableFrom": "smart_updates",
-          "tableTo": "smart_documents",
-          "columnsFrom": [
-            "document_id"
-          ],
-          "columnsTo": [
-            "document_id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "smart_updates_once_uq": {
-          "name": "smart_updates_once_uq",
-          "nullsNotDistinct": false,
-          "columns": [
-            "document_id",
-            "part",
-            "sha256"
-          ]
-        }
-      },
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.smart_writer": {
-      "name": "smart_writer",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "integer",
-          "primaryKey": true,
-          "notNull": true,
-          "default": 1
-        },
-        "holder": {
-          "name": "holder",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "fence": {
-          "name": "fence",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "0"
-        },
-        "expires_at": {
-          "name": "expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "smart_writer_one_row": {
-          "name": "smart_writer_one_row",
-          "value": "\"smart_writer\".\"id\" = 1"
-        }
-      },
       "isRLSEnabled": false
     },
     "public.smoke_run_steps": {
@@ -84748,6 +84351,31 @@
           "primaryKey": false,
           "notNull": false
         },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'muse'"
+        },
+        "api_key_id": {
+          "name": "api_key_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "paid_usage_allowed_by_user_id": {
+          "name": "paid_usage_allowed_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "paid_usage_allowed_at": {
+          "name": "paid_usage_allowed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "generation": {
           "name": "generation",
           "type": "integer",
@@ -84987,6 +84615,19 @@
           "tableTo": "mcp_oauth_grants",
           "columnsFrom": [
             "grant_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "muse_agent_bindings_api_key_id_agent_api_keys_id_fk": {
+          "name": "muse_agent_bindings_api_key_id_agent_api_keys_id_fk",
+          "tableFrom": "muse_agent_bindings",
+          "tableTo": "agent_api_keys",
+          "columnsFrom": [
+            "api_key_id"
           ],
           "columnsTo": [
             "id"
@@ -86844,6 +86485,783 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.company_secret_binding_approval_requirements": {
+      "name": "company_secret_binding_approval_requirements",
+      "schema": "",
+      "columns": {
+        "secret_id": {
+          "name": "secret_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "company_secret_binding_approval_requirements_company_idx": {
+          "name": "company_secret_binding_approval_requirements_company_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "company_secret_binding_approval_requirements_secret_id_company_secrets_id_fk": {
+          "name": "company_secret_binding_approval_requirements_secret_id_company_secrets_id_fk",
+          "tableFrom": "company_secret_binding_approval_requirements",
+          "tableTo": "company_secrets",
+          "columnsFrom": [
+            "secret_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "company_secret_binding_approval_requirements_company_id_companies_id_fk": {
+          "name": "company_secret_binding_approval_requirements_company_id_companies_id_fk",
+          "tableFrom": "company_secret_binding_approval_requirements",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.company_secret_binding_unsorted_secrets": {
+      "name": "company_secret_binding_unsorted_secrets",
+      "schema": "",
+      "columns": {
+        "secret_id": {
+          "name": "secret_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "company_secret_binding_unsorted_secrets_company_idx": {
+          "name": "company_secret_binding_unsorted_secrets_company_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "company_secret_binding_unsorted_secrets_secret_id_company_secrets_id_fk": {
+          "name": "company_secret_binding_unsorted_secrets_secret_id_company_secrets_id_fk",
+          "tableFrom": "company_secret_binding_unsorted_secrets",
+          "tableTo": "company_secrets",
+          "columnsFrom": [
+            "secret_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "company_secret_binding_unsorted_secrets_company_id_companies_id_fk": {
+          "name": "company_secret_binding_unsorted_secrets_company_id_companies_id_fk",
+          "tableFrom": "company_secret_binding_unsorted_secrets",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.company_secret_policy_bindings": {
+      "name": "company_secret_policy_bindings",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "agent_id": {
+          "name": "agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "config_path": {
+          "name": "config_path",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "secret_id": {
+          "name": "secret_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "proposal_id": {
+          "name": "proposal_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "company_secret_policy_bindings_agent_path_uq": {
+          "name": "company_secret_policy_bindings_agent_path_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "config_path",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "company_secret_policy_bindings_secret_idx": {
+          "name": "company_secret_policy_bindings_secret_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "secret_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "company_secret_policy_bindings_company_id_companies_id_fk": {
+          "name": "company_secret_policy_bindings_company_id_companies_id_fk",
+          "tableFrom": "company_secret_policy_bindings",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "company_secret_policy_bindings_agent_id_agents_id_fk": {
+          "name": "company_secret_policy_bindings_agent_id_agents_id_fk",
+          "tableFrom": "company_secret_policy_bindings",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "company_secret_policy_bindings_secret_id_company_secrets_id_fk": {
+          "name": "company_secret_policy_bindings_secret_id_company_secrets_id_fk",
+          "tableFrom": "company_secret_policy_bindings",
+          "tableTo": "company_secrets",
+          "columnsFrom": [
+            "secret_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "company_secret_policy_bindings_proposal_id_company_secret_proposals_id_fk": {
+          "name": "company_secret_policy_bindings_proposal_id_company_secret_proposals_id_fk",
+          "tableFrom": "company_secret_policy_bindings",
+          "tableTo": "company_secret_proposals",
+          "columnsFrom": [
+            "proposal_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.smart_documents": {
+      "name": "smart_documents",
+      "schema": "",
+      "columns": {
+        "document_id": {
+          "name": "document_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "storage_version": {
+          "name": "storage_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "seed_state": {
+          "name": "seed_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "seed_connection_id": {
+          "name": "seed_connection_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "smart_documents_company_idx": {
+          "name": "smart_documents_company_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "smart_documents_document_id_documents_id_fk": {
+          "name": "smart_documents_document_id_documents_id_fk",
+          "tableFrom": "smart_documents",
+          "tableTo": "documents",
+          "columnsFrom": [
+            "document_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "smart_documents_company_id_companies_id_fk": {
+          "name": "smart_documents_company_id_companies_id_fk",
+          "tableFrom": "smart_documents",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.smart_files": {
+      "name": "smart_files",
+      "schema": "",
+      "columns": {
+        "document_id": {
+          "name": "document_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "key": {
+          "name": "key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "attachment_id": {
+          "name": "attachment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "smart_files_attachment_idx": {
+          "name": "smart_files_attachment_idx",
+          "columns": [
+            {
+              "expression": "attachment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "smart_files_document_id_smart_documents_document_id_fk": {
+          "name": "smart_files_document_id_smart_documents_document_id_fk",
+          "tableFrom": "smart_files",
+          "tableTo": "smart_documents",
+          "columnsFrom": [
+            "document_id"
+          ],
+          "columnsTo": [
+            "document_id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "smart_files_attachment_id_issue_attachments_id_fk": {
+          "name": "smart_files_attachment_id_issue_attachments_id_fk",
+          "tableFrom": "smart_files",
+          "tableTo": "issue_attachments",
+          "columnsFrom": [
+            "attachment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "smart_files_pk": {
+          "name": "smart_files_pk",
+          "columns": [
+            "document_id",
+            "key"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.smart_snapshots": {
+      "name": "smart_snapshots",
+      "schema": "",
+      "columns": {
+        "document_id": {
+          "name": "document_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "part": {
+          "name": "part",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "bytea",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "upto_seq": {
+          "name": "upto_seq",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "byte_size": {
+          "name": "byte_size",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "structs": {
+          "name": "structs",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "sv": {
+          "name": "sv",
+          "type": "bytea",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "deletes": {
+          "name": "deletes",
+          "type": "bytea",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "smart_snapshots_document_id_smart_documents_document_id_fk": {
+          "name": "smart_snapshots_document_id_smart_documents_document_id_fk",
+          "tableFrom": "smart_snapshots",
+          "tableTo": "smart_documents",
+          "columnsFrom": [
+            "document_id"
+          ],
+          "columnsTo": [
+            "document_id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "smart_snapshots_pk": {
+          "name": "smart_snapshots_pk",
+          "columns": [
+            "document_id",
+            "part"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.smart_updates": {
+      "name": "smart_updates",
+      "schema": "",
+      "columns": {
+        "seq": {
+          "name": "seq",
+          "type": "bigserial",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "document_id": {
+          "name": "document_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "part": {
+          "name": "part",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "update": {
+          "name": "update",
+          "type": "bytea",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "sha256": {
+          "name": "sha256",
+          "type": "bytea",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "actor_user_id": {
+          "name": "actor_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "connection_id": {
+          "name": "connection_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "op_id": {
+          "name": "op_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "yjs_client_ids": {
+          "name": "yjs_client_ids",
+          "type": "numeric[]",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "byte_size": {
+          "name": "byte_size",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "received_at": {
+          "name": "received_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "smart_updates_part_seq_idx": {
+          "name": "smart_updates_part_seq_idx",
+          "columns": [
+            {
+              "expression": "document_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "part",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "seq",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "smart_updates_document_id_smart_documents_document_id_fk": {
+          "name": "smart_updates_document_id_smart_documents_document_id_fk",
+          "tableFrom": "smart_updates",
+          "tableTo": "smart_documents",
+          "columnsFrom": [
+            "document_id"
+          ],
+          "columnsTo": [
+            "document_id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "smart_updates_once_uq": {
+          "name": "smart_updates_once_uq",
+          "nullsNotDistinct": false,
+          "columns": [
+            "document_id",
+            "part",
+            "sha256"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.smart_writer": {
+      "name": "smart_writer",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "integer",
+          "primaryKey": true,
+          "notNull": true,
+          "default": 1
+        },
+        "holder": {
+          "name": "holder",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "fence": {
+          "name": "fence",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "0"
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "smart_writer_one_row": {
+          "name": "smart_writer_one_row",
+          "value": "\"smart_writer\".\"id\" = 1"
+        }
+      },
       "isRLSEnabled": false
     }
   },
