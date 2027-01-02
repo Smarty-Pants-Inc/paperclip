@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -7,7 +7,7 @@ import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
 import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_NOT_SENT_CODES,
   PROVIDER_INPUT_UNMASKABLE } from "./provider-input-codes.fork.js";
-import { redactionForms, redactRegisteredSecretValues, registeredSecretEdges, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
+import { redactionForms, redactRegisteredSecretValues, registeredSecretEdges, registeredSecretValuesForRuns, runsOfIssue } from "./run-secret-redaction.js";
 
 export { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_NOT_SENT_CODES, PROVIDER_INPUT_UNMASKABLE };
 
@@ -47,12 +47,8 @@ export async function providerInputRedactor(db: Db, input: {
   if (!input.runId && !issueId) throw new Error("provider_input_scope_unavailable");
   // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
   // issue only as their native issue or task), and the live run.
-  const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId),
-    or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
-      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
-      sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
-  )) : [];
+  const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(runsOfIssue(input.companyId, issueId)) : [];
   const byRun = await registeredSecretValuesForRuns(db, input.companyId,
     [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]).catch((error: unknown) => {
       // Setup records the thrown message and stack. Never carry the local key diagnostic or its cause there.
