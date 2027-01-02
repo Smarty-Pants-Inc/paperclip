@@ -72,12 +72,13 @@ export const instanceGeneralSettingsSchema = z.object({
   executionMode: z.enum(["kubernetes", "any"]).optional(),
   // Fork: "Show reasoning" for a person who has not chosen. Absent = Inline.
   reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
-  // Null is a patch instruction to remove a key, never a stored limit.
+  // Null is a patch instruction to remove a key, never a stored limit. This reads what is stored: a limit that
+  // only a newer version knows is skipped, and a damaged one drops the limits, never the other settings.
   runSlotsByModel: z.object({
     claude: modelSlotCount.optional(),
     claudeHelpers: modelSlotCount.optional(),
     gpt: modelSlotCount.optional(),
-  }).strict().optional(),
+  }).optional().catch(undefined),
   // Kill switch for links between a person's primary agents in two companies. On: every link on this server
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.
