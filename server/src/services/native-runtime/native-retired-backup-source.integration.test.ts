@@ -193,7 +193,8 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
   });
 
   /** Fork: the server gives the sandbox up for this reason. The provider refuses to put it away so often, and then only stops it. */
-  async function giveUp(seeded: Awaited<ReturnType<typeof seedWarmRetainedLease>>, failureReason: string, refusals: number) {
+  async function giveUp(seeded: Awaited<ReturnType<typeof seedWarmRetainedLease>>, failureReason: string, refusals: number,
+    beforeNextTry: () => Promise<void> = async () => undefined) {
     let asked = 0;
     const environmentRuntime = { ...environmentRuntimeService(db, { pluginWorkerManager: {
       isRunning: () => true,
@@ -208,6 +209,7 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
     await environmentRuntime.destroyReusableSandboxLeases({ companyId, issueId, failureReason });
     expect(await lease()).toMatchObject({ failureReason, status: refusals ? "pending_cleanup" : "expired" });
     for (let sweep = 0; sweep < refusals; sweep++) {
+      await beforeNextTry();
       // The time that the cleanup waits after a refusal is over.
       await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupRetryAfterMs'` }).where(eq(environmentLeases.id, seeded.leaseId));
       await heartbeatService(db, { environmentRuntime }).sweepPendingCleanupLeases({ backoffMs: 0 });
@@ -233,11 +235,60 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
     await expect(authorize(seeded)).resolves.toBe(false);
   });
 
-  it("restores nothing when an earlier version of the server has overwritten the reason", async () => {
+  /** As an earlier version of the server left it: each later try wrote over the reason, and nothing kept the first one. */
+  const forgetFirstReason = (seeded: Awaited<ReturnType<typeof seedWarmRetainedLease>>) => db.update(environmentLeases)
+    .set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupFirstReason'` }).where(eq(environmentLeases.id, seeded.leaseId));
+
+  /** This run's files are still waiting in the sandbox with that id at the provider. */
+  const filesWait = (runId: string, leaseId: string, providerLeaseId: string) => db.update(heartbeatRuns).set({ runtimeMode: "native", runnerProfileJson: {
+    nativeWorkspaceSync: { schema: "paperclip.native-workspace-sync/v3", state: "prepared", leaseId, providerLeaseId, descriptorSha256: "d".repeat(64),
+      baselineSha256: "b".repeat(64), workspaceId: randomUUID(), remoteCwd: "/workspace", resourceDisposition: "keep_running" } } }).where(eq(heartbeatRuns.id, runId));
+
+  it("goes on from the save when an earlier version of the server has overwritten the reason, unless files still wait in the sandbox", async () => {
     const seeded = await seedWarmRetainedLease();
     await giveUp(seeded, "issue_terminal_done", 1);
-    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'pendingCleanupFirstReason'` }).where(eq(environmentLeases.id, seeded.leaseId));
+    await forgetFirstReason(seeded);
+    await expect(authorize(seeded)).resolves.toBe(true);
+    await filesWait(seeded.sourceRunId, seeded.leaseId, seeded.sourceProviderLeaseId);
     await expect(authorize(seeded)).resolves.toBe(false);
+  });
+
+  it.each(["has stopped it at the second try", "has not stopped it yet"] as const)(
+    "another company's waiting files don't keep the save back, this company's do, when the cleanup %s", async when => {
+    const seeded = await seedWarmRetainedLease(), other = { company: randomUUID(), agent: randomUUID(), issue: randomUUID(), run: randomUUID(), lease: randomUUID() };
+    if (when.startsWith("has stopped")) await giveUp(seeded, "issue_terminal_done", 1);
+    await db.insert(companies).values({ id: other.company, name: "Another company", issuePrefix: `O${other.company.slice(0, 5).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
+    await db.insert(agents).values({ id: other.agent, companyId: other.company, name: "Their agent", role: "engineer", status: "idle", adapterType: "paperclip_runner",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.insert(issues).values({ id: other.issue, companyId: other.company, title: "Their task" });
+    await db.insert(heartbeatRuns).values({ id: other.run, companyId: other.company, agentId: other.agent, issueId: other.issue, invocationSource: "automation",
+      status: "succeeded", nextEventSeq: 1 });
+    // The provider's ids are its own: another account there can have the same one.
+    await db.insert(environmentLeases).values({ id: other.lease, companyId: other.company, environmentId, issueId: other.issue, heartbeatRunId: other.run,
+      status: "retained", leasePolicy: "reuse_by_environment", provider: "daytona", providerLeaseId: seeded.sourceProviderLeaseId });
+    await filesWait(other.run, other.lease, seeded.sourceProviderLeaseId);
+    await expect(authorize(seeded), "their files").resolves.toBe(true);
+    await filesWait(seeded.sourceRunId, seeded.leaseId, seeded.sourceProviderLeaseId);
+    await expect(authorize(seeded), "this company's own files").resolves.toBe(false);
+  });
+
+  it.each([["kept", "issue_terminal_done"], ["overwritten by an earlier version of the server", "issue_terminal_done"], ["kept", "paperclip_runner_destroy_after_turn"]] as const)(
+    "a save that a start has claimed for its sandbox goes to no second one after the cleanup's next try, with the first reason %s: %s", async (first, reason) => {
+    const seeded = await seedWarmRetainedLease();
+    await giveUp(seeded, reason, 1, async () => { await expect(authorize(seeded), "the claim").resolves.toBe(true); });
+    if (first !== "kept") await forgetFirstReason(seeded);
+    await expect(authorize({ ...seeded, targetProviderLeaseId: `sandbox-second-${randomUUID()}` }), "a second sandbox").resolves.toBe(false);
+    await expect(authorize(seeded), "the one that it was claimed for").resolves.toBe(true);
+    // The start that had claimed it fell before it saved anything there. Then the next one may have the save.
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, seeded.currentRunId));
+    const next = { ...seeded, currentRunId: await insertRun("queued", seeded.normalizedSessionId), targetProviderLeaseId: `sandbox-next-${randomUUID()}` };
+    await expect(authorize(next), "the next start").resolves.toBe(true);
+    await db.insert(environmentLeases).values({ id: randomUUID(), companyId, environmentId, issueId, heartbeatRunId: seeded.currentRunId, status: "retained",
+      leasePolicy: "reuse_by_environment", provider: "daytona", providerLeaseId: seeded.targetProviderLeaseId, metadata: { nativeHarnessBackup: {
+        schema: "paperclip.native-harness-backup-stamp.v2", normalizedSessionId: seeded.normalizedSessionId, runnerInstanceId: seeded.runnerInstanceId,
+        sessionScopeSha256: "a".repeat(64), sourceProviderLeaseId: seeded.sourceProviderLeaseId, authorizedProviderLeaseId: seeded.targetProviderLeaseId,
+        manifestSha256: seeded.manifestSha256, completedAt: seeded.completedAt } } });
+    await expect(authorize(next), "a save in the first one is newer").resolves.toBe(false);
   });
 
   it("authorizes restoring a backup from a warm-window-expired lease in pending_cleanup (idle retry backoff)", async () => {
