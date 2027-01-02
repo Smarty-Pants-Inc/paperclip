@@ -414,6 +414,7 @@ a refusal should leave the current deployment serving.
 | `PAPERCLIP_SECRETS_MASTER_KEY` | (from file) | 32-byte encryption key (base64/hex/raw) |
 | `PAPERCLIP_SECRETS_MASTER_KEY_FILE` | `~/.paperclip/.../secrets/master.key` | Path to key file |
 | `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY` | (none) | Earlier or coming keys that only decrypt, once the master key is changed (see [Secrets](/deploy/secrets)) |
+| `PAPERCLIP_RECOVERY_DISK_ID` | Host name and recovery directory | Stable name of the sign-in recovery disk during a master key change. Use a different name for each disk. |
 | `PAPERCLIP_SECRETS_STRICT_MODE` | `false` | Require secret refs for sensitive env vars |
 
 ## Agent Runtime (Injected into agent processes)

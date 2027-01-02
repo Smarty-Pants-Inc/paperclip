@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { resolveDefaultSecretsKeyFilePath } from "../home-paths.js";
@@ -156,12 +156,30 @@ export function deriveLocalEncryptedInstanceSecret(purpose: string, env: LocalEn
 const deriveFromKey = (masterKey: Buffer, purpose: string) =>
   Buffer.from(hkdfSync("sha256", masterKey, Buffer.alloc(0), `paperclip:instance-secret:v1\0${purpose}`, 32)).toString("base64url");
 
+// Fork: HKDF's first half. It leads to every secret derived from a master key and opens nothing the key itself encrypted.
+const derivationRoot = (masterKey: Uint8Array) => createHmac("sha256", Buffer.alloc(32)).update(masterKey).digest();
+const deriveFromRoot = (root: Uint8Array, purpose: string) =>
+  createHmac("sha256", root).update(`paperclip:instance-secret:v1\0${purpose}`).update(Buffer.from([1])).digest("base64url");
+
+/** Fork: the derivation roots of this server's keys, by key name. Kept, encrypted, when a key is retired. */
+export function localEncryptedDerivationRoots(): Map<string, Buffer> {
+  return new Map(withReadOnlyKeys(loadOrCreateMasterKey(false)).map((key) => [masterKeyId(key), derivationRoot(key)]));
+}
+
+let retiredDerivationRoots: Buffer[] = [];
+/** Fork: set at startup. What a retired key's derived secrets encrypted for good, such as run traces, stays readable. */
+export function setRetiredDerivationRoots(roots: Buffer[]): void {
+  for (const root of retiredDerivationRoots) root.fill(0);
+  retiredDerivationRoots = roots;
+}
+
 /**
  * Fork: a derived secret as each key of this server gives it, the encrypting key's first. New values use the first one.
- * A value from before a key change is recognised by one of the others.
+ * A value from before a key change is recognised by one of the others. `retired` adds keys the server no longer has.
  */
-export function deriveLocalEncryptedInstanceSecretsForReading(purpose: string, options: { allowCreate?: boolean } = {}): string[] {
-  return withReadOnlyKeys(loadOrCreateMasterKey(options.allowCreate ?? true)).map((key) => deriveFromKey(key, purpose));
+export function deriveLocalEncryptedInstanceSecretsForReading(purpose: string, options: { allowCreate?: boolean; retired?: boolean } = {}): string[] {
+  const active = withReadOnlyKeys(loadOrCreateMasterKey(options.allowCreate ?? true)).map((key) => deriveFromKey(key, purpose));
+  return options.retired ? [...new Set([...active, ...retiredDerivationRoots.map(root => deriveFromRoot(root, purpose))])] : active;
 }
 
 /** Fork: the name of the key of this server that opens this material, or null when none does. */

@@ -71,7 +71,7 @@ export function createProviderTraceObjectStore(
     return ["native", "rehydration"].map((channel, i) => {
       const root = `${prefix}/segments-v1/${match[1]}/${match[2]}/${match[3]}/${channel}`;
       // Fork: the first key encrypts. The others open what was stored before a change of the master key.
-      const keys = deriveLocalEncryptedInstanceSecretsForReading(`provider-trace:${root}`, { allowCreate: false })
+      const keys = deriveLocalEncryptedInstanceSecretsForReading(`provider-trace:${root}`, { allowCreate: false, retired: true })
         .map((secret) => Buffer.from(secret, "base64url"));
       const key = keys[0]!;
       let opened = 0;

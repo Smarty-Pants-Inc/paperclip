@@ -227,10 +227,11 @@ npx paperclipai secrets doctor --company-id <company-id>
 
 ## Changing the Master Key
 
-You can change the master key while the instance runs. From then on two keys are in use: the new one encrypts, and both
-open. This release does not encrypt older values again. They stay under the old key.
+Change the master key while the instance runs. During the change the new key encrypts and both keys open values.
+The maintenance command can then encrypt older values again and let the servers start without the old key.
 
-**Keep the old key for good.** The servers need it for everything from before the change, and so do database backups.
+**Keep the old key offline for good.** Database backups and archives from before the change still need it. Do not
+remove it from a server before retirement succeeds.
 
 Each encrypted value names its key by a short fingerprint. Once a change has begun, a server logs the names of its keys
 when it starts (`Secrets master keys of this server`), and it refuses to start without a key that has data.
@@ -240,20 +241,58 @@ calls with a secret derived from the master key, and recognise a repeated call b
 finish, stop all servers, set it, and start them. Otherwise a waiting call is cancelled, or a turn that repeats a call
 sends it twice. A server with a second key refuses to start without it.
 
+Use the inline `PAPERCLIP_SECRETS_MASTER_KEY` on each server and for the commands below. A file mount can change
+under a running process. Keep each server's settings fixed until its next restart. If host names or paths change, set
+`PAPERCLIP_RECOVERY_DISK_ID` to a stable, non-secret name for each sign-in recovery directory before starting.
+Use the same name only for the same disk. Otherwise the server uses its host name and directory path.
+
 1. **Let every server read the new key.** Put it in `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY` and restart each server.
    The old key still encrypts. Go on only when every server runs this release and logs the same two names. Look on the
    machines themselves that no server of an older release is left. An idle one can be invisible in the database.
 2. **Swap the two.** The new key goes in `PAPERCLIP_SECRETS_MASTER_KEY`, the old one in
    `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY`. Restart the servers one after another.
-3. **Look.** With the servers' environment and `DATABASE_URL`, this program shows which key each running server encrypts
-   with. Exit code 0 means that all use the new one. It changes nothing.
+3. **Encrypt the older values again.** Finish work-folder imports first. Do not run other maintenance writers,
+   checkpoint moves, imports or restores during the pass or retirement. Check the machines again for older servers.
+   Use the servers' settings and database role with `DATABASE_URL`. With no argument the command shows the writers.
+   Check the names against step 2. The other commands report counts and error codes, never values.
 
    ```sh
    node server/dist-runtime/secrets-master-key.mjs
+   node server/dist-runtime/secrets-master-key.mjs count
+   node server/dist-runtime/secrets-master-key.mjs encrypt-again --megabytes-per-second=20
    ```
 
-**To go back,** swap the two settings again and restart the servers. Keep both keys: values from the time in between are
-under the new one. An older release knows one key only, and can't open those.
+   The command checks each replacement before it commits a small batch and its saved position together. Stop it
+   with Ctrl-C. Start it again to resume. Exit code 3 means stopped or rows still busy (`leftForLater`). Let the
+   work finish and run it again. A completed round resets the saved position. `count` always starts a fresh scan.
+   `workspace_import_in_progress_or_interrupted` gives the number of unfinished work-folder imports. An interrupted
+   import leaves a reservation even if its program has stopped. Resume and finish the import with both keys before
+   retrying. Waiting or clearing the reservation by hand is not a fix.
+4. **Restart every server with both keys.** A process that saw an older value can still write it back from memory.
+   Check every disk, including servers that are down. Start a server on each disk. Look on the machines for old
+   processes that no longer have a database connection. Stop them before you continue.
+5. **Check again, then retire.** Run `count`, then `node server/dist-runtime/secrets-master-key.mjs retire`.
+   Retirement counts again and checks the servers before and after the scan. Exit code 1 is a refusal. Keep both keys.
+   - `stillOnAnotherKey` counts readable database values still needing the old key. Repeat steps 3 and 4 for these.
+     `runningTurns` counts live turns from the overlap. Let them finish. Held event text is not rewritten.
+   - `movedStates` counts moved checkpoints from before the switch or without a current file key. The records inside
+     a file may still require the old key. Restore these states with both keys, then repeat steps 3 and 4. Only move
+     states with the new writer and a mover that also encrypts the enclosed records again.
+   - `olderFiles` counts sign-in recovery files that still need the old key. Let normal sign-in recovery settle them.
+     The command never replaces a file. Each server reports on startup, every 30 seconds and on shutdown.
+     `uncheckedDisks` means a disk needs a successful report after the last old writer stopped. Check permissions and
+     start a server with both keys on that disk. A crashed server counts as present for at least five minutes.
+   - `unreadable` and `unreadableFiles` count database values and recovery files that neither key opens. These stay
+     unchanged and do not block retirement. Investigate them separately. The local startup log identifies files by
+     the SHA-256 of their full path (no trailing newline), with `recovery_unreadable` or `recovery_old_key`.
+
+   **Only after retirement succeeds**, remove `PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY` and restart the servers.
+   Run `count` once more. Do not start an old deployment. The instance keeps the retired derivation root encrypted
+   under the new key so it can open old run traces. It never rewrites the trace objects.
+
+**To go back before retirement,** stop the command, swap the settings back and restart with both keys. Repeat steps
+2–5 in the reverse direction, with the original key writing. Do not downgrade to a single-key release: it cannot
+read traces from the intervening period. After retirement, the retired key cannot become the writer again.
 
 **A key that is lost for good.** What it encrypted can't be opened any more. To let the servers start without it, stop
 them, and delete its row: `delete from secrets_master_keys where key_id = '<its name in the message>'`.
