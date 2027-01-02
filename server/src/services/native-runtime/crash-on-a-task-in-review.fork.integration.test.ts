@@ -13,6 +13,7 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { handOffAgedNativeTerminalHolds } from "../execution-recovery-resolution.js";
 import { FRESH_CONTINUATIONS_PER_HOUR } from "../fresh-continuation-fallback.js";
 import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "./native-terminal-hold.js";
+import { sharedContinuationAttempts } from "../recovery/continuation-ledger.js";
 
 const LIMIT = 900_000, minutes = (count: number) => new Date(Date.now() + count * 60_000);
 const monitor = (at: Date) => ({ executionPolicy: { monitor: { nextCheckAt: at.toISOString(), notes: "Look at the March file again", scheduledBy: "assignee" } } });
@@ -308,8 +309,8 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
 
   type Writer = "a person" | "a second person" | "an agent" | "another agent";
   /** The limit an hour is reached, and one run carries these writers' comments, in this order, and falls. */
-  async function fallsAtTheLimit(s: Scene, writers: readonly Writer[]) {
-    await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR);
+  async function fallsAtTheLimit(s: Scene, writers: readonly Writer[], left = 0) {
+    await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR - left);
     const said: { writer: Writer; id: string; words: string }[] = [];
     await s.crashes(async () => {
       s.holdsStarts();
@@ -349,6 +350,28 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     ["two agents, a person", ["an agent", "another agent", "a person"]]] as const)("at the limit an hour one run hears the person and the agents: %s", async (_, writers) => {
     const s = await review();
     await heardInThePersonsRuns(s, await fallsAtTheLimit(s, writers), [s.first]);
+  }, LIMIT);
+
+  boxIt("with one start left in the hour a person and an agent get one run", async () => {
+    const s = await review();
+    await heardInThePersonsRuns(s, await fallsAtTheLimit(s, ["a person", "an agent"], 1), [s.first]);
+  }, LIMIT);
+
+  boxIt("with one start left in the hour two agents' comments start none beyond it: both wait, and a person is asked", async () => {
+    const s = await review();
+    await fallsAtTheLimit(s, ["an agent", "another agent"], 1);
+    await s.goesOn(12);
+    expect([(await s.nextRuns()).length, (await askedPersons(s)).length], await s.story()).toEqual([0, 0]);
+    await s.goesOn(22);
+    expect([(await s.nextRuns()).length, (await askedPersons(s)).length], await s.story()).toEqual([0, 1]);
+  }, LIMIT);
+
+  boxIt("with two starts left in the hour two agents' comments get a run each, and both are counted", async () => {
+    const s = await review();
+    await fallsAtTheLimit(s, ["an agent", "another agent"], 2);
+    await s.goesOn(12);
+    expect((await s.nextRuns()).map(run => run.status), await s.story()).toEqual(["succeeded", "succeeded"]);
+    expect(await sharedContinuationAttempts(s.db, s.companyId, s.issueId, new Date()), await s.story()).toHaveLength(FRESH_CONTINUATIONS_PER_HOUR);
   }, LIMIT);
 
   boxIt("at the limit an hour each person gets a run, and no agent gets one of its own", async () => {

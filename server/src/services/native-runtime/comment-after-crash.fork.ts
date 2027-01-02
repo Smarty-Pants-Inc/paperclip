@@ -66,7 +66,7 @@ async function personsOf(db: Pick<Db, "select">, companyId: string, ids: string[
 export async function goingWithTheirPersons(db: Pick<Db, "select">, companyId: string, again: CommentAgain[]): Promise<CommentAgain[] | null> {
   const agents = again.filter(one => one.writer.type === "agent"), persons = again.filter(one => one.writer.type === "user");
   const writtenFor = agents.length ? await personsOf(db, companyId, agents.flatMap(one => one.ids)) : new Map<string, string | null>();
-  if ([...writtenFor.values()].some(person => !persons.some(one => one.writer.id === person))) return null;
+  if (!persons.length || [...writtenFor.values()].some(person => !persons.some(one => one.writer.id === person))) return null;
   return persons.map(one => ({ ...one, along: agents.map(agent => ({ ...agent, ids: agent.ids.filter(id => writtenFor.get(id) === one.writer.id) })).filter(agent => agent.ids.length) }));
 }
 

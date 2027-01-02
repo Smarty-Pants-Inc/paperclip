@@ -28,10 +28,13 @@ export function notFreshContinuationRun(issueId: string, since: Date) {
 
 export async function freshContinuationTimes(db: Db, companyId: string, issueId: string, since: Date) {
   const rows = await db.select({ recordedAt: sql<string>`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`,
-    trigger: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,trigger}'` }).from(issueRecoveryActions).where(and(
+    trigger: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,trigger}'`,
+    // Fork: comments that come back after a crash get a run for each request (native-runtime/comment-after-crash.fork.ts).
+    starts: sql<number>`case when jsonb_typeof(${issueRecoveryActions.evidence}#>'{freshContinuation,commentAgain}') = 'array'
+      then greatest(1, jsonb_array_length(${issueRecoveryActions.evidence}#>'{freshContinuation,commentAgain}')) else 1 end` }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}' > ${since.toISOString()}`)).limit(64);
-  return rows.map(row => ({ at: new Date(row.recordedAt), trigger: row.trigger }))
+  return rows.map(row => ({ at: new Date(row.recordedAt), trigger: row.trigger, starts: Number(row.starts) }))
     .filter(record => Number.isFinite(record.at.getTime()) && record.at.getTime() > since.getTime());
 }
 
@@ -54,7 +57,7 @@ export async function sharedContinuationAttempts(db: Db, companyId: string, issu
       startedOrPendingAutomaticRetry())).limit(64),
     freshContinuationTimes(db, companyId, issueId, since),
   ]);
-  return [...plainContinuations.map(row => row.createdAt), ...retries.map(row => row.createdAt), ...fresh.map(record => record.at)]
+  return [...plainContinuations.map(row => row.createdAt), ...retries.map(row => row.createdAt), ...fresh.flatMap(record => Array.from({ length: record.starts }, () => record.at))]
     .sort((a, b) => a.getTime() - b.getTime());
 }
 
