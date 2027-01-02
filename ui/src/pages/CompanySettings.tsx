@@ -472,6 +472,9 @@ export function CompanySettings() {
             onChange={(v) => settingsMutation.mutate(v)}
             toggleTestId="company-settings-team-approval-toggle"
           />
+          {settingsMutation.error ? (
+            <p role="alert" className="mt-1 text-xs text-destructive">{describeError(settingsMutation.error).body}</p>
+          ) : null}
         </div>
         <Field
           label="Instructions prefix for new agents"

@@ -20,10 +20,12 @@ import type { ToolConnectionHealthCheckResult, ToolConnectionHealthStatus, ToolC
 import { HttpError, unprocessable } from "../../../errors.js";
 
 import type { ToolAccessAudit } from "../audit.js";
-import type { ConnectionCredentialAccess } from "../credential-access.js";
+import type { ConnectionRef } from "./contracts.js";
+import { ConnectionEditedDuringCheck, type MatchingReaders, type WithMatchingRead } from "./matching-read.js";
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import { toConnection } from "../connections/projection.js";
-import { isAgentMailConnection, type ToolCatalogDiscovery } from "./discovery.js";
+import { projectedConnectionHeaders } from "../connection-methods.js";
+import { isAgentMailConnection } from "./discovery.js";
 import { healthFailureHttpStatus, isCallerAuthorizationFailure, sanitizeHttpFailure, unreachableServerRemediation, UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE, unsupportedToolConnectionTransport } from "./failures.js";
 
 export const HEALTH_SWEEP_TRANSPORTS: readonly ToolConnectionTransport[] = [
@@ -139,17 +141,14 @@ type HealthDependencies = {
   now: () => Date;
   audit: ToolAccessAudit;
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
-  discovery: ToolCatalogDiscovery;
+  withMatchingRead: WithMatchingRead;
   setupPolicy: ConnectionSetupPolicy;
-  resolveCredentialHeaders: ConnectionCredentialAccess["resolveCredentialHeaders"];
-  vaultGrantForConnection: ConnectionCredentialAccess["vaultGrantForConnection"];
   refreshManagedGitHubGrantAccess: ReturnType<typeof createGitHubGrantContinuity>["refreshManagedGitHubGrantAccess"];
   ensureRuntimeSlot: ReturnType<typeof createToolRuntimeSlots>["ensureRuntimeSlot"];
   stdioTemplateId(companyId: string, config: Record<string, unknown>): Promise<string>;
 };
 
-export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, discovery, setupPolicy, resolveCredentialHeaders, vaultGrantForConnection, refreshManagedGitHubGrantAccess, ensureRuntimeSlot, stdioTemplateId }: HealthDependencies) {
-  const { discoverTools, remoteTools, validateAgentMailConnection, validateCogneeConnection } = discovery;
+export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, withMatchingRead, setupPolicy, refreshManagedGitHubGrantAccess, ensureRuntimeSlot, stdioTemplateId }: HealthDependencies) {
   const { assertConnectorConnectionSetupEnabled } = setupPolicy;
   async function updateConnectionHealth(
     connection: typeof toolConnections.$inferSelect,
@@ -193,11 +192,22 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
   }
 
   async function checkConnectionHealth(
-    connectionId: string,
+    ref: ConnectionRef,
     actor?: ActorInfo,
     options: { allowUnauthenticatedProbe?: boolean } = {},
   ): Promise<ToolConnectionHealthCheckResult> {
-    const connection = await getConnectionRow(connectionId);
+    return withMatchingRead(ref, actor, (connection, readers) => checkMatchingRead(connection, readers, actor, options));
+  }
+
+  /** The check itself, on a connection and the grant that belongs with it. */
+  async function checkMatchingRead(
+    connection: typeof toolConnections.$inferSelect,
+    { credentials, discovery }: MatchingReaders,
+    actor: ActorInfo | undefined,
+    options: { allowUnauthenticatedProbe?: boolean },
+  ): Promise<ToolConnectionHealthCheckResult> {
+    const { resolveCredentialHeaders, resolveCredentialHeadersHeldByGrant, vaultGrantForConnection } = credentials;
+    const { discoverTools, remoteTools, validateAgentMailConnection, validateCogneeConnection } = discovery;
     if (connection.connectionPurpose === "ai") return { connection: toConnection(connection), runtimeSlot: null };
     if (connection.transport === "voice") {
       const repaired = await repairUnsupportedVoiceConnectionHealth(db, {
@@ -205,7 +215,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
         connectionId: connection.id,
         now,
       });
-      const current = repaired > 0 ? await getConnectionRow(connectionId) : connection;
+      const current = repaired > 0 ? await getConnectionRow(connection.id, connection.companyId) : connection;
       return { connection: toConnection(current), runtimeSlot: null };
     }
     await assertConnectorConnectionSetupEnabled(connection);
@@ -261,7 +271,8 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
         || connection.transport === "plugin") {
         // A plugin-served connector is healthy when its tools can be listed
         // and its plugin's worker is running to serve them.
-        await discoverTools(connection, undefined, actor);
+        await discoverTools(connection,
+          restConnectorFor(connection) ? await resolveCredentialHeadersHeldByGrant(connection, actor) : undefined, actor);
         if (connection.transport === "plugin") {
           try {
             await assertPluginConnectionWorker(db, connection);
@@ -287,7 +298,8 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
               })
             : canProbeWithoutAuthorization
               ? {}
-              : undefined;
+              : await resolveCredentialHeadersHeldByGrant(connection, actor)
+                .then((headers) => headers && { ...projectedConnectionHeaders(connection), ...headers });
         // A health check must reach the server, never a cached tool list.
         await remoteTools(connection, credentialHeaders, actor, undefined, unavailableServices, { live: true });
       } else if (connection.transport === "local_stdio") {
@@ -328,6 +340,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
       });
       return { connection: toConnection(updated), runtimeSlot };
     } catch (error) {
+      if (error instanceof ConnectionEditedDuringCheck) throw error;
       if (isCallerAuthorizationFailure(error, actor)) throw error;
       if (
         error instanceof HttpError &&
@@ -387,7 +400,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
     // Select only due IDs in SQL so each scheduler tick does not decode every
     // active connection's config and credential metadata.
     const due = await db
-      .select({ id: toolConnections.id })
+      .select({ id: toolConnections.id, companyId: toolConnections.companyId })
       .from(toolConnections)
       .innerJoin(toolApplications, and(
         eq(toolApplications.id, toolConnections.applicationId),
@@ -410,7 +423,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
     const failedConnectionIds: string[] = [];
     for (const connection of due) {
       try {
-        await checkConnectionHealth(connection.id, {
+        await checkConnectionHealth(connection, {
           actorType: "system",
           actorId: "tool_health_sweep",
         });
