@@ -972,6 +972,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   wakeCommentId: string | null;
   /** The agent keeps each turn's input to one person: a deferred comment joins only this person's own saved wake. */
   onePersonAuthorId?: string | null;
+  /** The task answers an outside chat and its active run still waits for another person: this wake must not join it. */
+  answersAnotherPerson?: boolean;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;
   source: string;
@@ -1054,7 +1056,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     // A resolved card never merges with comments or another card.
     const interactionReceipt = Boolean(input.contextSnapshot.interactionId || input.payload?.interactionId);
     const decision = decideWakeAdmission({
-      allowRunCoalescing: wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
+      allowRunCoalescing: input.answersAnotherPerson || wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
         ? false : input.allowRunCoalescing,
       sameDurableActor: sameWakeActor,
       isSameExecutionAgent,

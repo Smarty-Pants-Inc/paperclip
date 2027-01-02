@@ -1056,6 +1056,13 @@ export function shouldQueueFollowupForRunningIssueWake(input: {
   );
 }
 
+/** Fork: whether the task answers a chat outside Paperclip, such as a pull request on GitHub or a Slack thread. */
+async function answersOutsideChat(tx: Pick<Db, "select">, issue: { id: string; companyId: string }) {
+  const [chat] = await tx.select({ id: chatConversations.id }).from(chatConversations)
+    .where(and(eq(chatConversations.companyId, issue.companyId), eq(chatConversations.issueId, issue.id))).limit(1);
+  return Boolean(chat);
+}
+
 /** Agent Chat outbox receipts. The outbox, not a skipped receipt, owns a capped message. */
 const CONVERSATION_COMMENT_KEY_PREFIX = "conversation-comment:";
 const QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS = 24;
@@ -8011,6 +8018,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               (wakeCommentId || opts.manualUserWake) && payload?.mutation !== "interaction"
               ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
                 .where(stopHeldAnswersFor(issue.companyId, issue.id, opts.requestedByActorId)).limit(1) : [];
+            // Fork: on a task that answers an outside chat (a GitHub review, for one) a turn works with the rights of whoever it
+            // answers. A person's comment there joins no run that waits for another person, and no other person's saved comment,
+            // whether the review still waits, runs or is over. A message from the chat itself is already kept to its sender.
+            const keepsAuthorsApart = Boolean(replyUser && !receiptRequest && await answersOutsideChat(tx, issue));
+            const answersAnotherPerson = Boolean(keepsAuthorsApart && holder.responsibleUserId && holder.responsibleUserId !== replyUser &&
+              ["queued", "scheduled_retry"].includes(holder.status));
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -8039,9 +8052,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               liveRunExecutions: pendingResumeHold ? { has: () => true }
                 : await liveHereOrElsewhere(tx, activeExecutionRun, liveRunExecutions),
               wakeCommentId,
+              answersAnotherPerson,
               // A run holding one person's input, or leaving messages for their own turns after a crash:
               // keep the same author boundary here as when fresh-issue-run takes the waiting messages.
-              onePersonAuthorId: replyUser && (keepsInputToOnePerson(agent) || holder.contextSnapshot?.leavesWaitingMessages === true
+              onePersonAuthorId: replyUser && (keepsAuthorsApart || keepsInputToOnePerson(agent) || holder.contextSnapshot?.leavesWaitingMessages === true
                 || (holder.resultJson as { quotaInputHeld?: unknown } | null)?.quotaInputHeld === true) ? replyUser : null,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
@@ -8542,7 +8556,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
             heldInputAuthorId,
-            oneAuthorInput: keepsInputToOnePerson(agent),
+            // Fork: on a task that answers an outside chat, a new run takes one person's saved comments, too; the others keep their
+            // own turns. A new assignee still takes over everything that waited for the former one.
+            oneAuthorInput: keepsInputToOnePerson(agent) || (reason !== "issue_assigned" && await answersOutsideChat(tx, issue)),
             interruptedFollowupCommentId,
             leavesWaitingMessages,
             failedChatRetryReceiptId: failedChatRetry ? opts.taskRetryRequestId : undefined,
