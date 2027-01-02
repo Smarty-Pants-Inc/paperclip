@@ -252,6 +252,27 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     await expectBothTurnsKnown(first);
   }, 280_000);
 
+  boxIt("keeps the omitted home after a good save and answers the next message", async () => {
+    const first = await firstTurn();
+    const { db, companyId, issueId, pluginWorkerManager } = t;
+    const where = eq(environmentLeases.heartbeatRunId, first.id);
+    const read = async () => (await db.select().from(environmentLeases).where(where))[0]!;
+    await expect.poll(read, { timeout: 15_000 }).toMatchObject({ metadata: { nativeHarnessBackup: expect.any(Object) } });
+    const lease = await read();
+    const savedAt = (lease.metadata!.nativeHarnessBackup as { completedAt: string }).completedAt;
+    const mark = { session: first.nativeSessionId, paths: [{ path: "archive", again: false }], savedAt, since: savedAt,
+      until: new Date(Date.parse(savedAt) + 30 * 86_400_000).toISOString() };
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ nativeHomeLeftOut: mark })}::jsonb` }).where(where);
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issueId));
+    await environmentRuntimeService(db, { pluginWorkerManager }).destroyReusableSandboxLeases({ companyId, issueId });
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(t.boxes.has(lease.providerLeaseId!)).toBe(true);
+    expect(await read()).toMatchObject({ status: "released", metadata: { nativeHomeLeftOut: mark, remoteExecutionTermination: { state: "stopped" } } });
+    t.provider.reopenRecordedFolder = true;
+    await expectSameConversation(first);
+    expect((await read()).metadata?.nativeHomeLeftOut).toEqual(mark);
+  }, 180_000);
+
   boxIt("still puts a new box away at the task's end when its own save is good", async () => {
     const { first, box, lease } = await turnInNewBox("arrives");
     expect(t.boxes.has(box)).toBe(false);

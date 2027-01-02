@@ -1,3 +1,4 @@
+import { STOP_QUEUED } from "../sandbox-retention-compatibility.fork.js";
 import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
 import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
@@ -2260,7 +2261,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           const receipt = await environmentRuntime.retryPendingSandboxTeardown({
             environment,
             lease,
+            operatorDiscard: Boolean(opts?.environmentRetry),
           });
+          if (receipt === STOP_QUEUED) return;
           const stopOnly = hasStopOnlyCleanup(lease);
           const released = stopOnly
             ? await settleStopOnlyCleanup(db, lease, { attemptId: claimed, receipt })
