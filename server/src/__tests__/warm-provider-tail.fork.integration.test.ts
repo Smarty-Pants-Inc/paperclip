@@ -1,12 +1,12 @@
 import { globSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { expect, it } from "vitest";
-import { fakeCodexAppServer } from "./helpers/native-restart.js";
+import { expect } from "vitest";
+import { fakeCodexAppServer, realProcessIt } from "./helpers/native-restart.js";
 import { startServer, terminal, until } from "./helpers/real-server.fork.js";
 
 // Start the external provider's burst on the Runner's durable attach request, not a timer
 // after the comment. Otherwise the idle Runner may have read the entire burst before attach.
-it("answers the next comment on the same provider through a late burst", async () => {
+realProcessIt("answers the next comment on the same provider through a late burst", async () => {
   const fixture = resolve(import.meta.dirname,
     "../../..", "packages/paperclip-runner/runner/crates/runner-core/tests/fixtures/talks-after-its-turn.fork.mjs");
   const server = await startServer();
