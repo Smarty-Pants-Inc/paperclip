@@ -25,6 +25,7 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, PRIMARY_AGENT_LINK_ORIGIN_KIND, isUu
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
+import { chatHoldsParkedMessageSql } from "../native-runtime/native-predispatch-input.js";
 import { waitsForPersonsPlanChoice } from "../native-runtime/plan-mode-status.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
@@ -107,6 +108,8 @@ const UNCHANGED_REFUSAL_CHAIN = 9;
 const OPEN_STATUSES = ["todo", "in_progress", "blocked"] as const;
 const PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
 const DEFERRED_WAKE_PENDING_BOUND_MS = 5 * 60_000;
+/** Fork: a message that a fallen start gave back (native-predispatch-input.ts) is no start that is still coming: it waits for one. */
+const startsByItselfSql = (payload: SQL) => sql`coalesce(${payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`;
 export { PENDING_CONTINUATION_BOUND_MS };
 const NON_TERMINAL_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 // Fork: keep both live reads in sync with the sweep's status list. Literal
@@ -414,7 +417,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
           inArray(agentWakeupRequests.status, PENDING_WAKE_STATUSES),
           sql`(${agentWakeupRequests.status} = 'queued'
-            or (${agentWakeupRequests.status} = 'deferred_issue_execution'
+            or (${agentWakeupRequests.status} = 'deferred_issue_execution' and ${startsByItselfSql(sql`${agentWakeupRequests.payload}`)}
               and ${agentWakeupRequests.createdAt} > ${at.toISOString()}::timestamptz - ${`${DEFERRED_WAKE_PENDING_BOUND_MS} milliseconds`}::interval)
             -- A claimed wake becomes a run within seconds; one claimed long ago with no run never will.
             or (${agentWakeupRequests.status} = 'claimed' and (${agentWakeupRequests.runId} is not null
@@ -672,6 +675,13 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       refusedChatCandidates.map(issue => ({ issueId: issue.id, assigneeAgentId: issue.assigneeAgentId })),
     );
 
+    // Fork: an agent's chat waits for its person's next message, unless its start fell in the setup and the message is still saved here. Such a
+    // message is owed a start whatever else is open in the chat, as at its first start: a card, an approval or a check planned for later.
+    const fallenChatIds = issueRows.filter(issue => issue.conversationAgentId
+      && chatFailedBeforeProviderWork(latestByIssue.get(issue.id) ?? null, issue, at)).map(issue => issue.id);
+    const owedChatIds = new Set((fallenChatIds.length ? await database.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, fallenChatIds), chatHoldsParkedMessageSql())) : []).map(row => row.id));
+
     for (const issue of issueRows) {
       const agent = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) ?? null : null;
       const ownedRuns = ownedRunsByIssue.get(issue.id)!;
@@ -683,7 +693,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const leaseUntil = latest?.controllerLeaseExpiresAt ? new Date(latest.controllerLeaseExpiresAt) : null;
       const goal = goals.find(row => row.taskKey === issue.id && row.agentId === issue.assigneeAgentId);
       const action = actionMap.get(issue.id) ?? null;
-      const interruption = interruptions.get(issue.id) ?? null;
+      const owedChat = owedChatIds.has(issue.id);
+      const shown = interruptions.get(issue.id) ?? null;
+      const interruption = owedChat && (shown?.userAction === "approval" || shown?.userAction === "question") ? null : shown;
       const executionState = json(issue.executionState);
       const blockedEntry = blockActivityByIssue.get(issue.id);
       const pauseHold = pauseHeldIds.has(issue.id);
@@ -693,8 +705,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           hidden: Boolean(issue.hiddenAt), blockedTransitionAt: issue.blockedTransitionAt, updatedAt: issue.updatedAt,
           createdAt: issue.createdAt,
           unblockOwner: (issue.unblockDescriptor?.owner ?? null) as AssignedWorkFacts["issue"]["unblockOwner"],
-          monitorNextCheckAt: workspace?.owed ? null : issue.monitorNextCheckAt,
-          isConversation: Boolean(issue.conversationAgentId)
+          monitorNextCheckAt: workspace?.owed || owedChat ? null : issue.monitorNextCheckAt,
+          isConversation: (Boolean(issue.conversationAgentId) && !owedChat)
             || (issue.originKind === "chat_channel"
               && !(issue.status === "blocked" && chatFailedBeforeProviderWork(latest, issue, at))
               && !continuableRefusedChatIds.has(issue.id)),
@@ -726,8 +738,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         // itself; a paused, blocked or stopped goal waits for its person.
         sessionGoal: goal ? (goal.goalStatus === "active" && goal.goalDesiredState !== "paused" ? "active" : "paused") : null,
         interruption: interruptionFact(interruption),
-        pendingInteractions: interactionCounts.get(issue.id) ?? 0,
-        pendingApprovals: approvalCounts.get(issue.id) ?? 0,
+        pendingInteractions: owedChat ? 0 : interactionCounts.get(issue.id) ?? 0,
+        pendingApprovals: owedChat ? 0 : approvalCounts.get(issue.id) ?? 0,
         openBlockers: blockerCounts.get(issue.id) ?? 0,
         lastBlockerResolvedAt: resolvedBlockerAt.get(issue.id) ?? null,
         openChildren: childCounts.get(issue.id) ?? 0,
@@ -797,7 +809,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    * tasks with no run that is plainly live, no pending wake and no pending
    * question. Everything it lets through is judged by the full predicate.
    * Chat conversations (except a blocked chat task whose run failed before
-   * provider work) and blocks older than the stale window are left out:
+   * provider work, and an agent's own chat while the message of such a run
+   * is saved) and blocks older than the stale window are left out:
    * the first wait on a person's message, the second is only reported.
    */
   async function listSuspects(scope: { companyId?: string; issueId?: string; issueIds?: string[]; createdAfter?: Date | null;
@@ -837,12 +850,13 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       sql`${issues.assigneeAgentId} is not null`,
       isNull(issues.assigneeUserId),
       isNull(issues.hiddenAt),
-      isNull(issues.conversationAgentId),
+      // Fork: an agent's own chat gets past this line only while a message whose start fell is saved there. What else is open in it holds nothing back.
+      sql`(${issues.conversationAgentId} is null or (${latestRunFailedBeforeProviderWork(at)} and ${chatHoldsParkedMessageSql()}))`,
       sql`(coalesce(${issues.originKind}, '') <> 'chat_channel'
         or (${issues.status} = 'blocked' and ${latestRunFailedBeforeProviderWork(at)})
         or (${issues.status} in ('in_progress', 'blocked') and ${latestRunRefusedAtDispatch(at)}))`,
       sql`(${issues.status} <> 'blocked' or coalesce(${issues.blockedTransitionAt}, ${issues.updatedAt}) > ${new Date(at.getTime() - STALE_BLOCK_MS).toISOString()}::timestamptz)`,
-      sql`(${issues.monitorNextCheckAt} is null or ${issues.monitorNextCheckAt} <= ${at.toISOString()}::timestamptz)`,
+      sql`(${issues.monitorNextCheckAt} is null or ${issues.monitorNextCheckAt} <= ${at.toISOString()}::timestamptz or ${issues.conversationAgentId} is not null)`,
       // A legacy run whose controller lease lapsed may have lost its owner;
       // the predicate judges it with the owner proof. Other active runs are live.
       sql`(${issues.status} = 'blocked' or not ${liveUnstalledRun})`,
@@ -850,22 +864,22 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         and w.status in ('queued', 'deferred_issue_execution', 'claimed')
         and (w.payload->>'issueId') = ${issues.id}::text
         and (w.status = 'queued'
-          or (w.status = 'deferred_issue_execution' and w.created_at > ${new Date(at.getTime() - DEFERRED_WAKE_PENDING_BOUND_MS).toISOString()}::timestamptz)
+          or (w.status = 'deferred_issue_execution' and ${startsByItselfSql(sql`w.payload`)} and w.created_at > ${new Date(at.getTime() - DEFERRED_WAKE_PENDING_BOUND_MS).toISOString()}::timestamptz)
           or (w.status = 'claimed' and (w.run_id is not null
             or coalesce(w.claimed_at, w.created_at) > ${new Date(at.getTime() - DEFERRED_WAKE_PENDING_BOUND_MS).toISOString()}::timestamptz)))
         and not exists (select 1 from heartbeat_runs wake_run where wake_run.id = w.run_id
           and ${queuedRunStalledSql(aliasedRun("wake_run"), at)})))`,
-      sql`not exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${issues.companyId}
+      sql`(${issues.conversationAgentId} is not null or not exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${issues.companyId}
         and ${issueThreadInteractions.issueId} = ${issues.id} and ${issueThreadInteractions.status} = 'pending'
-        and ${activeIssueInteractionCondition()})`,
+        and ${activeIssueInteractionCondition()}))`,
       // Plain waits on someone else, decided without the full read. The
       // predicate re-checks every task this lets through.
       sql`not exists (select 1 from issue_relations rel inner join issues blocker
         on blocker.id = rel.issue_id and blocker.company_id = rel.company_id
         where rel.company_id = ${issues.companyId} and rel.related_issue_id = ${issues.id}
           and rel.type = 'blocks' and blocker.status not in ('done', 'cancelled'))`,
-      sql`not exists (select 1 from issue_approvals ia inner join approvals ap on ap.id = ia.approval_id
-        where ia.company_id = ${issues.companyId} and ia.issue_id = ${issues.id} and ap.status = 'pending')`,
+      sql`(${issues.conversationAgentId} is not null or not exists (select 1 from issue_approvals ia inner join approvals ap on ap.id = ia.approval_id
+        where ia.company_id = ${issues.companyId} and ia.issue_id = ${issues.id} and ap.status = 'pending'))`,
       // A credential or board-confirmation hold waits on a person; any active
       // hold on a blocked task is re-continued by the hold's owner.
       // Fork: probe the run key with canonical evidence. Keep the exceptions
@@ -1434,6 +1448,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       if (!current || current.status !== claimed.restoredTo || current.statusVersion !== claimed.restoredStatusVersion) return;
       const [pendingWake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, issue.companyId), inArray(agentWakeupRequests.status, PENDING_WAKE_STATUSES),
+        startsByItselfSql(sql`${agentWakeupRequests.payload}`),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(1);
       const [activeRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
