@@ -51,6 +51,7 @@ jobs:
       profile_ci: ''
       # A pull request runs the server tests near its change (scripts/ci/near-suites.mjs). Without these two the whole
       # suite runs: on a push, by hand, with the label full-ci, and when the files of a change can't be told.
+      fixture_files: ${{ steps.near.outputs.fixture_files }}
       near_general: ${{ steps.near.outputs.near_general }}
       near_runner: ${{ steps.near.outputs.near_runner }}
     steps:
@@ -980,6 +981,36 @@ jobs:
   # Sandbox providers are outside the root workspace, so no other lane runs their
   # tests. The `//#ci:sandbox-providers` inputs in turbo.json select this job: the
   # providers, the plugin SDK, and the shared package the SDK depends on.
+  fixture_tests:
+    name: PostgreSQL and S3 integration tests
+    needs: [gate]
+    # Only an explicit empty selection skips this job. Pushes and unreadable changes run all files.
+    if: needs.gate.outputs.fixture_files != '[]'
+    runs-on: ${{ needs.gate.outputs.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+      - uses: ./.github/actions/setup-ci-dependencies
+      - name: Run selected files with disposable stores
+        env:
+          FIXTURE_FILES: ${{ needs.gate.outputs.fixture_files }}
+          AWS_ACCESS_KEY_ID: ci-s3-access
+          AWS_SECRET_ACCESS_KEY: ci-s3-test-only
+          AWS_REGION: us-east-1
+          DO_NOT_TRACK: "1"
+          E2E_TELEMETRY_DISABLED: "1"
+        run: |
+          bash scripts/ci/start-test-stores.sh
+          cd server
+          node --import tsx ../scripts/ci/run-fixture-suites.mjs
+
   sandbox_provider_tests:
     name: Sandbox provider tests
     needs: [gate]
@@ -1045,9 +1076,7 @@ jobs:
           ulimit -c 0
           node scripts/test-sandbox-providers.mjs
 
-      # Eight S3-backed run-log and run-evidence suites skip unless both PAPERCLIP_ variables below are set. Two more, about skills
-      # and queued work after a server change, skip unless PAPERCLIP_TEST_S3_ENDPOINT is set. No other job runs them; this step does
-      # against a real Postgres database whose name ends in _test and a real S3-compatible server, rclone serve s3
+      # Eight S3-backed suites need a dedicated Postgres database and an S3-compatible server.
       # (https://rclone.org/commands/rclone_serve_s3/ and https://rclone.org/install/#docker, read 2026-12-18).
       # All of them must pass; any failure fails the job.
       - name: Run the S3-backed run-log and run-evidence suites
@@ -1059,21 +1088,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ci-s3-test-only
           AWS_REGION: us-east-1
         run: |
-          # Both ports lie below the range the system hands out by itself (32768 and up): 59000 was once taken already.
-          docker run -d --rm --name ci-s3-postgres -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=paperclip_test -p 127.0.0.1:15432:5432 \
-            postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
-          docker run -d --rm --name ci-s3-server -p 127.0.0.1:19000:8080 \
-            rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 \
-            serve s3 --auth-key "$AWS_ACCESS_KEY_ID,$AWS_SECRET_ACCESS_KEY" --addr :8080 /data
-          deadline=$((SECONDS + 120))
-          until docker exec ci-s3-postgres pg_isready -U postgres -d paperclip_test >/dev/null 2>&1 && curl -s -o /dev/null http://127.0.0.1:19000/; do
-            if [ "$SECONDS" -ge "$deadline" ]; then
-              docker logs ci-s3-postgres; docker logs ci-s3-server
-              echo "::error title=S3-backed suites::Postgres or the S3 server did not answer within 120 s"
-              exit 1
-            fi
-            sleep 1
-          done
+          bash scripts/ci/start-test-stores.sh
           cd server
           pnpm exec vitest run \
             src/services/provider-trace-cancellation.integration.test.ts \
@@ -1085,10 +1100,6 @@ jobs:
           pnpm exec vitest run \
             src/services/native-runtime/native-run-log-export.integration.test.ts \
             src/services/run-evidence-migration.integration.test.ts
-          PAPERCLIP_TEST_S3_ENDPOINT="$PAPERCLIP_LOG_TEST_S3_ENDPOINT" PAPERCLIP_TEST_S3_BUCKET=ci-test \
-          PAPERCLIP_TEST_POSTGRES_ADMIN_URL=postgres://postgres:ci@127.0.0.1:15432/postgres pnpm exec vitest run \
-            src/__tests__/ephemeral-skills-process.test.ts \
-            src/__tests__/heartbeat-ephemeral-queued-migration.test.ts
 
       - name: Upload CI profile timings
         continue-on-error: true
@@ -1190,7 +1201,7 @@ jobs:
   verify:
     name: verify
     if: ${{ always() }}
-    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, verify_paperclip_runner, build, docker_context_integrity, sandbox_provider_tests, verify_serialized_server, canary_scope, canary_dry_run, verify_runner_e2e_support]
+    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, verify_paperclip_runner, build, docker_context_integrity, sandbox_provider_tests, fixture_tests, verify_serialized_server, canary_scope, canary_dry_run, verify_runner_e2e_support]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
@@ -1210,6 +1221,7 @@ jobs:
           const plan = process.env.CI_PLAN ? JSON.parse(process.env.CI_PLAN) : null;
           if (plan) assert.equal(plan.version, 1, 'Supported task plan required');
           if (plan?.testSelection) assert.equal(results.test_selection.result, 'success', 'Published selection must succeed');
+          assert.equal(results.fixture_tests.result, results.gate.outputs.fixture_files === '[]' ? 'skipped' : 'success', 'fixture_tests');
           for (const job of ["typecheck_release_registry","general_tests","verify_paperclip_runner","build","docker_context_integrity","sandbox_provider_tests","verify_serialized_server","canary_dry_run","verify_runner_e2e_support"]) {
             if (plan) assert.equal(typeof plan.jobs[job]?.run, 'boolean', 'Missing suite decision: ' + job);
             const skipCanary = job === 'canary_dry_run' && results.canary_scope.result === 'success' &&
@@ -2590,7 +2602,7 @@ jobs:
   count_own_reds:
     name: Count of own reds
     if: ${{ always() && !cancelled() && needs.gate.result == 'success' && github.event_name != 'pull_request' }}
-    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, docker_context_integrity, sandbox_provider_tests, verify_runner_e2e_support, verify, verify_paperclip_runner, build, verify_serialized_server, canary_dry_run, e2e_shards, e2e, own_server_journeys]
+    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, docker_context_integrity, sandbox_provider_tests, fixture_tests, verify_runner_e2e_support, verify, verify_paperclip_runner, build, verify_serialized_server, canary_dry_run, e2e_shards, e2e, own_server_journeys]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
