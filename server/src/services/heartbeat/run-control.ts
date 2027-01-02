@@ -5,7 +5,8 @@ import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
 import { preTurnRetrySession } from "../native-runtime/pre-turn-session.js";
-import { answerCameBack, returnedMessageKeepsConversation, returnedMessageMayStart, returnInputOfFallenCrashStart, waitsAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
+import { answerCameBack, returnedMessageKeepsConversation, returnedMessageMayStart, returnChatInputOfFallenStart, returnInputOfFallenCrashStart, waitsAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-recovery-wait-codes.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
@@ -1938,6 +1939,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       });
       if (isUuidLike(source?.issueId)) {
         await requeueNativePreDispatchInput(db, run);
+        if (source.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) await returnChatInputOfFallenStart(db, run);
         if (source.fallenCrashStart) await returnInputOfFallenCrashStart(db, run);
       }
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({

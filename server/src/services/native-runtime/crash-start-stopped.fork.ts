@@ -1,6 +1,7 @@
 // Fork: a person's Stop while the server still owes the task a start after a crash (crash-start-owed.fork.ts). No run is live then.
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { returnQueuedStopInput, returnWakeComments } from "../person-stop-before-turn.js";
 import { returnOthersInputOfStoppedFall } from "./crash-start-returned.fork.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
@@ -34,9 +35,12 @@ export async function stopCrashStart(db: Db, stopped: { id: string; companyId: s
     const [current] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, stopped.id));
     await returnWakeComments(tx as unknown as Db, current!, { userId, pressedAt });
     await returnOthersInputOfStoppedFall(tx as unknown as Db, { ...stopped, issueId }, ended[0]!.id, userId, now);
+    await notifyChatInboundWakeNotices(tx, { companyId, issueId });
     await tx.update(agentWakeupRequests).set({ status: "cancelled", error: "Stopped by a person", finishedAt: now, updatedAt: now })
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run!.agentId), isNull(agentWakeupRequests.runId),
-        inArray(agentWakeupRequests.status, ["deferred_issue_execution"]), eq(agentWakeupRequests.reason, "task_retry"),
+        inArray(agentWakeupRequests.status, ["deferred_issue_execution"]), or(eq(agentWakeupRequests.reason, "task_retry"),
+          // Their message from a connected chat that had come back. It was never in the input box, so it can't go back there.
+          and(sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`, sql`${agentWakeupRequests.payload}->>'crashStartReturned' = ${stopped.id}`)),
         eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, userId),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
     return true;

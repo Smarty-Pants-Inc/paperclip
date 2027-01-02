@@ -1,7 +1,7 @@
 // Fork: the server went on in a saved conversation after a crash, and that start fell too, before its turn began.
-import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
@@ -70,26 +70,8 @@ export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string;
 
     const now = new Date();
     const executionWait = { reason: CRASH_START_WAIT, message: RETURNED_TEXT, expediteAt: now.getTime() };
-    // Not an answer that an earlier Stop of its author holds: it waits for that person's next message.
-    const waiting = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, person: agentWakeupRequests.requestedByActorId,
-      type: agentWakeupRequests.requestedByActorType, key: agentWakeupRequests.idempotencyKey, at: saidAt }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run.agentId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId), notStopHeldAnswer,
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
-    const saved = new Set(waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
-    let going = false;
-    for (const wake of waiting) {
-      // Once: a message that is kept for another reason after this is not woken again and again.
-      if (wake.type !== "user" || wake.key?.startsWith("chat-inbound:") || !queuedCommentIdsFromWakePayload(wake.payload).length && wake.payload?.mutation !== "interaction"
-        || wake.payload?.crashStartReturned === scope.id || await held(wake.person, new Date(wake.at))
-        || await stoppersWordsAmong(tx as unknown as Db, scope, issueId, wake.person, queuedCommentIdsFromWakePayload(wake.payload))) continue;
-      // A later message can be promoted directly on release, without passing through fresh-issue-run.
-      // Keep the history boundary on the waiting message itself for either road.
-      await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: { ...wake.payload, crashStartReturned: scope.id,
-        _paperclipWakeContext: { ...(wake.payload?._paperclipWakeContext as Record<string, unknown> | undefined), leavesWaitingMessages: true },
-        executionWait: run.status === "cancelled" ? { ...executionWait, message: STOPPED_BY_OTHER_TEXT } : executionWait } }).where(eq(agentWakeupRequests.id, wake.id));
-      going = true;
-    }
+    const { going, saved } = await waitingMessagesFollow(tx, { ...scope, issueId, agentId: run.agentId, resultJson: run.resultJson },
+      run.status === "cancelled" ? { ...executionWait, message: STOPPED_BY_OTHER_TEXT } : executionWait, now);
     if (going) await notifyDeferredWakesForIssue(tx, { companyId, issueId });
     // Once the first turn is committed to go out, the model may have read what that start carried, also when no event of it was ever written:
     // then that is not sent a second time, and the task stands at the board with its Retry.
@@ -121,6 +103,108 @@ export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string;
         || ${JSON.stringify({ executionWait, crashStartReturned: scope.id })}::jsonb` }).where(eq(agentWakeupRequests.id, retry.id));
     if (back || retry) await notifyDeferredWakesForIssue(tx, { companyId, issueId });
   });
+}
+
+/**
+ * A run that a message from a connected chat started, and that fell while the saved conversation opened. The server makes no start of its own on
+ * such a task: only the chat's own request says who asks, and where the answer goes. So that request itself waits again, as it was. The chat's own
+ * service looks at its rights once more and starts it (chat-channels/inbound/wakeups.ts). After the first fall it goes on in the saved
+ * conversation, after the second in a new one, and with it goes what others wrote on the page meanwhile. A new conversation that falls
+ * as well gives nothing back: then a person has to look.
+ */
+export async function returnChatInputOfFallenStart(db: Db, scope: { id: string; companyId: string }): Promise<void> {
+  const { companyId } = scope;
+  await db.transaction(async tx => {
+    const [named] = await tx.select({ issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id)));
+    if (!named?.issueId) return;
+    const issueId = named.issueId;
+    const [issue] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
+    const [run] = await tx.select({ agentId: heartbeatRuns.agentId, sessionId: heartbeatRuns.nativeSessionId, context: heartbeatRuns.contextSnapshot, resultJson: personStopRecords,
+      dispatched: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb, false)` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id))).for("update");
+    if (!issue || !run?.sessionId || run.dispatched || run.context?.forceFreshSession === true || issue.assigneeAgentId !== run.agentId || ["done", "cancelled"].includes(issue.status)) return;
+    const requests = await chatRequestsOf(tx, { ...scope, agentId: run.agentId });
+    if (!requests.length || !await runFellOpeningConversation(tx, { companyId, runId: scope.id })) return;
+    const now = new Date(), again = await fellBefore(tx, { ...scope, issueId, agentId: run.agentId, sessionId: run.sessionId });
+    const executionWait = { reason: CRASH_START_WAIT, message: RETURNED_TEXT, expediteAt: now.getTime() };
+    let back = false;
+    for (const request of requests) {
+      if (await ownStopHolds({ id: scope.id, resultJson: run.resultJson }, request.person, request.at)) continue;
+      await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, finishedAt: null, error: null, updatedAt: now,
+        payload: { ...request.payload, crashStartReturned: scope.id, crashStartAnew: again, ...(again ? { executionWait } : {}) } }).where(eq(agentWakeupRequests.id, request.id));
+      back = true;
+    }
+    if (!back) return;
+    // That run gave them to nobody, so naming them proves no delivery (queued-comment-delivery.ts).
+    await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"crashInputReturned":true}'::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id)));
+    if (again) await waitingMessagesFollow(tx, { ...scope, issueId, agentId: run.agentId, resultJson: run.resultJson }, executionWait, now);
+    await notifyDeferredWakesForIssue(tx, { companyId, issueId });
+  });
+}
+
+/** The requests of connected chats that this run took in. Their messages never wait as messages of the page: that answer would stay on the page. */
+async function chatRequestsOf(tx: Pick<Db, "select">, run: { id: string; companyId: string; agentId: string }) {
+  return tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, person: agentWakeupRequests.requestedByActorId, at: agentWakeupRequests.requestedAt })
+    .from(agentWakeupRequests).innerJoin(chatActions, and(eq(chatActions.companyId, run.companyId), eq(chatActions.id, agentWakeupRequests.id), eq(chatActions.kind, "inbound_wakeup"),
+      eq(chatActions.status, "processed"))).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+      eq(agentWakeupRequests.runId, run.id))).orderBy(asc(agentWakeupRequests.id));
+}
+
+/** What persons wrote on the page or answered, and what waits behind this start, goes its way now. `saved`: all messages that wait. */
+async function waitingMessagesFollow(tx: Tx, run: { id: string; companyId: string; issueId: string; agentId: string; resultJson: Record<string, unknown> },
+  executionWait: Record<string, unknown>, now: Date): Promise<{ going: boolean; saved: Set<string> }> {
+  const { companyId, issueId } = run;
+  // Not an answer that an earlier Stop of its author holds: it waits for that person's next message.
+  const waiting = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, person: agentWakeupRequests.requestedByActorId,
+    type: agentWakeupRequests.requestedByActorType, key: agentWakeupRequests.idempotencyKey, at: saidAt }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId), notStopHeldAnswer,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+  const saved = new Set(waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+  let going = false;
+  for (const wake of waiting) {
+    // Once: a message that is kept for another reason after this is not woken again and again.
+    if (wake.type !== "user" || wake.key?.startsWith("chat-inbound:") || !queuedCommentIdsFromWakePayload(wake.payload).length && wake.payload?.mutation !== "interaction"
+      || wake.payload?.crashStartReturned === run.id || await ownStopHolds(run, wake.person, new Date(wake.at))
+      || await stoppersWordsAmong(tx as unknown as Db, run, issueId, wake.person, queuedCommentIdsFromWakePayload(wake.payload))) continue;
+    // A later message can be promoted directly on release, without passing through fresh-issue-run.
+    // Keep the history boundary on the waiting message itself for either road.
+    await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: { ...wake.payload, crashStartReturned: run.id,
+      _paperclipWakeContext: { ...(wake.payload?._paperclipWakeContext as Record<string, unknown> | undefined), leavesWaitingMessages: true },
+      executionWait } }).where(eq(agentWakeupRequests.id, wake.id));
+    going = true;
+  }
+  return { going, saved };
+}
+
+/** Where a chat request that came back goes on: in the saved conversation once more ("kept"), in a new one ("anew"), or nowhere for now ("waits"), when
+ * a person set the task aside since or stopped it. Null when it never came back, or when another run has taken the task further since: then it goes
+ * on wherever that run left the task. */
+export async function returnedChatConversation(db: Db, scope: { companyId: string; issueId: string; agentId: string; requestId: string }): Promise<{ after: string; conversation: "kept" | "anew" | "waits" } | null> {
+  const { companyId, issueId, agentId } = scope;
+  const [request] = await db.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, requestedByActorId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, scope.requestId)));
+  const after = request?.payload?.crashStartReturned;
+  if (typeof after !== "string") return null;
+  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+    eq(heartbeatRuns.nativeIssueId, issueId), isNotNull(heartbeatRuns.startedAt))).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (latest?.id !== after) return null;
+  if (!await returnedMessageMayStart(db, { id: after, companyId }, issueId, request!)) return { after, conversation: "waits" };
+  if (request!.payload!.crashStartAnew === true) return { after, conversation: "anew" };
+  const { retrySessionDecision } = await import("./retry-keeps-session.js");
+  const keeps = await retrySessionDecision(db, { companyId, issueId, agentId, adapterType: "paperclip_runner", sourceRunId: after, ownChatRequest: true });
+  return { after, conversation: keeps === false ? "anew" : "kept" };
+}
+
+/** Whether the start before this one fell in the same way, in the same conversation. */
+async function fellBefore(tx: Pick<Db, "select">, run: { id: string; companyId: string; issueId: string; agentId: string; sessionId: string }): Promise<boolean> {
+  const [before] = await tx.select({ id: heartbeatRuns.id, sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+    eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.nativeIssueId, run.issueId), isNotNull(heartbeatRuns.nativeSessionId),
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select fallen.created_at, fallen.id from heartbeat_runs fallen where fallen.company_id = ${run.companyId} and fallen.id = ${run.id})`))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  return before?.sessionId === run.sessionId && await runFellOpeningConversation(tx, { companyId: run.companyId, runId: before.id });
 }
 
 type Tx = Pick<Db, "select" | "insert" | "update">;
@@ -197,8 +281,8 @@ export async function returnOthersInputOfStoppedFall(db: Db, scope: { id: string
   if (task?.agentId !== run.agentId) return;
   const waiting = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
     eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
-  const owed: UnreadMessage[] = [];
-  for (const comment of await unreadMessagesOf(db, { ...scope, agentId: run.agentId, context: run.context }, new Set(waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))))
+  const owed: UnreadMessage[] = [], chats = await chatRequestsOf(db, { ...scope, agentId: run.agentId });
+  for (const comment of await unreadMessagesOf(db, { ...scope, agentId: run.agentId, context: run.context }, new Set([...waiting, ...chats].flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))))
     if (comment.author !== stopper && !await ownStopHolds({ id: scope.id, resultJson: run.resultJson }, comment.author, comment.createdAt)) owed.push(comment);
   const answers: Wake[] = [];
   for (const answer of await unreadAnswersOf(db, { ...scope, agentId: run.agentId }, [scope.id]))

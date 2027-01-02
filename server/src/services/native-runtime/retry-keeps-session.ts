@@ -89,8 +89,9 @@ export async function retryKeepsSession(tx: Db, input: RetrySource): Promise<boo
   return await retrySessionDecision(tx, input) === true;
 }
 
-/** `pressed`: a person pressed Retry. The server's own starts leave it out: they resume once per failed chain. */
-type RetrySource = { companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string; pressed?: boolean };
+/** `pressed`: a person pressed Retry. The server's own starts leave it out: they resume once per failed chain.
+ * `ownChatRequest`: the connected chat's own request goes on by itself, with its own rights (crash-start-returned.fork.ts). */
+type RetrySource = { companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string; pressed?: boolean; ownChatRequest?: boolean };
 
 /** Only the crash disposition worker waits for publication. An ordinary Retry still needs a positive proof now. */
 export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<boolean | "awaiting_publication"> {
@@ -123,7 +124,7 @@ export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<
   // with the external requester's authority (doc/connections/GITHUB.md): it stays stock.
   const [connected] = await tx.select({ id: chatConversations.id }).from(chatConversations).where(and(
     eq(chatConversations.companyId, input.companyId), eq(chatConversations.issueId, input.issueId))).limit(1);
-  if (connected) return false;
+  if (connected && !input.ownChatRequest) return false;
   const [saved] = await tx.select({ params: agentTaskSessions.sessionParamsJson, lastRunId: agentTaskSessions.lastRunId })
     .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId),
       eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType),

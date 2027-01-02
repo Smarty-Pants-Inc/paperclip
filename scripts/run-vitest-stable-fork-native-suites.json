@@ -199,6 +199,7 @@
   "server/src/services/native-runtime/older-files-give-way.fork.integration.test.ts",
   "server/src/__tests__/saved-last-server-path.fork.integration.test.ts",
   "server/src/services/heartbeat/refused-start-of-a-waiting-run.fork.integration.test.ts",
+  "server/src/services/native-runtime/chat-message-after-two-falls.fork.integration.test.ts",
   "server/src/services/native-runtime/answered-chat-crash-card.fork.integration.test.ts",
   "server/src/services/heartbeat/message-after-settled-hold.fork.integration.test.ts",
   "server/src/services/native-runtime/crash-start-owed.fork.integration.test.ts",

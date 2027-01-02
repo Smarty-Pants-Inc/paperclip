@@ -343,7 +343,7 @@ export async function admitExplicitNativeContinuation(input: {
     queuedCommentIdsFromWakePayload(savedQueue.payload).includes(commentId));
   if (input.queuedCommentRequestId && !queuedRequest) return null;
   const chatRequest = input.durableChatRequest;
-  let savedChatRequestId: string | undefined;
+  let savedChatRequestId: string | undefined, returnedChatRequest: typeof agentWakeupRequests.$inferSelect | undefined;
   let savedGitHubConversationId: string | null = null;
   if (chatRequest) {
     assertDurableChatWakeupRequest(chatRequest, { companyId, issueId, agentId, commentId,
@@ -357,6 +357,7 @@ export async function admitExplicitNativeContinuation(input: {
     if (!receipt || !commentId || !queuedCommentIdsFromWakePayload(receipt.payload).includes(commentId)) return null;
     assertDurableChatWakeupReceipt(chatRequest, receipt);
     savedChatRequestId = receipt.id;
+    returnedChatRequest = receipt;
     const context = readObject(receipt.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
     // Fork: a person's comment that joined this receipt renamed its source, but not its conversation. The stopped run must
     // be the GitHub review of the same conversation (isSavedGitHubReviewReplacement).
@@ -536,7 +537,10 @@ export async function admitExplicitNativeContinuation(input: {
     if (direction && run.id !== direction.runId && !(run.errorCode === "execution_reconciliation_required" && !run.startedAt))
       return blocked("message_predates_stop", "Another run of this task has to settle first.");
     const stoppedAt = direction && run.id === direction.runId ? direction.stoppedAt : userStopBoundaryAt(run)!;
-    if (!queuedInterrupt && !queuedRequest && !(input.answerCameBack && decided && !recordedUserStop(run)) && authorizedAt <= stoppedAt &&
+    // Fork: a message from a connected chat came back from this start, which gave it to nobody (native-runtime/crash-start-returned.fork.ts).
+    const chatCameBack = returnedChatRequest?.payload?.crashStartReturned === run.id
+      && await (await import("./native-runtime/crash-start-returned.fork.js")).returnedMessageMayStart(db, run, issueId, returnedChatRequest);
+    if (!queuedInterrupt && !queuedRequest && !chatCameBack && !(input.answerCameBack && decided && !recordedUserStop(run)) && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
       // final recovery write. It can never predate a person's Stop.

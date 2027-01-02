@@ -2787,6 +2787,7 @@
     "server/src/services/native-runtime/chat-attachment-read.test.ts": 15713,
     "server/src/services/native-runtime/chat-attachment-reuse.test.ts": 14968,
     "server/src/services/native-runtime/chat-final-with-own-card.fork.integration.test.ts": 88078,
+    "server/src/services/native-runtime/chat-message-after-two-falls.fork.integration.test.ts": 150000,
     "server/src/services/native-runtime/chat-report-reopened.fork.integration.test.ts": 407988,
     "server/src/services/native-runtime/chat-steers-in-a-row.fork.integration.test.ts": 14782,
     "server/src/services/native-runtime/checkpoint-copies-cleared.fork.integration.test.ts": 9702,

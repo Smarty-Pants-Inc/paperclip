@@ -105,6 +105,8 @@ createInterface({input:process.stdin}).on('line', line => {
   if (method === 'thread/start' || method === 'thread/resume') {
     appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
     appendFileSync(${JSON.stringify(asked)}, params.model + '\\n');
+    // No conversation opens, a new one neither.
+    if (readFileSync(${JSON.stringify(mode)}, 'utf8') === 'exit-open') { child.stdin.end(); process.exit(1); }
     if (method === 'thread/resume') {
       const fault = readFileSync(${JSON.stringify(mode)}, 'utf8');
       if (fault === 'timeout') return;
