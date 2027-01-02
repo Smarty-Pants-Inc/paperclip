@@ -333,6 +333,7 @@ export async function recordRunPromptSources(db: Db, input: {
  */
 export const TASK_OWN_RUN_INPUTS = new Set([
   "communicationGuidance", "turnContext", "planningContext", "interactionResponses", "swarmRequest", "configuredSecretNames",
+  "chatMessages", // Fork: comments of this chat that others wrote since its last turn, as the wake's own "comments" are (chat-messages-between-turns.fork.ts).
 ]);
 
 /** One run of a native session: everyone whose identity it acted as, everyone it was for, whether its reads were counted from its start and
