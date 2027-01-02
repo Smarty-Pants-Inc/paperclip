@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, agentWakeupRequests, chatActions, heartbeatRuns, issues, projectWorkspaces } from "@paperclipai/db";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import { parseObject } from "../../adapters/utils.js";
+import { CRASH_START_WAIT } from "../../lib/queued-comment-context.js";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -13,7 +14,7 @@ export type ClaimedAgentRow = typeof agents.$inferSelect;
 export type ConversationIdentityRow = {
   conversationAgentId: string | null;
   conversationUserId: string | null;
-  /** Fork: a message waits for the next turn, because its own start failed (native-predispatch-input.ts). */
+  /** Fork: a message waits for the next turn, because its own start failed, or this run brings such a message (native-predispatch-input.ts). */
   inputWaits?: boolean;
 };
 
@@ -86,14 +87,17 @@ export async function readIssueConversationIdentity(
   db: Db,
   companyId: string,
   issueId: string,
+  runId: string,
 ): Promise<ConversationIdentityRow | null> {
   return db
     .select({
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
       // Fork: in this one read, by the index of a task's open requests. The preparation itself judges them. An outside chat has its own Retry.
-      inputWaits: sql<boolean>`${issues.originKind} <> 'chat_channel' and exists (select 1 from ${agentWakeupRequests} waits where waits.company_id = ${companyId}::uuid
-        and waits.payload->>'issueId' = ${issueId}::text and waits.status = 'deferred_issue_execution' and waits.payload->'preDispatchInputOnly' = 'true'::jsonb)`,
+      inputWaits: sql<boolean>`${issues.originKind} <> 'chat_channel' and (exists (select 1 from ${agentWakeupRequests} waits where waits.company_id = ${companyId}::uuid
+        and waits.payload->>'issueId' = ${issueId}::text and waits.status = 'deferred_issue_execution' and starts_with(waits.idempotency_key, 'continuous-unanswered:'))
+        or exists (select 1 from ${agentWakeupRequests} brought where brought.company_id = ${companyId}::uuid and brought.run_id = ${runId}::uuid
+          and (starts_with(brought.idempotency_key, 'continuous-unanswered:') or brought.payload ? 'crashStartReturned' or brought.payload#>>'{executionWait,reason}' = ${CRASH_START_WAIT})))`,
     })
     .from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
@@ -151,7 +155,7 @@ export async function loadInitialRunAttempt(params: {
         params.getSchedulingSuppression(),
         params.getRun(params.runId),
         hintedIssueId
-          ? readIssueConversationIdentity(params.db, prefetched.run.companyId, hintedIssueId)
+          ? readIssueConversationIdentity(params.db, prefetched.run.companyId, hintedIssueId, prefetched.run.id)
           : Promise.resolve(null),
         !hintedHasChatFailedRunRetryKey
           ? readWakeupActionIsFailedRunRetry(params.db, prefetched.run.wakeupRequestId)

@@ -4,6 +4,7 @@ import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQu
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import type { SavedDecision } from "./handed-back-input-authority.js";
+import { separatePersons } from "./saved-input.fork.js";
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -83,6 +84,8 @@ export async function handBackRefusedWaiterMessages(tx: Db, input: {
     // It stands for the waiter's own request, so it keeps that request's place in dispatch order.
     requestedAt, idempotencyKey: key,
   }).returning({ id: agentWakeupRequests.id });
+  // Fork: several persons can have written to the same waiting run. Each of them has a turn of his own (saved-input.fork.ts).
+  await separatePersons(tx, { companyId: run.companyId, issueId, agentId: run.agentId });
   await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: receipt!.id });
   return receipt!.id;
 }

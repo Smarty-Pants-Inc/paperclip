@@ -17,6 +17,16 @@ export function readWakeChatConversationId(contextSnapshot: unknown): string | n
   return typeof id === "string" && id.trim().length > 0 ? id : null;
 }
 
+/** Fork: whether this request holds what a failed or crashed start left saved (native-runtime/saved-input.fork.ts). It stays one when a turn that
+ * went well has released it. A start that carried several persons' messages leaves one request for each: the key of the others goes on after the
+ * run's id. What a Pause saved keeps its own place and rules. */
+export function holdsSavedInput(wake: { payload: unknown; idempotencyKey: string | null }): boolean {
+  const payload = parseObject(wake.payload), wait = parseObject(payload.executionWait), source = payload.preDispatchSourceRunId;
+  if (wait.savedAtPauseStop === true || wait.trigger === "pause_lifted") return false;
+  return typeof source === "string" && Boolean(source) && Boolean(wake.idempotencyKey?.startsWith(`continuous-unanswered:${source}`))
+    || payload.crashStartReturned != null || wait.reason === CRASH_START_WAIT;
+}
+
 function uniqueIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const seen = new Set<string>();

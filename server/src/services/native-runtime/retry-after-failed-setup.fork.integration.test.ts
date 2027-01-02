@@ -306,10 +306,15 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     }
     const answered = await press(presser);
     expect(answered.status, answered.error ?? "first press").toBe("succeeded");
-    expect(answered.nativeSessionId).not.toBe(first!.nativeSessionId);
-    expect(answered.contextSnapshot?.forceFreshSession).toBe(true);
+    // Another person's press has a turn without the saved message. Its author's own turn follows by itself (saved-input.fork.ts).
+    const runs = await t.runs(), pressed = runs[runs.findIndex(run => run.id === last.id) + 1]!;
+    expect([pressed.status, pressed.responsibleUserId, answered.responsibleUserId]).toEqual(["succeeded", presser, t.owner]);
+    expect(answered.id === pressed.id).toBe(who === "the person");
+    expect(pressed.nativeSessionId).not.toBe(first!.nativeSessionId);
+    expect(pressed.contextSnapshot?.forceFreshSession).toBe(true);
     if (who === "the person") expect(await newSessionNotes(answered)).toEqual([LOST]);
-    expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
+    expect((await t.opens()).slice(0, 2).map(open => open.event)).toEqual(["start", "start"]);
+    expect((await t.opens()).some(open => open.event === "resume" && open.thread === (first!.runnerProfileJson?.sessionCheckpoint as { providerSessionId?: string } | undefined)?.providerSessionId)).toBe(false);
     expect(await t.heard(WORDS)).toBe(1);
   }, 240_000);
 });

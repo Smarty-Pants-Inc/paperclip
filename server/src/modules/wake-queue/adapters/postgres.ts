@@ -114,6 +114,7 @@ import { withRecoveryContext } from "../../../services/recovery/status-only-cont
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  holdsSavedInput,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
@@ -2644,7 +2645,12 @@ export function createFreshIssueRunStore(
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
           : getExecutionBlocker(tx, companyId, issueId)
       );
-      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
+      // Fork: whose messages each one holds decides who takes it along, while a saved message waits (fresh-issue-run.ts).
+      const ids = !blocked && candidates.some(holdsSavedInput) ? candidates.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(isUuidLike) : [];
+      const authorOf = new Map((ids.length ? await tx.select({ id: issueComments.id, author: issueComments.authorUserId }).from(issueComments)
+        .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, ids))) : []).map(row => [row.id, row.author]));
+      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : !ids.length ? candidates
+        : candidates.map(wake => ({ ...wake, authors: queuedCommentIdsFromWakePayload(wake.payload).flatMap(id => authorOf.get(id) ?? []) })) };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);

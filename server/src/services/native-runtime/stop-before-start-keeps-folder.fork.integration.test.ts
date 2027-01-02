@@ -391,17 +391,21 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
     await draining;
     await expect.poll(async () => (await t.runs()).at(-1)!, { timeout: 30_000 }).toMatchObject({ retryOfRunId: run.id, status: "scheduled_retry" });
-    const { comment } = await anotherPersonSays("Only June, please.");
-    // The save is still refused, so the try can't have begun.
+    const { person, comment } = await anotherPersonSays("Only June, please.");
+    // The save is still refused, so the try can't have begun. It brings words that nobody has heard yet, so it takes nobody else's along, not as
+    // history either (saved-input.fork.ts). The other person has a turn of their own after it.
     const waits = (await t.runs()).at(-1)!;
     expect(waits).toMatchObject({ retryOfRunId: run.id, startedAt: null, responsibleUserId: t.owner });
-    expect(waits.contextSnapshot?.wakeCommentIds).toContain(comment);
+    expect(waits.contextSnapshot?.wakeCommentIds).not.toContain(comment);
     saved();
-    await answered("Only June, please.", 180_000);
-    const seen = await report(), last = (await t.runs()).at(-1)!;
-    expect(last, seen).toMatchObject({ id: waits.id, status: "succeeded", responsibleUserId: t.owner, nativeSessionId: first.nativeSessionId });
-    expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(1);
-    expect.soft((await t.turns()).map(turn => turn.before), seen).toEqual([0, 1]);
-    for (const words of ["Check April too.", "Only June, please."]) expect.soft(await t.heard(words), words).toBe(1);
+    const told = async () => (await t.model()).filter(entry => (entry.event === "turn" || entry.event === "steer") && entry.text!.includes("Only June, please."));
+    await expect.poll(async () => (await told()).length, { timeout: 180_000, interval: 100 }).toBeGreaterThan(0).catch(() => undefined);
+    await expect.poll(async () => (await t.runs()).at(-1)!.status, { timeout: 30_000 }).toBe("succeeded").catch(() => undefined);
+    const seen = await report();
+    expect((await t.runs()).find(one => one.id === waits.id), seen).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    const opening = (await t.turns())[1]!.text!;
+    expect.soft([opening.includes("Check April too."), opening.includes("Only June, please.")], seen).toEqual([true, false]);
+    expect.soft(await told(), seen).toHaveLength(1);
+    expect.soft(await t.db.select({ person: runIdentityContexts.responsibleUserId }).from(runIdentityContexts).where(eq(runIdentityContexts.messageId, comment)), seen).toEqual([{ person }]);
   }), 480_000);
 });

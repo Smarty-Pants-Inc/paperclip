@@ -2671,7 +2671,7 @@ export function heartbeatService(
         initialAttempt.conversationIdentity !== undefined
           ? Promise.resolve(initialAttempt.conversationIdentity)
           : dispatchIssueId && !resumingAdmittedConversationTurn
-            ? readIssueConversationIdentity(db, run.companyId, dispatchIssueId)
+            ? readIssueConversationIdentity(db, run.companyId, dispatchIssueId, run.id)
             : Promise.resolve(null),
       ]);
       if (!loadedAgent) {

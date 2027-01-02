@@ -209,9 +209,15 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     } else {
       delete continuationContext.paperclipSkillTest;
     }
+    // Fork: a run that took what a failed start saved knows what its opening has room for when the wake payload is built. Its history leaves out
+    // the rest, so it is read after that. Every other run reads both at once.
+    let openingBuilt!: (leftOut: string[]) => void;
+    const opening = new Promise<string[]>(resolve => { openingBuilt = resolve; });
+    if (parseObject(continuationContext.parkedInputTaken).runId !== run.id) openingBuilt([]);
     const executionContinuationPromise =
       issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
-        ? buildExecutionContinuation({
+        ? opening.then(leftOut => buildExecutionContinuation({
+            leftOut,
             db,
             companyId: agent.companyId,
             issueId: issueRef.id,
@@ -227,7 +233,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             ...(agent.adapterType === "paperclip_runner" ? { onNativeReadState: state => { context.nativeContinuationReadState = state; } } : {}),
           // Ours: an answer whose question or choice id holds a registered value is left out, with an id-free marker, so
           // the task keeps running (withheld-answers.ts). The wake payload awaits this same promise.
-          }).then(built => withholdUnsendableAnswers(db, built, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }))
+          })).then(built => withholdUnsendableAnswers(db, built, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }))
         : Promise.resolve(null);
     const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
       executionContinuationPromise,
@@ -241,9 +247,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         executionContinuationPromise,
         wakeCommentRows: wakeCommentsRead.value,
         // Fork (c8abfb0a): a failed start's parked messages open the turn that runs.
-        onParkedInputOpening: ({ withheldCommentIds, ...opening }) => {
-          context.parkedInputOpening = { runId: run.id, ...opening };
+        onParkedInputOpening: ({ withheldCommentIds, ...held }) => {
+          context.parkedInputOpening = { runId: run.id, ...held, ...(isConversation(issueContext) ? {} : { leftOut: withheldCommentIds }) };
           parkedWithheld = withheldCommentIds;
+          openingBuilt(withheldCommentIds);
         },
         continuationSummary: continuationSummaryValue,
         issueSummary: issueRef
@@ -263,7 +270,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         exposeLowTrustRaw,
         // Fork: no run is told how to write. A saved "on" for this setting is ignored, and no screen offers it.
         simplifiedEnglishInteractions: false,
-      }),
+      }).finally(() => openingBuilt([])),
     ]);
     if (executionContinuationRes.status === "rejected") throw executionContinuationRes.reason;
     if (paperclipWakePayloadRes.status === "rejected") throw paperclipWakePayloadRes.reason;

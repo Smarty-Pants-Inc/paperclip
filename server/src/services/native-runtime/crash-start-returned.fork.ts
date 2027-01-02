@@ -11,6 +11,7 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import type { SavedDecision } from "../saved-receipt-authority.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
+import { CRASH_START_OWED_TEXT } from "./crash-start-waiting.fork.js";
 import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
@@ -209,6 +210,32 @@ export async function returnOthersInputOfStoppedFall(db: Db, scope: { id: string
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id)));
   await queueAgain(db, { ...scope, agentId: run.agentId }, owed, answers, { executionWait: { reason: CRASH_START_WAIT, message: STOPPED_BY_OTHER_TEXT, recoveryActionId: holdId, expediteAt: now.getTime() } }, now);
   await notifyDeferredWakesForIssue(db, { companyId, issueId });
+}
+
+/** The server is about to start again after this crash, with what the fallen run carried. That start is for one person. What the run carried for
+ * others was never read, so each of them has his own waiting again, as if he had written after the fall, and has a turn of his own after that
+ * start. The messages that the start itself brings. The caller holds the task. */
+export async function keepsInputOfOnePerson(db: Db, scope: { id: string; companyId: string; issueId: string }, person: string, brought: string[], now: Date): Promise<string[]> {
+  const { companyId, issueId } = scope, ids = brought.filter(isUuidLike);
+  const written = ids.length ? await db.select({ id: issueComments.id, author: issueComments.authorUserId }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, ids))) : [];
+  const others = new Set(written.filter(comment => comment.author && comment.author !== person).map(comment => comment.id));
+  if (!others.size || others.size === ids.length) return brought;
+  const [run] = await db.select({ agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot,
+    dispatched: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb, false)` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id))).for("update");
+  if (!run || run.dispatched || !await runFellOpeningConversation(db, { companyId, runId: scope.id })) return brought;
+  const waiting = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+    eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+  const saved = new Set(waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+  const back = (await unreadMessagesOf(db, { companyId, issueId, agentId: run.agentId, context: run.context }, saved)).filter(comment => others.has(comment.id));
+  if (back.length) {
+    // That run gave them to nobody, so naming them proves no delivery (queued-comment-delivery.ts).
+    await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"crashInputReturned":true}'::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id)));
+    await queueAgain(db, { ...scope, agentId: run.agentId }, back, [], { executionWait: { reason: CRASH_START_WAIT, message: CRASH_START_OWED_TEXT } }, now);
+  }
+  return brought.filter(id => !back.some(comment => comment.id === id) && !(others.has(id) && saved.has(id)));
 }
 
 /** Whether this request came back in that way and has had no turn since. Only it names the hold beside this reason. */

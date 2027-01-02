@@ -3,6 +3,7 @@ import { heldAndNotSettled } from "./question-response-delivery.js";
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  activityLog,
   agentWakeupRequests,
   heartbeatRuns,
   heartbeatRunEvents,
@@ -354,6 +355,8 @@ export async function buildExecutionContinuation(input: {
   /** Native-only preparation metadata, never serialized into the model prompt. */
   onNativeReadState?: (state: NativeContinuationReadState) => void;
   onHistoryExclusions?: (ids: ReadonlySet<string>) => void;
+  /** Fork: what this run took from a failed start and its opening has no room for. It is not this turn's. */
+  leftOut?: readonly string[];
 }): Promise<ExecutionContinuationEnvelope> {
   const { db, companyId, issueId } = input;
   const [issue] = await db
@@ -372,7 +375,8 @@ export async function buildExecutionContinuation(input: {
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
   // A check before admission has no run yet. At dispatch use one history boundary for the turn and its hand-over.
   const left: HistoryExclusions = input.runId ? await historyExclusions(db, { companyId, issueId, agentId: input.agentId, runId: input.runId,
-    leavesWaitingMessages: input.context.leavesWaitingMessages === true, taken: input.context.parkedInputTaken }) : new Set<string>();
+    leavesWaitingMessages: input.context.leavesWaitingMessages === true, ownTurns: !issue.conversationAgentId && issue.originKind !== "chat_channel",
+    taken: input.context.parkedInputTaken, leftOut: input.leftOut }) : new Set<string>();
   input.onHistoryExclusions?.(left);
   const allRows = await db
     .select()
@@ -384,7 +388,6 @@ export async function buildExecutionContinuation(input: {
       ),
     )
     .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
-  const rows = left.size ? allRows.filter(row => !left.has(row.id)) : allRows;
   const interactions = await db
     .select({ ...getTableColumns(issueThreadInteractions), withheld: heldAndNotSettled,
       result: sql<typeof issueThreadInteractions.$inferSelect.result>`case when ${heldAndNotSettled}
@@ -467,17 +470,29 @@ export async function buildExecutionContinuation(input: {
   // Fork: a source run can name what waits for its own turn as well: a fallen run that carried the words of several people gave them all back.
   const waits = (id: string) => left.has(id) && allRows.some(row => row.id === id);
   const sourceOrigins = continuationOriginCommentIds(sourceRun?.context);
+  // Fork: only a start after a crash refuses to name a waiting message that it did not copy (below). Any other run that names one brings it itself.
+  // A card brings nothing: it only remembers what was on the task when it was asked. What of that still waits stays out, for its author's own turn.
+  if (input.context.leavesWaitingMessages !== true) {
+    for (const id of continuationOriginCommentIds(input.context))
+      if (!sourceOrigins.includes(id) && !input.leftOut?.includes(id) && left.waiting?.delete(id)) left.delete(id);
+  }
+  const ofTheCard = [...recordedOrigins.filter(id => !inheritedForeignIds.has(id)), ...(triggerInteraction?.sourceCommentId ? [triggerInteraction.sourceCommentId] : [])]
+    .filter(id => !left.waiting?.has(id));
+  // Nor does it need one that its author has taken back since. Its row is gone, and the task says so.
+  const gone = ofTheCard.filter(id => !allRows.some(row => row.id === id));
+  const takenBack = gone.length ? (await db.select({ id: sql<string>`${activityLog.details}->>'commentId'` }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
+    eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.queued_comment_discarded"),
+    inArray(sql<string>`${activityLog.details}->>'commentId'`, gone)))).map(row => row.id) : [];
+  const rows = left.size ? allRows.filter(row => !left.has(row.id)) : allRows;
   // The storage retry copies its source's origins. A message returned to the queue in between still waits for its own turn.
   // A person's new message can join that retry and give it another reason. What it copied and still waits is left out then too.
   const storageRetry = input.context.wakeReason === STORAGE_UNAVAILABLE_RETRY.wakeReason && sourceRunId === input.context.retryOfRunId;
   const originCommentIds = [
     ...new Set([
-      ...continuationOriginCommentIds(input.context).filter(id => !((storageRetry || left.waiting?.has(id)) && waits(id) && sourceOrigins.includes(id))),
+      ...continuationOriginCommentIds(input.context).filter(id => !input.leftOut?.includes(id) &&
+        !((storageRetry || left.waiting?.has(id)) && waits(id) && sourceOrigins.includes(id))),
       ...sourceOrigins.filter(id => !waits(id)),
-      ...recordedOrigins.filter(id => !inheritedForeignIds.has(id)),
-      ...(triggerInteraction?.sourceCommentId
-        ? [triggerInteraction.sourceCommentId]
-        : []),
+      ...ofTheCard.filter(id => !takenBack.includes(id)),
     ]),
   ];
   // Missing source rows cannot silently become a claim of complete context.
@@ -1130,6 +1145,10 @@ export async function buildExecutionContinuation(input: {
       eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`));
     const waitingCards = new Set(waiting.map(wake => queuedInteractionId(wake.payload)));
+    visibleInteractions = interactions.filter(row => row === triggerInteraction || !waitingCards.has(row.id));
+  } else if (left.requests?.length && interactions.length) {
+    // Fork: the same for the person whose saved message comes first.
+    const waitingCards = new Set(left.requests.map(queuedInteractionId));
     visibleInteractions = interactions.filter(row => row === triggerInteraction || !waitingCards.has(row.id));
   }
   return {
