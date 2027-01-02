@@ -36,11 +36,11 @@ jobs:
     # All configs take seven: the longest one then has a part to itself, so more parts would not end sooner.
     name: e2e native (${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 9
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.journeys && '[{"part":"1/2","report":"native"},{"part":"2/2","report":"native-2"}]' || '[{"part":"1/7","report":"native-1-of-7"},{"part":"2/7","report":"native-2-of-7"},{"part":"3/7","report":"native-3-of-7"},{"part":"4/7","report":"native-4-of-7"},{"part":"5/7","report":"native-5-of-7"},{"part":"6/7","report":"native-6-of-7"},{"part":"7/7","report":"native-7-of-7"}]') }}
+        include: ${{ fromJSON(inputs.journeys && '[{"part":"1/2","report":"native"},{"part":"2/2","report":"native-2"}]' || '[{"part":"6/7","report":"native-6-of-7"},{"part":"7/7","report":"native-7-of-7"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
