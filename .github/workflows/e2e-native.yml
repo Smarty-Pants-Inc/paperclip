@@ -32,14 +32,15 @@ concurrency:
 
 jobs:
   e2e_native:
-    # The journeys before a merge are in two parts, on a machine each. The count knows the names and wants every config's end.
-    name: e2e native${{ inputs.journeys && format(' ({0})', matrix.part) || '' }}
+    # In parts, on a machine each. The journeys before a merge take two: the count knows the names and wants every config's end.
+    # All configs take seven: the longest one then has a part to itself, so more parts would not end sooner.
+    name: e2e native (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(inputs.journeys && '["1/2","2/2"]' || '["1/1"]') }}
+        include: ${{ fromJSON(inputs.journeys && '[{"part":"1/2","report":"native"},{"part":"2/2","report":"native-2"}]' || '[{"part":"1/7","report":"native-1-of-7"},{"part":"2/7","report":"native-2-of-7"},{"part":"3/7","report":"native-3-of-7"},{"part":"4/7","report":"native-4-of-7"},{"part":"5/7","report":"native-5-of-7"},{"part":"6/7","report":"native-6-of-7"},{"part":"7/7","report":"native-7-of-7"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -291,14 +292,46 @@ jobs:
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs --part=${{ matrix.part }} ${{ inputs.journeys && '--journeys' || '' }}
+        run: node scripts/native-e2e.mjs --part=${{ matrix.part }} --ended="$RUNNER_TEMP/ended/${{ matrix.report }}.jsonl" ${{ inputs.journeys && '--journeys' || '' }}
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
         with:
-          name: playwright-report-native${{ strategy.job-index > 0 && '-2' || '' }}
+          name: playwright-report-${{ matrix.report }}
           path: |
             tests/e2e/playwright-report/
             tests/e2e/test-results/
           retention-days: 14
+
+      - name: Keep which configs ended
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: ${{ always() && !inputs.journeys }}
+        with:
+          name: ended-${{ matrix.report }}
+          path: ${{ runner.temp }}/ended/
+          retention-days: 14
+          overwrite: true
+
+  # A part that was cut off or never started ends as "cancelled" and names nothing.
+  # Before a merge the count asks for every config's end itself.
+  every_config_ended:
+    name: every native config ended
+    needs: [e2e_native]
+    if: ${{ always() && !inputs.journeys }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch what the parts wrote down
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: ended-native-*
+          path: ${{ runner.temp }}/ended
+
+      - name: Every config of the list ended in one part
+        run: node scripts/native-e2e.mjs --whole="$RUNNER_TEMP/ended"
