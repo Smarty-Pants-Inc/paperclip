@@ -147,6 +147,8 @@ export type AssignedWorkFacts = {
     updatedAt: Date;
     /** When the task was created; a task that never ran settles from it. */
     createdAt?: Date | null;
+    /** Fork: for a task that its assignee has yet to run, until when its assigner's own wake may still come. */
+    assignerWakeDueBy?: Date | null;
     /** Owner of the agent's declared unblock action, when it declared one. */
     unblockOwner: { agentId: string } | { userId: string } | "board" | null;
     monitorNextCheckAt: Date | null;
@@ -442,7 +444,10 @@ function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = f
  * new assignment, the dependency wake follows a resolved blocker. Each grants
  * SETTLING_GRACE_MS from its own event; routine touches (comments, reads,
  * labels) never count. A held controller lease can extend the run's window,
- * but never past SETTLING_MAX_MS after the run ended. */
+ * but never past SETTLING_MAX_MS after the run ended.
+ * Fork: a task can also be assigned, or handed over, long after it was
+ * created. Until its assignee runs it, it has the short wait of
+ * `assignerWakeDueBy`, once for each assignment. */
 function settlingUntil(facts: AssignedWorkFacts, now: Date): Date | null {
   const run = facts.latestRun;
   const candidates: number[] = [];
@@ -454,6 +459,7 @@ function settlingUntil(facts: AssignedWorkFacts, now: Date): Date | null {
   }
   // A task that never ran: its assignment was just created.
   if (!run && facts.issue.createdAt) candidates.push(facts.issue.createdAt.getTime() + SETTLING_GRACE_MS);
+  if (facts.issue.assignerWakeDueBy) candidates.push(facts.issue.assignerWakeDueBy.getTime());
   if (facts.lastBlockerResolvedAt) candidates.push(facts.lastBlockerResolvedAt.getTime() + SETTLING_GRACE_MS);
   if (!candidates.length) return null;
   const until = Math.max(...candidates);
@@ -527,6 +533,11 @@ export function continuationAllowance(recent: Date[], now: Date = new Date(), sp
 
 /** Activity text while a continuation is being admitted, and when admission refused it. */
 export const CONTINUATION_PENDING_MESSAGE = "Starting this task again automatically after an interruption.";
+/** Fork: the same when the task's last run, if it had one, was not its assignee's: no interruption is known. */
+export const FIRST_START_PENDING_MESSAGE = "Starting this task automatically.";
+export const FIRST_START_MESSAGE = "Started automatically. Nothing was running or scheduled, so Paperclip queued the task for its agent.";
+export const FIRST_START_REFUSED_MESSAGE =
+  "Paperclip tried to start this task automatically, but it could not start yet. It will try again shortly.";
 export const CONTINUATION_REVIEW_MESSAGE =
   "Returned to review automatically after an interruption. Nothing needed you, so the review picks up where it stopped.";
 export const CONTINUATION_REFUSED_MESSAGE =

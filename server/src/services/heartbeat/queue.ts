@@ -24,6 +24,7 @@ import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { redirectRefusal, refusalIntent } from "../recovery/continuation-refusal-relay.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
+import { taskStartedSince } from "../recovery/task-first-run.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { activeNativeMonitorRun, monitorHeldByAnotherTask } from "./issue-monitor-deferral.js";
@@ -7048,6 +7049,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
             )).limit(1).then(rows => rows.length > 0)
           )) return skippedWake("successor_already_exists");
+          // Fork: a sweep starts a task that its assignee has yet to run. Every server sweeps it at the same moment, and its
+          // assigner's wake can land after the sweep's last read, so what the sweep read is asked again under the issue lock.
+          if (issueStateGuard?.newestRunId !== undefined && await taskStartedSince(tx as unknown as Db,
+            { companyId: issue.companyId, issueId: issue.id, newestRunId: issueStateGuard.newestRunId })) {
+            issueStateGuard.onOvertaken?.();
+            return skippedWake("started_by_another_wake");
+          }
           if (
             issueStateGuard &&
             (!issueStateGuard.statuses.includes(issue.status) ||
