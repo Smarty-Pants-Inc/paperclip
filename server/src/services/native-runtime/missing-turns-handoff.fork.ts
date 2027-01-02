@@ -4,6 +4,7 @@
 import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { cutTurnRecord } from "./cut-turn-record.fork.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { lastSavedTurnNotice, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { buildNativeSessionHandoff } from "./native-session-handoff.js";
@@ -78,5 +79,7 @@ export async function missingTurnsHandoff(db: Db, { companyId, runId }: { compan
     const { tellPersonOfMissingTurns } = await import("./last-saved-turn.fork.js");
     await tellPersonOfMissingTurns(db, { companyId: run.companyId, issueId: run.issueId, runId }, pin);
   }
-  return [await lastSavedTurnNotice(db, from), said].filter(Boolean).join("\n\n");
+  // A turn that was never accepted has no record. The others' is there, whatever became of the sandbox.
+  const record = pin.sandbox === "unconfirmed" ? null : await cutTurnRecord(db, { companyId, runId, cut: pin.lostRunId, remembered: pin.savedRunId });
+  return [[await lastSavedTurnNotice(db, from), record].filter(Boolean).join(" "), said].filter(Boolean).join("\n\n");
 }
