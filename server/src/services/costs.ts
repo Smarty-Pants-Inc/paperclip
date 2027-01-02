@@ -271,24 +271,6 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
               AND ${issues.harnessKind} IS NULL
           `;
 
-      const cteSeedText = options.excludeRoot
-        ? sql`
-            SELECT (${issues.id})::text AS id
-            FROM ${issues}
-            WHERE ${issues.companyId} = ${companyId}
-              AND ${issues.parentId} = ${issueId}
-              AND ${issues.hiddenAt} IS NULL
-              AND ${issues.harnessKind} IS NULL
-          `
-        : sql`
-            SELECT (${issues.id})::text AS id
-            FROM ${issues}
-            WHERE ${issues.companyId} = ${companyId}
-              AND ${issues.id} = ${issueId}
-              AND ${issues.hiddenAt} IS NULL
-              AND ${issues.harnessKind} IS NULL
-          `;
-
       const issueTreeCondition = sql<boolean>`
         ${issues.id} IN (
           WITH RECURSIVE issue_tree(id) AS (
@@ -305,34 +287,62 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         )
       `;
 
+      // Walk the tree first, then read only its runs. A run belongs to a task
+      // by its context or by an activity entry; each branch probes its own index
+      // (`heartbeat_runs_company_ctx_issue_created_idx`,
+      // `activity_log_company_entity_created_idx`). `OFFSET 0` keeps the lateral
+      // probes: the planner can't size a recursive tree and would otherwise hash
+      // it against every run of the company. `UNION` counts a run once.
       const runSummarySql = sql`
         WITH RECURSIVE issue_tree(id) AS (
-          ${cteSeedText}
-          UNION ALL
-          SELECT (${childIssues.id})::text
-          FROM ${issues} ${childIssues}
-          JOIN issue_tree ON (${childIssues.parentId})::text = issue_tree.id
-          WHERE ${childIssues.companyId} = ${companyId}
-            AND ${childIssues.hiddenAt} IS NULL
-            AND ${childIssues.harnessKind} IS NULL
+          ${cteSeed}
+          UNION
+          SELECT next_child.id
+          FROM issue_tree
+          CROSS JOIN LATERAL (
+            SELECT ${childIssues.id} AS id
+            FROM ${issues} ${childIssues}
+            WHERE ${childIssues.companyId} = ${companyId}
+              AND ${childIssues.parentId} = issue_tree.id
+              AND ${childIssues.hiddenAt} IS NULL
+              AND ${childIssues.harnessKind} IS NULL
+            OFFSET 0
+          ) next_child
+        ), tree_runs(id) AS (
+          SELECT context_run.id
+          FROM issue_tree
+          CROSS JOIN LATERAL (
+            SELECT ${heartbeatRuns.id} AS id
+            FROM ${heartbeatRuns}
+            WHERE ${heartbeatRuns.companyId} = ${companyId}
+              AND (${heartbeatRuns.contextSnapshot} ->> 'issueId') = issue_tree.id::text
+            OFFSET 0
+          ) context_run
+          UNION
+          SELECT activity_run.id
+          FROM issue_tree
+          CROSS JOIN LATERAL (
+            SELECT ${activityLog.runId} AS id
+            FROM ${activityLog}
+            WHERE ${activityLog.companyId} = ${companyId}
+              AND ${activityLog.entityType} = 'issue'
+              AND ${activityLog.entityId} = issue_tree.id::text
+              AND ${activityLog.runId} IS NOT NULL
+            OFFSET 0
+          ) activity_run
         )
         SELECT
-          count(distinct ${heartbeatRuns.id})::int AS "runCount",
-          coalesce(sum(extract(epoch from (coalesce(${heartbeatRuns.finishedAt}, now()) - ${heartbeatRuns.startedAt})) * 1000), 0)::double precision AS "runtimeMs"
-        FROM ${heartbeatRuns}
-        WHERE ${heartbeatRuns.companyId} = ${companyId}
-          AND ${heartbeatRuns.startedAt} IS NOT NULL
-          AND (
-            ${heartbeatRuns.contextSnapshot} ->> 'issueId' IN (SELECT id FROM issue_tree)
-            OR EXISTS (
-              SELECT 1
-              FROM ${activityLog}
-              JOIN issue_tree ON ${activityLog.entityId} = issue_tree.id
-              WHERE ${activityLog.companyId} = ${companyId}
-                AND ${activityLog.entityType} = 'issue'
-                AND ${activityLog.runId} = ${heartbeatRuns.id}
-            )
-          )
+          count(*)::int AS "runCount",
+          coalesce(sum(extract(epoch from (coalesce(tree_run.finished_at, now()) - tree_run.started_at)) * 1000), 0)::double precision AS "runtimeMs"
+        FROM tree_runs
+        CROSS JOIN LATERAL (
+          SELECT ${heartbeatRuns.startedAt} AS started_at, ${heartbeatRuns.finishedAt} AS finished_at
+          FROM ${heartbeatRuns}
+          WHERE ${heartbeatRuns.id} = tree_runs.id
+            AND ${heartbeatRuns.companyId} = ${companyId}
+            AND ${heartbeatRuns.startedAt} IS NOT NULL
+          OFFSET 0
+        ) tree_run
       `;
 
       // Run cost-event aggregation and run-duration aggregation in parallel.
