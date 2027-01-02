@@ -746,9 +746,9 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     // The line is written beside the run's start, not by it.
     await expect.poll(() => plainReason(t, second.row.id), { timeout: 10_000 }).toBe(ending.reason);
     expect(toldAbout(second)).toBeNull();
-    // The agent is told the same, and only then.
-    const told = JSON.stringify(second.turn!.message).includes("the last turn of the one before could not be saved");
-    expect(told).toBe(ending.reason?.startsWith("your last turn could not be saved") === true);
+    // This agent has no AI connection, so it may not know of the conversation before, and is not told why this one is new. The agent that
+    // may know, and is told, is in previous-session.fork.integration.test.ts.
+    expect(JSON.stringify(second.turn!.message)).not.toContain("Why this conversation is new");
   }, 120_000);
 
   it("the task given to the same agent again keeps the conversation", async () => {
