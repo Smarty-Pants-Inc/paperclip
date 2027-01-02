@@ -31,6 +31,9 @@ export function createFreshSessionStartNotice(db: Db, binding: {
       prior: { id: string } | undefined, legacy: () => Promise<void>,
       onPublication: (publication: ActivityPublication | null) => void,
     ): Promise<void> {
+      // A first-turn import bootstraps a new Runner but the provider reopened
+      // the existing conversation. Do not announce a reset on the task.
+      if (run.runnerProfileJson?.historyRecovery === "store" && run.runnerProfileJson.historyFirstTurn) return;
       // Unnamed starts keep Paperclip's byte-unchanged writer; named starts use
       // v6's shared writer. Both run under the caller's same issue lock/transaction.
       // Fork: the saved conversation was selected and lost only at the start of the program, so the selection named nothing.

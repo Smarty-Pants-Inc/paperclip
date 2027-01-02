@@ -24,7 +24,9 @@ const sum = (bytes: Buffer | string) => createHash("sha256").update(bytes).diges
 
 // One writer snapshot, not a moving /next followed by an unpinned list. The origin and read credential
 // come only from the server. The writer must authorize the successor and guarantee chapter handover.
-async function snapshot(input: StoreClaim, signal: AbortSignal): Promise<Snapshot | null> {
+type Reader = Pick<StoreClaim, "companyId" | "agentId" | "issueId" | "runId" | "normalizedSessionId" | "providerSessionId">;
+
+async function snapshot(input: Reader, signal: AbortSignal): Promise<Snapshot | null> {
   const token = process.env.PAPERCLIP_PI_HISTORY_READER_TOKEN, writer = process.env.PAPERCLIP_PI_HISTORY_WRITER_URL;
   if (!token || !writer) return null;
   const origin = new URL(writer);
@@ -43,19 +45,32 @@ async function snapshot(input: StoreClaim, signal: AbortSignal): Promise<Snapsho
 }
 
 async function verifiedTail(input: StoreClaim, backupRoot: string, directory: string) {
-  const { pin, providerSessionId, normalizedSessionId, save } = input;
+  const { pin, providerSessionId, normalizedSessionId } = input;
   const signal = AbortSignal.timeout(10_000);
   const saved = await savedPiHistory({ root: backupRoot, normalizedSessionId, providerSessionId, signal });
   if (saved.bytes >= MAX_BYTES) return null;
   const prefix = await readFile(join(backupRoot, "runner", directory, "session.jsonl"), { signal });
   if (prefix.length !== saved.bytes || prefix.at(-1) !== 10) return null;
+  return verifyChain(input, pin, signal, { saved, prefix, save: input.save });
+}
+
+// The same bounded read and receipt chain for both cases. With no local prefix the
+// first line must be this Pi session's header, and every byte must be from the cut.
+export async function firstTurnHistory(input: Reader & { lostRunId: string }, signal: AbortSignal) {
+  return verifyChain(input, input, signal);
+}
+
+async function verifyChain(input: Reader, pin: { lostRunId: string; openingRunIds?: string[] }, signal: AbortSignal,
+  local?: { saved: Awaited<ReturnType<typeof savedPiHistory>>; prefix: Buffer; save: Record<string, unknown> }) {
+  const { normalizedSessionId, providerSessionId } = input;
+  const { saved, prefix, save } = local ?? { saved: { bytes: 0, sha256: sum("") }, prefix: Buffer.alloc(0), save: { sessionId: providerSessionId } as Record<string, unknown> };
   const tip = await snapshot(input, signal);
   if (!tip || tip.chapter !== true || tip.companyId !== input.companyId || tip.agentId !== input.agentId || tip.issueId !== input.issueId
     || tip.successorRunId !== input.runId || tip.sessionId !== providerSessionId || tip.normalizedSessionId !== normalizedSessionId
     || tip.runId !== pin.lostRunId || !Number.isSafeInteger(tip.end) || tip.end <= saved.bytes || tip.end > MAX_BYTES
     || !Array.isArray(tip.pieces) || tip.pieces.length > 16_384) return null;
   const bytes = Buffer.alloc(tip.end), hash = createHash("sha256");
-  let end = 0, through = hash.copy().digest("hex"), part = 0, reachedSave = false;
+  let end = 0, through = hash.copy().digest("hex"), part = 0, reachedSave = !local;
   for (const piece of tip.pieces) {
     if (piece.start !== end || !Number.isSafeInteger(piece.end) || piece.end < end || piece.end > tip.end
       || piece.prefixSha256 !== through || typeof piece.dataBase64 !== "string" || !Number.isSafeInteger(piece.part) || piece.part < 1
@@ -85,21 +100,29 @@ async function verifiedTail(input: StoreClaim, backupRoot: string, directory: st
   // The chain proves bytes, not Pi entry identity or order. Fall back on ambiguity.
   const ids = new Set<string>();
   const known = new TextDecoder("utf-8", { fatal: true }).decode(prefix.subarray(0, -1));
-  for (const line of known.split("\n")) {
+  for (const line of known ? known.split("\n") : []) {
     const entry = JSON.parse(line);
     if (entry.type === "session") continue;
     if (typeof entry.id !== "string" || !entry.id || ids.has(entry.id)) return null;
     ids.add(entry.id);
   }
   let userEntries = 0;
-  for (const line of new TextDecoder("utf-8", { fatal: true }).decode(tail.subarray(0, -1)).split("\n")) {
+  const lines = new TextDecoder("utf-8", { fatal: true }).decode(tail.subarray(0, -1)).split("\n");
+  if (!local) {
+    const header = JSON.parse(lines.shift()!);
+    if (header?.type !== "session" || header.id !== providerSessionId || header.version !== 3) return null;
+  }
+  let leaf: string | null = null;
+  for (const line of lines) {
     const entry = JSON.parse(line);
     if (entry?.type === "message" && entry.message?.role === "user" && entry.message.content?.length) userEntries++;
     if (typeof entry?.type !== "string" || entry.type === "session"
       || typeof entry.id !== "string" || !entry.id || ids.has(entry.id)
-      || entry.parentId !== null && !ids.has(entry.parentId)) return null;
+      || entry.parentId !== null && !ids.has(entry.parentId) || !local && entry.parentId !== leaf) return null;
+    leaf = entry.id;
     ids.add(entry.id);
   }
+  if (!local && !userEntries) return null;
   return { tail, saved, end, through, userEntries, place: { ...save, runId: tip.runId, part, receiptVersionId: tip.receiptVersionId } };
 }
 

@@ -246,6 +246,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    mayImportFirstTurn?: boolean;
     configFreshness?: Record<string, unknown>;
     /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
@@ -1101,6 +1102,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         : (run.runnerInstanceId ?? randomUUID());
     let nativeSessionId =
       run.nativeSessionId ?? resumableTaskSessionId ?? randomUUID();
+    let firstTurn: Awaited<ReturnType<typeof import("../native-runtime/first-turn-from-store.fork.js")["firstTurnFromStore"]>> = null;
     let nativeResumeCheckpoint: ReturnType<
       typeof rebindNativeSessionCheckpoint
     > = null;
@@ -1600,6 +1602,21 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         nativeRunnerInstanceId = randomUUID();
       }
       nativeSessionId = selectedNativeExecution.normalizedSessionId;
+      if (process.env.PAPERCLIP_PI_HISTORY_FROM_STORE === "1" && input.session.mayImportFirstTurn && run.retryOfRunId
+        && !nativeResumeCheckpoint && !run.nativeSessionId && !nativeReviewRequest && !runOptions.nativeRestartRecovery
+        && nativeExecution.provider.kind === "pi_rpc" && !interactionResponses.length && context.previousRunId === run.retryOfRunId) {
+        const { firstTurnFromStore, FIRST_TURN_NOTICE } = await import("../native-runtime/first-turn-from-store.fork.js");
+        firstTurn = await firstTurnFromStore(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id,
+          context, lostRunId: run.retryOfRunId, target: executionTarget, inspect: input.workspace.inspectLease, signal: input.workspace.signal })
+          .catch(() => { input.workspace.signal?.throwIfAborted(); return null; });
+        if (firstTurn) {
+          nativeSessionId = firstTurn.pin.sessionId;
+          nativeRunnerInstanceId = randomUUID();
+          nativeExecution = buildExecution({ normalizedSessionId: nativeSessionId, resumedSession: true });
+          getNativeFreshSessionHandoff = async () => FIRST_TURN_NOTICE;
+          brandNewNativeSession = false;
+        }
+      }
     }
     if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
@@ -1695,6 +1712,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
+      if (firstTurn && (lockedProfile.historyRecovery !== "first"
+        || parseObject(lockedProfile.historyFirstTurn).lostRunId !== firstTurn.pin.lostRunId
+        || !await firstTurn.recheck(tx as unknown as Db))) throw new Error("native_history_selection_changed");
       const openingWitness = lockedProfile.nativeExecutionInput ? null
         : await originalOpeningWitness(tx as unknown as Db, openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null);
       const [runtimeSkillPreservation, persistedNativeSessionId] = await Promise.all([
@@ -1709,11 +1729,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           restoringCheckpoint: nativeResumeCheckpoint !== null,
         })),
       ]);
-      freshSelection.capture(lockedRun, previousNativeRun, nativeResumeCheckpoint, lockedProfile, persistedNativeExecutionInput, persistedNativeSessionId);
+      // We kept the provider conversation, not the old process or its authority.
+      const inheritedRun = firstTurn ? null : previousNativeRun;
+      freshSelection.capture(lockedRun, previousNativeRun, nativeResumeCheckpoint ?? firstTurn?.pin ?? null,
+        lockedProfile, persistedNativeExecutionInput, persistedNativeSessionId);
       // TEST build only (tracker #4605): display IDs never become resume inputs.
       try {
         const priorNativeSessionId = requestedNativeSessionId ?? (isNativeSessionId(run.sessionIdBefore) ? run.sessionIdBefore : null);
-        if (!nativeResumeCheckpoint && lockedProfile.sessionCheckpoint == null && priorNativeSessionId) {
+        if (!firstTurn && !nativeResumeCheckpoint && lockedProfile.sessionCheckpoint == null && priorNativeSessionId) {
           warnNativeCheckpointNotAccepted("profile_checkpoint", run.id, priorNativeSessionId, "present", "missing");
           if (!taskResumeSessionId) {
             // No extra caller argument: an absent row and an unusable pointer are indistinguishable here.
@@ -1763,6 +1786,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             runnerProfileJson: {
               ...nativeRuntimeResolution.profile,
               ...lockedProfile,
+              ...firstTurn?.profile,
               ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
               ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
               nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId
@@ -1809,9 +1833,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               ...(typeof lockedProfile.inheritedProcessIdentityRunId === "string"
                 ? { inheritedProcessIdentityRunId: lockedProfile.inheritedProcessIdentityRunId }
                 : lockedRun.processPid == null && lockedRun.processGroupId == null && lockedRun.processStartedAt == null
-                  && previousNativeRun?.nativeSessionId === nativeSessionId
-                  && (previousNativeRun.processPid != null || previousNativeRun.processGroupId != null)
-                  ? { inheritedProcessIdentityRunId: previousNativeRun.id }
+                  && inheritedRun?.nativeSessionId === nativeSessionId
+                  && (inheritedRun.processPid != null || inheritedRun.processGroupId != null)
+                  ? { inheritedProcessIdentityRunId: inheritedRun.id }
                   : {}),
               nativeResourceDisposition: providerResourceDispositionForRun,
               nativeToolContractFingerprint:
@@ -1840,32 +1864,32 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                   : {}),
             },
             runnerInstanceId:
-              previousNativeRun?.runnerInstanceId &&
-              persistedNativeSessionId === previousNativeRun.nativeSessionId
-                ? previousNativeRun.runnerInstanceId
+              inheritedRun?.runnerInstanceId &&
+              persistedNativeSessionId === inheritedRun.nativeSessionId
+                ? inheritedRun.runnerInstanceId
                 : lockedRun.nativeSessionId !== persistedNativeSessionId
                   ? nativeRunnerInstanceId
                   : (lockedRun.runnerInstanceId ?? nativeRunnerInstanceId),
             nativeSessionId: persistedNativeSessionId,
             processPid:
               lockedRun.processPid ??
-              (previousNativeRun?.nativeSessionId === nativeSessionId
-                ? previousNativeRun.processPid
+              (inheritedRun?.nativeSessionId === nativeSessionId
+                ? inheritedRun.processPid
                 : null),
             processGroupId:
               lockedRun.processGroupId ??
-              (previousNativeRun?.nativeSessionId === nativeSessionId
-                ? previousNativeRun.processGroupId
+              (inheritedRun?.nativeSessionId === nativeSessionId
+                ? inheritedRun.processGroupId
                 : null),
             processStartedAt:
               lockedRun.processStartedAt ??
-              (previousNativeRun?.nativeSessionId === nativeSessionId
-                ? previousNativeRun.processStartedAt
+              (inheritedRun?.nativeSessionId === nativeSessionId
+                ? inheritedRun.processStartedAt
                 : null),
             ...(crossProcessWorkEnabled() && lockedRun.processPid == null && lockedRun.processGroupId == null
-              && lockedRun.processStartedAt == null && previousNativeRun?.nativeSessionId === nativeSessionId
+              && lockedRun.processStartedAt == null && inheritedRun?.nativeSessionId === nativeSessionId
               ? { processHostHash: sql<string | null>`(select predecessor.process_host_hash from ${heartbeatRuns} predecessor
-                where predecessor.id = ${previousNativeRun.id})` } : {}),
+                where predecessor.id = ${inheritedRun.id})` } : {}),
             nativeIssueId: lockedRun.nativeIssueId ?? issueRef.id,
             driverKind:
               lockedRun.driverKind ??

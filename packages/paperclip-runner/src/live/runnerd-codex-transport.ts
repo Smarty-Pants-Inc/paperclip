@@ -2182,6 +2182,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   acpxPermissionMode?: NativeAcpxPermissionMode;
   acpxMode?: string;
   piRpcModel?: string;
+  /** First-turn import into a new authority. Never used for rotation or attachment. */
+  piImportSessionId?: string;
   piRpcThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   piThinkingLevel?: "off" | "low" | "high" | "max";
   claudeEffort?: "low" | "medium" | "high" | "xhigh" | "max";
@@ -8084,6 +8086,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const prepared = await this.#prepareLaunch(params, identity, dynamicTools);
     this.#startupSteps?.end();
     const { runAttachTemplate, preparedLaunch } = prepared;
+    if (this.options.piImportSessionId) {
+      const profile = record(runAttachTemplate.provider);
+      if (profile.kind !== "pi_rpc" || profile.provider !== "pi_rpc" || this.options.resumeProviderSession
+        || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(this.options.piImportSessionId)) {
+        throw new Error("pi_import_identity_invalid");
+      }
+      profile.providerSessionId = this.options.piImportSessionId;
+    }
     this.#runAttachTemplate = structuredClone(runAttachTemplate);
     if (unclaimedBootstrap) {
       core.replaceUnclaimedBootstrapAttachTemplate(

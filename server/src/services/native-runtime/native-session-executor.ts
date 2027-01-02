@@ -10041,6 +10041,24 @@ export async function migrateRunnerdStateRootForExecution(
   return { binding, priorOwnerRetired };
 }
 
+async function firstTurnImport({ db, execution, runnerExecutionTarget: target, restartRecovery }: {
+  db: Db; execution: NativeExecutionInput; runnerExecutionTarget?: AdapterExecutionTarget | null; restartRecovery?: NativeRestartRecoveryClaim;
+}) {
+  if (process.env.PAPERCLIP_PI_HISTORY_FROM_STORE !== "1" || execution.provider.kind !== "pi_rpc" || restartRecovery
+    || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask) return;
+  const { companyId, agentId, issueId, runId } = execution.binding;
+  const [first] = await db.select({ pin: sql<{ lostRunId: string; providerSessionId: string; sha256: string }>`${heartbeatRuns.runnerProfileJson}->'historyFirstTurn'` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, nativeSessionKey(execution)), eq(heartbeatRuns.status, "running"),
+      sql`${heartbeatRuns.runnerProfileJson}->>'historyRecovery' = 'store'
+        and ${heartbeatRuns.runnerProfileJson}#>>'{historyFirstTurn,sessionId}' = ${heartbeatRuns.nativeSessionId}::text
+        and ${heartbeatRuns.runnerProfileJson}#>>'{historyFirstTurn,lostRunId}' = ${heartbeatRuns.retryOfRunId}::text
+        and ${heartbeatRuns.runnerProfileJson}#>>'{historyContinueAfter,runId}' = ${heartbeatRuns.retryOfRunId}::text
+        and ${heartbeatRuns.runnerProfileJson}#>>'{historyFirstTurn,providerSessionId}' = ${heartbeatRuns.runnerProfileJson}#>>'{historyContinueAfter,sessionId}'
+        and ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' is null`)).limit(1);
+  return first?.pin;
+}
+
 async function migrateRunnerdStateRoot(input: {
   db: Db;
   execution: NativeExecutionInput;
@@ -10166,6 +10184,15 @@ async function migrateRunnerdStateRoot(input: {
       });
     }
     const identity = readRunnerdDurableIdentity(scoped);
+    // The cut left a journal on this host but no usable Runner checkpoint.
+    // Archive only that exact authority. Its pending commands must not rotate.
+    if (identity && !input.retainedWarmOwnerRunId && identity.runId !== input.execution.binding.runId
+      && (await firstTurnImport(input))?.lostRunId === identity.runId) {
+      if (!durableIdentityMatchesSession(identity, input.execution)) throw new Error("native_history_prior_owner_changed");
+      archiveRunnerdStateKeepingBackup(scoped);
+      input.onPriorOwnerRetired?.();
+      return;
+    }
     if (!identity && !input.retainedWarmOwnerRunId &&
         (!input.restartRecovery || input.restartRecovery.kind === "bootstrap_incomplete") &&
         hasRetiredSessionContinuityBreak(scoped, input.execution)) {
@@ -20534,6 +20561,9 @@ async function executePaperclipNativeSessionAttempt(
             }
             persistedWarmSession = { ...checkpoint, providerRecoveryPolicy: "same_session_only" };
           }
+          // A warm checkpoint can still be on the controller after the remote
+          // machine was lost. It must not select a second recovery path.
+          if (persistedWarmSession && !existingWarmSession && await firstTurnImport(input)) persistedWarmSession = null;
           const stateLossCheckpoint = !requireSameSession && preTurnRetrySession == null && priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
@@ -26818,6 +26848,8 @@ async function createRunnerdBackendWithinSessionClaim(
 ): Promise<ManagedRunnerdBackend> {
   const timeController = input.timeController ?? createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   let recoveryPending = retainedTransition !== undefined;
+  const firstImport = !retainedTransition && !input.remoteWarmRecovery && !input.relaunchReleased ? await firstTurnImport(input) : undefined;
+  const piImportSessionId = firstImport?.providerSessionId;
   const target = input.runnerExecutionTarget ?? { kind: "local" as const };
   const remoteTarget = target.kind === "remote" ? target : null;
   const cloudArtifactRoot = input.execution.provider.kind === "cursor_cloud" ? join(runnerdStateRoot(input.execution), "cursor-cloud", "artifacts") : undefined;
@@ -28245,6 +28277,26 @@ async function createRunnerdBackendWithinSessionClaim(
   const remoteStateDirectory = remoteSessionRoot
     ? posix.join(remoteSessionRoot, "runner")
     : undefined;
+  const installFirstTurn = async () => {
+    if (!firstImport) return;
+    if (!remoteCommandRunner || !remoteStateDirectory || !remoteSessionRoot) throw new Error("native_history_target_missing");
+    const result = await remoteCommandRunner.execute({ command: "node", bypassSession: true, timeoutMs: 10_000,
+      args: ["-e", `
+        const fs = require("node:fs"), path = require("node:path");
+        const [pending, root, id, sum] = process.argv.slice(1);
+        if (!fs.lstatSync(pending).isDirectory()) process.exit(1);
+        const from = path.join(pending, id + ".jsonl"), dest = path.join(root,"pi");
+        if (!fs.lstatSync(from).isFile() || require("node:crypto").createHash("sha256").update(fs.readFileSync(from)).digest("hex") !== sum) process.exit(1);
+        if (!fs.lstatSync(path.dirname(root)).isDirectory() || fs.readdirSync(pending).length !== 1) process.exit(1);
+        fs.mkdirSync(root, {mode: 0o700});
+        fs.renameSync(pending, dest);
+        process.stdout.write("ready");
+      `, remoteSessionRoot + ".first-" + input.execution.binding.runId, remoteStateDirectory, firstImport.providerSessionId, firstImport.sha256] });
+    if (result.exitCode !== 0 || result.stdout !== "ready") {
+      const kind = /\b(ENOENT|EEXIST|EACCES|EPERM|EXDEV|ENOTDIR)\b/.exec(result.stderr ?? "")?.[1] ?? "integrity";
+      throw new Error("native_history_import_failed:" + kind);
+    }
+  };
   const remoteRunnerFilesystemRoot = remoteSessionRoot
     ? posix.join(remoteSessionRoot, "filesystem")
     : null;
@@ -29586,6 +29638,14 @@ async function createRunnerdBackendWithinSessionClaim(
                     (candidate) =>
                       existsSync(resolve(candidate, "manifest.json")),
                   );
+                  // Claim an empty session BEFORE publishing its sole import. An
+                  // existing directory is never a fresh bootstrap, even on retry.
+                  if (firstImport) {
+                    if (backupAvailable || adoptedProcess || stagedRecovery || !await claimUntouchedRemoteSession())
+                      throw new Error("native_history_target_not_empty");
+                    await installFirstTurn();
+                    return;
+                  }
                   // Workspace replacement is independent of provider-session
                   // continuity. Decide the source before recording acquisition.
                   const freshReplacement =
@@ -31226,6 +31286,7 @@ async function createRunnerdBackendWithinSessionClaim(
           : {}),
         ...(input.execution.provider.kind === "pi_rpc" ? { piRpcModel: input.execution.provider.model,
           piRpcThinkingLevel: input.execution.provider.piRpcThinkingLevel,
+          ...(!recoveryContext?.persistedSession && piImportSessionId ? { piImportSessionId } : {}),
           piRuntimeDirectory: remoteStateDirectory ?? root } : {}),
         ...(nativeProviderStartedTurns(input.execution.provider) ? { providerStartedTurns: true } : {}),
         ...(input.execution.provider.kind === "cursor_cloud" ? { cursorCloud: input.execution.provider.cursorCloud } : {}),

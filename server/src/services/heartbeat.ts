@@ -11,7 +11,7 @@ import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-set
 import { hasRecordedUserStopRequest, recordedStopRequest } from "./acknowledged-native-stop.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
-import { freshAfterUnfinishedRun, freshAskedFor } from "./native-runtime/last-saved-turn-pin.fork.js";
+import { freshAfterUnfinishedRun, freshAskedFor, onlyAfterUnfinishedRun } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { startInOwnScope } from "./outside-run-scope.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
@@ -4110,6 +4110,8 @@ export function heartbeatService(
       }
       // Fork: this start left a sandbox that never gave out its last answered turn. When the conversation begins anew, the task says why.
       if (parseObject(acquired?.metadata?.sandboxLeaseAcquisition).lastAnswerUnsaved === true && !run.nativeSessionId) context.unsavedOwnerHandoffRunId = run.id;
+      // Remember whether anyone asked for a reset BEFORE loss of the sandbox can set the same flag.
+      const mayImportFirstTurn = trustPreset.kind === "standard" && (context.forceFreshSession !== true || onlyAfterUnfinishedRun(context));
       // Fork: the sandbox is destroyed and no save of its conversation opens (environment-runtime.ts). The task says so.
       if (acquired?.metadata?.savedConversationLost === run.id && !run.nativeSessionId && !context.requireSameSession) {
         delete context.preTurnRetrySession;
@@ -4939,6 +4941,7 @@ export function heartbeatService(
               persistedNativeExecutionInput,
               persistedRunnerProfile,
               taskResumeSessionId: preparedSession.taskResumeSessionId,
+              mayImportFirstTurn,
               configFreshness: configFreshnessResultMetadata,
               skillVersionsReplayed: preparedSession.skillVersionsReplayed,
               instructionsReplayed: preparedSession.instructionsReplayed,

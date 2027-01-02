@@ -79,7 +79,11 @@ const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entr
 const home = process.env.PAPERCLIP_PI_RUNTIME_DIR ? process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model" : process.env.CODEX_HOME + "/sessions/model", transcript = home + "/session.jsonl";
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
-const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
+const importing = existsSync(shared + "/import-history");
+const write = entry => {
+  if (importing && entry.type === "message") entry = { ...entry, id: randomUUID(), parentId: lines().at(-1)?.type === "session" ? null : lines().at(-1).id };
+  appendFileSync(transcript, JSON.stringify(entry) + "\\n");
+};
 // Pi's own contract: a new process names the turn its predecessor left open as failed, lost on restore.
 let lost = null, unsaid = null, stopped = false, once = false;
 if (existsSync(home + "/provider.json")) {
@@ -103,6 +107,10 @@ const unless = (name, go) => existsSync(shared + "/" + name) ? void waiting.push
 /** A call the model makes in its running turn, when a file names one. */
 let calls = 0, turnId;
 setInterval(() => {
+  if (turnId && importing && existsSync(shared + "/finish-offline")) {
+    renameSync(shared + "/finish-offline", shared + "/finished-offline");
+    write({ type: "message", message: { role: "assistant", content: "Counted the remaining samples offline." } });
+  }
   if (!turnId || !existsSync(shared + "/call.json")) return;
   renameSync(shared + "/call.json", shared + "/called.json");
   const call = JSON.parse(readFileSync(shared + "/called.json", "utf8")), id = "model-call-" + ++calls;
@@ -148,6 +156,7 @@ function told(line) {
 }
 // A person's Stop ends the one endless turn (endlessNextTurn). Pi answers 'Stopped.' and completes it.
 const say = frame => {
+  if (importing && frame.result?.thread) frame.result.thread.sessionId = thread;
   if (stopped && frame.method === "turn/completed") frame.params.turn.status = "completed";
   if (lost && frame.result?.thread?.turns) frame.result.thread.turns = [{ id: lost, status: "failed",
     error: { code: "provider_turn_lost_on_restore", recoverable: true, message: "The turn was lost when Pi started again." } }];
@@ -183,7 +192,10 @@ const say = frame => {
 };
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params, ...answer } = JSON.parse(line);
-  if (String(id).startsWith("model-call-")) return log({ event: "answer", thread, text: JSON.stringify(answer) });
+  if (String(id).startsWith("model-call-")) {
+    if (importing) write({ type: "message", message: { role: "toolResult", content: JSON.stringify(answer) } });
+    return log({ event: "answer", thread, text: JSON.stringify(answer) });
+  }
   if (!method && report && id === report.id + "-again") line = line.replace(JSON.stringify(id), JSON.stringify(report.id));
   // The answer to the model's report. A model that is told to mend its folder does so and reports again in the same turn.
   if (!method && id === report?.id && line.includes("the save would refuse it as it is now")) {
@@ -197,7 +209,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   if (method === "turn/start") stopping = undefined;
   if (method === "thread/start" || method === "thread/resume") tools = (params.dynamicTools ?? []).map(tool => tool.name);
   if (method === "thread/start") {
-    thread = "talk-" + randomUUID();
+    thread = importing ? randomUUID() : "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
     log({ event: "start", thread });
     if (existsSync(shared + "/hold-next-start")) {
@@ -206,6 +218,11 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
   }
   if (method === "thread/resume") {
+    if (importing && !thread) {
+      const source = join(process.env.PAPERCLIP_PI_RUNTIME_DIR, "pi", params.threadId + ".jsonl");
+      writeFileSync(transcript, readFileSync(source), { flag: "wx" });
+      thread = lines()[0].id;
+    }
     log({ event: "resume", thread: params.threadId });
     if (existsSync(shared + "/crash-next-resume")) {
       renameSync(shared + "/crash-next-resume", shared + "/resume-crashed");
@@ -958,6 +975,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     cutNextTurn: (as: "interrupted" | "cancelled" = "interrupted") => writeFile(join(shared, "cut-next-turn"), as),
     /** The next turn begins and goes on without an end, until its Runner is gone or a person stops it. */
     endlessNextTurn: () => writeFile(join(shared, "next-turn-endless"), ""),
+    importHistory: () => writeFile(join(shared, "import-history"), ""),
+    workOffline: () => writeFile(join(shared, "finish-offline"), ""),
     /** Pi stamps each turn as sealed in a history store. */
     stampsHistory: () => writeFile(join(shared, "stamps"), ""),
     /** The history store refuses the next turns, before the agent hears anything of them. */
