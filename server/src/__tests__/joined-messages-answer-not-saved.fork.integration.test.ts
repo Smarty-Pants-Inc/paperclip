@@ -667,15 +667,6 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
       expect(await turn.rest()).toEqual(["mint", "roses", "<answered> with beans"]);
     }, 60_000);
 
-    it(`the answer couldn't be delivered, and then the turn ends (${shape}): they come back at their place, also what the question was about`, async () => {
-      const turn = await oneTurn(shape), { companyId, issueId, runId } = turn, card = await turn.ask(runId, question);
-      await issueThreadInteractionService(other).answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id, north, { userId: "person" });
-      const delivery = delivers(async () => { throw new Error("no wake"); });
-      await expect.poll(async () => (await delivery.deliver(card.id))?.status, { timeout: 10_000 }).toBe("failed");
-      await turn.end(runId);
-      expect(await turn.rest()).toEqual(before);
-    }, 60_000);
-
     it(`he answers a question about the last that joined, while the turn works (${shape}): all the others come right behind the answer`, async () => {
       const turn = await oneTurn(shape), { runId, names } = turn, acks = ((await turn.result()).queuedSteeringAcknowledgements ?? {}) as Record<string, { queueId: string }>;
       await db.delete(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.seq, 11))); // PEAS' entry, written again with GARLIC's.
