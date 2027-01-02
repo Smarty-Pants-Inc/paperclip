@@ -1345,7 +1345,7 @@ async function downloadVerifiedManifest(target: RemoteWorkspaceTarget, operation
  */
 export async function putBackDamagedFiles(input: Omit<Parameters<typeof restoreRemoteWorkspaceDirectory>[0], "remoteCwd"> & { remoteCwd: string; question: string }): Promise<FilesAfterRestart> {
   const { question, ...restore } = input, beside = `${input.remoteCwd}.saved`;
-  const clear = () => command(input.target, "cleanup", ["-e", PUT_BACK, "--", question, beside, "clear"]);
+  const clear = () => command(input.target, "restore", ["-e", PUT_BACK, "--", question, beside, "clear"]);
   await clear();
   const restored = await restoreRemoteWorkspaceDirectory({ ...restore, remoteCwd: beside });
   try {

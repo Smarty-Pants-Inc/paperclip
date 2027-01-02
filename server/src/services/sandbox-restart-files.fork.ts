@@ -79,7 +79,8 @@ export const PUT_BACK = FILES + String.raw`const putBack=async(beside,only)=>{
   const handle=await fs.open(saved);try{await handle.sync();}finally{await handle.close();}await fs.rename(saved,file);}catch{left++;}
  await each([...list.files],async file=>{if(await damaged(file,same))left++;});
  process.stdout.write(list.put&&!left?'restored':'kept');};
-putBack(process.argv[2],process.argv[3]).catch(()=>{process.exitCode=1;});`;
+// A reason says that another try would end the same way.
+putBack(process.argv[2],process.argv[3]).catch(()=>{process.stderr.write('remote_workspace_restore_failed: stage=put_back reason=put_back_failed');process.exitCode=1;});`;
 /** In-box, ahead of the `script` of a start: one line with the boot and that word. The look has a process and a time limit of its own. */
 export const withRestartLook = (script: string) => String.raw`{const found={};try{found.boot=require('node:fs').readFileSync('${BOOT_ID}','utf8').trim();
  if(process.argv[2]&&JSON.parse(process.argv[2]).boot!==found.boot){found.files='unread';found.files=require('node:child_process').execFileSync(process.execPath,

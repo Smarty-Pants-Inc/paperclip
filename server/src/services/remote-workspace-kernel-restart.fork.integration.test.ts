@@ -4,7 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { and, eq, like, sql } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
@@ -304,13 +304,14 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
   }, 400_000);
 
-  boxIt("starts with the folder as it is, and says so, when the save is gone from the store", async () => {
+  boxIt.each(["the save is gone from the store", "the repair can't run"])("starts with the folder as it is, and says so, when %s", async why => {
     const t = await task(), warn = vi.spyOn(logger, "warn");
     await t.hang();
     await t.turn("Check January.", { "months.txt": BEFORE });
     await t.turn("Check February.", WRITTEN);
     await t.restart(LOST);
-    await t.loseSave();
+    if (why.startsWith("the save")) await t.loseSave();
+    else await symlink("/tmp", `${await t.folder()}.saved`);
     await t.turn("Check March.");
     expect(await t.files()).toEqual(damaged);
     expect(await t.told()).toEqual({ restored: 0, kept: 1 });
