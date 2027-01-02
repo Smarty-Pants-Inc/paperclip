@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { freshAfterUnfinishedRun } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -6,7 +6,7 @@ import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-tur
 import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, restartOwnsKeep, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { cancelledCrashStart, cancelledStartDecisionCurrent } from "./native-runtime/cancelled-crash-start.fork.js";
 import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
-import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
+import { cutByTheSystem, inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
 
@@ -22,12 +22,15 @@ function retrySourceRunId(payload: unknown): string | null {
  * Caller holds the issue lock and already authenticated the person's Retry. */
 export async function personRetryOwedQuestionIds(tx: Db, input: {
   companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean;
+  /** The automatic retry of a turn that fell before its reply (the status decision's). */
+  statusRetry?: boolean;
 }): Promise<string[] | null> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, sessionId: heartbeatRuns.nativeSessionId,
     status: heartbeatRuns.status,
     result: sql<Record<string, unknown> | null>`jsonb_build_object('queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements', 'continuedSessionInput', ${heartbeatRuns.resultJson}->'continuedSessionInput')`,
     context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration', 'carriedQuestionCommentIds', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds',
-      'interactionId', ${heartbeatRuns.contextSnapshot}->'interactionId', 'sourceCommentId', ${heartbeatRuns.contextSnapshot}->'sourceCommentId')`,
+      'interactionId', ${heartbeatRuns.contextSnapshot}->'interactionId', 'sourceCommentId', ${heartbeatRuns.contextSnapshot}->'sourceCommentId',
+      'nativeStatusRetry', ${heartbeatRuns.contextSnapshot}->'nativeStatusRetry')`,
     generation: issues.conversationSessionGeneration, held: sql<string[]>`array(select w.idempotency_key from agent_wakeup_requests w where w.company_id = heartbeat_runs.company_id and w.run_id = heartbeat_runs.id
       and (select e.payload->'remoteRunnerRecovery' @> '{"stage":"process_verification","reason":"process_not_running","runnerLifecycle":"connecting"}' from heartbeat_run_events e where e.run_id = heartbeat_runs.id and e.event_type = 'native.remote_runner_recovery_failed' order by e.seq desc limit 1)
       and not exists (select 1 from heartbeat_run_events e where e.run_id = heartbeat_runs.id and (e.event_type like 'turn.%' or e.event_type like 'tool.%')))`,
@@ -39,9 +42,7 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     // stop) also owes input; a person's Stop or cancel and a turn-only pause settle their own. Every cancel
     // records startupCancellation, so for a cancelled run only its own cancellation record decides.
     input.unstopped ? sql`(${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)
-      or ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
-        and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system'
-        and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false))` : undefined,
+      or ${heartbeatRuns.status} = 'cancelled' and ${cutByTheSystem(sql`${heartbeatRuns.resultJson}`)})` : undefined,
   )).limit(1);
   if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return null;
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");
@@ -52,17 +53,19 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   // Its own request is the cut work, which stays in the task history; carrying it would make the next turn redo it.
   // A person's Retry of a cancelled run still owes the run's own request.
   const systemCut = Boolean(input.unstopped) && source.status === "cancelled";
+  // A card's answer run owes the message its card took up (its source) and what it carried, though it presents neither as new input.
+  // So does the status retry that took them over from it, which answers no card itself, and any turn that took over carried messages.
+  const answered = [
+    ...queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }),
+    ...((typeof source.context.interactionId === "string" || source.context.nativeStatusRetry) && typeof source.context.sourceCommentId === "string"
+      ? [source.context.sourceCommentId] : []),
+  ];
   const ids = systemCut ? new Set(acknowledged) : new Set([...queuedCommentIdsFromRunContext(source.context),
     ...(typeof source.context.wakeCommentId === "string" ? [source.context.wakeCommentId] : []), ...(sealed?.commentIds ?? []),
-    ...acknowledged,
-    // A card's answer run owes the message its card took up (its source) and what it carried, though it presents neither as new input.
-    ...(typeof source.context.interactionId === "string" ? [
-      ...queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }),
-      ...(typeof source.context.sourceCommentId === "string" ? [source.context.sourceCommentId] : []),
-    ] : []),
+    ...acknowledged, ...answered,
     ...(inherited.runId === source.id && inherited.sessionId === source.sessionId && Array.isArray(inherited.commentIds)
       ? inherited.commentIds.filter((id): id is string => typeof id === "string") : [])]);
-  const handed = input.automatic ? [...(source.held.length ? queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }) : []),
+  const handed = input.automatic ? [...(input.statusRetry ? answered : source.held.length ? queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }) : []),
     ...source.held.flatMap(key => key?.startsWith("conversation-comment:") ? [key.slice(21)] : [])] : [...ids];
   if (!handed.length) return null;
   const owed = await unansweredHandedInputs(tx, input.companyId, input.issueId, handed);
@@ -73,14 +76,55 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
     sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
   ))).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))) : new Set<string>();
-  // A system-cut run's input still waiting on its own saved wake (a pause keeps it) is that wake's to send.
-  if (systemCut && owed.length) for (const wake of await tx.select({ payload: agentWakeupRequests.payload })
+  // A system-cut run's input still waiting on its own saved wake (a pause keeps it) is that wake's to send. So is what a status retry
+  // would take over.
+  if ((systemCut || input.statusRetry) && owed.length) for (const wake of await tx.select({ payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), isNull(agentWakeupRequests.runId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`))) {
     for (const id of queuedCommentIdsFromWakePayload(wake.payload)) parked.add(id);
   }
   return owed.filter(id => !parked.has(id));
+}
+
+/**
+ * The turn right before this one, if it fell while it carried messages. A person who writes before the automatic retry starts takes the
+ * retry's place, so this turn has to take those messages over.
+ */
+export async function fallenTurnBefore(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string }) {
+  const [before] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
+    stopped: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId'], false)`,
+    carried: sql<boolean>`coalesce(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' <> '[]'::jsonb, false)`,
+  }).from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId), eq(issues.id, input.issueId),
+    eq(issues.conversationAgentId, heartbeatRuns.agentId))).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), ne(heartbeatRuns.id, input.runId),
+    or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
+    // A retry that was taken over never started.
+    isNotNull(heartbeatRuns.startedAt),
+  )).orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.id)).limit(1);
+  return before?.status === "failed" && before.carried && !before.stopped ? before.id : null;
+}
+
+/**
+ * At the start of the automatic retry of a fallen turn that answered a card: the messages that turn carried are still owed, and this retry
+ * carries them. A person's own message or Retry can still take an unstarted retry's place, as it carries no input before this.
+ */
+export async function carryFallenAnswer(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string; sourceRunId: string }) {
+  return db.transaction(async tx => {
+    // The task first, as releasing it does: a new message or a Stop waits, or is seen.
+    const [task] = await tx.select({ userId: issues.conversationUserId }).from(issues)
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("no key update");
+    if (!task?.userId) return null;
+    const owed = await personRetryOwedQuestionIds(tx as unknown as Db, { ...input, userId: task.userId, automatic: true, statusRetry: true });
+    if (!owed?.length) return null;
+    const [run] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("no key update");
+    const carriedQuestionCommentIds = await inSavedOrder(tx as unknown as Db, input.companyId, input.issueId,
+      [...queuedCommentIdsFromRunContext({ wakeCommentIds: run?.context?.carriedQuestionCommentIds }), ...owed]);
+    await tx.update(heartbeatRuns).set({ contextSnapshot: { ...run?.context, carriedQuestionCommentIds } })
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+    return carriedQuestionCommentIds;
+  });
 }
 
 function record(value: unknown): Record<string, unknown> {

@@ -689,7 +689,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
     notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
-  }) : undefined;
+    // Fork: the messages this run answers without having them in its own text.
+  }, () => queuedCommentIdsFromRunContext({ wakeCommentIds: context.carriedQuestionCommentIds })
+    .filter(id => !queuedCommentIdsFromRunContext(context).includes(id))) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??
     (isCanonicalSessionIdForAdapter(

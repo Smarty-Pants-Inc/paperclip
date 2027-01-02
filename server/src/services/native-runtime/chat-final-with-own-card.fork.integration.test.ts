@@ -883,7 +883,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       expect(runs.length + waitingWake).toBe(1);
       const context = (runs[0]?.contextSnapshot ?? ((wake!.payload ?? {}) as Record<string, unknown>)._paperclipWakeContext) as Record<string, unknown>;
       expect(context.interactionId).toBe(settled.cardId);
-      expect(context.carriedQuestionCommentIds).toEqual([settled.openingId]);
+      expect(context.carriedQuestionCommentIds).toEqual([settled.openingId, settled.steerId]);
     } finally {
       resetProcessRunAdmissionForTests();
       await worker.stop();
@@ -961,7 +961,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       if (runs.length) expect(wake?.runId).toBe(runs[0]!.id); // and that one run is the answer's
       const context = (runs[0]?.contextSnapshot ?? ((wake!.payload ?? {}) as Record<string, unknown>)._paperclipWakeContext) as Record<string, unknown>;
       expect(context.interactionId).toBe(settled.cardId);
-      expect(context.carriedQuestionCommentIds).toEqual([settled.openingId]);
+      expect(context.carriedQuestionCommentIds).toEqual([settled.openingId, settled.steerId]);
     } finally {
       letRouteGoOn();
       resetProcessRunAdmissionForTests();
@@ -1092,23 +1092,22 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     return ((run!.resultJson ?? {}) as { cardHoldSettlements?: Record<string, Record<string, unknown>> }).cardHoldSettlements ?? {};
   }
 
-  // A card retires only the input it is bound to (its source message). The rig's turn: the opening, a progress note, the second message read, and the card
+  // The answer's run carries what the card held, the message it is bound to (its source) as well. The rig's turn: the opening, a progress note, the second message read, and the card
   // that message asks for (bound to it), left waiting. Read before any reply of the answer's run.
-  it("the rig's turn answered: the answer's run is the one successor, and it carries the opening the card was not bound to, without presenting it again", async () => {
+  it("the rig's turn answered: the answer's run is the one successor, and it carries what the card held, without presenting it again", async () => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
     expect(settled.otherRuns).toBe(0);
     const answered = await answerAndDeliver(settled);
     expect(answered.runs.length + (answered.wake!.status === "deferred_issue_execution" ? 1 : 0)).toBe(1);
     expect(answered.context.sourceCommentId).toBe(settled.steerId);
     // The opening is input that run received (the model read it in the same session), not new input again: the rig's card is not asked again.
-    expect(answered.context.carriedQuestionCommentIds).toEqual([settled.openingId]);
+    expect(answered.context.carriedQuestionCommentIds).toEqual([settled.openingId, settled.steerId]);
     expect(answered.freshIds).not.toContain(settled.openingId);
     expect(answered.freshIds).not.toContain(settled.steerId);
     expect(await wakesFor(settled, settled.openingId!)).toBe(0);
     expect((await conversationOwedInputs(db, settled.companyId, [settled.issueId], undefined, settled.openingId!)).has(settled.issueId)).toBe(true);
-    const settlements = await settlementsOf(settled);
-    expect(settlements[settled.openingId!]?.carried).toBe(`question-response:${settled.cardId}`);
-    expect(settlements[settled.steerId!]?.covered).toBe(`question-response:${settled.cardId}`);
+    // Held input is settled only when the answer's turn starts, so a request cancelled before that leaves it open.
+    expect(await settlementsOf(settled)).toEqual({});
   }, 60_000);
 
   // The run's result as it was when the run ended is its record: a later close or answer adds its own record and changes no entry.
@@ -1126,7 +1125,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       else expect(now[key]).toEqual(value);
     }
     expect(now.cardHolds).toEqual(before.cardHolds);
-    expect(Object.keys(await settlementsOf(settled)).sort()).toEqual([settled.openingId, settled.steerId].sort());
+    expect(Object.keys(await settlementsOf(settled)).sort()).toEqual(how === "answer" ? [] : [settled.openingId, settled.steerId].sort());
   }, 60_000);
 
   /** The person answers the waiting card through the headless API's one-line answer (POST /issues/:id/approve), as the CLI and the SDK do. */
@@ -1158,9 +1157,9 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     // One successor: the answer's own wake, which carries the opening and presents neither message.
     expect(waiting.map(wake => wake.idempotencyKey)).toEqual([`question-response:${settled.cardId}`]);
     const payload = waiting[0]!.payload as Record<string, unknown>;
-    expect(payload.carriedQuestionCommentIds).toEqual([settled.openingId]);
+    expect(payload.carriedQuestionCommentIds).toEqual([settled.openingId, settled.steerId]);
     expect(queuedCommentIdsFromWakePayload(payload)).toEqual([]);
-    expect(Object.keys(await settlementsOf(settled)).sort()).toEqual([settled.openingId, settled.steerId].sort());
+    expect(await settlementsOf(settled)).toEqual({});
   }, 60_000);
 
   /**
@@ -1170,7 +1169,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   async function answerRunReplies(thirdMessage: boolean) {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
     const answered = await answerAndDeliver(settled);
-    expect(answered.context.carriedQuestionCommentIds).toEqual([settled.openingId]);
+    expect(answered.context.carriedQuestionCommentIds).toEqual([settled.openingId, settled.steerId]);
     const owedOpening = async () => (await conversationOwedInputs(db, settled.companyId, [settled.issueId], undefined, settled.openingId!)).has(settled.issueId);
     expect(await owedOpening()).toBe(true);
     const turnId = randomUUID();
@@ -1200,7 +1199,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   it.each([["the person's Retry", false], ["the model Retry's eligibility", true]] as const)("%s of a failed answer run owes the message its card took up and the opening it carried", async (_how, unstopped) => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
     const answered = await answerAndDeliver(settled);
-    expect(answered.context.carriedQuestionCommentIds).toEqual([settled.openingId]);
+    expect(answered.context.carriedQuestionCommentIds).toEqual([settled.openingId, settled.steerId]);
     const [failed] = await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, nativeIssueId: settled.issueId, runtimeMode: "native",
       status: "failed", errorCode: "native_provider_model_rejected", responsibleUserId: settled.userId, finishedAt: new Date(),
       contextSnapshot: { ...answered.context, issueId: settled.issueId, conversationSessionGeneration: 1 } }).returning();

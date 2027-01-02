@@ -28,10 +28,20 @@ import { questionResponseDeliveryService } from "../services/question-response-d
 import { registerNativeCommandTopics } from "../services/native-runtime/native-command-delivery.js";
 import { closeIdleWarmNativeSessionsForRestart, getNativeSessionSteeringState } from "../services/native-runtime/native-session-executor.js";
 import { returnQueuedStopInput } from "../services/person-stop-before-turn.js";
+import { reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, waitForCondition } from "./helpers/native-restart.js";
+
+// The routes make heartbeat services of their own, and one of them may take a waiting run before this test's service does. Each gets the stand-in too:
+// without it such a run goes to the real Runner and falls (assigned_mcp_gateway_unavailable).
+const standIn = vi.hoisted(() => ({ factory: undefined as unknown }));
+vi.mock("../services/heartbeat.js", async load => {
+  const real = await load<typeof import("../services/heartbeat.js")>();
+  return { ...real, heartbeatService: (...[db, options]: Parameters<typeof real.heartbeatService>) => real.heartbeatService(db,
+    { nativeSessionBackendFactory: standIn.factory as never, ...options }) };
+});
 
 // What another server does between the look at a task and the start that rests on it.
 const between = vi.hoisted(() => ({ look: null as null | ((db: unknown) => Promise<void>) }));
@@ -63,12 +73,22 @@ type Turn = {
   /** Words before a tool call (commentary) or the answer at the end (final, naming the messages put in since the last one). */
   comment(text: string): Promise<void>;
   final(text: string): Promise<void>;
+  /** A final answer that names no message as answered. */
+  aside(text: string): Promise<void>;
   /** Waits for the next message put into this turn and takes it in. */
   read(): Promise<string>;
   card(kind: string, title: string, extra?: Record<string, unknown>, made?: (card: { id: string; instruction?: string }) => unknown): Promise<{ id: string; instruction?: string }>;
   tool(name: string): Promise<void>;
 };
 class Stopped extends Error {}
+/** The turn falls, and says why in the Runner's own events. */
+class Fell extends Error { constructor(readonly events: Array<[PrpEvent["eventType"], Record<string, unknown>]>) { super("the turn fell"); } }
+const turnFailed = (error: Record<string, unknown>): [PrpEvent["eventType"], Record<string, unknown>] => ["turn.failed", { status: "failed", error }];
+/** As the Runner's drivers end a turn that the provider failed: with a result that says so, then the failed turn. */
+const failedTurn = (...first: Fell["events"]): Fell["events"] => [...first, ["run.result.proposed", { schema: "paperclip.run_result.v1", summary: "The Codex run failed before it completed.",
+  evidence: [], artifacts: [], verification: [], attentionRequests: [{ kind: "review", summary: "Review the stopped run.", ownerClass: "human" }], reportedWorkDisposition: "needs_review",
+  completionClaim: { contractRevision: "1", objectiveSatisfied: false, criteria: [{ criterionId: "objective", status: "unknown", evidenceRefs: [] }],
+    remainingWork: [{ description: "Continue the task.", blocksCompletion: true }] } }], turnFailed({ code: "turn_failed", message: "the turn failed" })];
 const KINDS: Record<string, string> = { questions: "ask_user_questions", confirmation: "request_confirmation", checkbox: "request_checkbox_confirmation", item_verdicts: "request_item_verdicts",
   suggest_tasks: "suggest_tasks" };
 
@@ -82,9 +102,13 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
   let how: "a script" | "the card tool" = "a script";
   /** Starts that are refused, as they are after the server that held the chat's session has died. */
   let refused = 0;
+  /** Saved sessions that the Runner refuses to take on for a new run. */
+  let unattachable = 0;
   const userId = "chat-person";
 
   const refuse = () => { if (refused > 0) { refused--; throw new Error("runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate"); } };
+  const refuseAttach = () => { if (unattachable > 0) { unattachable--; throw new Error(`PRP command run.attach failed: ${JSON.stringify({ commandType: "run.attach", status: "failed",
+    result: { code: "command_execution_failed", classification: "provider_state_incompatible", message: "run.attach authority changed an immutable session binding" } })}`); } };
   const backend = (execution: Parameters<NonNullable<NonNullable<Parameters<typeof heartbeatService>[1]>["nativeSessionBackendFactory"]>>[0]) => {
     refuse();
     let identity: NativeRunIdentity, sourceInstanceId = "", active: string | null = null;
@@ -95,7 +119,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     const capabilities = { resume: true, typedEvents: true, steering: true, interruption: true, structuredResult: true };
     const session: NativeSession = {
       identity: () => identity, capabilities: async () => capabilities,
-      attachRun: async input => { identity = input.identity; },
+      attachRun: async input => { refuseAttach(); identity = input.identity; },
       startTurn: async input => {
         active = randomUUID(); cancelled = false; inbox = [];
         stopped = Promise.withResolvers<never>(); void stopped.promise.catch(() => undefined);
@@ -135,6 +159,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
           number, runId: identity.runId, opening: text,
           comment: words => say(words, { channel: "progress", providerPhase: "commentary" }),
           final: words => { const named = answers; answers = []; return say(words, { channel: "final", providerPhase: "final_answer", answers: named }); },
+          aside: words => say(words, { channel: "final", providerPhase: "final_answer", answers: [] }),
           read: async () => {
             while (!inbox.length) await Promise.race([arrived.promise, stopped.promise]);
             const next = inbox.shift()!;
@@ -178,6 +203,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
           await item({ kind: "userMessage", content: [] }, `${turnId}:input:opening`);
           await script(turn);
         })().then(() => { emit("turn.completed", { status: "completed" }); }, error => {
+          if (error instanceof Fell) { for (const [type, payload] of error.events) emit(type, payload); return; }
           if (!(error instanceof Stopped)) { console.error(error); emit("turn.failed", { error: { code: "script_failed", message: String(error) } }); return; }
           record.cancelled = true;
           out.length = 0;
@@ -203,14 +229,14 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
         return { kind: "mock", name: "chat-stand-in", version: "1", capabilities, runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } };
       },
       openSession: async (input: { identity: NativeRunIdentity }) => { identity = input.identity; return session; },
-      recoverSession: async (snapshot: { identity: NativeRunIdentity }) => { identity = snapshot.identity; return { recovered: true as const, session }; },
+      recoverSession: async (snapshot: { identity: NativeRunIdentity }) => { refuseAttach(); identity = snapshot.identity; return { recovered: true as const, session }; },
     } as unknown as NativeSessionBackend;
   };
 
   beforeEach(async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", undefined);
-    turns = []; how = "a script"; refused = 0; sandboxes.asked = 0;
+    turns = []; how = "a script"; refused = 0; unattachable = 0; sandboxes.asked = 0;
     const url = environment.current.temporary.connectionString;
     db = createDb(url, { maxConnections: 12 }) as typeof db;
     await provisionProcessWorkClaims(db);
@@ -226,7 +252,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     const starts = createRunStartHandover({ db, coordinator, crossProcessWork: true, canDispatch: () => true });
     registerRunStartHandover(starts);
     await starts.ready; await starts.begin();
-    heartbeat = heartbeatService(db, { nativeSessionBackendFactory: backend as never });
+    standIn.factory = backend;
+    heartbeat = heartbeatService(db);
     // As index.ts does it: saved requests first, then the queued runs.
     const receipts = heartbeat.registerDeferredReceiptWork(coordinator, () => true);
     await receipts.ready;
@@ -487,6 +514,103 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     expect(given[0]).toContain("Blue");
     expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [first, second])).toEqual([]);
     expect({ turns: turns.length, waiting: await f.waiting() }).toEqual({ turns: 2, waiting: 0 });
+  }, 150_000);
+
+  // The person answers while the turn that asked still runs, and it ends without a reply. What it read is then the answer's turn's to reply to, whatever
+  // becomes of that turn. `falls`: how many turns after the asking one fall, and what they report as they do.
+  const OVERLOADED = failedTurn().with(-1, turnFailed({ codexErrorInfo: "serverOverloaded", message: "overloaded" }));
+  const FULL = failedTurn(["harness.diagnostic", { code: "semantic_tool_turn_receipt_limit" }]);
+  const LOST: Fell["events"] = [["session.failed", { error: { code: "provider_exited", message: "the provider exited", recoverable: false }, expected: false,
+    completedByExitedProcess: false, previousTurnCompleted: false, provider: "codex" }]];
+  it.each([
+    ["its turn works", { turns: 2 }],
+    ["its turn falls", { turns: 3, falls: [failedTurn()] }],
+    ["its turn stops at the Runner's receipt limit", { turns: 3, falls: [FULL], newSession: true }],
+    ["its turn stops at the Runner's receipt limit, and so does the retry", { turns: 4, falls: [FULL, FULL], newSession: true }],
+    ["its model is overloaded", { turns: 3, falls: [OVERLOADED], newSession: true }],
+    ["its Runner is lost", { turns: 3, falls: [LOST], newSession: true }],
+    ["the Runner refuses the saved session", { turns: 2, unattachable: 1, newSession: true }],
+    ["the server cancels its run before it starts", { turns: 2, cancels: "the server" }],
+    ["the person stops its run before it starts", { turns: 1, cancels: "the person" }],
+    ["the answer comes after it and the answer's turn falls", { turns: 3, falls: [failedTurn()], late: true }],
+    ["the answer comes after it and the model is overloaded", { turns: 3, falls: [OVERLOADED], newSession: true, late: true }],
+    ["the answer comes after it and the Runner is lost", { turns: 3, falls: [LOST], newSession: true, late: true }],
+    ["the answer comes after it and the answer's turn stops at the Runner's receipt limit", { turns: 3, falls: [FULL], newSession: true, late: true }],
+    ["the answer comes after it, both messages are very long and the model is overloaded", { turns: 3, falls: [OVERLOADED], newSession: true, late: true, long: true }],
+    ["the person writes before the fallen answer's turn is tried again", { turns: 3, falls: [failedTurn()], writes: true }],
+  ] as Array<[string, { turns: number; falls?: Array<Fell["events"]>; unattachable?: number; cancels?: "the server" | "the person"; newSession?: true; late?: true;
+    long?: true; writes?: true }]>)(
+    "the person answers while the asking turn runs, and then %s: each message gets one reply, with the answer", async (_name, plan) => {
+    let asking = "";
+    const f = await chat();
+    const asked = Promise.withResolvers<void>();
+    const falls = [...plan.falls ?? []];
+    script = async turn => {
+      if (turn.number === 1) {
+        asked.resolve();
+        await turn.read();
+        await turn.card("questions", "Which colour?", {}, async card => {
+          asking = card.id;
+          if (plan.late) return;
+          if (plan.cancels) closeProcessRunAdmission();
+          unattachable = plan.unattachable ?? 0;
+          await f.answer(card.id);
+        });
+        await turn.aside("I asked you about the colour.");
+        return;
+      }
+      const fall = falls.shift();
+      if (fall) throw new Fell(fall);
+      await turn.final("Beans north, peas south, all in blue.");
+    };
+    // Very long: together they are more than a new session's history has room for.
+    const filler = plan.long ? ` ${"豆".repeat(3_900)}` : "";
+    const first = await f.send(`Where do the beans go?${filler}`);
+    await asked.promise;
+    const second = await f.sendInto(`And the peas?${filler}`);
+    if (plan.writes) {
+      await waitForCondition("the answer's turn to fall", async () => turns.length === 2 && heartbeat.getTaskDrainStatus().quiescent, 60_000);
+      await f.send("And when do I water?");
+    }
+    if (plan.late) {
+      await f.ended();
+      await f.answer(asking);
+    }
+    const runs = () => db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, card: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'interactionId'` })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId)).orderBy(asc(heartbeatRuns.createdAt));
+    if (plan.cancels) {
+      await waitForCondition("a run waits", async () => (await runs()).some(run => run.status === "queued"), 40_000);
+      const [answer, ...others] = (await runs()).filter(run => run.status === "queued");
+      if (!answer!.card || others.length) resetProcessRunAdmissionForTests();
+      // Only the answer's run waits: what the asking turn read is not sent again beside it.
+      expect({ answersTheCard: Boolean(answer!.card), others: others.length }).toEqual({ answersTheCard: true, others: 0 });
+      if (plan.cancels === "the server") await heartbeat.cancelRun(answer!.id, "Cancelled by the server");
+      else expect((await person().post(`/api/heartbeat-runs/${answer!.id}/cancel`).send({})).status).toBe(200);
+      resetProcessRunAdmissionForTests();
+      await heartbeat.resumeQueuedRuns();
+    }
+    // As the server's own passes do: a lost Runner gets its replacement, and a retry that waits comes due.
+    const waits = () => db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+    // After the person's Stop, long enough for the server to send something if it were going to.
+    const stopped = plan.cancels === "the person", least = Date.now() + (stopped ? 5_000 : 0);
+    for (const end = Date.now() + 60_000; (turns.length < plan.turns || Date.now() < least) && Date.now() < end;) {
+      await reconcileSafeNativeReplacements(db, new Date(Date.now() + 60_000));
+      // Only once nothing runs: a retry made due while the fallen run still holds the task is dropped.
+      if ((await waits()).length && heartbeat.getTaskDrainStatus().quiescent) await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 3_600_000));
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    await f.ended();
+    // A new session knows only what its input says: the last one must have read both messages, or they are gone without a trace.
+    if (plan.newSession) for (const words of ["Where do the beans go?", "And the peas?", "Blue"]) expect(turns.at(-1)!.opening, words).toContain(words);
+    expect({ turns: turns.length, answerHeard: turns.slice(1).some(turn => turn.opening.includes("Blue")), waiting: await f.waiting(),
+      unanswered: (await unansweredHandedInputs(db, f.companyId, f.issueId, [first, second])).length }).toEqual(
+      // The person's Stop keeps the answer saved: that one request waits, for their next message.
+      { turns: plan.turns, answerHeard: !stopped, waiting: stopped ? 1 : 0, unanswered: stopped ? 2 : 0 });
+    if (stopped) {
+      await f.send("And when do I water?");
+      await f.ended();
+      expect({ turns: turns.length, answerHeard: turns.at(-1)!.opening.includes("Blue") }).toEqual({ turns: 2, answerHeard: true });
+    }
   }, 150_000);
 
   it("a turn that writes a note, reads two messages and asks waits on its card with all three messages", async () => {

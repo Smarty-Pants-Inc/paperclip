@@ -25,9 +25,11 @@ const STORED_REPLY_LIMIT = 20;
 
 export type HandoffEntry = { kind: string; id: string; body: string; truncated?: boolean; [key: string]: unknown };
 
-export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0]): () => Promise<string | null> {
+export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0],
+  /** Fork: the messages this run carries and its own text lacks. Asked at the first turn: they are chosen after the loader is made. */
+  carried: () => string[] = () => []): () => Promise<string | null> {
   let packet: Promise<string | null> | undefined;
-  return () => packet ??= buildNativeSessionHandoff(input);
+  return () => packet ??= buildNativeSessionHandoff({ ...input, carriedCommentIds: carried() });
 }
 
 /** Deterministic background, never a substitute for the current authorized wake. */
@@ -40,8 +42,11 @@ export function renderNativeSessionHandoff(input: {
   why?: string;
   /** Fork: the conversation is not new: these are the turns it does without. */
   missingTurns?: boolean;
+  /** Fork: how many of the first entries are messages the turn answers. They are never left out, and take none of the others' room. */
+  carried?: number;
 }): string {
   const entries: ModelFacingObject[] = [];
+  let carried = input.carried ?? 0, room = NATIVE_HANDOFF_MAX_BYTES - 128;
   let omitted = input.omittedEntriesAtLeast;
   let truncated = omitted > 0;
   const render = () => [
@@ -63,8 +68,13 @@ export function renderNativeSessionHandoff(input: {
     const entryTruncated = entry.truncated === true || clipped;
     entries.push({ ...(retrievable ? { id } : {}), ...modelEntry, body, truncated: entryTruncated });
     truncated ||= entryTruncated;
+    if (carried > 0) {
+      carried -= 1;
+      room += Buffer.byteLength(JSON.stringify(entries.at(-1)), "utf8") + 1;
+      return true;
+    }
     // Leave space for the final omission count, including multi-byte Unicode.
-    if (Buffer.byteLength(render(), "utf8") > NATIVE_HANDOFF_MAX_BYTES - 128) {
+    if (Buffer.byteLength(render(), "utf8") > room) {
       entries.pop();
       omitted += 1;
       truncated = true;
@@ -88,6 +98,9 @@ export function renderNativeSessionHandoff(input: {
 export async function buildNativeSessionHandoff(input: {
   db: Db; companyId: string; issueId: string; agentId: string; before: Date;
   throughCommentId?: string | null; excludeCommentIds?: string[];
+  /** Fork: messages the turn answers without having them in its own text. In the history also after `throughCommentId`, whatever their size:
+   * a new conversation has not heard them. What is left out for its reader (`excludeCommentIds`) stays out. */
+  carriedCommentIds?: string[];
   /** Fork: only what belongs to these runs: their messages, their answers and cards, and what was written from `since` on, up to
    * `throughCommentId`. What was written after that still waits for its own turn. The runs' own answers can be newer.
    * A card belongs to them also when they brought its answer (`cardIds`), or when it was answered since, whoever had asked. Not the one that
@@ -121,6 +134,7 @@ export async function buildNativeSessionHandoff(input: {
     linkDirection: sql<string | null>`${issueComments.metadata} #>> '{primaryAgentLink,direction}'`,
   };
   const through = cutoff ? sql`(${issueComments.createdAt}, ${issueComments.id}) <= (${cutoff.createdAt.toISOString()}::timestamptz, ${cutoff.id}::uuid)` : missing && input.throughCommentId ? sql`false` : undefined;
+  const carried = input.carriedCommentIds ?? [];
   const commentScope = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
     isNull(issueComments.conversationSessionGeneration),
     // Ours: the card-wait line is the product's pointer to a card, not conversation history (it has no author and would
@@ -141,7 +155,7 @@ export async function buildNativeSessionHandoff(input: {
         and ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
         and ${agentWakeupRequests.payload} ? ${WAKE_DISPATCH_SLOT}::text)` : undefined,
     boundary ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundary.createdAt.toISOString()}::timestamptz, ${boundary.id}::uuid)` : undefined,
-    missing ? undefined : through);
+    missing ? undefined : through && carried.length ? or(through, inArray(issueComments.id, carried)) : through);
   const runIssueScope = or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId),
     or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueId}`)));
   const runSummaryBody = sql`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,semanticResult,summary}',
@@ -246,6 +260,10 @@ export async function buildNativeSessionHandoff(input: {
         // Fork: the word of the person's agent in another company, never the person's own.
         : linkDirection === "inbound" ? "primary_agent_link" : "user" });
   };
+  // Read on their own: the window of recent messages must not lose one.
+  const answered: HandoffEntry[] = [];
+  if (carried.length) (await db.select(commentFields).from(issueComments).where(and(commentScope, inArray(issueComments.id, carried)))
+    .orderBy(asc(issueComments.createdAt), asc(issueComments.id))).forEach(row => addComment(row, "message", answered));
   if (origin[0] && !missing) addComment(origin[0], "original_request");
   recent.slice(0, LIMIT).forEach(row => addComment(row, "message"));
   decisions.slice(0, 8).forEach(row => entries.push({ ...row, ...maskedExcerpt(row.body),
@@ -272,7 +290,7 @@ export async function buildNativeSessionHandoff(input: {
   // Fitted after every slot above, into the bytes they leave (renderNativeSessionHandoff).
   const earlier: HandoffEntry[] = [];
   recent.slice(LIMIT, LIMIT + EARLIER_LIMIT).forEach(row => addComment(row, "message", earlier));
-  if (!entries.length) return null;
+  if (!entries.length && !answered.length) return null;
   const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
   // Give each indispensable category an early slot before filling the budget
   // with older messages. A long recent exchange cannot crowd out every answer
@@ -280,13 +298,13 @@ export async function buildNativeSessionHandoff(input: {
   const priority = [entries.find(entry => entry.kind === "original_request"), entries.find(entry => entry.kind === "message"),
     entries.find(entry => entry.kind === "resolved_interaction"), entries.find(entry => entry.kind === "document"), entries.find(entry => entry.kind === "run_summary"), entries.find(entry => entry.kind === "agent_reply")]
     .filter((entry): entry is HandoffEntry => entry !== undefined);
-  const prioritized = [...new Set([...priority, ...entries])];
+  const prioritized = [...new Set([...answered, ...priority, ...entries])];
   // Ours: the runner prepends the handoff to a fresh session's first turn. Mask it like every other provider-facing copy
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
   const why = !missing && await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF
     : !missing && await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF : !missing && input.notContinued ? NOT_CONTINUED_HANDOFF : undefined; // Fork
-  return renderNativeSessionHandoff({ why, missingTurns: missing !== undefined, issueId, generation: issue.conversationAgentId ? issue.generation : null,
+  return renderNativeSessionHandoff({ why, missingTurns: missing !== undefined, carried: answered.length, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),
       // The row past the window is not missing when it is the original request, already included.
