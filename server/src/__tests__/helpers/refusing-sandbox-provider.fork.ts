@@ -866,6 +866,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       press: (...press: unknown[]) => asks({ press }),
       /** This server takes over what a dead server has left, and brings it to its end. */
       takesOver: () => asks({ takesOver: true }),
+      /** Leave work queued for a new server on the same disk. */
+      closeAdmission: () => asks({ closeAdmission: true }),
+      deliverAnswer: (answer: string, replay = false) => asks({ answer, replay }),
       /** A board message returns when accepted, before the answer. Drain once the run has finished. */
       comment: (body: string) => asks({ comment: { owner, companyId, issueId, body } }),
       drain: () => asks({ drain: true }),

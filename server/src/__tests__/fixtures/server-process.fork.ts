@@ -9,6 +9,8 @@ import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { deploymentNotifications } from "../../services/deployment-notifications.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { closeProcessRunAdmission } from "../../services/heartbeat/run-admission.js";
+import { questionResponseDeliveryService } from "../../services/question-response-delivery.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
@@ -58,9 +60,18 @@ if (process.env.SERVER_PROCESS_SHARES_WORK) {
 
 type Comment = { owner: string; companyId: string; issueId: string; body: string };
 type Press = Parameters<ReturnType<typeof createQueuedCommentQueue>["steerQueuedComment"]>;
-process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true }) => {
+type AnswerCommand = { ask: number; closeAdmission: true } | { ask: number; answer: string; replay: boolean };
+process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true } | AnswerCommand) => {
   if ("beginSharing" in message || "endSharing" in message || "reply" in message) return;
   void (async () => {
+    if ("closeAdmission" in message) return closeProcessRunAdmission();
+    if ("answer" in message) {
+      const result = await questionResponseDeliveryService(db, { heartbeat }).deliver(message.answer);
+      if (message.replay && (!result?.duplicate || result.status !== "delivered")) {
+        throw new Error("The new server did not recognize the delivered answer");
+      }
+      return;
+    }
     if ("drain" in message) return heartbeat.drainActiveRunExecutions();
     if ("comment" in message) {
       const { sandboxBoard } = await import("../helpers/sandbox-board.fork.js");
