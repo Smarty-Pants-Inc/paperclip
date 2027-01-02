@@ -11,6 +11,7 @@ import { QUALIFIED_ACPX_PROFILES, resolveQualifiedAcpxProfile } from "../drivers
 import { createCapabilityRunnerdCodexTransport, readRunnerdArtifactBinding, type CapabilityRunnerdCodexTransportOptions } from "./runnerd-codex-transport.js";
 import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 import { defaultCapabilityRunnerdBinary } from "../../test/support/runnerd-transport.js";
+import { lostRunnerSidecarsGone, sidecarStarts } from "../../test/support/acpx-sidecar-journal.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
 import { createNativeSessionBackend } from "../backends/native-backend-factory.js";
 import type { NativeExecutionInput } from "../contracts/native-execution.js";
@@ -83,7 +84,8 @@ async function fixture(agent: "codex" | "claude" = "codex", nativeSource = false
   };
   const runnerFile = join(root, "runner", "runner-state.json"), providerFile = join(root, "runner", "acpx-provider-state.json"), coreFile = join(root, "control-plane", "control-plane-state.json");
   const calls = async () => (await readFile(journal, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  const count = async (command: string) => (await calls()).filter(entry => command === "processStart" ? entry.processStart : entry.command === command).length;
+  // Fork design difference (Ruling C, signed): the Runner's planned replacement after a turn is no extra start.
+  const count = async (command: string) => command === "processStart" ? sidecarStarts(await calls()) : (await calls()).filter(entry => entry.command === command).length;
   const settle = async () => vi.waitFor(async () => {
     const runner = await read(runnerFile), provider = await read(providerFile), core = await read(coreFile);
     expect(runner.outbox).toEqual([]); expect(runner.ackedSourceSeq).toBe(runner.nextSourceSeq - 1);
@@ -126,6 +128,7 @@ async function fixture(agent: "codex" | "claude" = "codex", nativeSource = false
     const providerIdentity = (await read(providerFile)).identity;
     const pid = first.evidence().runnerPid!;
     await first.detachControllerForRestart(); kill(pid);
+    await lostRunnerSidecarsGone(root, journal); // Fork design difference (Ruling C, signed): the killed Runner may have just opened one.
     for (const entry of await calls()) if (entry.processStart) kill(entry.processStart);
     await vi.waitFor(async () => { expect(stopped(pid)).toBe(true); for (const entry of await calls()) if (entry.processStart || entry.childPid) expect(stopped(entry.processStart ?? entry.childPid)).toBe(true); });
     const recover = (overrides: Partial<CapabilityRunnerdCodexTransportOptions> = {}) => {
