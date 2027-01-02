@@ -5,7 +5,7 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-u
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
 import { codingProviderChoice, movableCodingRunSql, type CodingRefusals } from "./coding-provider-choice.js";
 import { askedByPersonSql } from "./queued-run-line.js";
-import { fallenStartsSql, type NextRun } from "./fallen-starts.js";
+import { fallenStartsSql, tookPlaceOfSql, type NextRun } from "./fallen-starts.js";
 import { runModelMakerSql } from "./run-model.js";
 import { engineerRoleSql, modelRoomSql, reservedPlaceFreeSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
@@ -74,10 +74,11 @@ const cutOffCodes = () => sql.join([...RESTART_CLASS_FAILURE_CODES, NATIVE_PROVI
   .map(code => sql`${code}`), sql`, `);
 
 /** Whether the agent's last run of this task had its place and lost it to a lost machine, a lost Runner or this server,
- * not to anything the agent or a person did. Null when the task has not run yet. For a run that has begun: when it began. */
+ * not to anything the agent or a person did. Null when the task has not run yet. For a run that has begun: as it was then. */
 export const cutOffSql = (run: NextRun & { id: SQLWrapper }, issueId: SQLWrapper) => sql<boolean | null>`(select (array_agg(last.cut order by last.created_at desc))[1] and not (count(*) = ${CUT_OFF_IN_A_ROW} and bool_and(last.cut))
   from (select before.created_at, before.status in ('failed', 'timed_out', 'interrupted') and before.error_code is not null
-      and (before.error_code in (${cutOffCodes()}) or coalesce(before.result_json ? 'nativeRunnerLost', false)) as cut
+      and (before.error_code in (${cutOffCodes()}) or coalesce(before.result_json ? 'nativeRunnerLost', false))
+      and coalesce(before.finished_at, '-infinity') <= coalesce(${run.startedAt}, 'infinity') as cut
     from heartbeat_runs before where before.company_id = ${run.companyId} and before.issue_id = ${issueId}
       and before.agent_id = ${run.agentId} and before.started_at < coalesce(${run.startedAt}, 'infinity') and before.id <> ${run.id}
     order by before.created_at desc limit ${CUT_OFF_IN_A_ROW}) last)`;
@@ -85,12 +86,19 @@ export const cutOffSql = (run: NextRun & { id: SQLWrapper }, issueId: SQLWrapper
 /** Since when a run counts as waiting: it goes on with the time that the starts before it had waited which fell before the agent
  * could begin. Only time in the line counts, not the time between two of them, and time that two of them waited side by side
  * counts once. After `CUT_OFF_IN_A_ROW` such falls in a row it waits anew: one that never gets through must not keep the longest
- * wait's place. */
-export const waitsSinceSql = (run: NextRun, issueId: SQLWrapper) => sql<Date>`coalesce((select case when count(*) < ${CUT_OFF_IN_A_ROW}
-    then ${run.createdAt} - coalesce(sum(greatest(waited.until - greatest(waited.since, waited.counted), interval '0')), interval '0') end
-  from (select fallen.created_at as since, least(fallen.started_at, ${run.createdAt}) as until,
-      max(least(fallen.started_at, ${run.createdAt})) over (order by fallen.created_at, fallen.id rows between unbounded preceding and 1 preceding) as counted
-    from ${fallenStartsSql(run, issueId, CUT_OFF_IN_A_ROW)} fallen) waited), ${run.createdAt})`;
+ * wait's place. Being replaced by the sweep is no fall: what such a run waited after the last fall counts in any case. */
+const goesOnSinceSql = (run: NextRun, issueId: SQLWrapper) => sql`(select ${run.createdAt} - coalesce(sum(greatest(waited.until - greatest(waited.since, waited.counted), interval '0')), interval '0')
+  from (select counts.since, counts.until, max(counts.until) over (order by counts.since, counts.id rows between unbounded preceding and 1 preceding) as counted
+    from (select fallen.id, fallen.created_at as since, least(fallen.started_at, ${run.createdAt}) as until,
+        count(*) filter (where not fallen.replaced) over () as falls,
+        count(*) filter (where not fallen.replaced) over (order by fallen.started_at desc, fallen.id desc) as falls_since
+      from ${fallenStartsSql(run, issueId, 2 * CUT_OFF_IN_A_ROW + 1)} fallen) counts
+    where counts.falls < ${CUT_OFF_IN_A_ROW} or counts.falls_since = 0) waited)`;
+
+/** The same for the line: a run that the sweep put in the place of another stands where that one stood. */
+export const waitsSinceSql = (run: NextRun & { contextSnapshot: SQLWrapper }, issueId: SQLWrapper) => sql<Date>`coalesce(
+  (select ${goesOnSinceSql({ ...run, id: sql.raw("place.id"), createdAt: sql.raw("place.created_at") }, issueId)}
+    from heartbeat_runs place where place.id = ${tookPlaceOfSql(run, issueId)}), ${goesOnSinceSql(run, issueId)})`;
 
 /** Every run that waits for a place, longest wait first, in one read. While the server is full only reserved runs come
  * back, and only with `reserved`, and those of an agent that has one of its guaranteed places free (`placeFree`). */

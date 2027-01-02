@@ -28,8 +28,9 @@ function personWaitingRunSql(alias: string) {
 }
 
 /** While places go by priority, a start of its agent that goes before a run by the order itself does not pass it over: one
- * of a higher priority or, within the same rank, what was cut off or what goes on
- * with a longer wait. It's the order of `lineUpForSlots`. A replacement would lose the time it has waited. */
+ * of a higher priority, or of the same one that goes on with a turn a lost machine or this server cut off, or one with a longer
+ * wait, which every so many places goes first whatever its priority. It's the order of `lineUpForSlots` and `takeNextForSlot`.
+ * A replacement would lose the time it has waited. */
 function startedBeforeByOrderSql(run: StalledRunColumns) {
   if (runSlotShare() === null) {
     return sql`and not (${personWaitingRunSql("started")} and not exists (select 1 from heartbeat_runs waiting
@@ -37,17 +38,21 @@ function startedBeforeByOrderSql(run: StalledRunColumns) {
   }
   const task = (alias: string) => sql.raw(`coalesce(${alias}.issue_id, ${alias}.native_issue_id,
     case when ${alias}.context_snapshot->>'issueId' ~* '${UUID_TEXT}' then (${alias}.context_snapshot->>'issueId')::uuid end)`);
+  // Both as the line saw them when `started` began. What came later counts for neither: another start of the waiting run's task
+  // that fell, or a person's word, can lift it only from then on.
+  const began = sql.raw("started.started_at");
   const rank = (alias: string, source: string) => {
-    const id = sql.raw(`${alias}.id`), at = { ...aliasedRun(source), startedAt: sql.raw(`${source}.started_at`) };
-    return sql`row(case when ${askedByPersonSql(sql`${at.companyId}`, sql`${at.id}`)} then 0
+    const id = sql.raw(`${alias}.id`), run = { ...aliasedRun(source), startedAt: began };
+    return sql`(case when ${askedByPersonSql(sql.raw(`${source}.company_id`), sql.raw(`${source}.id`), began)} then 0
       else case ${sql.raw(`${alias}.priority`)} when 'critical' then 1 when 'high' then 2 when 'low' then 4 else 3 end
-        - case when ${cutOffSql(at, id)} then 0.5 else 0 end end,
-      ${waitsSinceSql(at, id)})`;
+        - case when ${cutOffSql(run, id)} then 0.5 else 0 end end)`;
   };
+  // Among equal waits the line goes by the run's id.
+  const wait = (alias: string, source: string) => sql`row(${waitsSinceSql({ ...aliasedRun(source), startedAt: began, contextSnapshot: sql.raw(`${source}.context_snapshot`) }, sql.raw(`${alias}.id`))}, ${sql.raw(`${source}.id`)})`;
   return sql`and not exists (select 1 from heartbeat_runs waits
     left join issues own on own.company_id = waits.company_id and own.id = ${task("waits")}
     left join issues other on other.company_id = started.company_id and other.id = ${task("started")}
-    where waits.id = ${run.id} and ${rank("other", "started")} < ${rank("own", "waits")})`;
+    where waits.id = ${run.id} and (${rank("other", "started")} < ${rank("own", "waits")} or ${wait("other", "started")} < ${wait("own", "waits")}))`;
 }
 
 export function queuedRunStalledSql(run: StalledRunColumns, at: Date) {
