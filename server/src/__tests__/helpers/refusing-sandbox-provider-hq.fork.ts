@@ -239,13 +239,18 @@ function freezeAll(pid: number, freeze: boolean) {
   }
 }
 
-/** The Runners alive on the network of this box. A frozen one does nothing. */
-function runnersOf(pid: number): number {
+/** The Runners alive on the network of this box, each by its command line. A frozen one does nothing. The save of a folder starts the same
+ * program for a moment, as `reap-lineage`, to end what a Runner left behind: that one is no Runner. */
+function runnersOf(pid: number): string[] {
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
-  return !own || own === network(process.pid) ? 0 : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
-    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd")
-      && !/^State:\tT/m.test(readFileSync(`/proc/${id}/status`, "utf8")); } catch { return false; } })()).length;
+  return !own || own === network(process.pid) ? [] : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own).flatMap(id => {
+    try {
+      const line = readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0");
+      return line[0]!.endsWith("paperclip-runnerd") && line[1] !== "reap-lineage"
+        && !/^State:\tT/m.test(readFileSync(`/proc/${id}/status`, "utf8")) ? [line.join(" ").trim()] : [];
+    } catch { return []; }
+  });
 }
 
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean, cutOff: () => boolean, bootsAnew: () => boolean) {
@@ -288,7 +293,7 @@ createServer(outer => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, freeze: (on: boolean) => freezeAll(pid, on), runners: () => runnersOf(pid), async stop() {
+  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, freeze: (on: boolean) => freezeAll(pid, on), runners: () => runnersOf(pid).length, /** What they were started with. */ running: () => runnersOf(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));

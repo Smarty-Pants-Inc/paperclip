@@ -29,6 +29,10 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
 
   const repeats = ["same owner", "another owner", "another server"] as const;
   type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
+  /** Each case has a company of its own: the STOP asks after every sandbox of it, and a case that fell leaves one behind. */
+  const sandboxTask = (options: { agentFiles?: boolean } = {}) => refusingSandboxTask(fixture, { ...options, ownCompany: true });
+  /** Nothing starts any more in a company whose case is over. The next case would otherwise answer a message that this one left. */
+  const over = (t: Task) => t.db.update(companies).set({ status: "paused", pauseReason: "manual" }).where(eq(companies.id, t.companyId));
   async function pressAgain(t: Task, other: Awaited<ReturnType<Task["otherServer"]>>, by: typeof repeats[number]) {
     const before = await getCompanyStopStatus(t.db, t.companyId);
     expect(before.emergencyStopped).toBe(true);
@@ -49,7 +53,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
     ["task", "during", "holder still preparing"],
     ...repeats.flatMap(by => [["task", "after", by], ["chat", "after", by]] as const),
   ] as const)("the first %s message is heard once when STOP comes %s the initial save (%s)", async (kind, when, by) => {
-    const t = await refusingSandboxTask(fixture, { ownCompany: true });
+    const t = await sandboxTask();
     const initialSave = process.env.PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE;
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE", "");
@@ -165,12 +169,10 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       expect(await t.heard(words)).toBe(1);
       expect(await t.turns()).toHaveLength(1);
     } finally {
+      await over(t);
       release();
       t.provider.before = undefined;
-      await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
       await stopWorkers();
-      await t.db.update(companies).set({ status: "active", pauseReason: null, pausedAt: null, stopReason: null, stoppedAt: null })
-        .where(eq(companies.id, t.companyId));
       await leave();
       await t.close();
       vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
@@ -179,7 +181,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
   }, 360_000);
 
   boxIt.each(repeats)("STOP twice (%s): a message behind a working turn is heard once after Resume", async by => {
-    const t = await refusingSandboxTask(fixture, { ownCompany: true });
+    const t = await sandboxTask();
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
     const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat);
@@ -215,7 +217,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       expect(await t.heard(words)).toBe(1);
       expect(await t.turns()).toHaveLength(2);
     } finally {
-      await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+      await over(t);
       await stopWorkers();
       await leave();
       await t.close();
@@ -224,7 +226,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
   }, 360_000);
 
   boxIt.each(["task", "chat"])("the answer was finished when STOP interrupted its save (%s)", async place => {
-    const t = await refusingSandboxTask(fixture);
+    const t = await sandboxTask();
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
     const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat);
@@ -299,11 +301,10 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       expect(readFileSync(join(t.boxes.get(folder.providerLeaseId)!.outside(folder.remoteCwd), "month.txt"), "utf8")).toBe("March");
       expect(await replies()).toEqual([answer]);
     } finally {
+      await over(t);
       release();
       t.provider.freezes = false;
       await stopWorkers();
-      await t.db.update(companies).set({ status: "active", pauseReason: null, pausedAt: null, stopReason: null, stoppedAt: null })
-        .where(eq(companies.id, t.companyId));
       await leave();
       await t.close();
       vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
@@ -330,7 +331,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
 
   boxIt.each(Object.keys(cases))("he %s", async where => {
     const { other: elsewhere, idle, cut, silent, quickResume, slowHolder, stuck, sluggish, waking, byStopJob, alone, held: heldByHand } = cases[where]!;
-    const t = await refusingSandboxTask(fixture);
+    const t = await sandboxTask();
     t.provider.reopenRecordedFolder = true;
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
@@ -455,7 +456,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
         // The save of a turn that its holder ended can wake the sandbox, but never with the agent's program in it.
         const turns = (await t.turns()).length, runs = (await t.runs()).length;
         await forSeconds(cut === "long save" ? 45 : 30, () => {
-          expect(box.runners()).toBe(0);
+          expect(box.running()).toEqual([]);
           if (cut) expect({ stops, late }, "stopped once, and nobody asks it again").toEqual({ stops: 1, late: [] });
         });
         expect({ turns: (await t.turns()).length, runs: (await t.runs()).length }).toEqual({ turns, runs });
@@ -513,14 +514,11 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       // Of an agent who is held himself after the Resume, the open task is put to a person. That is an older rule, and not asked here.
       if (!heldByHand) expect.soft(notices.filter(row => row.kind === "stranded_assigned_issue").map(row => row.status), "his task was put to a person").toEqual([]);
     } finally {
+      await over(t);
       t.provider.before = undefined;
       t.provider.freezes = false;
       if (cut === "hangs") other?.child.kill("SIGCONT");
-      await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
       await stopWorkers();
-      // The cases share the company: one that fell during the STOP must not leave it stopped for the next.
-      await t.db.update(companies).set({ status: "active", pauseReason: null, pausedAt: null, stopReason: null, stoppedAt: null })
-        .where(eq(companies.id, t.companyId));
       await leave();
       await t.close();
       vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
@@ -532,7 +530,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
   // At the provider a stopped sandbox keeps its memory for a while: woken, that program lives on, and the close that his own server owes
   // it can never be proven any more. Not saved: the sandbox waits for that save, which takes longer than the STOP waits.
   boxIt.each(["saved", "not saved"])("he waits on another server, his last turn %s, while this one prepares her message", async last => {
-    const t = await refusingSandboxTask(fixture, { ownCompany: true, agentFiles: true });
+    const t = await sandboxTask({ agentFiles: true });
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
     const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat);
@@ -605,6 +603,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       const { remoteCwd } = remoteWorkspaceRunReferenceSchema.parse((await t.runs()).at(-1)!.runnerProfileJson?.remoteWorkspace);
       expect(readFileSync(join(box.outside(remoteCwd), "month.txt"), "utf8"), "the file of the first turn").toBe("March");
     } finally {
+      await over(t);
       t.provider.before = undefined;
       t.provider.freezes = false;
       for (const box of t.boxes.values()) box.freeze(false);
