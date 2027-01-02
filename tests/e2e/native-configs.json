@@ -118,6 +118,12 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-waits-on-the-page.config.ts",
+      "mode": "strict",
+      "native": true,
+      "journeys": true, "seconds": 120
+    },
+    {
       "config": "playwright-no-computer-wait.config.ts",
       "mode": "strict"
     },
