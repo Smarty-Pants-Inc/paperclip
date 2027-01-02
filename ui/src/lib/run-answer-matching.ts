@@ -36,6 +36,7 @@ export interface RunAnswerMatches {
    * can be shown to be unsaved.
    */
   unknownCarrier: boolean;
+  coversFallback(text: string, sourceEventId?: string | null): boolean;
 }
 
 /**
@@ -95,5 +96,14 @@ export function matchRunAnswers(
   }
   const unknownCarrier = comments.some(comment => !finalsByComment.has(comment.id) && !exactText(comment.body) &&
     !(comment.sourceEventIds?.length || comment.itemIds?.length));
-  return { commentByFinal, finalsByComment, unknownCarrier };
+  // A summary is not another authored occurrence. Compare it to the whole run
+  // in saved form, without consuming any of the one-to-one pairs above.
+  const coversFallback = (text: string, sourceEventId?: string | null) => {
+    if (unknownCarrier) return true;
+    const summary = looseText(savedFormText(text, companyPrefix));
+    for (const saved of exact.values()) if (looseText(saved) === summary) return true;
+    return comments.some(comment => (sourceEventId && comment.sourceEventIds?.includes(sourceEventId)) ||
+      looseText(comment.body) === summary);
+  };
+  return { commentByFinal, finalsByComment, unknownCarrier, coversFallback };
 }
