@@ -385,6 +385,8 @@ describe("next chat turn after an interrupted reply", () => {
     own.finish("thanks");
     const starts = await f.drain();
     expect(starts.slice(3)).toEqual([["LIME", "BETA"], ["AUTO"]]);
+    // She wrote BETA after her yes. So that turn takes the accepted card along.
+    expect((await f.runs()).find(r => r.id === f.turns[3]!.id)?.contextSnapshot?.interactionIds).toContain(yes);
   }, 90_000);
 
   it("does not start anything else after Stop", async () => {

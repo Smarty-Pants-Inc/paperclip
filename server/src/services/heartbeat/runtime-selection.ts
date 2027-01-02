@@ -1305,9 +1305,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             // Fork: masked once for this prompt. It holds the task's whole history.
             const maskedWake = maskForProvider(context.paperclipWake);
             const maskedContinuation = parseObject(parseObject(maskedWake).executionContinuation);
+            const { own, bring, past } = parseObject(context.confirmationTurns);
+            const brought = [own, bring, past].flatMap(ids => Array.isArray(ids) ? ids as unknown[] : []);
             const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
-              wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
+              // An accepted confirmation counts from the turn that brings it. That turn gets the full framing, and the ones after it needn't.
+              wakeDecisions: [...(Array.isArray(maskedContinuation.humanResponses) ? maskedContinuation.humanResponses : [])
+                .filter(answer => !brought.includes(parseObject(answer).id)), ...brought.map(id => ({ id, status: "brought" }))],
+              wakeOutcomes: maskedContinuation.interactionOutcomes });
             const built = buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),

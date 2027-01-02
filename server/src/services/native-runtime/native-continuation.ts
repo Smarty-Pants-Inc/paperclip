@@ -15,6 +15,9 @@ export const KEPT_SESSION_FRAMED_WAKE_REASONS = [
 export function buildNativeContinuationPrompt(input: {
   wakePayload: unknown;
   previousRunId: string;
+  confirmationNote?: string;
+  /** The accepted confirmations this turn brings, whatever woke it. */
+  confirmationIds?: readonly string[];
   issue: { title: string; description: string | null; notice?: string | null };
   /** The brief the session last received; null when unknown (its last run submitted none), so the turn carries it. */
   previousIssue: { title: string; description: string | null } | null;
@@ -93,9 +96,9 @@ export function buildNativeContinuationPrompt(input: {
       .filter((key) => !input.previousIssue || input.issue[key] !== input.previousIssue[key])
       .map((key) => [key, input.issue[key]]),
   );
-  const humanResponses = (continuation?.humanResponses ?? []).filter((answer) => answer.id === wake.interactionId);
+  const humanResponses = (continuation?.humanResponses ?? []).filter((answer) => answer.id === wake.interactionId || input.confirmationIds?.includes(answer.id));
   // Do not substitute an unverified interaction outcome for an authorized answer.
-  if (wake.interactionId && humanResponses.length === 0) return null;
+  if (wake.interactionId && !humanResponses.some((answer) => answer.id === wake.interactionId)) return null;
   // Compact resumes bypass the full wake renderer. The native wake carries
   // only this turn's connection notices, never the standing instructions.
   const connectionNotices = asString(parseObject(rawWake.connectionInstructions).text, "").trim();
@@ -130,6 +133,7 @@ export function buildNativeContinuationPrompt(input: {
       ? wake.commentIds.map((id) => delta.messages.find((message) => message.id === id)!)
       : delta.messages,
     ...(humanResponses.length ? { humanResponses } : {}),
+    ...(input.confirmationNote ? { confirmationNote: input.confirmationNote } : {}),
     ...(Object.keys(taskChanges).length ? { taskChanges } : {}),
     ...(wake.childIssueSummaries.length ? { childResults: wake.childIssueSummaries } : {}),
     ...(wake.childIssueSummaryTruncated ? { childResultsTruncated: true } : {}),

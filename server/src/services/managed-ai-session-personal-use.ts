@@ -187,6 +187,7 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "answersOnTheWay", // Fork: titles of this agent's own cards in the task whose answer comes with this turn or the next one (answers-not-brought.fork.ts).
   "settingsChangeNotice", // Fork: names of the agent's own changed settings (settings-change-notice.fork.ts).
   "questionResponse",
+  "confirmationTurns", // The ids of this task's own accepted cards.
 ]);
 
 /**

@@ -529,6 +529,7 @@ async function promoteDeferredWake(
   // (it requires in_progress), so the task stays done and the wake is
   // cancelled with that reason; it never fails or stalls this drain.
   let reopenForAnswer: "in_progress" | "blocked" | null = null;
+  let confirmationId: string | undefined;
   if (
     (!shouldReopen || workingCandidate.payload.mutation === "interaction") &&
     currentIssue.status === "done" &&
@@ -547,7 +548,9 @@ async function promoteDeferredWake(
       });
       return null;
     }
-    if (!shouldReopen && owed === "deliver") { shouldReopen = true; reopenForAnswer = "in_progress"; }
+    if (owed === "confirmation" || owed === "while_blocked" && workingCandidate.payload.interactionStatus === "accepted" &&
+        String(workingCandidate.payload.interactionKind).endsWith("confirmation")) confirmationId = String(workingCandidate.payload.interactionId);
+    if (!shouldReopen && (owed === "deliver" || owed === "confirmation")) { shouldReopen = true; reopenForAnswer = "in_progress"; }
     if (owed === "question") shouldReopen = true;
   }
 
@@ -589,7 +592,7 @@ async function promoteDeferredWake(
       companyId: run.companyId,
       issueId: currentIssue.id,
       runId: run.id,
-      ...(reopenForAnswer ? { status: reopenForAnswer } : {}),
+      ...(reopenForAnswer ? { status: reopenForAnswer, confirmationId } : {}),
     });
     if (reopened) {
       postCommitEffects.push({
@@ -611,6 +614,8 @@ async function promoteDeferredWake(
   const promotedPayload = { ...workingCandidate.payload };
   delete promotedPayload["_paperclipWakeContext"];
   delete promotedPayload["queuedCommentInterrupt"];
+  // A Retry of a stopped yes names the card only in its context (findNextDeferredWake). Its turn has the card like the turn of any answered card.
+  if (workingCandidate.reason === "task_retry" && workingCandidate.deferredContextSeed.interactionStatus === "accepted") promotedPayload.mutation = "interaction";
 
   const promotedContextSeed: Record<string, unknown> = { ...workingCandidate.deferredContextSeed };
   // Fork: the other task can have come between the answer and now, so the saved wake doesn't always say it yet. Without it the turn would be refused at its start.

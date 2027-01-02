@@ -957,6 +957,8 @@ export async function buildExecutionContinuation(input: {
       lastTerminal.status === "interrupted" || lastTerminal.errorCode === "process_lost")
     ? lastTerminal.id : undefined);
   const triggerReason = string(input.context.wakeReason) ?? "task_execution";
+  const { later, held, past } = object(input.context.confirmationTurns);
+  const notItsOrder = new Set([later, held, past].flatMap(ids => Array.isArray(ids) ? ids : []));
   const retriedCandidate = await requeuedWakeReason(db, { companyId, issueId, runId: input.runId, context: input.context });
   const retriedReason = retriedCandidate && retriedCandidate !== triggerReason && !retryWakeReasons.has(retriedCandidate)
     ? retriedCandidate : null;
@@ -981,6 +983,9 @@ export async function buildExecutionContinuation(input: {
     objectiveSource,
     messages,
     humanResponses: told.flatMap(row => {
+      // Keep every outcome in history, but don't tell this turn to apply an acceptance that isn't its
+      // order: one that is still to come, that waits for another person's turn, or that had its turn.
+      if (notItsOrder.has(row.id)) return [];
       const response = projectHumanInteractionResponse(row);
       return response ? [response] : [];
     }),

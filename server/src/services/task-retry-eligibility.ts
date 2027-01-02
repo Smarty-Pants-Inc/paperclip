@@ -8,6 +8,7 @@ const UNSTARTED_SUPERSEDED_RUN_CODES = [
   "issue_execution_lock_changed",
   "issue_disposition_repair_superseded",
   "native_status_retry_superseded",
+  "confirmation_start_ended",
 ];
 const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed";
 /** A conversation's completion-report turn that the heartbeat cancels before dispatch because the report it was woken
