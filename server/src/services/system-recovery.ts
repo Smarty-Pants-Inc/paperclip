@@ -8,7 +8,7 @@ import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, stopProofRearmPending, type SystemRecoveryState } from "./system-recovery-state.js";
 import { saveWaitsOnEmergencyStop } from "./own-sandbox-stop.fork.js";
-import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
+import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceRecoverySources, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
 
@@ -183,16 +183,14 @@ export async function loadSystemRecovery(db: Db, source: WorkspaceRecoverySource
 const RUN_ID_UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
 export async function nextWorkspaceRecoveryAt(db: Db): Promise<number | null> {
-  // Materialize the narrow set of pending/active/unsettled-exhausted recovery
-  // actions before joining heartbeat_runs so completed historical rows never
-  // evaluate the regex runId join or correlated lease/issue probes.
+  // Unpack evidence once for the candidate filters. Join only the narrow
+  // set of pending, active or unsettled actions to runs and lease probes.
   const recoveryCandidates = db.$with("recovery_candidates").as(
     db.select({
       id: issueRecoveryActions.id,
       runId: sql<string>`case when ${issueRecoveryActions.evidence}->>'runId' ~* ${RUN_ID_UUID_PATTERN}
         then (${issueRecoveryActions.evidence}->>'runId')::uuid end`.as("run_id"),
-    }).from(issueRecoveryActions).where(and(
-      sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+    }).from(workspaceRecoverySources(db)).where(and(
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,policyVersion}' = '1'`,
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,schema}' = 'paperclip.system-recovery.v1'`,
       sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,schema}' = 'paperclip.workspace-recovery.v1'`,

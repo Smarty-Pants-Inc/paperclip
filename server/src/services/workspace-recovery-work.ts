@@ -3,6 +3,7 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { executionControlSchedule, registerExecutionControlWork } from "./execution-control-work.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
+import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { reconcileRetainedWorkspaces, type PassiveSweep } from "./workspace-recovery.js";
 
 export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -22,21 +23,30 @@ export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<ty
     onSettled: () => {
       passiveSweep.restart = true;
       passiveSweep.settledGeneration = (passiveSweep.settledGeneration ?? 0) + 1;
-      if (pending.size >= 2) wakeWhileBusy = true;
     },
     run: () => scan = (async () => {
+      // A notification, deadline or continuation reached a full worker.
+      // Replay it when a slot opens. A slot opening alone isn't new work.
+      // A newly failed save is still taken over now: until then a person gets
+      // a card for it, and the overdue start finds nothing it may begin.
+      if (pending.size >= 2) { wakeWhileBusy = true; await adoptHistoricalWorkspaceRecoveries(db); return; }
       const sweep = passiveSweep, cursor = sweep.cursor;
       const work = await reconcileRetainedWorkspaces(db, runtime, onRecovered, true, continueSweep => {
-        if (!stopped && (continueSweep || wakeWhileBusy)) { wakeWhileBusy = false; worker.wake(); }
+        if (!stopped && continueSweep) worker.wake();
       }, sweep);
       if (sweep.restart && !sweep.complete && sweep.cursor !== cursor && !stopped) worker.wake();
       for (const job of work ?? []) {
         pending.add(job);
-        const settled = () => { const full = pending.size >= 2; pending.delete(job); if (full && !stopped) worker.wake(); };
+        const settled = () => {
+          pending.delete(job);
+          if (wakeWhileBusy && !stopped) { wakeWhileBusy = false; worker.wake(); }
+        };
         void job.then(settled, settled);
       }
     })(),
-    next: () => pending.size >= 2 ? Promise.resolve(null) : schedule.workspaceRecovery(),
+    // Even the last two passive jobs may have a future save behind them.
+    // Keep its deadline instead of waking to rediscover an unchanged page.
+    next: () => wakeWhileBusy ? Promise.resolve(null) : schedule.workspaceRecovery(),
   }], () => !stopped && canRun());
   return { ready: worker.ready, async stop() {
     stopped = true;

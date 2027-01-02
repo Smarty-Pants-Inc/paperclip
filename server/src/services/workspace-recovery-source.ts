@@ -2,7 +2,7 @@ import { hasMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-mi
 import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-accepted-outcome.js";
 import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
 import { liesInside, neverHadTurn } from "./earlier-start-without-turn.fork.js";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
@@ -63,6 +63,17 @@ export function awaitingWorkspaceAdoption(source: "restore" | "restore_or_export
     source === "restore" ? restore : or(restore,
       sql`${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted')`),
   )!;
+}
+
+/** Read the existing partial index. The empty JSON path returns the whole
+ * value, detoasted once; OFFSET 0 keeps PostgreSQL from inlining that work
+ * into every evidence check. Don't sort or materialize this wide projection. */
+export function workspaceRecoverySources(db: Db) {
+  return db.select({ ...getTableColumns(issueRecoveryActions),
+    evidence: sql`${issueRecoveryActions.evidence} #> '{}'`.as("evidence"),
+  }).from(issueRecoveryActions)
+    // Drizzle drops .offset(0); the literal is the projection boundary.
+    .where(sql`${issueRecoveryActions.evidence} ? 'systemRecovery' offset 0`).as("issue_recovery_actions");
 }
 
 export function workspaceRecoverySourceEligible(includeCompleted = false) {
