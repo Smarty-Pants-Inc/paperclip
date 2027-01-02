@@ -151,7 +151,8 @@ import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
 import { lastTryInConversation } from "./called-off-start.fork.js";
-import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
+import { withCurrentCrashReceipt } from "./crash-start-moved.fork.js";
+import { automaticCrashResume, automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART, LOST_SAVE, storageIsSound } from "./unread-saved-conversation.fork.js";
 import { answersPersonOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
@@ -20592,7 +20593,7 @@ async function executePaperclipNativeSessionAttempt(
                 // reserved, this is an ordinary turn, even during recovery.
                 if (run?.status === "running" && beforeCapTurn(run) &&
                     await capStart(tx as unknown as Db, run, "check", capPublications) !== "quiet") return null;
-                if (run && (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx as unknown as Db, run, "dispatch"))) {
+                if (run && (!automaticTurnStillOwned(task, await withCurrentCrashReceipt(tx as unknown as Db, run)) || !await savedRunCurrent(tx as unknown as Db, run, "dispatch"))) {
                   if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
@@ -22373,10 +22374,13 @@ async function executePaperclipNativeSessionAttempt(
         // Fork: a start that only answers a comment runs on a task that another one blocks.
         const answeredBlockedTask = crashSession !== null && failureTask?.status === "blocked" && !failureTask.checkoutRunId
           && answersPersonOnBlockedTask(updatedRun);
+        // Fork: somebody moved the task to To do while this automatic start was being prepared, and it went along (crash-start-moved.fork.ts).
+        const movedToTodo = failureTask?.status === "todo" && failureTask.executionRunId === input.execution.binding.runId
+          && automaticCrashResume(updatedRun.contextSnapshot ?? {});
         const stillOwnsTask =
-          (updatedRun.resultJson?.firstTurnDispatchCommitted === true || automaticTurnStillOwned(failureTask, updatedRun)) &&
+          (updatedRun.resultJson?.firstTurnDispatchCommitted === true || automaticTurnStillOwned(failureTask, await withCurrentCrashReceipt(tx as unknown as Db, updatedRun))) &&
           failureTask?.assigneeAgentId === input.execution.binding.agentId &&
-          (["in_progress", "in_review"].includes(failureTask.status) || answeredBlockedTask) &&
+          (["in_progress", "in_review"].includes(failureTask.status) || answeredBlockedTask || movedToTodo) &&
           (!failureTask.executionRunId ||
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
@@ -22473,7 +22477,7 @@ async function executePaperclipNativeSessionAttempt(
             ...(piSignInWait ? { piSignInWait } : {}),
             ...(workspaceUnchanged ? { [WORKSPACE_UNCHANGED_KEY]: true } : {}),
             ...(crashSession ? { crashSession, crashStatusVersion: failureTask!.statusVersion,
-              crashStatusDecisionId: failureTask!.lastStatusDecisionId, ...(answeredBlockedTask ? { crashTaskStatus: "blocked" } : {}) } : {}),
+              crashStatusDecisionId: failureTask!.lastStatusDecisionId, ...(answeredBlockedTask || movedToTodo ? { crashTaskStatus: failureTask!.status } : {}) } : {}),
             sourceFailureCode,
             ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
             ...(pluginTaskError ? { pluginTaskError } : {}),

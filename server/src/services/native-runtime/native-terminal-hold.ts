@@ -54,9 +54,16 @@ export function automaticCrashResume(context: Record<string, unknown>) {
  * out. When such a start crashed, its hold and the run that resumes it say so. */
 export const answersBlockedTask = (receipt: Record<string, unknown>) => receipt.crashTaskStatus === "blocked";
 
-export function crashDecisionCurrent(task: { status: string; statusVersion: number; lastStatusDecisionId: string | null },
-  receipt: Record<string, unknown>) {
-  return task.status === (answersBlockedTask(receipt) ? "blocked" : "in_progress") && task.statusVersion === receipt.crashStatusVersion
+/** The status the task has for this start: Blocked, as above, or To do after a move (crash-start-moved.fork.ts). */
+export const crashTaskStatus = (receipt: Record<string, unknown>) =>
+  answersBlockedTask(receipt) ? "blocked" : receipt.crashTaskStatus === "todo" ? "todo" : "in_progress";
+
+/** With `runId`: the start itself may have checked the task out since, from To do to In progress. */
+export function crashDecisionCurrent(task: { status: string; statusVersion: number; lastStatusDecisionId: string | null; checkoutRunId?: string | null },
+  receipt: Record<string, unknown>, runId?: string | null) {
+  const status = crashTaskStatus(receipt), took = status === "todo" && task.status === "in_progress" && !!runId && task.checkoutRunId === runId;
+  return task.status === (took ? "in_progress" : status) && typeof receipt.crashStatusVersion === "number"
+    && task.statusVersion === receipt.crashStatusVersion + (took ? 1 : 0)
     && task.lastStatusDecisionId === receipt.crashStatusDecisionId;
 }
 
@@ -79,7 +86,7 @@ export function automaticTurnStillOwned(task: Pick<typeof issues.$inferSelect, k
   if (automatic?.kind === "recorded") return ["todo", "in_progress"].includes(task.status)
     && task.lastStatusDecisionId === automatic.lastStatusDecisionId;
   return automatic ? task.status === "in_progress" && task.statusVersion === dependencyCheckoutVersion(automatic)
-    && task.lastStatusDecisionId === automatic.lastStatusDecisionId : crashDecisionCurrent(task, context);
+    && task.lastStatusDecisionId === automatic.lastStatusDecisionId : crashDecisionCurrent(task, context, run.id);
 }
 
 type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };

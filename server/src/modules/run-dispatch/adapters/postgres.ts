@@ -21,6 +21,7 @@ import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-n
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
 import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
+import { currentCrashReceipt, withCurrentCrashReceipt } from "../../../services/native-runtime/crash-start-moved.fork.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
@@ -956,7 +957,8 @@ export function createPostgresRunDispatchAdapter(
           ? "approval" : null,
       issueFound: issue !== null,
       personBlockedSince: Boolean(issue && input.waitingRun && await personBlockedWaitingRun(dbOrTx, issue, input.waitingRun)),
-      continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))),
+      continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context)
+        && !crashDecisionCurrent(issue, await currentCrashReceipt(dbOrTx as unknown as Db, input.companyId, context), input.runId))),
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
@@ -2130,7 +2132,7 @@ export function createPostgresRunDispatchAdapter(
         if (input.enforceContinuationOwnership && (automaticCrashResume(run.contextSnapshot ?? {}) || savedDecision(run))) {
           const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
             eq(issues.companyId, run.companyId), eq(issues.id, String(run.contextSnapshot?.issueId))));
-          if (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx, run, "dispatch")) return { admitted: false as const, reason: "The task changed before Runner launch." };
+          if (!automaticTurnStillOwned(task, await withCurrentCrashReceipt(tx, run)) || !await savedRunCurrent(tx, run, "dispatch")) return { admitted: false as const, reason: "The task changed before Runner launch." };
         }
         if (input.recoveryLeaseOwner) {
           const [owner] = run.runtimeMode === "native" ? await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
