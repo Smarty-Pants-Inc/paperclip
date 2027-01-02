@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { heartbeatRuns } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns } from "@paperclipai/db";
 import { deletedConversation } from "../../__tests__/helpers/deleted-conversation.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -118,6 +118,19 @@ describeEmbeddedPostgres("deleting content while others work on the same task", 
     expect(await deletion.press()).toMatchObject({ status: "completed", lastError: null });
     expect(await readdir(sessions)).toEqual([]);
     expect((await stat(work)).mode & 0o777, "the work folder is as it was").toBe(0o500);
+    expect(await deletion.left(WORDS, [first.id])).toEqual(nothing);
+  }, 200_000);
+
+  boxIt("stays open, with everything still there, when the agent worked on a computer that can't be cleared", async () => {
+    const first = await read();
+    await deletion.closeSession();
+    const mark = (plugin: boolean) => t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{sandboxProviderPlugin}', ${JSON.stringify(plugin)}::jsonb)` })
+      .where(eq(environmentLeases.companyId, t.companyId));
+    await mark(false); // As the lease of a computer over SSH, which no provider's add-on holds.
+    expect(await deletion.press()).toMatchObject({ status: "pending", lastError: "agent_computer_cannot_be_cleared" });
+    expect((await deletion.left(WORDS, [first.id])).files.length).toBeGreaterThan(0);
+    await mark(true);
+    expect(await deletion.pass()).toMatchObject({ status: "completed", lastError: null });
     expect(await deletion.left(WORDS, [first.id])).toEqual(nothing);
   }, 200_000);
 

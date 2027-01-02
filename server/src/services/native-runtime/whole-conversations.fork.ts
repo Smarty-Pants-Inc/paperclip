@@ -98,6 +98,10 @@ export async function clearWholeConversation(db: Db, { storage, computers }: { s
     eq(used.providerLeaseId, environmentLeases.providerLeaseId))).where(and(eq(environmentLeases.companyId, companyId),
     inArray(environmentLeases.status, [...SANDBOX_ALLOCATION_HOLDER_STATUSES]))).limit(1);
   if (open) throw new Error("agent_computer_in_use");
+  // Only a provider's computers can be cleared (conversation-computers.fork.ts). A conversation that worked on another one, over SSH for example, still has its folder there.
+  const [elsewhere] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), inArray(environmentLeases.heartbeatRunId, ids),
+    isNotNull(environmentLeases.providerLeaseId), sql`${environmentLeases.metadata}->>'sandboxProviderPlugin' is distinct from 'true'`)).limit(1);
+  if (elsewhere) throw new Error("agent_computer_cannot_be_cleared");
 
   if (scopes.size > 0) {
     for (const { id, scope } of saves) {
