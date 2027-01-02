@@ -8,6 +8,7 @@ import { enqueueWake } from "../native-runtime/status-decision-committer.js";
 import { nativeReviewRepairKey } from "../deferred-execution-notifications.js";
 import { getNativeReviewAssignment } from "../native-runtime/native-review-participant.js";
 import { isOpenAiFlagRefusal, isPiPolicyRefusal } from "../native-runtime/native-provider-failure.js";
+import { holdsRefusedTasks } from "../refused-task-hold.fork.js";
 
 export const NATIVE_REVIEW_REPAIR_GRACE_MS = 10 * 60 * 1000;
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -43,7 +44,7 @@ export function decideLostNativeReview(input: {
   // Only the latest run counts: a review that a person asked again and that was then lost is repaired as any other.
   const latest = input.runs.reduce<ReviewRun | null>((last, run) => !last || run.createdAt > last.createdAt ? run : last, null);
   const failure = readProviderFailure((latest?.resultJson as { providerFailure?: unknown } | null | undefined)?.providerFailure);
-  if (isPiPolicyRefusal(failure) && !isOpenAiFlagRefusal(failure)) return { kind: "leave" };
+  if (holdsRefusedTasks() && isPiPolicyRefusal(failure) && !isOpenAiFlagRefusal(failure)) return { kind: "leave" };
   if (input.issueExecutionHeld) return { kind: "wait", until: input.now.getTime() + graceMs };
   const until = Math.max(input.interactionCreatedAt.getTime(), ...input.runs.map(run => (run.finishedAt ?? run.createdAt).getTime()),
     ...input.wakes.map(wake => wake.createdAt.getTime())) + graceMs;

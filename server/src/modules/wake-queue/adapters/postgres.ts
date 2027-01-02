@@ -61,7 +61,7 @@ import { freshContinuationIsolatesRun } from "../../../services/fresh-continuati
 import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
-import { carrySavedStarts, holdsPersonsMessage, isPersonsStart, refusedTaskAwaitsPerson } from "../../../services/refused-task-hold.fork.js";
+import { carrySavedStarts, holdsPersonsMessage, holdsRefusedTasks, isPersonsStart, refusedTaskAwaitsPerson } from "../../../services/refused-task-hold.fork.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -709,7 +709,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async waitsForPerson(candidate) {
-      if (!task || candidate.agentId !== task.assigneeAgentId || candidate.payload.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION ||
+      if (!holdsRefusedTasks() || !task || candidate.agentId !== task.assigneeAgentId ||
+          candidate.payload.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION ||
           isPersonsStart(candidate.requestedByActorType, candidate.reason, candidate.wakeReason)) return false;
       return await refusedTaskAwaitsPerson(tx, task) && !await holdsPersonsMessage(tx, candidate.companyId, candidate.id);
     },

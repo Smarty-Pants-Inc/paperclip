@@ -44,6 +44,7 @@ import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.j
 import { wentBackUnheard } from "./last-saved-turn-pin.fork.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { isOpenAiFlagRefusal, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
+import { holdsRefusedTasks } from "../refused-task-hold.fork.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
@@ -2284,8 +2285,8 @@ export async function finalizeNativeRun(input: {
     const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
     // Fork: a refusal after some work holds the task as one at the first call does. Only OpenAI's flag goes on once there.
     // A refused review is held where a lost review is asked again (pending-native-review-recovery.ts).
-    const policyRefusal = (initialPiRefusal || (piRefusal && (failedTurnContinuationUsed || !isOpenAiFlagRefusal(providerExplanation))))
-      && !reviewContext && !isConversation(authoritativeIssue);
+    const policyRefusal = (initialPiRefusal || (holdsRefusedTasks() && piRefusal &&
+      (failedTurnContinuationUsed || !isOpenAiFlagRefusal(providerExplanation)))) && !reviewContext && !isConversation(authoritativeIssue);
     const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
       requiredQualityReviewSatisfied: qualityReview.satisfied,
@@ -2305,8 +2306,8 @@ export async function finalizeNativeRun(input: {
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerPolicyRefused: policyRefusal,
-      blockNamesNoPerson: !authoritativeIssue.unblockDescriptor ||
-        (typeof authoritativeIssue.unblockDescriptor.owner === "object" && "agentId" in authoritativeIssue.unblockDescriptor.owner),
+      blockNamesNoPerson: holdsRefusedTasks() && (!authoritativeIssue.unblockDescriptor ||
+        (typeof authoritativeIssue.unblockDescriptor.owner === "object" && "agentId" in authoritativeIssue.unblockDescriptor.owner)),
       providerFailureSuperseded: (providerFailure?.errorCode === "native_provider_overloaded" || policyRefusal) && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
       toolCallLimitStopped: capSequence !== null,

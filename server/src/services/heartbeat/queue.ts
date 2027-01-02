@@ -75,7 +75,7 @@ import { assertTaskRetryConversationAllowed, deferRetryDuringSetupCleanup, PERSO
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
-import { carrySavedStarts, isPersonsStart, refusedTaskAwaitsPerson, saveStartForPerson } from "../refused-task-hold.fork.js";
+import { carrySavedStarts, holdsRefusedTasks, isPersonsStart, refusedTaskAwaitsPerson, saveStartForPerson } from "../refused-task-hold.fork.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../run-cancellation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
@@ -6119,8 +6119,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "deferred" as const };
           }
           // Fork: only a person continues a task the provider refused. Any other start waits here for that person's turn.
-          // A recovery continuation keeps its own record and asks again.
-          if (issue.assigneeAgentId === agentId && !durableRequest &&
+          // A recovery continuation keeps its own record and asks again. Without the hold only an agent's note starts nothing.
+          if (!holdsRefusedTasks()) {
+            if (payload?.mutation === "comment" && opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
+                [reason, enrichedContextSnapshot.wakeReason].some(value => value === "issue_commented" || value === "issue_reopened_via_comment") &&
+                await refusedTaskAwaitsPerson(tx, issue)) return skippedWake("provider_refused_awaits_person");
+          } else if (issue.assigneeAgentId === agentId && !durableRequest &&
               !isPersonsStart(opts.requestedByActorType, reason, enrichedContextSnapshot.wakeReason) &&
               await refusedTaskAwaitsPerson(tx, issue)) {
             if (executionWaitRequestId || executionReconciliationWake) return { kind: "deferred" as const };
