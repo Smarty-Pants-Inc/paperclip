@@ -174,7 +174,7 @@ async function askAgainAfterCut(tx: Db, task: Task, run: Run): Promise<void> {
     triggerDetail: own.triggerDetail, reason: "issue_commented", status: "deferred_issue_execution",
     payload: withInteractionDeliveryOrigin(withQueuedCommentIdsInWakePayload({ issueId: task.id, mutation: "comment",
       _paperclipWakeContext: { issueId: task.id, taskId: task.id, source: "issue.comment", wakeReason: "issue_commented",
-        cutTurnCommentIds: [...askedAgain, ...ids] } }, ids), last.authorType, author, sameAuthor ? record(own.payload).interactionOrigin : undefined),
+        cutTurnCommentIds: [...askedAgain, ...ids] } }, ids), last.authorType ?? undefined, author, sameAuthor ? record(own.payload).interactionOrigin : undefined),
     requestedByActorType: last.authorType, requestedByActorId: author, requestedAt: own.requestedAt, idempotencyKey,
   }).returning({ id: agentWakeupRequests.id });
   await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: saved!.id });
