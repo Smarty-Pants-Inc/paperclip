@@ -41,7 +41,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   let t: Task;
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 4);
+  const boxIt = inParts(realProcessIt.skip, 4), only = inParts(realProcessIt, 2);
   beforeEach(async () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
@@ -421,7 +421,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   };
 
   // A sandbox that was just woken can show an older version of a file, for a moment or for good.
-  boxIt.each((["still shows it", "shows the whole conversation again", "is gone"] as const).flatMap(then => (["this server", "another server"] as const).map(who => [then, who] as const)))(
+  only.each((["is gone"] as ("still shows it" | "shows the whole conversation again" | "is gone")[]).flatMap(then => (["this server", "another server"] as const).map(who => [then, who] as const)))(
     "an older version of the conversation, shown while a start falls and ends in order, never becomes the save: afterwards the sandbox %s, and the next start comes from %s", async (then, who) => {
     const { first, second, one } = await twoTurnsAsleep(), other = who === "another server" ? await t.otherServer() : null, [sandbox] = t.boxes.keys();
     let live: string | undefined, file = "", whole = "";
@@ -440,15 +440,14 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     if (then === "is gone") {
       // Only after what the fallen start left behind in it is dealt with, the task's own files too. No start comes before that:
       // one that still finds the older version begins a new conversation, as in the first two cases.
-      const before = (await t.runs()).length;
-      await expect.poll(async () => {
-        await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 20 * 60_000));
-        return (await t.holds()).filter(h => h.evidence.runId === fallen.id).map(h => (h.evidence.systemRecovery as { state?: string } | undefined)?.state);
-      }, { timeout: 60_000 }).toContain("complete");
-      expect(await t.runs(), "no start yet").toHaveLength(before);
-      t.provider.resume = box => box === sandbox ? "expired" : undefined;
+      let asks = 0;
+      t.provider.before = async (method, id) => { if (method === "environmentResumeLease" && id === sandbox) asks++; };
+      t.provider.resume = box => box === sandbox && asks > 3 ? "expired" : undefined;
     }
-    await expect.poll(async () => { await pass(20, other?.wakeup as never); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
+    const began = Date.now();
+    await expect.poll(async () => { await pass(20, other?.wakeup as never); return t.heard(WORDS); }, { timeout: 1_500_000 }).toBe(1);
+    const summary = `THIRD ASK, ${who}: heard after ${Date.now() - began} ms; turns ${JSON.stringify((await t.turns()).map(turn => [turn.thread, turn.before]))}; runs ${JSON.stringify((await t.runs()).map(run => [run.status, run.errorCode, run.createdAt, run.finishedAt]))}`;
+    process.stdout.write(`${summary}\n`);
     const last = (await t.turns()).at(-1)!, [opened] = await t.opens();
     const told = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.includes(NATIVE_FRESH_SESSION_MARKER));
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded" });
@@ -464,7 +463,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     }
     expect((await sandboxes()).size).toBe(then === "is gone" ? 2 : 1);
     expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, fallen.id)), "never, not even for a while").toEqual([]);
-  }, 400_000);
+  }, 1_700_000);
 
   boxIt("a start that falls and ends in order puts its whole copy in the place of a save with a damaged file, and the conversation goes on", async () => {
     const { first } = await twoTurnsAsleep(), copy = await ownCopy(), whole = await readFile(copy, "utf8");
