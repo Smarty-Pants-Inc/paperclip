@@ -37,6 +37,7 @@ import { localOperatorCredential, type LocalOperatorCredential } from "./local-o
 import { resolveRequestRunIdentity } from "../services/run-identity.js";
 import { boardAuthService, createDebouncedKeyToucher } from "../services/board-auth.js";
 import { preparedStatement } from "../services/prepared-statements.js";
+import { ownerPrimary } from "../services/owner-primary-sql.js";
 import { seedActorAuthorizationContext } from "../services/authorization-read-scope.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
@@ -112,8 +113,17 @@ export function agentAuthenticationQuery(db: Db, agentId: Bound<string>) {
 const agentAuthenticationStatement = preparedStatement(db =>
   agentAuthenticationQuery(db, sql.placeholder("agentId")).prepare("agent_authentication"));
 
-function loadAgentAuthentication(db: Db, agentId: string) {
-  return agentAuthenticationStatement(db).execute({ agentId }).then((rows) => rows[0] ?? null);
+const agentReadAuthenticationStatement = preparedStatement(db =>
+  db.select({ ...agentAuthenticationFields, ownerPrimary }).from(agents)
+    .where(eq(agents.id, sql.placeholder("agentId"))).prepare("agent_read_authentication"));
+
+async function loadAgentAuthentication(db: Db, agentId: string, method: string) {
+  if (method === "GET" || method === "HEAD") {
+    const [agent] = await agentReadAuthenticationStatement(db).execute({ agentId });
+    return agent;
+  }
+  const [agent] = await agentAuthenticationStatement(db).execute({ agentId });
+  return agent && { ...agent, ownerPrimary: undefined };
 }
 
 export function agentApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
@@ -513,7 +523,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
       const runHeaderMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
       const agentReadAt = Date.now();
-      const agentReadPromise = loadAgentAuthentication(db, claims.sub);
+      const agentReadPromise = loadAgentAuthentication(db, claims.sub, req.method);
       const runReadAt = Date.now();
       const runReadPromise = runHeaderMismatch || !isUuidLike(claims.run_id) ? Promise.resolve([]) : loadAgentRunAuthentication(db, {
         runId: claims.run_id,
@@ -645,6 +655,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
             status: agentRecord.status,
             reportsTo: agentRecord.reportsTo ?? null,
             permissions: agentRecord.permissions,
+            ownerPrimary: agentRecord.ownerPrimary,
             readAt: agentReadAt,
           },
           ...(!runHeaderMismatch && (!identityRun || "executionPolicy" in identityRun)
