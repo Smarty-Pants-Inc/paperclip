@@ -34,7 +34,7 @@ export function piConversationFixture(externalRunner?: ExternalRunner, beforeFir
   // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
   let leave: (() => Promise<void>) | null = null;
   afterEach(async () => { await leave?.(); leave = null; });
-  async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
+  async function task(duringCrash?: DuringCrash | "default-handover", taskDirectory = false, warm = false, firstFault?: Fault) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     if (crossProcessWorkEnabled()) leave ??= await joinSplitServers(db, temporary.connectionString);
@@ -216,9 +216,12 @@ child.on('exit', code => process.exit(code ?? 0));
       duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void>;
       beforeResume?: (execution: NativeExecutionInput) => Promise<void>; everyTurnLeavesOpen?: boolean } = {};
     const heartbeat = heartbeatService(db, {
-      runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
-      beforeRunAttempt: async () => edits.beforeCheckout?.(),
-      beforeNativeRuntimeSelection: async () => edits.beforeDispatch?.(),
+      // Only the fault scenarios need hooks to hold a claim or interrupt admission.
+      ...(duringCrash === "default-handover" ? {} : {
+        runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
+        beforeRunAttempt: async () => edits.beforeCheckout?.(),
+        beforeNativeRuntimeSelection: async () => edits.beforeDispatch?.(),
+      }),
       nativeSessionBackendFactory: execution => {
       const backend = driver(execution);
       return { descriptor: async () => {
