@@ -246,6 +246,8 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
   readonly reusableLeaseConfigured?: boolean;
   /** Private temporary directory reserved during this dispatch's sandbox preparation. */
   readonly conversationStage?: string;
+  /** Fork: what the agent hears in its first turn if the sandbox's kernel restarted since the last one. */
+  readonly restartNotice?: string;
   /** Host-observed provenance for this exact sandbox acquisition. */
   readonly sandboxLeaseAcquisition?: SandboxLeaseAcquisition | null;
   /** Host-only reads for a disconnected Runner. Provider availability is not lease authority. */
