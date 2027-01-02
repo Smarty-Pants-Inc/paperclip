@@ -52,6 +52,7 @@ import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../../../services/native-run
 import { personStoppedBeforeRunner } from "../../../services/native-runtime/stopped-before-runner.fork.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { cutTurnNeedsNoHold, letCutTurnGo } from "../../../services/native-runtime/cut-turn-on-waiting-task.fork.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -1548,6 +1549,11 @@ async function recordNativeTerminalRecoveryIfNeeded(
     .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id),
       eq(nativeRunFinalizations.phase, "committed")));
   if (committed && !committed.runOnly) return false;
+  // Fork: a cut turn on a task that only waits for live work decided nothing, and its message is asked once more.
+  if (committed && await cutTurnNeedsNoHold(tx, issue, run)) {
+    await letCutTurnGo(tx, issue, run);
+    return false;
+  }
   // A zero-provider-work pre-dispatch failure whose retry was intentionally
   // suppressed by an active task-level wait (pending response/approval, pause,
   // dependencies, or review) has no work to reconcile and must not overwrite

@@ -91,6 +91,7 @@ import {
   AWAITS_REVIEW_STOP_KEY, boardHeldReviewStopCondition, nativeTerminalHoldBoundFromSql, nativeTerminalHoldHandOffAtSql, runOnlyCancellationCondition,
   savedWorkspaceForRunCondition, systemSignInWait, SIGN_IN_HANDOFF, timedNativeTerminalHoldCondition,
 } from "./native-runtime/native-terminal-hold.js";
+import { cutTurnHolds, cutTurnNeedsNoHold, letCutTurnGo } from "./native-runtime/cut-turn-on-waiting-task.fork.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
@@ -1115,35 +1116,51 @@ export function committedResultNativeTerminalHolds(db: Db, limit: number) {
  * goes back to todo, so the task continues through its normal path, as when the result commits first.
  */
 export async function settleCommittedResultNativeTerminalHolds(db: Db, now: Date) {
-  for (const { id } of await committedResultNativeTerminalHolds(db, 25)) {
-    await db.transaction(async tx => {
-      const [action] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id));
-      if (!action || !["active", "escalated"].includes(action.status) || typeof action.evidence.runId !== "string") return;
-      // Same issue -> coordinator -> run order as the disposition pass.
-      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, action.companyId),
-        eq(issues.id, action.sourceIssueId))).for("update");
-      const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
-        eq(nativeRunFinalizations.companyId, action.companyId), eq(nativeRunFinalizations.runId, action.evidence.runId),
-        not(runOnlyCancellationCondition(tx as unknown as Db))))
-        .for("update");
-      const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, action.companyId),
-        eq(heartbeatRuns.id, action.evidence.runId))).for("update");
-      const [held] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)).for("update");
-      if (!task || !run || !held || !["active", "escalated"].includes(held.status)
-        || coordinator?.phase !== "committed" || coordinator.leaseOwner) return;
-      await settleLockedCommittedHold(tx as unknown as Db, task, run, held, now);
-    });
+  for (const { id } of await committedResultNativeTerminalHolds(db, 25)) await settleCommittedHold(db, id, now);
+  // Fork: a cut turn on a waiting task. Such a hold can have to stay, so go through all of them: none keeps a later one from its turn.
+  for (let after: string | undefined, page; (page = await cutTurnHolds(db, 25, after)).length; after = page.at(-1)!.id) {
+    for (const { id, task, run } of page) {
+      // First without a lock. The same is asked again under the task's lock.
+      try { if (await cutTurnNeedsNoHold(db, task, run)) await settleCommittedHold(db, id, now, true); }
+      catch (err) { logger.warn({ err, recoveryActionId: id }, "The hold of a cut turn stays until the next pass"); }
+    }
   }
 }
 
+async function settleCommittedHold(db: Db, id: string, now: Date, cutTurn = false) {
+  await db.transaction(async tx => {
+    const [action] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id));
+    if (!action || !["active", "escalated"].includes(action.status) || typeof action.evidence.runId !== "string") return;
+    // Same issue -> coordinator -> run order as the disposition pass.
+    const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, action.companyId),
+      eq(issues.id, action.sourceIssueId))).for("update");
+    const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, action.companyId), eq(nativeRunFinalizations.runId, action.evidence.runId),
+      cutTurn ? runOnlyCancellationCondition(tx as unknown as Db) : not(runOnlyCancellationCondition(tx as unknown as Db))))
+      .for("update");
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, action.companyId),
+      eq(heartbeatRuns.id, action.evidence.runId))).for("update");
+    const [held] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)).for("update");
+    if (!task || !run || !held || !["active", "escalated"].includes(held.status)
+      || coordinator?.phase !== "committed" || coordinator.leaseOwner) return;
+    if (cutTurn) {
+      // Fork: a cancellation alone settles nothing, unless this is still the task's own cut turn and the task only waits for live work.
+      if (held.evidence.runId !== run.id || held.evidence.nativeFailureBlock || (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id
+        || !recoveryStillCurrent(task, run, held) || !await cutTurnNeedsNoHold(tx as unknown as Db, task, run)) return;
+      await letCutTurnGo(tx as unknown as Db, task, run);
+    }
+    await settleLockedCommittedHold(tx as unknown as Db, task, run, held, now, cutTurn);
+  });
+}
+
 async function settleLockedCommittedHold(tx: Db, task: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect,
-  held: typeof issueRecoveryActions.$inferSelect, now: Date) {
+  held: typeof issueRecoveryActions.$inferSelect, now: Date, keepBlocked = false) {
   const note = "The run's result was committed; its status decision stands.";
   await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive", resolvedAt: now,
     updatedAt: now, nextAction: note, resolutionNote: note, wakePolicy: null, monitorPolicy: null })
     .where(eq(issueRecoveryActions.id, held.id));
   // A Blocked status a newer decision owns (for example the arbiter's own block) stays.
-  if (holdOwnsBlockedStatus(held, task, run)) {
+  if (!keepBlocked && holdOwnsBlockedStatus(held, task, run)) {
     await tx.update(issues).set({ status: "todo", blockedTransitionAt: null, blockedOwnerNotifiedAt: null, updatedAt: now })
       .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id)));
     await persistActivity(tx, { companyId: task.companyId, actorType: "system",

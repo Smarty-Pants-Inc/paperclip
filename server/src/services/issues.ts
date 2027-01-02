@@ -4587,6 +4587,8 @@ export type ListBlockerAttentionOptions = {
   preloadedGraph?: PreloadedBlockerAttentionGraph;
   /** Escape hatch to go straight to the canonical depth-by-depth BFS loop (e.g. after cap fallback or in parity tests). */
   disableRecursiveFastPath?: boolean;
+  /** Fork: judge each root by these of its direct blockers alone, not by its other open subtasks. */
+  onlyBlockerIds?: ReadonlySet<string>;
 };
 
 function literalPositiveIntLimit(value: number): number {
@@ -6511,6 +6513,7 @@ async function readIssueBlockerAttentionBatch(
     if (attentionMap.has(root.id)) continue;
     const traversal = traversals.get(root.id)!;
     const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
+      if (options?.onlyBlockerIds && !options.onlyBlockerIds.has(edge.blockerIssueId)) return false; // Fork
       const blocker = nodesById.get(edge.blockerIssueId);
       return (
         blocker?.status !== "done" ||
