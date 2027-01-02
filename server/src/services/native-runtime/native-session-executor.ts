@@ -350,6 +350,7 @@ import {
   OPENCODE_ISOLATED_HOMES_DIRECTORY,
   opencodeRuntimeSessionDirectoryName,
   createNativeSessionBackend,
+  nativePreparedTaskConstraints,
   validatePreparedRunnerLaunch,
   createRunnerdCodexTransport,
   executeNativeSession,
@@ -19681,6 +19682,7 @@ async function executePaperclipNativeSessionAttempt(
       const fastPathBoundSessions = new WeakSet<NativeSession>();
       lastFastPathOutcome = { hit: true };
       return {
+        preparedTaskConstraints: nativePreparedTaskConstraints(input.execution),
         descriptor: () => warmState.descriptor(),
         openSession: () => Promise.reject(new Error("native_warm_direct_attach_cannot_open_session")),
         recoverSession: () => Promise.reject(new Error("native_warm_direct_attach_cannot_recover_session")),
@@ -26229,6 +26231,7 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
 }
 
 type ManagedRunnerdBackend = NativeSessionBackend & {
+  readonly preparedTaskConstraints: readonly string[] | undefined;
   readonly dynamicTools: readonly Readonly<Record<string, unknown>>[];
   bindManagedSession(session: NativeSession, options?: { releaseResumeOnly: true }): NativeSession;
   bindDiagnosticSession?(session: NativeSession): void;
@@ -27318,7 +27321,7 @@ async function createRunnerdBackendWithinSessionClaim(
       release: () => assignedMcpHandle.releaseWarmSession(),
     };
     let submittedBootstrapRetired = false;
-    return { ...backend, get dynamicTools() { return dynamicTools; }, descriptor: () => backend.descriptor(),
+    return { ...backend, preparedTaskConstraints: backend.preparedTaskConstraints, get dynamicTools() { return dynamicTools; }, descriptor: () => backend.descriptor(),
       openSession: session => openWithCatalog(session, backend, async () => {
         if (submittedBootstrapRetired) {
           submittedBootstrapRetired = false;
@@ -27449,7 +27452,7 @@ async function createRunnerdBackendWithinSessionClaim(
       : createNativeSessionBackend(externalExecution, { ...backendOptions, dotRunnerOptions: { ...externalOptions, port: dotRunnerBroker(input.db).port(externalExecution) } });
     const prior = sessionToolAuthorityEpochs.get(sessionScopeId); if (prior) prior.revoke();
     sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
-    return { ...backend, dynamicTools, descriptor: () => backend.descriptor(), openSession: input => backend.openSession(input),
+    return { ...backend, preparedTaskConstraints: backend.preparedTaskConstraints, dynamicTools, descriptor: () => backend.descriptor(), openSession: input => backend.openSession(input),
       recoverSession: (snapshot, options) => backend.recoverSession!(snapshot, options),
       bindManagedSession: session => {
         if (pluginOwner) pluginTaskSessionOwners.set(session, pluginOwner);
@@ -30905,6 +30908,9 @@ async function createRunnerdBackendWithinSessionClaim(
     release: () => assignedMcpHandle.releaseWarmSession(),
   };
   const managedBackend = {
+    get preparedTaskConstraints() {
+      return (replacementBackend ?? backend).preparedTaskConstraints;
+    },
     get warmAttachState() {
       return replacementBackend?.warmAttachState ?? standardWarmAttachState;
     },

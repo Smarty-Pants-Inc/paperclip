@@ -1,8 +1,11 @@
 import { NativePullRequestCompletionError, nativePullRequestCompletionKey, nativePullRequestCompletionReferences, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { and, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import type { SchemaBlock } from "@paperclipai/shared";
 import { assets, companies, completionContracts, documents, documentRevisions, heartbeatRuns, issueDocuments, issueAttachments, issues, issueThreadInteractions, issueWorkProducts, mcpAttachmentUploads, dotRunnerAssignments, type Db } from "@paperclipai/db";
+import { inferAttachmentContentTypeFromFilename } from "../../attachment-types.js";
+import { redactSensitiveText } from "../../redaction.js";
 import { projectHumanInteractionResponse } from "../execution-continuation.js";
 import { isCommittedToolReceiptResult } from "../heartbeat-run-summary.js";
 import { workProductReferenceForms } from "../work-product-references.js";
@@ -363,6 +366,32 @@ async function completedChildAttachment(db: Db, binding: { companyId: string; is
   return attachment !== undefined;
 }
 
+/** Drivers whose agent has a shell in the task workspace, and whose register_deliverable takes a path in it. */
+const WORKSPACE_FILE_DRIVERS: ReadonlySet<string> = new Set(["codex_app_server", "opencode_server", "pi_rpc", "acpx_runtime"]);
+
+/**
+ * Hand over the register_deliverable call for the cited file, so that the agent need not look the tool up. The provider
+ * gets this text, and a reference can hold a key: in a query, a fragment, a folder or a name that is not one. So no more
+ * of it goes back than a plain file name of a known type, and the agent fills in its own path. The provider shows the
+ * first 1,024 characters, which the longest plain name leaves room for. Another driver (Cursor Cloud wants a
+ * cursor-artifact: reference), or a name that the tool would refuse, gets the general text.
+ */
+function workspaceOnlyFileRefusal(ref: string, driverKind: string | null | undefined): string {
+  if (!driverKind || !WORKSPACE_FILE_DRIVERS.has(driverKind) || /[\\\u0000-\u001f\u007f]/u.test(ref)) {
+    return "Completion cites a workspace-only file that the user cannot download. Before finishing, use register_deliverable for requested file outputs and cite deliverable:<attachmentId> from the receipt, with /api/attachments/<attachmentId>/content as the download link. For repository changes, cite an accessible PR or registered work product instead. No human completion approval was created.";
+  }
+  const cited = posix.basename(ref.replace(/^file:/iu, "").replace(/[?#].*$/su, "").replace(/:\d+(?::\d+)?$/u, ""));
+  const plain = /^[\w.-]{1,80}$/u.test(cited) && redactSensitiveText(cited) === cited;
+  const contentType = plain ? inferAttachmentContentTypeFromFilename(cited) : null;
+  const filename = contentType ? cited : "<file name>";
+  const call = JSON.stringify({ idempotencyKey: `${filename} <sha256>`, filename, title: filename,
+    contentType: contentType ?? "<media type>", contentRef: "<path>", sha256: "<sha256>", byteSize: 0 }).replace(/0\}$/u, "<bytes>}");
+  return "Completion cites a workspace-only file that the user cannot download. Replace <path> with its path relative to the task workspace. "
+    + `Run: wc -c < '<path>'; sha256sum < '<path>'. Call register_deliverable with ${call}. Do the same for any other file you cite. `
+    + "Then finish again: cite deliverable:<attachmentId> from the receipt and link /api/attachments/<attachmentId>/content. "
+    + "For repository changes, cite an accessible PR or registered work product instead. No human completion approval was created.";
+}
+
 /** Files cited as completed output must be reachable outside the agent workspace. */
 export async function validateNativeDeliverableEvidence(
   db: Db,
@@ -377,6 +406,8 @@ export async function validateNativeDeliverableEvidence(
     enteringConfiguredReview?: boolean;
     verifiedMergedPullRequests?: ReadonlySet<string>;
     onResultSchemaBlock?: (block: SchemaBlock | null) => void;
+    /** The run's driver, when the refusal goes back to its agent. */
+    driverKind?: string | null;
   },
   result: unknown,
 ): Promise<void> {
@@ -445,7 +476,7 @@ export async function validateNativeDeliverableEvidence(
       throw new NativeDeliverableEvidenceError("The requested task document is only a workspace file. Publish it on this task with write_document, or attach the verified file with register_deliverable and cite deliverable:<attachmentId>. Reuse completed work; do not request a new completion approval.");
     }
     if (localFile && (fileRequested || artifactRefs.has(value))) {
-      throw new NativeDeliverableEvidenceError("Completion cites a workspace-only file that the user cannot download. Before finishing, use register_deliverable for requested file outputs and cite deliverable:<attachmentId> from the receipt, with /api/attachments/<attachmentId>/content as the download link. For repository changes, cite an accessible PR or registered work product instead. No human completion approval was created.");
+      throw new NativeDeliverableEvidenceError(workspaceOnlyFileRefusal(ref, binding.driverKind));
     }
   }
   if (taskDocumentRequested && !publishedTaskDocument && !registeredAttachment) {
