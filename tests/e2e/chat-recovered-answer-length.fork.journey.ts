@@ -169,6 +169,8 @@ async function watchRuns(page: Page) {
   const last = { startedAt: 0, releasedAt: 0 };
   const sent: string[] = [];
   const announced = new Map<string, number>();
+  let onComment: ((id: string) => void) | undefined;
+  const nextComment = () => new Promise<string>(resolve => { onComment = resolve; });
   const ofRuns = (url: string) => RUNS_READ.test(url);
   page.on("request", (request) => {
     if (!ofRuns(request.url())) return;
@@ -185,7 +187,12 @@ async function watchRuns(page: Page) {
       const event = JSON.parse(String(message));
       if (muted && event.type === "heartbeat.run.status") return;
       socket.send(message);
-      if (event.payload?.action === "issue.comment_added") announced.set(event.payload.details?.commentId, Date.now());
+      if (event.payload?.action === "issue.comment_added") {
+        const commentId = event.payload.details?.commentId;
+        announced.set(commentId, Date.now());
+        onComment?.(commentId);
+        onComment = undefined;
+      }
     });
   });
   // The server answers a held read at once, with what it has then; only the page gets that answer late.
@@ -200,7 +207,7 @@ async function watchRuns(page: Page) {
     await released;
     await route.fulfill({ response });
   });
-  return { reading, last, sent, announced, held, mute: () => { muted = true; },
+  return { reading, last, sent, announced, nextComment, held, mute: () => { muted = true; },
     hold: () => { holding = true; }, stopHolding: () => { holding = false; },
     release: () => { last.releasedAt ||= Date.now(); release(); } };
 }
@@ -369,6 +376,62 @@ for (const surface of ["chat", "task"] as const) {
         }
       });
     }
+  }
+}
+
+// The comment arrives while the previous history read is held. Leave before
+// the live batch flushes, let that old answer land off screen, then go Back.
+for (const saver of ["recovery-step", "turn"] as const) {
+  for (const [size, screen] of [["desktop", DESKTOP], ["phone", PHONE]] as const) {
+    const name = `${size}-back-before-flush-${saver}`;
+    test(`${name}: the saved reply has its time on return without a reload`, async ({ browser }, info) => {
+      const context = await browser.newContext({ ...screen,
+        recordVideo: { dir: info.outputPath("film"), size: screen.viewport } });
+      const page = await context.newPage();
+      const reads = await watchRuns(page);
+      const turn = await prepare(page, "chat");
+      try {
+        const chat = page.url();
+        const origin = await page.evaluate(() => performance.timeOrigin);
+        const runId = await turn.startSecondTurn();
+        reads.hold();
+        await turn.endRun();
+        const settledAt = await turn.wakeSettledAt(runId);
+        await expect.poll(() => reads.held.some(url => url.endsWith("/runs?view=recent")) &&
+          Date.now() - Math.max(reads.last.startedAt, settledAt) > 3_000, WAIT).toBe(true);
+        reads.mute();
+        reads.stopHolding();
+        const before = reads.sent.length;
+        const announcement = reads.nextComment();
+        if (saver === "turn") await turn.letTurnSave();
+        else await turn.letRecoverySave();
+        const replyId = await announcement;
+        // Use the existing navigation link immediately, without a locator retry or a new document.
+        await page.evaluate(() => document.querySelector<HTMLAnchorElement>('a[href$="/issues"]')!.click());
+        await page.waitForURL(url => url.pathname.endsWith("/issues"));
+        await expect.poll(() => heardAndQuiet(reads, replyId), WAIT).toBe(true);
+        expect(reads.sent.slice(before), "left before an active refresh").not.toContain("/runs?view=recent");
+        reads.release();
+        await expect.poll(() => reads.reading.size === 0 && heardAndQuiet(reads, replyId), WAIT).toBe(true);
+        await page.goBack();
+        await page.waitForURL(chat);
+        expect(await page.evaluate(() => performance.timeOrigin)).toBe(origin);
+        await expect(page.locator(`#comment-${replyId}`)).toBeVisible();
+        await expect(footer(page, replyId), "after Back without reload").toContainText("Worked for");
+        await expect(footer(page, turn.first.id)).toContainText("Worked for");
+        if (process.env.WC_SHOTS) await page.screenshot({ path: path.join(process.env.WC_SHOTS, `${name}.png`) });
+        if (saver === "turn") await turn.letRecoverySave();
+        else await turn.letTurnSave();
+        await turn.turnSaved(runId);
+        expect((await turn.replies()).map(c => c.id)).toEqual([turn.first.id, replyId]);
+        expect(await turn.announcements(replyId)).toBe(1);
+      } finally {
+        reads.release();
+        await turn.close();
+        await context.close();
+        if (process.env.WC_SHOTS) await page.video()!.saveAs(path.join(process.env.WC_SHOTS, `${name}.webm`));
+      }
+    });
   }
 }
 
