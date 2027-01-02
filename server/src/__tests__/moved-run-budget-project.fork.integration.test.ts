@@ -115,7 +115,10 @@ describe("a moved task's run is charged, held and checked against the project it
     await s.api("report a cost", "POST", `/companies/${c.id}/cost-events`, { agentId: agent!.id, projectId, provider: "made-up", model: "made-up-model",
       inputTokens: 1, outputTokens: 1, costCents: 5, occurredAt: new Date().toISOString() });
     await setBudget(c, projectId, 1);
-    await until("the project's budget pause", async () => (await s.db.execute(sql`select 1 from projects where company_id = ${c.id} and id = ${projectId} and paused_at is not null`)).length, 60_000);
+    // The pause ends the project's work a moment later. Wait for that, too, or it could still catch a run that comes afterwards.
+    await until("the project's budget pause, and the end of what it cancels", async () => (await s.db.execute(sql`select 1 from projects p
+      where p.company_id = ${c.id} and p.id = ${projectId} and p.paused_at is not null and not exists (select 1 from budget_policies b
+        where b.company_id = p.company_id and b.scope_id = p.id and b.enforcement_version > b.enforcement_delivered_version)`)).length, 60_000);
   }
 
   describe("a queued run", () => {
