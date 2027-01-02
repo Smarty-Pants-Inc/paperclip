@@ -41,8 +41,12 @@ export async function stopCrashStart(db: Db, stopped: { id: string; companyId: s
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run!.agentId), isNull(agentWakeupRequests.runId),
         inArray(agentWakeupRequests.status, ["deferred_issue_execution"]), or(and(eq(agentWakeupRequests.reason, "task_retry"),
           eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, userId)),
-          // An agent's comment that was to come back: that start is what the person has stopped.
-          and(eq(agentWakeupRequests.requestedByActorType, "agent"), sql`${agentWakeupRequests.payload}#>>array['_paperclipWakeContext', ${COMMENT_AGAIN_KEY}] = ${stopped.id}`)),
+          // An agent's comment that was to come back: that start is what the person has stopped. Also one that went with this person's own, of
+          // which nothing else is left here.
+          and(sql`${agentWakeupRequests.payload}#>>array['_paperclipWakeContext', ${COMMENT_AGAIN_KEY}] = ${stopped.id}`,
+            or(eq(agentWakeupRequests.requestedByActorType, "agent"), and(eq(agentWakeupRequests.requestedByActorId, userId),
+              sql`not exists (select 1 from issue_comments own where own.company_id = ${agentWakeupRequests.companyId} and own.author_type = 'user'
+                and ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? own.id::text)`)))),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
     return true;
   });

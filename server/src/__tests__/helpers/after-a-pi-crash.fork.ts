@@ -38,7 +38,7 @@ import { createOwnershipReportState, runOwnershipReconciliationPass } from "../.
 import { reconcileRetainedWorkspaces } from "../../services/workspace-recovery.js";
 
 export const CRASHED = "native_provider_process_crashed";
-export const FIRST = "Check March.", WORDS = "The violet ledger is ready", OTHER_WORDS = "The amber ledger is ready", QUESTION = "Which ledger do you want to keep?", ANSWER = "The amber one";
+export const FIRST = "Check March.", WORDS = "The violet ledger is ready", OTHER_WORDS = "The amber ledger is ready", THIRD_WORDS = "The jade ledger is ready", QUESTION = "Which ledger do you want to keep?", ANSWER = "The amber one";
 export const times = (text: string, words: string) => text.split(words).length - 1;
 
 type Turn = { thread: string; text: string };
@@ -218,16 +218,16 @@ export async function crashScene(stage: Stage) {
   await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: second.id, membershipRole: "owner", status: "active" });
   /** Another agent, in a run of its own that acts for this person. */
   const colleagues = new Map<string, { id: string; runId: string }>();
-  async function colleagueOf(person: Person) {
-    const known = colleagues.get(person.id);
+  async function colleagueOf(person: Person, which = "") {
+    const known = colleagues.get(person.id + which);
     if (known) return known;
     const one = { id: randomUUID(), runId: randomUUID() };
-    await db.insert(agents).values({ id: one.id, companyId, name: `Colleague of ${person.name}`, role: "engineer", status: "active", adapterType: "paperclip_runner",
+    await db.insert(agents).values({ id: one.id, companyId, name: `Colleague of ${person.name}${which}`, role: "engineer", status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "pi_rpc", model: "example/first" }, runtimeConfig: {}, permissions: {} });
     await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: one.id, membershipRole: "member", status: "active" });
     await db.insert(heartbeatRuns).values({ id: one.runId, companyId, agentId: one.id, status: "succeeded", invocationSource: "assignment", triggerDetail: "system",
       responsibleUserId: person.id, startedAt: new Date(), finishedAt: new Date(), contextSnapshot: {} });
-    colleagues.set(person.id, one);
+    colleagues.set(person.id + which, one);
     return one;
   }
   /** The route answers first and asks for the agent then: over when that request is written down. */
@@ -239,8 +239,8 @@ export async function crashScene(stage: Stage) {
     return answer;
   }
   const says = (body: string, person = people) => wakesTheAgent(async () => ok(await board(person.id).post(`/api/issues/${issueId}/comments`).send({ body })) as { id: string });
-  async function colleagueSays(body: string, person = people) {
-    const one = await colleagueOf(person);
+  async function colleagueSays(body: string, person = people, which = "") {
+    const one = await colleagueOf(person, which);
     return wakesTheAgent(async () => ok(await as({ type: "agent", source: "agent_jwt", companyId, agentId: one.id, runId: one.runId, onBehalfOfUserId: person.id,
       onBehalfOfMemberships: [{ companyId, membershipRole: "owner", status: "active" }] }).post(`/api/issues/${issueId}/comments`).send({ body })) as { id: string });
   }
