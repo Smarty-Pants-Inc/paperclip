@@ -240,6 +240,19 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     await stayedInReview(s);
   }, LIMIT);
 
+  // The file is whole, and the sandbox was only too slow once. That proves no damage, so the saved conversation is not given up for it.
+  boxIt("a state file that could not be moved in time is not taken for a damaged one: no new conversation begins, and a person is asked", async () => {
+    const { s, comment, left, good } = await fileInTheWay("agentsComment");
+    let moves = 0;
+    s.stage.box!.provider.answersCommand = args => args[2] === "paperclip-runner-authority-archive" && moves++ === 0 ? { exitCode: 124, timedOut: true } : undefined;
+    await s.goesOn(80);
+    const runs = await s.nextRuns(), story = await s.story();
+    expect([runs.map(run => run.status), (await s.newTurns()).length, await s.heard(comment, WORDS), (await askedPersons(s)).length], story).toEqual([["failed"], 0, 0, 1]);
+    expect((await s.newOpens()).map(one => one.event), `no new conversation: ${story}`).toEqual(["resume"]);
+    expect(await left.stillThere(), "both files are whole").toEqual({ fallen: true, good: true });
+    expect(await s.savedConversation(), "the old conversation's save stands").toEqual(good);
+  }, LIMIT);
+
   // At the limit an hour an agent's comment waits here too. After half an hour a person is asked, and only then does another person's message go on.
   boxIt.each([["alone", false], ["while another person's message waits", true]] as const)("that new conversation waits for the limit an hour, a person is asked after half an hour, and the card stays: %s", async (_, withOther) => {
     const { s, comment, refused } = await refusedAtTheFile("agentsComment");

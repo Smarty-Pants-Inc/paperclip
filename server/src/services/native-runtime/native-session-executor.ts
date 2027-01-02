@@ -24352,7 +24352,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
       ),
     );
   } catch {
-    throw new Error("runner_remote_authority_archive_failed");
+    throw new Error("runner_remote_authority_archive_failed: runner_state_invalid_json");
   }
 }
 
@@ -29929,6 +29929,10 @@ async function createRunnerdBackendWithinSessionClaim(
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             if ((error as { archiveOutOfSight?: unknown } | null)?.archiveOutOfSight === true) transientResumeProviderStateReadFailure = error as Error;
+            // Fork: whether that file is damaged is asked of the file itself. A comment gets a new conversation only then (comment-after-crash.fork.ts).
+            if (error instanceof Error && await runMayBeginAnew(input.db, input.execution.binding)
+              && await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory }).then(() => false, unread => unread instanceof SyntaxError))
+              error.message += ": runner_state_invalid_json";
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
             // nothing of it. Bring the save in and read it first, as a first rotation does. Anywhere else the answer stands.
             // Or this run goes back behind a turn that was cut: the cut Runner's state is in its place. The restore moves that aside first.
