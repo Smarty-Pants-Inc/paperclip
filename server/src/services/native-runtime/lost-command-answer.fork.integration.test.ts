@@ -3,6 +3,7 @@
 // beside one that may still be there. Real queue, PostgreSQL, executor, Runner, tar and rm; the provider is a stand-in at its plug-in's
 // RPC edge, and the model is one too.
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { agents, dotAgentBindings, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
@@ -25,6 +26,9 @@ const isUnpacking = (args: string[]) => /tar --zstd .* -xf \S+\/provider-pack\.u
 const isLaunch = (args: string[]) => args[2] === "paperclip-runner-launch";
 const mark = "paperclip-runner-process-identity";
 const cleanup = "paperclip-runner-identity-failure-cleanup";
+const monitor = "paperclip-runner-monitor";
+/** How long a start looks for its Runner's mark: REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS. The monitor begins once the mark is read. */
+const START_WAIT_MS = 20_000;
 
 describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one command", () => {
   let t: Task;
@@ -167,11 +171,14 @@ describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one com
       const { first, launches } = await answeredMarch(isLaunch);
       const disconnect = reply === "lost with a disconnect";
       const commands: string[] = [];
+      let sawMonitor!: () => void;
+      const monitored = new Promise<void>(resolve => { sawMonitor = resolve; });
       let launched = 0, refused = 0;
       t.provider.around = async (args, run) => {
-        if (isLaunch(args) || args[2] === mark || args[2] === cleanup || args[2] === "paperclip-runner-monitor") {
+        if (isLaunch(args) || args[2] === mark || args[2] === cleanup || args[2] === monitor) {
           if (commands.at(-1) !== args[2]) commands.push(args[2]!);
         }
+        if (args[2] === monitor) sawMonitor();
         if (isLaunch(args) && !launched) {
           const result = await run();
           launched = Date.now();
@@ -210,8 +217,12 @@ describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one com
       expect([await t.heard(WORDS), await t.heard(next)]).toEqual([1, 1]);
       expect(launches).toEqual(Array(2).fill({ server: "first", living: 0 }));
       expect(refused > 0).toBe(reply.startsWith("lost"));
-      console.info("Launch path", reply, commands, { refused });
-      expect(commands).toEqual(["paperclip-runner-launch", mark, "paperclip-runner-monitor"]);
+      // Both answers can be there before the mark is readable, and the monitor begins only after it. Wait for that command itself,
+      // no longer than the start may look for the mark. If it never comes, the comparison below says what came instead.
+      const atAnswer = [...commands];
+      await Promise.race([monitored, delay(Math.max(0, launched + START_WAIT_MS - Date.now()), undefined, { ref: false })]);
+      console.info("Launch path", reply, commands, { refused, atAnswer, comparedAfterMs: Date.now() - launched });
+      expect(commands).toEqual(["paperclip-runner-launch", mark, monitor]);
     }, 150_000,
   );
 
@@ -222,6 +233,7 @@ describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one com
     const { db, companyId, agentId, issueId, environmentId, pluginWorkerManager } = t;
     const runId = randomUUID(), sessionId = randomUUID(), runnerInstanceId = randomUUID(), bindingId = randomUUID();
     const prior = parseNativeExecutionInput(first.runnerProfileJson!.nativeExecutionInput);
+    if (!("runtimeContext" in prior)) throw new Error("Expected a start with a runtime context");
     const execution = parseNativeExecutionInput({
       schema: "paperclip.native-execution-input.v6", binding: { ...prior.binding, runId }, task: prior.task,
       provider: { kind: "openai_dot", model: null, binding: { companyId, agentId, bindingId, bindingGeneration: 1,
