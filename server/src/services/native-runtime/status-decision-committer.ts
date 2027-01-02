@@ -2668,10 +2668,10 @@ export async function commitNativeStatusDecision(input: {
     if (originRun?.agentId && (reasonCode === "board_response_waiting" || reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON)) {
       const binding = { companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: originRun.agentId };
       const db = tx as unknown as Db;
-      let reply: Parameters<typeof unpostedBoardReply>[2] | null =
-        reasonCode === "board_response_waiting" ? boardResponseWait : await readNativeCarriedMessageReply(db, binding);
+      const carried = reasonCode === "board_response_waiting" ? boardResponseWait : await readNativeCarriedMessageReply(db, binding);
+      let reply: Parameters<typeof unpostedBoardReply>[2] | null = carried === "quiet" ? null : carried;
       // The interrupted preparation lane can owe a reply, not a new wait or wake.
-      if (!reply && reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && input.decision.statusAction === "in_progress" &&
+      if (!carried && reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && input.decision.statusAction === "in_progress" &&
           !input.decision.effects.length && coordinator.resultId &&
           originRun.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON) {
         try {

@@ -840,7 +840,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   }, 60_000);
 
   it.each(["the person stops the waiting attempt", "the agent is paused when the attempt comes due"])(
-    "stays quiet after a usage limit when %s and the person then presses Retry", async ends => {
+    "shows the answer after a usage limit when %s and the person then presses Retry", async ends => {
       const { issueId } = await heldAtLimit();
       const { id } = await latestRun(issueId);
       await limitEnds();
@@ -856,7 +856,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       expect((await outcome(id)).status).toBe("cancelled");
       const runId = await retry(issueId, id);
       expect(await openingOf(runId)).toEqual([]);
-      expect(await outcome(runId)).toEqual(quietly);
+      expect(await outcome(runId)).toEqual(answered);
     }, 60_000);
 
   /** The limit ended the last turn without a report. Paperclip then presses the person's Retry itself, once the reset
@@ -969,7 +969,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       expect(await outcome(runId)).toEqual(posted === "Part one." ? answered : quietly);
     }, 60_000);
 
-  it.each(["no message", "a message answered before", "a message deleted since", "another person's Retry", "a Stop"] as const)(
+  it.each(["no message", "a message answered before", "a message deleted since", "another person's Retry"] as const)(
     "stays quiet after a failed turn (%s)", async reason => {
       const issueId = await task();
       const assign = async () => {
@@ -995,34 +995,57 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
         await quiet();
         await issueService(db).tombstoneComment(commentId, { actorType: "user", userId });
         await retry(issueId, (await latestRun(issueId)).id);
-      } else if (reason === "another person's Retry") {
+      } else {
         const colleague = await addColleague();
         failures = ["error", "error"];
         await wake(issueId, await write(issueId));
         await quiet();
         await retry(issueId, (await latestRun(issueId)).id, colleague);
-      } else {
-        // The person stops the automatic attempt and then presses Retry.
-        const release = gate();
-        let attempting = false;
-        failures = ["error"];
-        beforeReport = async runId => {
-          if (failed.has(runId)) return;
-          attempting = true;
-          await release.opened;
-        };
-        await wake(issueId, await write(issueId));
-        await waitForCondition("the automatic attempt to start", async () => { await settled(); return attempting; }, 30_000);
-        const { id } = await latestRun(issueId);
-        await heartbeat.cancelRun(id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
-        release.open();
-        await quiet();
-        expect((await outcome(id)).status).toBe("cancelled");
-        await retry(issueId, id);
       }
       expect(failures).toEqual([]);
       expect(await outcome((await latestRun(issueId)).id)).toEqual(quietly);
     }, 60_000);
+
+  // A Stop ends the turn without an answer. The person's own Retry asks for it again. Somebody else's does not.
+  it.each([
+    { stopped: "the first turn", then: "the author presses Retry", shows: true },
+    { stopped: "the automatic attempt", then: "the author presses Retry", shows: true },
+    { stopped: "the first turn", then: "the author presses Retry twice, and the first one fails", shows: true },
+    { stopped: "the first turn, by a colleague", then: "the author presses Retry", shows: true },
+    { stopped: "the first turn", then: "a colleague presses Retry", shows: false },
+    { stopped: "the first turn", then: "the author deletes the message and presses Retry", shows: false },
+    { stopped: "the first turn", then: "the author writes again while the Retry works", shows: false },
+  ])("shows the answer after a Stop only to the person's own Retry ($stopped; $then)", async ({ stopped, then, shows }) => {
+    const issueId = await task();
+    await runOn("pi");
+    const release = gate();
+    let working = false;
+    failures = stopped === "the automatic attempt" ? ["error"] : [];
+    beforeReport = async runId => {
+      if (failed.has(runId)) return;
+      working = true;
+      await release.opened;
+    };
+    const commentId = await write(issueId);
+    await wake(issueId, commentId);
+    await waitForCondition("the turn to start", async () => { await settled(); return working; }, 30_000);
+    const { id } = await latestRun(issueId);
+    await heartbeat.cancelRun(id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user",
+      cancelledByUserId: stopped.endsWith("colleague") ? await addColleague() : userId } });
+    release.open();
+    await quiet();
+    expect((await outcome(id)).status).toBe("cancelled");
+    beforeReport = async () => { if (then.includes("writes again")) await write(issueId, "And the appendix?"); };
+    if (then.includes("deletes")) await issueService(db).tombstoneComment(commentId, { actorType: "user", userId });
+    if (then.includes("twice")) {
+      failures = ["error", "error"];
+      await retry(issueId, id);
+      expect(failures).toEqual([]);
+    }
+    const runId = await retry(issueId, (await latestRun(issueId)).id, then.startsWith("a colleague") ? await addColleague() : userId);
+    expect(await openingOf(runId)).toEqual([]);
+    expect(await outcome(runId)).toEqual(shows ? answered : quietly);
+  }, 60_000);
 
   /** Another task holds the agent's only slot until `arrive` has sent its wakes. */
   async function whileBusy<T>(arrive: () => Promise<T>) {

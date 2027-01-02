@@ -96,8 +96,15 @@ describe("Board answer after interrupted preparation", () => {
       completionContractId: contractId, completionContractSha256: "board-contract", sourceInstanceId: runnerId,
       controlPlaneSourceInstanceId: "board-control" });
     await port.openRun({ identity: { companyId, issueId, runId, agentId, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
+    // The turn answers a newer message, as its report says. Then the person deletes that message.
+    let newerId: string | null = null;
+    if (scenario === "newer one answered, then deleted") {
+      const [newer] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: "And the appendix?" }).returning();
+      newerId = newer!.id;
+      await issueService(db).tombstoneComment(newerId, { actorType: "user", userId });
+    }
     const result: PrpStructuredRunResult = { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
-      summary: hops ? "Wait for a response." : final, evidence: [], verification: [], attentionRequests: [],
+      summary: hops ? "Wait for a response." : final, evidence: newerId ? [{ ref: `comment:${newerId}` }] : [], verification: [], attentionRequests: [],
       continuation: { kind: "response_wake", summary: "Await a reply", idempotencyKey: `wait-${runId}` } };
     const event = (seq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>): PrpEvent => ({
       schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId: runnerId,
@@ -108,6 +115,7 @@ describe("Board answer after interrupted preparation", () => {
       channel: scenario === "commentary" ? "progress" : "final",
       text: scenario === "structured only" ? JSON.stringify(result) : final }),
       ...(scenario === "wrong turn" ? { turnId: "other-turn" } : {}) });
+    if (newerId) await port.appendEvent(event(3, "run.result.accepted", { result }));
     await port.completeRun({ turnId: "turn-1", result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }, callerResultId: `${runId}:result` });
     if (scenario === "changed contract") await db.update(completionContracts).set({ canonicalSha256: "changed" })
       .where(eq(completionContracts.id, contractId));
@@ -185,7 +193,7 @@ describe("Board answer after interrupted preparation", () => {
   });
 
   it.each(["direct", "retry", "two retries", "agent", "no parent", "wrong actor", "no comment binding", "other lane",
-    "provider started", "edited", "deleted", "new input", "Stop", "revoked", "card", "no final", "structured only",
+    "provider started", "edited", "deleted", "new input", "newer one answered, then deleted", "Stop", "revoked", "card", "no final", "structured only",
     "wrong turn", "mixed lane", "gap", "wrong link", "wrong reason", "wrong attempt", "wrong task", "system with user",
     "over cap", "derived", "external", "approval", "changed contract",
   ])("publishes only an authorized answer: %s", async scenario => {

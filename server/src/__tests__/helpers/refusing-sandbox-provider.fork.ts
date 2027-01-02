@@ -161,6 +161,14 @@ const say = frame => {
   if (limited && frame.method === "turn/completed") limited = false;
   if (frame.method === "item/tool/call") {
     frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
+    // It asks the person instead. The words come through a pipe: the turn stays open until the test sends them.
+    if (existsSync(shared + "/asks")) {
+      const { summary, final } = JSON.parse(readFileSync(shared + "/asks", "utf8"));
+      if (final) process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: thread, turnId: frame.params.turnId,
+        item: { id: randomUUID(), type: "agentMessage", phase: "final_answer", text: final } } }) + "\\n");
+      Object.assign(frame.params.arguments, { reportedWorkDisposition: "yielded", summary,
+        continuation: { kind: "response_wake", idempotencyKey: randomUUID(), summary: "Waits for the person" } });
+    }
     report = frame;
   }
   if (cut && cutShort(frame)) return;
@@ -913,6 +921,15 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     worksInFolder: () => writeFile(join(shared, "works"), ""),
     /** While on, a turn begins, writes its files and then goes on without an end. */
     endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
+    /** The next turn stays open, and ends by asking the person with the words that the returned function sends. */
+    asks() {
+      const pipe = join(shared, "asks");
+      execFileSync("mkfifo", [pipe]);
+      return async (words: { summary: string; final?: string }) => {
+        await writeFile(pipe, JSON.stringify(words));
+        await rm(pipe);
+      };
+    },
     /** An endless turn then ends when it is told to stop. Otherwise it does not answer that either. */
     answersStop: () => writeFile(join(shared, "answers-stop"), ""),
     /** The next turn leaves a file whose name no save can carry, until it is told so. */
