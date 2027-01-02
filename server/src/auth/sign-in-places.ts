@@ -1,8 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import type { Request, Response } from "express";
-import { and, eq, gt, inArray, isNull, lt, min, or, sql } from "drizzle-orm";
-import { authSessions, signInNotices, signInPlaces, type Db } from "@paperclipai/db";
+import { and, eq, gt, lt, lte, or, sql } from "drizzle-orm";
+import { authSessions, authUsers, companyMemberships, signInHistory, signInNotices, signInPlaces, type Db } from "@paperclipai/db";
+import { postgresErrorCode } from "../services/transient-lock-contention.js";
 import { logger } from "../middleware/logger.js";
 
 /** Set by our own handler only, and only when the address is the visitor's own. A caller's copy is dropped. */
@@ -11,8 +12,6 @@ const BROWSER_COOKIE = "known_browser";
 const BROWSER_MARK = /^[A-Za-z0-9_-]{43}$/;
 // 400 days, the longest a browser keeps a cookie. Each sign-in starts it anew.
 const BROWSER_COOKIE_MAX_AGE = 400 * 24 * 60 * 60;
-// A session lasts a week, so a browser that had one is back by then or signs in anew.
-const OLDER_BROWSER_COUNTS_FOR = 30 * 24 * 60 * 60 * 1_000;
 const FORWARDING_HEADERS = ["x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip", "true-client-ip"];
 
 const LOOPBACK = new BlockList();
@@ -70,19 +69,27 @@ export function browserLabel(userAgent: string | null | undefined): string {
 }
 
 const markHash = (mark: string) => createHash("sha256").update(mark).digest("hex");
-const userAgentHash = (userAgent: string | null | undefined) => createHash("md5").update(userAgent ?? "").digest("hex");
 const STATEMENT_TIMEOUT = sql`set local statement_timeout = 500`;
+const PLACE_CUTOFF = sql`now() - interval '400 days'`;
+export const NOTICE_CUTOFF = sql`now() - interval '90 days'`;
 
-/**
- * The browser has its mark from here on. Many people share one user agent, so the saved one of an older session lets one browser in
- * quietly and goes: a second browser of the same version is a new one.
- */
-async function remember(db: Pick<Db, "insert" | "delete">, userId: string, browser: string, place: string | null, userAgent: string | null | undefined) {
+async function remember(db: Pick<Db, "insert" | "delete" | "execute">, userId: string, browser: string, place: string | null) {
   await db.insert(signInPlaces).values([
     { userId, kind: "browser" as const, value: browser },
     ...(place ? [{ userId, kind: "address" as const, value: place }] : []),
-  ]).onConflictDoNothing();
-  await db.delete(signInPlaces).where(and(eq(signInPlaces.userId, userId), eq(signInPlaces.kind, "user_agent"), eq(signInPlaces.value, userAgentHash(userAgent))));
+  ]).onConflictDoUpdate({
+    target: [signInPlaces.userId, signInPlaces.kind, signInPlaces.value],
+    set: { lastUsedAt: sql`statement_timestamp()` },
+  });
+  await db.execute(sql`
+    delete from sign_in_places where user_id = ${userId} and id in (
+      select id from (
+        select id, last_used_at, row_number() over (partition by kind order by last_used_at desc, id) as rank
+        from sign_in_places where user_id = ${userId}
+      ) ranked where rank > 200 or last_used_at <= ${PLACE_CUTOFF}
+    )
+  `);
+  await db.delete(signInNotices).where(and(eq(signInNotices.userId, userId), lte(signInNotices.lastSignInAt, NOTICE_CUTOFF)));
 }
 
 type SignInContext = {
@@ -108,30 +115,39 @@ export async function noteSignIn(db: Db, session: { userId: string; userAgent?: 
     const address = plainAddress(ctx.headers?.get(CLIENT_ADDRESS_HEADER));
     const place = address && addressPlace(address);
     const browser = markHash(mark);
-    const userAgent = userAgentHash(session.userAgent);
+    const { userId } = session;
     await db.transaction(async tx => {
-      // The sign-in waits for this, so a locked table may hold it up for a moment only.
       await tx.execute(STATEMENT_TIMEOUT);
-      const known = await tx.select({ kind: signInPlaces.kind, value: signInPlaces.value, createdAt: signInPlaces.createdAt }).from(signInPlaces)
-        .where(and(eq(signInPlaces.userId, session.userId), or(eq(signInPlaces.kind, "address"), inArray(signInPlaces.value, [browser, userAgent]))));
-      const knows = known.some(row => row.kind === "browser" ? row.value === browser
-        : row.kind === "user_agent" ? Boolean(session.userAgent) && row.value === userAgent && Date.now() - row.createdAt.getTime() < OLDER_BROWSER_COUNTS_FOR
-          : place !== null && plainAddress(row.value.replace(/\/64$/, "")) !== null && addressPlace(row.value.replace(/\/64$/, "")) === place);
-      // The first sign-in of an account has nothing to compare with. Changing the password renews the session of somebody already signed in.
-      const isFirst = async () => known.length === 0 && (await tx.select({ id: signInPlaces.id }).from(signInPlaces).where(eq(signInPlaces.userId, session.userId)).limit(1)).length === 0;
-      if (!knows && ctx.path !== "/change-password" && !await isFirst()) {
-        const label = browserLabel(session.userAgent);
-        // Without an address, a program that keeps no cookies is new at every sign-in. One notice a day for its kind says it.
-        const [said] = address ? [] : await tx.select({ id: signInNotices.id }).from(signInNotices).where(and(
-          eq(signInNotices.userId, session.userId), isNull(signInNotices.address), eq(signInNotices.browser, label),
-          gt(signInNotices.createdAt, sql`now() - interval '1 day'`),
-        )).limit(1);
-        if (!said) await tx.insert(signInNotices).values({ userId: session.userId, address, browser: label });
-      }
-      await remember(tx, session.userId, browser, place, session.userAgent);
+      // Serialize just this account's checks, including two simultaneous first visits.
+      const first = await tx.insert(signInHistory).values({ userId }).onConflictDoNothing().returning();
+      await tx.select().from(signInHistory).where(eq(signInHistory.userId, userId)).for("update");
+      const known = await tx.select({ kind: signInPlaces.kind, value: signInPlaces.value }).from(signInPlaces)
+        .where(and(eq(signInPlaces.userId, userId), gt(signInPlaces.lastUsedAt, PLACE_CUTOFF),
+          or(eq(signInPlaces.kind, "address"), eq(signInPlaces.value, browser))));
+      const knows = known.some(row => {
+        if (row.kind === "browser") return row.value === browser;
+        // Older sessions can have saved a full IPv6 address instead of its network.
+        const address = plainAddress(row.value.replace(/\/64$/, ""));
+        return address !== null && addressPlace(address) === place;
+      });
+      await remember(tx, userId, browser, place);
+      if (first.length || knows || ctx.path === "/change-password") return;
+
+      // Take both the membership and the name now. A later join or profile change must not rewrite history.
+      const memberships = await tx.select({ companyId: companyMemberships.companyId, accountName: authUsers.name })
+        .from(companyMemberships).innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
+        .where(and(eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active")));
+      if (!memberships.length) return;
+      const label = browserLabel(session.userAgent);
+      await tx.insert(signInNotices).values(memberships.map(member => ({
+        ...member, userId, address, browser: label,
+      }))).onConflictDoUpdate({
+        target: [signInNotices.companyId, signInNotices.userId, signInNotices.address, signInNotices.browser],
+        set: { count: sql`${signInNotices.count} + 1`, lastSignInAt: sql`statement_timestamp()`, accountName: sql`excluded.account_name` },
+      });
     });
   } catch (err) {
-    logger.error({ err, userId: session.userId }, "could not check whether a sign-in came from a new place");
+    logger.error({ code: postgresErrorCode(err) }, "could not check whether a sign-in came from a new place");
   }
 }
 
@@ -149,16 +165,17 @@ export async function rememberOlderSession(db: Db, req: Request, res: Response, 
     const address = visitorAddress(req);
     const learned = await db.transaction(async tx => {
       await tx.execute(STATEMENT_TIMEOUT);
-      const [older] = await tx.select({ id: authSessions.id }).from(authSessions).where(and(
-        eq(authSessions.id, session.id), eq(authSessions.userId, session.userId),
-        lt(authSessions.createdAt, tx.select({ first: min(signInPlaces.createdAt) }).from(signInPlaces)),
-      ));
-      if (older) await remember(tx, session.userId, markHash(mark), address && addressPlace(address), req.headers["user-agent"]);
+      const [older] = await tx.select({ id: authSessions.id }).from(authSessions)
+        .innerJoin(signInHistory, eq(signInHistory.userId, authSessions.userId))
+        .where(and(eq(authSessions.id, session.id), eq(authSessions.userId, session.userId),
+          lt(authSessions.createdAt, signInHistory.legacyBefore)))
+        .for("update", { of: signInHistory });
+      if (older) await remember(tx, session.userId, markHash(mark), address && addressPlace(address));
       return Boolean(older);
     });
     if (!learned) return;
     res.cookie(`${prefix}${BROWSER_COOKIE}`, mark, { httpOnly: true, sameSite: "lax", path: "/", secure: prefix.startsWith("__Secure-"), maxAge: BROWSER_COOKIE_MAX_AGE * 1_000 });
   } catch (err) {
-    logger.warn({ err, userId: session.userId }, "could not remember where an open session is used");
+    logger.warn({ code: postgresErrorCode(err) }, "could not remember where an open session is used");
   }
 }

@@ -1,6 +1,6 @@
 {
-  "id": "45614eaf-d256-4316-bc3f-1cc7499c7e63",
-  "prevId": "0598e20b-a0ab-543b-b887-75c13f92b54d",
+  "id": "c6fb2346-2dc5-42ad-9b1b-2a169aa41c12",
+  "prevId": "6a52782f-4ed1-4a15-b991-47cddadf5254",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -70063,6 +70063,45 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.sign_in_history": {
+      "name": "sign_in_history",
+      "schema": "",
+      "columns": {
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "legacy_before": {
+          "name": "legacy_before",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "sign_in_history_user_id_user_id_fk": {
+          "name": "sign_in_history_user_id_user_id_fk",
+          "tableFrom": "sign_in_history",
+          "tableTo": "user",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.sign_in_notices": {
       "name": "sign_in_notices",
       "schema": "",
@@ -70074,8 +70113,20 @@
           "notNull": true,
           "default": "gen_random_uuid()"
         },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
         "user_id": {
           "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "account_name": {
+          "name": "account_name",
           "type": "text",
           "primaryKey": false,
           "notNull": true
@@ -70092,8 +70143,15 @@
           "primaryKey": false,
           "notNull": true
         },
-        "created_at": {
-          "name": "created_at",
+        "count": {
+          "name": "count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "last_sign_in_at": {
+          "name": "last_sign_in_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
@@ -70101,8 +70159,8 @@
         }
       },
       "indexes": {
-        "sign_in_notices_user_created_idx": {
-          "name": "sign_in_notices_user_created_idx",
+        "sign_in_notices_user_time_idx": {
+          "name": "sign_in_notices_user_time_idx",
           "columns": [
             {
               "expression": "user_id",
@@ -70111,7 +70169,28 @@
               "nulls": "last"
             },
             {
-              "expression": "created_at",
+              "expression": "last_sign_in_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "sign_in_notices_company_time_idx": {
+          "name": "sign_in_notices_company_time_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "last_sign_in_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
@@ -70124,6 +70203,19 @@
         }
       },
       "foreignKeys": {
+        "sign_in_notices_company_id_companies_id_fk": {
+          "name": "sign_in_notices_company_id_companies_id_fk",
+          "tableFrom": "sign_in_notices",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
         "sign_in_notices_user_id_user_id_fk": {
           "name": "sign_in_notices_user_id_user_id_fk",
           "tableFrom": "sign_in_notices",
@@ -70139,7 +70231,18 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "sign_in_notices_group_uq": {
+          "name": "sign_in_notices_group_uq",
+          "nullsNotDistinct": true,
+          "columns": [
+            "company_id",
+            "user_id",
+            "address",
+            "browser"
+          ]
+        }
+      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
@@ -70173,8 +70276,8 @@
           "primaryKey": false,
           "notNull": true
         },
-        "created_at": {
-          "name": "created_at",
+        "last_used_at": {
+          "name": "last_used_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
@@ -84425,6 +84528,31 @@
           "primaryKey": false,
           "notNull": false
         },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'muse'"
+        },
+        "api_key_id": {
+          "name": "api_key_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "paid_usage_allowed_by_user_id": {
+          "name": "paid_usage_allowed_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "paid_usage_allowed_at": {
+          "name": "paid_usage_allowed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "generation": {
           "name": "generation",
           "type": "integer",
@@ -84664,6 +84792,19 @@
           "tableTo": "mcp_oauth_grants",
           "columnsFrom": [
             "grant_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "muse_agent_bindings_api_key_id_agent_api_keys_id_fk": {
+          "name": "muse_agent_bindings_api_key_id_agent_api_keys_id_fk",
+          "tableFrom": "muse_agent_bindings",
+          "tableTo": "agent_api_keys",
+          "columnsFrom": [
+            "api_key_id"
           ],
           "columnsTo": [
             "id"

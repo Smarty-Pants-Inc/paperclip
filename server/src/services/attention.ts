@@ -2483,7 +2483,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       }
 
       for (const notice of await signInNoticesPromise) {
-        add(notice, { issueId: null, addresseeUserId: options.userId }, { content: { id: notice.subject.id }, since: notice.createdAt });
+        add(notice, { issueId: null, addresseeUserId: options.userId }, { content: { id: notice.subject.id, count: notice.subject.metadata?.count }, since: notice.activityAt });
       }
 
       const providerTasks = new Set(collected.flatMap(item => item.providerLimit && item.relatedIssue ? [item.relatedIssue.id] : []));
