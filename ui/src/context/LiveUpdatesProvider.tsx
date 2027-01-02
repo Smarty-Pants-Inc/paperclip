@@ -3046,6 +3046,9 @@ function invalidateActivityQueries(
     // approval (PAP-768). The live payload has no approval ID.
     queryClient.invalidateQueries({ queryKey: ["approvals", companyId] });
     queryClient.invalidateQueries({ queryKey: ["approvals", "detail"] });
+    // A budget can stop or start the company, as an emergency stop does.
+    queryClient.invalidateQueries({ queryKey: ["agents"] });
+    queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     return;
   }
 

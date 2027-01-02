@@ -553,6 +553,7 @@ function DashboardContent() {
     !agentsRefreshing &&
     agents.every((agent) => agent.status === "terminated" || agent.pauseReason === "setup");
   const pausedBanner = derivePausedAgentBanner(agents);
+  const companyStopped = companies.find((item) => item.id === selectedCompanyId)?.status === "paused";
   const pausedImportedCount =
     pausedBanner?.kind === "imported" ? pausedBanner.pausedImportedAgentIds.length : 0;
 
@@ -563,7 +564,7 @@ function DashboardContent() {
           tone="warning"
           icon={PauseCircle}
           title={`${pausedImportedCount} imported agent${pausedImportedCount === 1 ? " is" : "s are"} paused and will not run.`}
-          actions={
+          actions={companyStopped ? undefined : (
             <Button
               size="sm"
               onClick={() => resumeImportedAgents.mutate()}
@@ -572,9 +573,10 @@ function DashboardContent() {
             >
               {resumeImportedAgents.isPending ? "Resuming…" : "Resume all"}
             </Button>
-          }
+          )}
         >
-          Agents from an organization import arrive paused as a safety default. Resume them so assigned tasks can start.
+          Agents from an organization import arrive paused as a safety default.
+          {companyStopped ? null : " Resume them so assigned tasks can start."}
         </InlineBanner>
       ) : pausedBanner?.kind === "all-paused" ? (
         <InlineBanner
@@ -587,7 +589,7 @@ function DashboardContent() {
             </Button>
           }
         >
-          Resume at least one agent to let assigned tasks start.
+          {companyStopped ? null : "Resume at least one agent to let assigned tasks start."}
         </InlineBanner>
       ) : null}
 

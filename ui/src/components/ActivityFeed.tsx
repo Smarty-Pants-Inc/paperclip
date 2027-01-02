@@ -327,7 +327,8 @@ interface ActivityFeedProps {
 }
 
 export function ActivityFeed({ className }: ActivityFeedProps) {
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, companies } = useCompany();
+  const companyStopped = companies?.find((item) => item.id === selectedCompanyId)?.status === "paused";
   const [filter, setFilter] = useState<FilterValue>("all");
   const [groupMode, setGroupMode] = useState<GroupMode>("flat");
   const [showAllActivity, setShowAllActivity] = useState(false);
@@ -605,7 +606,7 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
     const allPaused = agents.every((a) => a.status === "paused");
     if (allPaused) {
       return {
-        text: "All agents are paused. Resume agents from the sidebar to see activity.",
+        text: companyStopped ? "All agents are paused." : "All agents are paused. Resume agents from the sidebar to see activity.",
         showPulse: false,
       };
     }
@@ -613,7 +614,7 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
       text: "Your agents are running — activity will appear here shortly.",
       showPulse: true,
     };
-  }, [agents]);
+  }, [agents, companyStopped]);
 
   const isEmpty = visibleItems.length === 0;
 

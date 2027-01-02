@@ -1882,7 +1882,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                           {selectedAssigneeAgent.pauseReason === "import"
                             ? " — it arrived paused from an organization import"
                             : ""}
-                          . You can resume it from the task page after creating the task.
+                          .{companies.find((item) => item.id === effectiveCompanyId)?.status === "paused" ? null : " You can resume it from the task page after creating the task."}
                         </InlineBanner>
                       </div>
                     ) : null}
