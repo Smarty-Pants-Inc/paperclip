@@ -173,6 +173,10 @@ export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string)
       || detail.recoveryMode !== "exact_checkpoint_resume" || detail.providerEventsExist !== false
       || typeof detail.successorRunId === "string") return "not_applicable";
 
+    // Fork: an undelivered attach doesn't prove the launch was never executed. Keep the
+    // inherited PID so restart recovery checks the sandbox marker before another launch.
+    if (detail.beforeFirstTurn === true && detail.launchUnconfirmed === true) return "not_applicable";
+
     const profile = record(run.runnerProfileJson);
     const location = savedRemoteLocation(profile);
     const checkpoint = record(profile.sessionCheckpoint);

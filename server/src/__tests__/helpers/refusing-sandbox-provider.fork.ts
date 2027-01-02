@@ -559,6 +559,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** How long the box needs for a command, in milliseconds. A command whose limit is shorter is cut, as the provider cuts it. */
     needs?: (command: string, timeoutMs: number) => number | Promise<number>;
     retryAfterMs?: number;
+    /** Both servers share the provider. Observe actual launches, even delayed ones. */
+    onLaunch?: (server: "first" | "other", living: number) => void;
     /** Holds an order before it reaches the box. */
     beforeOrder?: (order: { command: string; args?: string[] }) => Promise<void>;
     /** At dispatch, after any hold or refusal, including commands after an upload. */
@@ -630,6 +632,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     return { operations: done };
   }
+  const fromOtherServer = new WeakSet<string[]>();
+  const livingRunners = () => [...boxes.values()].reduce((count, box) => count + box.runners(), 0);
   async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
     env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
     stdout: string; stderr: string; timedOut: boolean }> {
@@ -646,7 +650,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const answer = provider.answersCommand?.(args);
     if (answer) return { signal: null, stdout: "", stderr: "", timedOut: false, ...answer };
     // Every command that starts a Runner carries the Runner's id.
-    if (args[2] === "paperclip-runner-launch") launches.push(args[5]!);
+    if (args[2] === "paperclip-runner-launch") {
+      provider.onLaunch?.(fromOtherServer.has(args) ? "other" : "first", livingRunners());
+      launches.push(args[5]!);
+    }
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
@@ -836,6 +843,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         if (message.ready) return resolve();
         if (message.sharing) return;
         if (message.asked) return asked.get(message.asked)?.(message.error);
+        if (message.method === "environmentExecute" && message.params.args) fromOtherServer.add(message.params.args);
         void pluginWorkerManager.call(message.plugin, message.method, message.params).then(value => ({ value }),
           error => ({ error: { code: error?.code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: String(error?.message ?? error), data: error?.data } }))
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
@@ -897,7 +905,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "refused" | "steer" | "call" | "answer"; thread: string; text?: string; before?: number; endless?: boolean; tools?: string[] }) : [];
-  return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, cleanup, launches, boxes, running, otherServer, runs, drain, wake, say, model,
+  return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, cleanup, launches, boxes, livingRunners, running, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
       const successor = await sealPack(join(root, "successor"), shared, pack);
