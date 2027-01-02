@@ -9,10 +9,14 @@ import { peopleWhoEverHeldPersonalCredentials } from "./managed-ai-session-perso
  * Fork: which messages join a running turn. Another person's message joins when nobody else whom the turn or its conversation
  * worked for ever held a sign-in of their own (a personal AI account is one). Otherwise a run of its own answers it after this turn.
  * The writer's own sign-ins are no reason to wait, nor is a connection of the company. An agent's message brings no person.
+ * Nor, for a writer on the server's list PAPERCLIP_JOINED_TURN_USER_IDS, are the sign-ins of the others on it.
  */
 export class AnsweredAfterThisTurnError extends HttpError {
   constructor() { super(409, "This message is answered after the current turn.", { code: "queued_comment_answered_after_turn" }); }
 }
+
+/** Accounts whose sign-ins hold back no message of each other. Read once, when the server starts: no page and no agent changes it. */
+const joinEachOther: ReadonlySet<string> = new Set((process.env.PAPERCLIP_JOINED_TURN_USER_IDS ?? "").split(/[\s,]+/).filter(Boolean));
 
 type Reads = Pick<Db, "select">;
 type RunningTurn = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeSessionId">;
@@ -50,7 +54,7 @@ export async function answeredAfterThisTurn(db: Reads, run: RunningTurn, issueId
   const known = [...conversation.values()].flatMap(people => [...people]);
   // Where a run names nobody, it can have worked for anybody in the company.
   const everybody = !conversation.size || [...conversation.values()].some(people => !people.size) ? await peopleOfCompany(db, run.companyId) : [];
-  const others = [...new Set([...known, ...everybody])].filter(other => other !== person);
+  const others = [...new Set([...known, ...everybody])].filter(other => other !== person && !(joinEachOther.has(person) && joinEachOther.has(other)));
   return others.length > 0 && (await peopleWhoEverHeldPersonalCredentials(db as unknown as Db, run.companyId, others)).size > 0;
 }
 
