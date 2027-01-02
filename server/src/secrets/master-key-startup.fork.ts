@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { hostname } from "node:os";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setInterval as every } from "node:timers/promises";
@@ -6,7 +8,8 @@ import { agentIdentityKeys, companySecretVersions, executionWorkspaceSnapshots, 
   secretsMasterKeys, secretsMasterKeyServers, type Db } from "@paperclipai/db";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { idleQuotaRecoveryPath } from "../services/idle-local-work.js";
-import { closeLocalEncryptedMasterKeyCreation, localEncryptedMasterKeyIdOf, localEncryptedMasterKeyIds, localEncryptedMasterKeyPresent } from "./local-encrypted-provider.js";
+import { closeLocalEncryptedMasterKeyCreation, createLocalEncryptedCipher, localEncryptedMasterKeyIdOf,
+  localEncryptedMasterKeyIds, localEncryptedMasterKeyPresent, setRetiredDerivationRoots } from "./local-encrypted-provider.js";
 import { logger } from "../middleware/logger.js";
 
 // Fork. A server whose master key got lost used to make itself a new one at the next write. Everything sealed before
@@ -61,7 +64,7 @@ async function* sealedValues(db: Db): AsyncGenerator<Record<string, unknown>> {
 /** The same, and then the sign-in recovery files on this server's own disk. */
 async function* everywhere(db: Db): AsyncGenerator<Record<string, unknown>> {
   yield* sealedValues(db);
-  for (const file of await recoveryFiles()) yield JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+  for (const file of await recoveryFiles()) yield await recoveryMaterial(file);
 }
 
 /** The sign-in recovery files on this server's own disk. */
@@ -73,6 +76,38 @@ async function recoveryFiles(): Promise<string[]> {
   });
   return names.filter((name) => name.endsWith(".json")).map((name) => join(root, name));
 }
+
+async function recoveryMaterial(file: string) {
+  const contents = await readFile(file, "utf8");
+  try { return JSON.parse(contents) as Record<string, unknown>; }
+  catch { return {}; }
+}
+
+// Only observe the journal. Replacing it, even after a second read, can clobber a simultaneous sign-in on shared storage.
+// An I/O failure is NOT evidence that neither key opens a file. The next successful survey supersedes it.
+const fingerprint = (value: string) => createHash("sha256").update(value).digest("hex");
+async function surveyRecoveryFiles(writing: string, log: boolean) {
+  const recoveryDisk = fingerprint(process.env.PAPERCLIP_RECOVERY_DISK_ID?.trim() || hostname() + ":" + idleQuotaRecoveryPath());
+  let olderFiles = 0, unreadableFiles = 0;
+  try {
+    for (const file of await recoveryFiles()) {
+      const key = localEncryptedMasterKeyIdOf(await recoveryMaterial(file));
+      if (key === writing) continue;
+      if (key) olderFiles++;
+      else unreadableFiles++;
+      // The CLI shows counts only. The local log identifies the file without printing paths or account identifiers.
+      if (log) logger.warn({ fileSha256: fingerprint(file), code: key ? "recovery_old_key" : "recovery_unreadable" },
+        "Sign-in recovery file not opened by the writing key");
+    }
+    return { recoveryDisk, olderFiles, unreadableFiles, filesCheckedAt: sql`clock_timestamp()` };
+  } catch (err) {
+    logger.warn({ code: failureCode(err) }, "Could not count sign-in recovery files; key retirement must wait");
+    return { recoveryDisk, olderFiles: null, unreadableFiles: null, filesCheckedAt: sql`clock_timestamp()` };
+  }
+}
+
+export const lockMasterKeyRecord = (tx: Pick<Db, "execute">) =>
+  tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('secrets_master_keys', 0))`);
 
 /** Why something failed, in a form that can hold no value: an error code or nothing. */
 export function failureCode(error: unknown): string {
@@ -157,9 +192,12 @@ export async function registerMasterKeysAtStartup(db: Db): Promise<() => Promise
   }
   await db.transaction(async (tx) => {
     // Servers that start at the same moment take turns here.
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('secrets_master_keys', 0))`);
+    await lockMasterKeyRecord(tx);
     const known = await tx.select().from(secretsMasterKeys).orderBy(desc(secretsMasterKeys.writingSince));
-    const missing = known.filter((row) => !ids.includes(row.keyId)).map((row) => row.keyId);
+    if (known.some((row) => row.keyId === writing && row.retiredAt)) {
+      throw new Error(`The secrets master key ${writing} was retired. Refusing to start with it as the writing key.`);
+    }
+    const missing = known.filter((row) => !row.retiredAt && !ids.includes(row.keyId)).map((row) => row.keyId);
     if (missing.length > 0) {
       throw new Error(`This instance has data encrypted with the secrets master key ${missing.join(", ")}, and this server has only ${ids.join(", ")}. `
         + "Refusing to start. Put that key in PAPERCLIP_SECRETS_MASTER_KEY, or in PAPERCLIP_SECRETS_MASTER_KEY_READ_ONLY if another one shall encrypt.");
@@ -175,24 +213,40 @@ export async function registerMasterKeysAtStartup(db: Db): Promise<() => Promise
       if (before.length) await tx.insert(secretsMasterKeys).values(before.map((keyId) => ({ keyId, writingSince: new Date(0) })));
     }
     if (known[0]?.keyId !== writing) {
-      const now = { writingSince: sql`clock_timestamp()` };
+      // A reversal invalidates the old cursor, even if another process was still between batches.
+      const now = { writingSince: sql`clock_timestamp()`, progress: null, lastReplacedAt: null };
       await tx.insert(secretsMasterKeys).values({ keyId: writing, ...now }).onConflictDoUpdate({ target: secretsMasterKeys.keyId, set: now });
     }
-    // One row for each start would pile up. Of each key the last server that used it is kept, because its end matters later.
+    const cipher = createLocalEncryptedCipher("read");
+    setRetiredDerivationRoots(known.flatMap(({ derivationRoot }) => {
+      if (!derivationRoot) return [];
+      try { return [cipher.decryptBytes(derivationRoot)]; }
+      catch {
+        logger.error("A retired derivation root could not be opened; some stored traces may be unreadable");
+        return [];
+      }
+    }));
+    // Preserve the last possible write time and the last report for each disk, even when the machine is down.
     await tx.execute(sql`delete from ${secretsMasterKeyServers} where boot_id in (select boot_id from (
-      select boot_id, coalesce(stopped_at, seen_at) as ended, row_number() over (partition by key_id order by coalesce(stopped_at, seen_at) desc) as place
+      select boot_id, coalesce(stopped_at, seen_at) as ended, row_number() over (partition by key_id, recovery_disk order by
+        coalesce(stopped_at, seen_at + make_interval(mins => ${SERVER_GONE_AFTER_MINUTES}::int)) desc) as place
       from ${secretsMasterKeyServers}) ended_servers where place > 1 and ended < clock_timestamp() - interval '1 day')`);
     // Counted from the start of the process: what it read before this moment is older than this row.
-    await tx.insert(secretsMasterKeyServers).values({ bootId, keyId: writing,
+    const survey = ids.length > 1 && process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()
+      ? await surveyRecoveryFiles(writing, true) : {};
+    await tx.insert(secretsMasterKeyServers).values({ bootId, keyId: writing, ...survey,
       startedAt: sql`clock_timestamp() - make_interval(secs => ${process.uptime()}::float8)`, seenAt: sql`clock_timestamp()` })
-      .onConflictDoUpdate({ target: secretsMasterKeyServers.bootId, set: { keyId: writing, seenAt: sql`clock_timestamp()`, stoppedAt: null } });
+      .onConflictDoUpdate({ target: secretsMasterKeyServers.bootId, set: { keyId: writing, ...survey, seenAt: sql`clock_timestamp()`, stoppedAt: null } });
   });
   logger.info({ writes: writing, onlyReads: ids.slice(1) }, "Secrets master keys of this server");
 
   const note = async (set: { seenAt: SQL } | { stoppedAt: SQL }) => {
     // Read anew each time: a key file can change under a running server, and then it encrypts with that one.
     try {
-      await db.update(secretsMasterKeyServers).set({ ...set, keyId: localEncryptedMasterKeyIds()[0]! }).where(eq(secretsMasterKeyServers.bootId, bootId));
+      const keyId = localEncryptedMasterKeyIds()[0]!;
+      const survey = ids.length > 1 && process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()
+        ? await surveyRecoveryFiles(keyId, false) : {};
+      await db.update(secretsMasterKeyServers).set({ ...set, keyId, ...survey }).where(eq(secretsMasterKeyServers.bootId, bootId));
     } catch (err) {
       logger.warn({ code: failureCode(err) }, "Could not note whether this server still uses its secrets master key");
     }
