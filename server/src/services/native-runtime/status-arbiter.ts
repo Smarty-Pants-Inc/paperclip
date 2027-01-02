@@ -272,6 +272,8 @@ export function arbitrateNativeStatus(input: {
   terminalState: "succeeded" | "failed" | "cancelled";
   workspaceFinalizeStatus: "succeeded" | "failed";
   governanceGate?: NativeGovernanceGate | null;
+  /** A watchdog interrupt may end as failure or a refused reply. Neither answers a pending gate. */
+  stallInterrupted?: boolean;
   completionClaimPolicyAccepted?: boolean;
   /** Canonical exact-output human verdicts, only for an explicitly opted-in requirement. */
   requiredQualityReviewSatisfied?: boolean;
@@ -428,7 +430,8 @@ export function arbitrateNativeStatus(input: {
   // an accepted finish. That is not a failure: the task keeps its status and waits for the next input, as after a
   // person's Stop (native-run-finalizer.ts), and the session is kept. No retry, no continuation, no recovery run.
   // A review run keeps its own path below: its pending review owns recovery (native_review_unresolved).
-  if (input.finishRefusedReply && input.terminalState === "succeeded" && input.nativeReviewOutcome === undefined) return {
+  const interruptedAtGate = input.stallInterrupted && input.governanceGate;
+  if (input.finishRefusedReply && !interruptedAtGate && input.terminalState === "succeeded" && input.nativeReviewOutcome === undefined) return {
     policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
     statusAction: input.priorIssueStatus === "in_progress" ? "in_progress" : "preserve", toStatus: input.priorIssueStatus,
     reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null,
@@ -603,7 +606,7 @@ export function arbitrateNativeStatus(input: {
       ],
     };
   }
-  if (input.terminalState !== "succeeded") {
+  if (input.terminalState !== "succeeded" && !interruptedAtGate) {
     if (input.terminalState === "cancelled") {
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
@@ -629,6 +632,8 @@ export function arbitrateNativeStatus(input: {
     return continueFailedTurn(input);
   }
   if (input.governanceGate) {
+    // Fork: a stalled run can come here although it ended as cancelled. It still gives up its own resources.
+    const cancelled = input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : [];
     if (
       input.assessment.reportedDisposition === "yielded" &&
       input.assessment.continuation?.kind === "response_wake"
@@ -642,7 +647,7 @@ export function arbitrateNativeStatus(input: {
         // The existing interaction is the liveness path. Its authoritative
         // resolution owns the response wake; dispatching one now would start a
         // duplicate provider turn before the human has answered.
-        effects: [{ kind: "create_interaction", gate: input.governanceGate }],
+        effects: [{ kind: "create_interaction", gate: input.governanceGate }, ...cancelled],
       };
     }
     return {
@@ -658,6 +663,7 @@ export function arbitrateNativeStatus(input: {
           agentId: input.agentId,
           reason: "governed_gate_pending",
         },
+        ...cancelled,
       ],
     };
   }

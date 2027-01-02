@@ -17,6 +17,8 @@ import { steeredReleaseHoldsChat } from "../../../services/pending-steered-wake-
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
+import { hasRunAfterStalledRun, heldAfterSecondStall, owesRunAfterStall, stalledTurnContinuationSource } from "../../../services/stalled-turn.fork.js";
+import { returnedByPersonStop } from "../../../services/steered-wake-release.js";
 import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, saveHoldSql, savedWorkUnderWayPredicate } from "../../../services/native-runtime/saved-work-under-way.fork.js";
@@ -222,7 +224,7 @@ function carriedRetryAccounting(row: ReleaseRun): Record<string, unknown> | null
   const accounting = executionRetryAccounting(row);
   return accounting.failureRetries > 0 || accounting.maxTurnContinuations > 0 || (accounting.interruptedPreparations ?? 0) > 0
     || (accounting.storageWaits ?? 0) > 0 || (accounting.agentDirectoryWaits ?? 0) > 0 || (accounting.runtimeUpdateWaits ?? 0) > 0
-    || (accounting.serverRestarts ?? 0) > 0 ? { ...accounting } : null;
+    || (accounting.serverRestarts ?? 0) > 0 || (accounting.stallContinuations ?? 0) > 0 ? { ...accounting } : null;
 }
 
 export function isRetryableBeforeProviderWorkRunRow(row: ReleaseRun): boolean {
@@ -451,6 +453,8 @@ async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
   if (run.runtimeMode !== "native" || run.status !== "cancelled" || !run.nativeIssueId || !run.wakeupRequestId ||
     cancellation?.source !== "unknown" || cancellation.expected || cancellation.initiator.type !== "system" ||
     nativeRunHasStopRequest(run.resultJson) || run.resultJson?.personStop || run.resultJson?.pauseTurnStop ||
+    // Fork: the end of a stalled turn owes its own next run.
+    run.resultJson?.stallTurnStop ||
     run.resultJson?.startupCancellation || run.resultJson?.reassignmentStopRequested) return false;
 
   const sources = await tx.select({ id: chatActions.id, automatic: sql<boolean>`
@@ -594,6 +598,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+      // Fork: after the last automatic run stalled only a person's message starts a run. The other saved wakes wait on.
+      const onlyPersonsWakes = await heldAfterSecondStall(tx, companyId, issueId) !== null;
       while (true) {
         const row = await tx
           .select()
@@ -611,6 +617,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
               excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
               keptFromSave.length ? notInArray(agentWakeupRequests.id, keptFromSave) : undefined,
+              onlyPersonsWakes ? eq(agentWakeupRequests.requestedByActorType, "user") : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               handedOnWordsAreDue(run), // Fork
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
@@ -637,6 +644,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         // Fork: a refused assignment can be newer than the stopped review.
         // The reservation belongs to the task, not the run releasing its queue.
         if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;
+        // Fork: the run that a stalled turn owed is not started once another run went on with the task.
+        const stalledRunId = stalledTurnContinuationSource(row.payload);
+        if (stalledRunId && await hasRunAfterStalledRun(tx, companyId, issueId, stalledRunId)) {
+          await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(),
+            error: "Another run already went on with the task" }).where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.companyId, companyId)));
+          continue;
+        }
         // Fork: also when a run that a hold refused releases the queue. It can be newer than the stopped review.
         if ((isSupersededReviewStop(run) || isRefusedBeforeItStarted(run))
           && await laterStatusHoldsReviewRequests(tx, { companyId, issueId })) return null;
@@ -825,9 +839,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .from(issueComments)
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, queryableCommentIds), currentConversationCommentCondition()));
       const targetsFinishingRunAgent = wakeAgentId === finishingRunAgentId;
+      // Fork: a message that a person's Stop gave back to their input box after its wake was saved is theirs to send again.
+      const returned = await returnedByPersonStop(tx, companyId, queryableCommentIds);
       const liveAndUnauthored = queryableCommentIds.filter((commentId) => {
         const row = rows.find((candidate) => candidate.id === commentId);
-        return Boolean(row && !row.deletedAt && (!targetsFinishingRunAgent || row.createdByRunId !== finishingRunId));
+        return Boolean(row && !row.deletedAt && !returned.has(commentId.toLowerCase()) && (!targetsFinishingRunAgent || row.createdByRunId !== finishingRunId));
       });
       // Promoting a saved wake whose comments a completed run already
       // received would deliver them twice and can reopen finished work.
@@ -1371,7 +1387,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         )
         .limit(1)
         .then((rows) => rows[0] ?? null);
-      if (row) return true;
+      if (row || await owesRunAfterStall(tx, companyId, excludeRunId)) return true;
       // The worker admits the retry after release. Between commit and admission its
       // durable wake, not yet a heartbeat run, owns this failed turn's next step.
       if (run.runtimeMode !== "native" || run.status !== "failed" || run.id !== excludeRunId ||
@@ -2968,7 +2984,14 @@ export function createFreshIssueRunStore(
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
           : getExecutionBlocker(tx, companyId, issueId)
       );
-      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
+      // Fork: a run that takes saved messages with it leaves out those that a person's Stop gave back since.
+      const returned = blocked ? new Set<string>() : await returnedByPersonStop(tx, companyId,
+        candidates.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(isUuidLike));
+      const kept = returned.size === 0 ? candidates : candidates.flatMap(wake => {
+        const ids = queuedCommentIdsFromWakePayload(wake.payload), left = ids.filter(id => !returned.has(id.toLowerCase()));
+        return left.length === ids.length ? [wake] : left.length ? [{ ...wake, payload: withQueuedCommentIdsInWakePayload(wake.payload, left) }] : [];
+      });
+      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : kept };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);

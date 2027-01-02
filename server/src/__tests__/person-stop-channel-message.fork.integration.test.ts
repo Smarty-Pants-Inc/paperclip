@@ -3,9 +3,10 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals,
-  companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, toolApplications, toolConnections } from "@paperclipai/db";
+  companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, toolApplications, toolConnections } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { returnQueuedStopInput, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
+import { settleStalledHold } from "../services/stalled-turn.fork.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { createInboundWakeups } from "../services/chat-channels/inbound/wakeups.js";
 import { createDurableChatWakeupRequest } from "../services/durable-chat-wakeup.js";
@@ -314,10 +315,19 @@ describe.skipIf(!support.supported)("a person's Stop on a chat-channel task with
       await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
     }
   };
+  /** An earlier run of the task that fell before its turn. Both pushes came to the running review after it, and its wake still names them. */
+  const fallenRun = async (f: Review) => {
+    const { companyId, agentId, task } = f, at = new Date(Date.now() - 600_000), id = randomUUID();
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "assignment", status: "failed", runId: id, createdAt: at, requestedAt: at, finishedAt: at,
+      payload: { issueId: task.id, _paperclipWakeContext: { issueId: task.id, wakeCommentIds: [f.a.comment.id, f.b.comment.id] } } }).returning();
+    await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId: task.id, nativeIssueId: task.id, scopeKind: "issue", status: "failed", runtimeMode: "native",
+      wakeupRequestId: wake!.id, createdAt: at, finishedAt: at, contextSnapshot: { issueId: task.id } });
+    return id;
+  };
   /** A run ends and lets the task go (run admission is closed here, so the test ends each admitted run itself). */
   const endRun = async (f: Review, runId: string) => {
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
-    await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.task.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, runId)));
+    await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(and(eq(issues.companyId, f.companyId), eq(issues.id, f.task.id)));
   };
 
   it("gives a push a person's Steer took back to its own chat receipt, which the provider's ACK names", async () => {
@@ -401,6 +411,78 @@ describe.skipIf(!support.supported)("a person's Stop on a chat-channel task with
       }
       expect([...order].sort(), "each request is delivered once").toEqual([...pushes].sort());
       expect(order.indexOf(f.a.comment.id), "push A before push B").toBeLessThan(order.indexOf(f.b.comment.id));
+    } finally { f.owner.unregisterDeferredWakeOwner(); }
+  }, 120_000);
+
+  // The watchdog cancelled a review that hung. Pi had acknowledged both pushes and read neither, and a hung provider hands
+  // nothing back: only the run's own record says what it never read.
+  it.each([
+    ["steered on their own receipts", "stalled_stop_unsettled"],
+    ["steered on their own receipts, with another hold of the board in place", "native_continuation_requires_reconciliation"],
+    ["merged into one receipt that a person steered", "stalled_stop_unsettled"],
+    ["steered on their own receipts, after a run that fell before its turn", "stalled_stop_unsettled"],
+  ])("gives pushes that a stalled review never read back to their own chat receipts: %s", async (how, cause) => {
+    const merged = how.startsWith("merged"), f = await steeredGitHubReview(merged ? { steer: "manual" } : {});
+    try {
+      const { companyId, agentId, task, run, a, b } = f, runId = run.id, turnId = randomUUID(), at = new Date().toISOString();
+      const fell = how.includes("after a run that fell") ? await fallenRun(f) : null;
+      const ofRun = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)), ofTask = and(eq(issues.companyId, companyId), eq(issues.id, task.id));
+      const ofWake = (id: string) => and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, id));
+      if (merged) {
+        // Push B's receipt was merged into push A's while both waited. The ACK of the steer names that one receipt for both.
+        await db.update(agentWakeupRequests).set({ status: "coalesced", payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ coalescedIntoWakeupRequestId: a.action.id })}::jsonb` })
+          .where(ofWake(b.action.id));
+        await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, ${`{queuedSteeringAcknowledgements,${b.comment.id},queueId}`}, ${JSON.stringify(a.action.id)}::jsonb)` })
+          .where(ofRun);
+      }
+      await db.insert(heartbeatRunEvents).values([a, b].map((push, index) => ({ companyId, agentId, runId, seq: index + 1, eventType: "item.completed",
+        sourceEventId: randomUUID(), payload: { prpEvent: { turnId, itemId: `${turnId}:steer:${push.comment.id}`, payload: { kind: "steering_acknowledgement" } } } })));
+      await db.insert(nativeRunFinalizations).values({ companyId, runId, issueId: task.id, phase: "observed" });
+      await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "run_stalled", finishedAt: new Date(), resultJson: sql`(${heartbeatRuns.resultJson} - 'personStop')
+        || ${JSON.stringify({ stallTurnStop: { turnId, requestedAt: at, lastProgressAt: at, limitMs: 1_800_000, secondInARow: false, cancelAttempts: [at],
+          settlement: { settled: true, at }, nextCheckAt: at } })}::jsonb` }).where(ofRun);
+      await db.update(issues).set({ status: "blocked", executionRunId: null, executionLockedAt: null }).where(ofTask);
+      const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: task.id, kind: "active_run_watchdog", ownerType: "board",
+        returnOwnerAgentId: agentId, cause, fingerprint: `hold:${runId}`, status: "active", nextAction: "Look at the run.", evidence: { runId } }).returning();
+
+      for (let pass = 0; pass < 2; pass += 1) await settleStalledHold(db, { companyId, runId }); // Every step is safe to repeat.
+      const { steeredWakeReleases } = (await db.select().from(heartbeatRuns).where(ofRun))[0]!.resultJson as { steeredWakeReleases?: Record<string, unknown> };
+      for (const push of [a, b]) {
+        expect((await db.select().from(agentWakeupRequests).where(ofWake(push.action.id)))[0], "the push waits again on its own chat receipt").toMatchObject({ status: "deferred_issue_execution", runId: null,
+          finishedAt: null, payload: { steeredWakeReleasedFromRun: runId, _paperclipWakeContext: { source: "chat:github", chatConversationId: f.conversation.id,
+            wakeCommentId: push.comment.id } } });
+        expect(steeredWakeReleases?.[push.comment.id], "the stopped run records the release").toMatchObject({ wakeId: push.action.id });
+        expect((await copiesOf(f, push.comment.id)).filter(wake => !fell || wake.runId !== fell).map(wake => wake.id), "and waits nowhere else").toEqual([push.action.id]);
+      }
+      // While the hold stands no push starts a run. When it is over, the chat's own owner admits each of them once, in order.
+      await promoteAll(f);
+      expect((await successorRuns(f)).filter(next => next.id !== fell)).toEqual([]);
+      await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold!.id)));
+      await db.update(issues).set({ status: "todo" }).where(ofTask);
+      const order: string[] = [];
+      for (let round = 0; round < 3; round += 1) {
+        await promoteAll(f);
+        for (const next of await successorRuns(f)) {
+          if (next.status === "succeeded" || next.id === fell) continue;
+          order.push(...wakeCommentIdsOf(next));
+          await endRun(f, next.id);
+        }
+      }
+      expect(order, "each push gets its own run, once and in order").toEqual([a.comment.id, b.comment.id]);
+    } finally { f.owner.unregisterDeferredWakeOwner(); }
+  }, 120_000);
+
+  it("gives pushes that Pi handed back on a stall's interrupt to their own chat receipts, also after a run that fell before its turn", async () => {
+    const f = await steeredGitHubReview();
+    try {
+      await fallenRun(f);
+      const { companyId, run, a, b } = f, at = new Date().toISOString(), ofRun = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id));
+      await db.update(heartbeatRuns).set({ resultJson: sql`(${heartbeatRuns.resultJson} - 'personStop') || ${JSON.stringify({ stallTurnStop: { turnId: randomUUID(), requestedAt: at,
+        lastProgressAt: at, limitMs: 1_800_000, secondInARow: false, interrupt: { state: "acknowledged", at }, nextCheckAt: at } })}::jsonb` }).where(ofRun);
+      const [stalled] = await db.select().from(heartbeatRuns).where(ofRun);
+      for (let pass = 0; pass < 2; pass += 1) await settleProviderReturnedStopInput(db, stalled!, [a.comment.id, b.comment.id]);
+      for (const push of [a, b]) expect((await copiesOf(f, push.comment.id)).filter(wake => wake.status === "deferred_issue_execution" && !wake.runId).map(wake => wake.id),
+        "the push waits again, on its own chat receipt alone").toEqual([push.action.id]);
     } finally { f.owner.unregisterDeferredWakeOwner(); }
   }, 120_000);
 });

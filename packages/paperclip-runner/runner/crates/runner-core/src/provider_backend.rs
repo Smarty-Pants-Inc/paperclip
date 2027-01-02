@@ -2470,6 +2470,7 @@ pub struct CodexCommandExecutor {
     unsaved_trace_interpretations: Vec<NormalizationTrace>,
     /// Turn-local and rebuilt from the stream, so it is never saved.
     reasoning_owners: CodexReasoningOwners,
+    command_output: crate::provider_events::CodexCommandOutput,
     /// The delta hold in ms (RUN_EVENT_COALESCE_ENV); 0 is off.
     delta_coalesce_hold_ms: u64,
     /// Fork: the saved states this executor read or wrote last. Another one can write the file too.
@@ -2504,6 +2505,7 @@ impl CodexCommandExecutor {
             unsaved_acknowledgement: std::cell::Cell::new(false),
             unsaved_trace_interpretations: Vec::new(),
             reasoning_owners: CodexReasoningOwners::default(),
+            command_output: Default::default(),
             delta_coalesce_hold_ms: 0,
             owned_states: std::cell::RefCell::default(),
             restore_stopped: false,
@@ -6820,6 +6822,20 @@ impl CodexCommandExecutor {
                         .flatten();
                     let params = corrected.unwrap_or(params);
                     let mut normalized = normalize_provider_notification(state, &method, &params)?;
+                    if state.config.provider == "codex"
+                        && state
+                            .thread_id
+                            .as_ref()
+                            .is_some_and(|id| params["threadId"] == *id)
+                    {
+                        if let Some(turn) = state
+                            .active_provider_turn_id
+                            .as_deref()
+                            .filter(|id| params["turnId"] == *id)
+                        {
+                            normalized.extend(self.command_output.observe(&method, &params, turn));
+                        }
+                    }
                     // A restored process interrupted a turn it never ran, and the
                     // runner did not ask it to: the restart lost that turn. Report
                     // it like a turn missing from the resumed history so the

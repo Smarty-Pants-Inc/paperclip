@@ -125,6 +125,7 @@ import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironment
   materializeNativeToolCallLimitContinuation, materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-tool-call-limit.js";
 import { executionRetryAccounting, executionRetryAttemptCount, type ExecutionRetryAccounting } from "../execution-recovery-attempt.js";
+import { accountingAfterStall, stalledTurnContinuationSource } from "../stalled-turn.fork.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
@@ -932,6 +933,13 @@ async function materializeDecisionEffect(input: {
         };
     }
     if (effect.continuationKind === "monitor") throw new Error("Monitor delivery belongs to the issue monitor scheduler");
+    // Fork: the run that a stalled turn owes goes on in the same chain of automatic runs, and takes the chain's counts with
+    // it. Once a chain has a stall in it, its other continuations hand the counts on as well.
+    const [chained] = await input.tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId),
+      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, effect.agentId))).limit(1);
+    const accounting = !chained ? null : stalledTurnContinuationSource({ continuationIdempotencyKey: effect.idempotencyKey }) === input.runId
+      ? await accountingAfterStall(input.tx, chained, input.issue.id)
+      : executionRetryAccounting(chained).stallContinuations ? executionRetryAccounting(chained) : null;
     const wakeId = await enqueueWake({
       tx: input.tx,
       originRunId: input.runId,
@@ -946,6 +954,7 @@ async function materializeDecisionEffect(input: {
         continuationSummary: effect.summary,
         continuationIdempotencyKey: effect.idempotencyKey,
       },
+      ...(accounting ? { contextSnapshot: { executionRetryAccounting: accounting } } : {}),
     });
     return {
       effectKind: effect.kind,
@@ -1023,7 +1032,8 @@ async function materializeDecisionEffect(input: {
     let providerOutputObserved = false;
     let sourceTurnCompleted = false;
     let sourceTurnId: string | null = null;
-    // Fork: a failed run in a tool-call-cap chain hands its count on, so the next cap stop does not start again at 1.
+    // Fork: a failed run in a tool-call-cap chain hands its count on, so the next cap stop does not start again at 1. So
+    // does one in a chain that a stalled turn is part of.
     let capAccounting: ExecutionRetryAccounting | null = null;
     if (effect.cause === "native_run_failed") {
       const [run] = await input.tx.select().from(heartbeatRuns).where(and(
@@ -1037,7 +1047,8 @@ async function materializeDecisionEffect(input: {
         return { effectKind: effect.kind, targetType: "agent_wakeup_request", targetId: null, deliveryState: "skipped" as const,
           payload: { cause: effect.cause, summary: effect.summary } };
       }
-      if (run && executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0) capAccounting = executionRetryAccounting(run);
+      if (run && (executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0 || executionRetryAccounting(run).stallContinuations))
+        capAccounting = executionRetryAccounting(run);
       if (run?.nativeSessionId && run.runnerInstanceId) {
         // PaperclipControlPlanePort commits these only after validating the
         // run/session/source binding. Session/checkpoint existence is NOT a

@@ -148,6 +148,23 @@ function withoutSentMarks(payload: unknown, runId: string, commentIds: string[])
   return kept.length === Object.keys(marks).length ? record(payload) : { ...record(payload), queuedSteeringReservations: Object.fromEntries(kept) };
 }
 
+/**
+ * Fork: the messages, of these, that a person's Stop gave back to their input box. Such a message is the person's to send
+ * again: no path moves it toward a run. Read it under the row lock of the run that gives the message up, which is the
+ * lock a Stop's hand-back takes to record it. As in takenBackByStop: a Pause of the task leaves the same receipt and takes
+ * nothing back, and a message sent later than the one that was given back is a new one.
+ */
+export async function returnedByPersonStop(tx: Pick<Db, "execute">, companyId: string, commentIds: readonly string[]): Promise<Set<string>> {
+  if (!commentIds.length) return new Set();
+  const rows = await tx.execute<{ id: string }>(sql`select distinct returned.id from issue_comments message
+    join heartbeat_runs stopped on stopped.company_id = message.company_id and stopped.native_issue_id = message.issue_id
+    cross join lateral jsonb_array_elements_text(coalesce(stopped.result_json #> '{personStop,returned}', '[]'::jsonb)) as returned(id)
+    where message.company_id = ${companyId} and message.id in (${sql.join(commentIds.map(id => sql`${id}::uuid`), sql`, `)})
+      and stopped.result_json ? 'personStop' and stopped.result_json->'treeHoldTurnStop' is null and returned.id = message.id::text
+      and message.created_at <= coalesce((stopped.result_json #> '{personStop,returnedSentAt}' ->> returned.id)::timestamptz, message.created_at)`);
+  return new Set(rows.map(row => row.id));
+}
+
 /** Give a steered message back to its own (ACK-cancelled) wake; null when that wake or the message is gone. */
 export async function releaseSteer(tx: Tx, input: { companyId: string; runId: string; queueId: string; commentId: string; now: Date; extra?: Record<string, unknown>;
   /** Why the message waits, on a wake that a hold's release admits. A chat receipt gets none: its own owner admits it again. */
@@ -156,6 +173,8 @@ export async function releaseSteer(tx: Tx, input: { companyId: string; runId: st
     error: agentWakeupRequests.error, idempotencyKey: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
   if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) return null;
+  // Fork: the caller holds the run's row, which a Stop's hand-back writes too.
+  if ((await returnedByPersonStop(tx, input.companyId, [input.commentId])).size) return null;
   // A hand-over parks the wake as cancelled between returns, but its earlier messages still wait.
   // Other cancellations (including Discard) can leave stale ids: only restore what this release owes.
   const waiting = wake.status === "deferred_issue_execution" || wake.error === KEPT_FOR_NEXT_HOLDER;

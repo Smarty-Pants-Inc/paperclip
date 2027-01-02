@@ -13,8 +13,10 @@ import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence, suspendedByCleanDrain } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
-import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
+import { hasRecordedUserStopRequest, isAcknowledgedNativeStop, recordedStopRequest } from "./acknowledged-native-stop.js";
+import { keepStalledConversation, RUN_STALLED_CODE, stalledStopUnderWay, stallHoldEndedBefore, stoppedAsStalled } from "./native-runtime/kept-restart-source.fork.js";
 import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
+import { endedAsInterrupted, readStallTurnStop, settleStalledHold, stalledRunStillOwned } from "./stalled-turn.fork.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
@@ -149,8 +151,30 @@ export function hasRequestedStopMark(run: Run): boolean {
     || REQUESTED_STOP_CONTEXT_MARKS.some(mark => isMarked(context?.[mark]));
 }
 
+/**
+ * Fork: the watchdog's own cancellation of a stalled turn (stalled-turn.fork.ts), and no other stop of the run. Its own records are
+ * only those that say so: the fence and the request with its code, and a native cancellation that came after that fence.
+ */
+function onlyTheWatchdogStopped(run: Run): boolean {
+  const { startupCancellation, executionCancellation, nativeCancellation, ...others } = run.resultJson ?? {};
+  const cancellation = readRunCancellation(run.resultJson);
+  const fence = startupCancellation as { errorCode?: unknown; requestedAt?: unknown; budgetEnforcement?: unknown } | null | undefined;
+  const native = nativeCancellation as { recordedAt?: unknown } | null | undefined;
+  const ownNative = Date.parse(String(native?.recordedAt)) >= Date.parse(String(fence?.requestedAt));
+  // A budget's Stop that comes later keeps this fence and writes itself into it.
+  return readStallTurnStop(run.resultJson) !== null && fence?.errorCode === RUN_STALLED_CODE && fence.budgetEnforcement == null
+    && cancellation?.expected === true && cancellation.source === "control_plane" && cancellation.initiator.type === "system"
+    && !hasRequestedStopMark({ ...run, resultJson: { ...others, ...(ownNative ? {} : { nativeCancellation }),
+      ...(recordedStopRequest(run)?.errorCode === RUN_STALLED_CODE ? {} : { executionCancellation }) } });
+}
+
 function isUnrequestedNativeCancellation(run: Run, coordinator: typeof nativeRunFinalizations.$inferSelect): boolean {
+  // Fork: the watchdog's stop of a stalled turn leaves a stop's records, but no one asked for it. Its own records don't count.
+  // The mark of anyone else's stop beside them does.
+  if (run.runtimeMode === "native" && stoppedAsStalled(run)) return onlyTheWatchdogStopped(run);
   if (run.runtimeMode !== "native" || run.status !== "cancelled" || hasRequestedStopMark(run)) return false;
+  // Fork: nor for its interrupt, when that ended the turn as cancelled.
+  if (endedAsInterrupted(run.resultJson)) return true;
   // A graceful drain can hand an accepted result to the next finalizer. It projects
   // the cancelled terminal without the executor's cancellation receipt. Only the
   // unconsumed handoff explains an absent receipt; never override a recorded Stop.
@@ -529,7 +553,9 @@ export async function admitExplicitNativeContinuation(input: {
     if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
-    if (adapterExecutionControls.has(run.id)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
+    if (adapterExecutionControls.has(run.id)
+      // Fork: a stalled run's hold does not say yet whether its conversation goes on.
+      || stalledStopUnderWay(run, action)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
     // The in-process control above is visible only on the server that runs the executor. A requested Stop during a
     // legacy run's preparation (no process, no session, no recovery verdict yet) that its controller is still unwinding
     // may yet be settled as never started, so its hold is not a verdict yet on any server.
@@ -538,8 +564,23 @@ export async function admitExplicitNativeContinuation(input: {
         && !run.processPid && !run.processGroupId && !run.processStartedAt && !run.sessionIdAfter && !run.nativeSessionId
         && run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date())
       return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
-    const { busy, coordinator } = await lockSourceCoordinator(db, companyId, run.id);
-    if (busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
+    // Admission owns the issue. Never wait here for a finalizer that locks the coordinator first.
+    const locked = await lockSourceCoordinator(db, companyId, run.id);
+    if (locked.busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
+    let coordinator = locked.coordinator;
+    const stalled = run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE;
+    if (stalled) {
+      // A dead server may have left a result-less coordinator open. Time alone cannot
+      // establish that: preview and commit must both defer to a live writer.
+      if (!coordinator || coordinator.issueId !== issueId || await stalledRunStillOwned(db, companyId, run.id))
+        return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
+      if (!input.dryRun) {
+        await settleStalledHold(db, { companyId, runId: run.id });
+        // The transaction still holds the lock; use the phase and owner after settlement.
+        [coordinator] = await db.select().from(nativeRunFinalizations).where(and(
+          eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, run.id)));
+      }
+    }
     const [lockedRun] = await db.select(continuationRunFields).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id),
     )).for("update");
@@ -804,7 +845,9 @@ export async function admitExplicitNativeContinuation(input: {
     // ownership checks below still apply.
     const preservedFailure = migratedSource?.issueId === issueId
       && migratedSource.unresolvedFinalization?.phase === coordinator?.phase;
-    if (!cancelledStartup && coordinator && (
+    const previewClose = stalled && input.dryRun && coordinator && !coordinator.resultId
+      && !coordinator.failureDetail?.successorRunId && !["committed", "terminal_failure"].includes(coordinator.phase);
+    if (!cancelledStartup && coordinator && !previewClose && (
         (coordinator.phase !== "terminal_failure" && !committedTerminal && !preservedFailure) || coordinator.leaseOwner ||
         coordinator.failureDetail?.successorRunId)) return blocked("controller_settling",
           run.status === "cancelled" && !coordinator.leaseOwner
@@ -1012,9 +1055,29 @@ export async function admitExplicitNativeContinuation(input: {
   };
   const unrecoverableSource = actions.find(action => freshSources.has(String(action.evidence.runId)) && filesLeftBehind(action) !== null);
   const unrecoverable = unrecoverableSource ? filesLeftBehind(unrecoverableSource) : null;
+  // Every hold that this message settles, for the task's history.
+  const settledHolds = new Set(actions.map(action => action.id));
   if (actions.length) await db.transaction(async tx => {
     await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
-  for (const action of actions) {
+  // Fork: the stall's own hold can have ended before this message, when a person set the task going. What it promised still holds.
+  const stalledSource = nativeSources.find(run => run.id === previous.id && stoppedAsStalled(run));
+  const endedHold = stalledSource && !actions.some(action => action.cause.startsWith("stalled_"))
+    ? await stallHoldEndedBefore(tx as unknown as Db, { companyId, issueId, agentId, runId: stalledSource.id }) : undefined;
+  for (const action of endedHold ? [...actions, endedHold] : actions) {
+    // Fork: the message goes on in a stalled run's own conversation, from the point that its hold pinned.
+    const stalled = comment?.authorUserId === actorId && action.cause.startsWith("stalled_") && typeof action.evidence.runId === "string"
+      ? await keepStalledConversation(tx as unknown as Db, { companyId, issueId, agentId, runId: action.evidence.runId, hold: action.evidence,
+        author: actorId, commentId: comment.id }) : null;
+    if (stalled) {
+      await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", ownerType: "system", ownerAgentId: null, ownerUserId: null,
+        resolvedAt: new Date(), updatedAt: new Date(), wakePolicy: null, monitorPolicy: null,
+        nextAction: "The conversation goes on from its saved point.", resolutionNote: "person_message_continues_stalled_conversation",
+        evidence: { ...action.evidence, explicitUserContinuation: authorization, ...stalled } })
+        .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, action.id)));
+      settledHolds.add(action.id);
+      continue;
+    }
+    if (action === endedHold) continue;
     await tx.update(issueRecoveryActions).set({
       status: "resolved", outcome: "cancelled", resolvedAt: new Date(), updatedAt: new Date(),
       nextAction: unrecoverable ? unrecoverableSavedFilesNotice(unrecoverable)
@@ -1030,7 +1093,7 @@ export async function admitExplicitNativeContinuation(input: {
           ...(action.evidence.automaticRecovery as Record<string, unknown>), replay: "explicit_user_continuation",
         } } : {}),
       },
-    }).where(eq(issueRecoveryActions.id, action.id));
+    }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, action.id)));
   }
   // Fork: another person's start can still prove the task's folder and keep it. It says at its start what it had to leave.
   const saidAtTheStart = !input.taskRetryRequestId && !retry && readiness?.mode === "fresh_isolated_workspace"
@@ -1054,7 +1117,7 @@ export async function admitExplicitNativeContinuation(input: {
   await persistActivity(db, { companyId, actorType: direction ? "agent" : "user", actorId,
     action: "issue.execution_recovery_settled", entityType: "issue", entityId: issueId,
     details: { continuation: retry ? "explicit_user_retry" : "explicit_user_message", ...authorization,
-      recoveryActionIds: actions.map(action => action.id), previousRunIds: sources.map(run => run.id) },
+      recoveryActionIds: [...settledHolds], previousRunIds: sources.map(run => run.id) },
   });
   if (!input.taskRetryRequestId) await retireTaskRetriesContinuedBy(db, { companyId, issueId, agentId,
     sourceRunIds: sources.map(run => run.id) });

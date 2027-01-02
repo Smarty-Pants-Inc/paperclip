@@ -47,6 +47,7 @@ import { executionWorkspaceService } from "./execution-workspaces.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { notFound } from "../errors.js";
 import { issueService } from "./issues.js";
+import { assertNoAgentChangeOpensStallHold } from "./stalled-turn.fork.js";
 import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
 import { HttpError } from "../errors.js";
 import { isModelPolicyConfigured, type ModelPolicyPoint } from "./model-policy.js";
@@ -2323,14 +2324,19 @@ export function buildHostServices(
             ? patch.assigneeAdapterOverrides : existing.assigneeAdapterOverrides;
           await assertPluginTaskModelPolicy(companyId, assigneeAgentId, overrides, "task_reassign");
         }
+        const callerAgentId = currentPluginInteractionOrigin()?.agentId;
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
           actorAgentId,
           actorUserId,
-          ...(patch.assigneeAdapterOverrides === undefined ? {} : {
-            beforeLockedUpdate: (tx: Db, task: typeof issuesTable.$inferSelect, locked: Partial<typeof issuesTable.$inferInsert>) =>
-              assertPluginTaskSettings(tx, { companyId, task, settings: patch.assigneeAdapterOverrides,
-                agentId: locked.assigneeAgentId === undefined ? task.assigneeAgentId : locked.assigneeAgentId }, actorUserId),
+          // Two checks on the locked task, one after the other. Fork: a call from an agent's run stays that agent's, so it does not set a
+          // task going that a stall holds. And new settings have to fit the agent that then has the task.
+          ...(!callerAgentId && patch.assigneeAdapterOverrides === undefined ? {} : {
+            beforeLockedUpdate: async (tx: Db, task: typeof issuesTable.$inferSelect, change: Partial<typeof issuesTable.$inferInsert>) => {
+              if (callerAgentId) await assertNoAgentChangeOpensStallHold(tx, callerAgentId, task, change);
+              if (patch.assigneeAdapterOverrides !== undefined) await assertPluginTaskSettings(tx, { companyId, task, settings: patch.assigneeAdapterOverrides,
+                agentId: change.assigneeAgentId === undefined ? task.assigneeAgentId : change.assigneeAgentId }, actorUserId);
+            },
           }),
         })) as Issue;
         await logPluginActivity({

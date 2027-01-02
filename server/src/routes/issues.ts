@@ -52,6 +52,7 @@ import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { approvedPlanNeedsNewConversation } from "../services/native-runtime/approved-plan-conversation.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
+import { STALL_HOLD_CAUSES } from "../services/native-runtime/kept-restart-source.fork.js";
 import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
 import { cancelledAtDispatch } from "../services/fresh-continuation-eligibility.js";
 import { hasNewerIssueRun } from "../services/native-runtime/native-run-ownership.js";
@@ -140,6 +141,7 @@ import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { withdrawnCardGuidance } from "../services/withdrawn-card-guidance.js";
+import { heldAfterSecondStall, STALLED_CONVERSATION_KEPT } from "../services/stalled-turn.fork.js";
 import { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "@paperclipai/shared";
 import {
   validateExecutionReconciliation,
@@ -5272,6 +5274,12 @@ export function issueRoutes(
       return activeRecoveryAction;
     }
 
+    // Fork: a message goes on from a stalled run's hold. Moving the task for that message does not make the hold stale: the
+    // admission of the message's run reads its saved point and settles it (explicit-native-continuation.ts).
+    const stall = (STALL_HOLD_CAUSES as readonly string[]).includes(activeRecoveryAction.cause);
+    const handedOver = stall && input.issue.assigneeAgentId && activeRecoveryAction.returnOwnerAgentId !== input.issue.assigneeAgentId;
+    if (stall && !handedOver && (input.trigger === "comment" || input.reopened === true)
+      && !["done", "cancelled"].includes(input.issue.status)) return activeRecoveryAction;
     // Fork: the system resumes a crashed conversation by itself. A message, a document or a work product decides nothing
     // about the task, so it does not end that plan: without the hold every automatic start is refused.
     // Clients often send every field, so a repeated blocker list or policy is no decision either: only a changed one is.
@@ -5293,7 +5301,8 @@ export function issueRoutes(
       return activeRecoveryAction;
     }
 
-    const resolutionNote = await classifySourceRecoveryRevalidation(input, dbOrTx);
+    // The previous agent's stall no longer holds the new one, even if the status is still blocked.
+    const resolutionNote = handedOver ? "The task was given to another agent." : await classifySourceRecoveryRevalidation(input, dbOrTx);
     if (!resolutionNote) return activeRecoveryAction;
     if (input.projectOnly) return null;
 
@@ -5352,7 +5361,9 @@ export function issueRoutes(
     input: Parameters<typeof revalidateActiveSourceRecovery>[0],
   ) {
     try {
-      if (input.trigger !== "comment") {
+      // Recheck a handover under the same lock as a comment: the task could have gone back already.
+      if (input.trigger !== "comment" && !(input.assigneeChanged && input.activeRecoveryAction
+        && (STALL_HOLD_CAUSES as readonly string[]).includes(input.activeRecoveryAction.cause))) {
         return await revalidateActiveSourceRecovery(input);
       }
       const snapshotAction = input.activeRecoveryAction;
@@ -8034,7 +8045,7 @@ export function issueRoutes(
   async function assertAgentMayLeaveBlocked(
     req: Request,
     res: Response,
-    issue: Parameters<typeof refusedTaskAwaitsPerson>[1] & { executionRunId: string | null },
+    issue: Parameters<typeof refusedTaskAwaitsPerson>[1] & { executionRunId: string | null; lastStatusDecisionId: string | null },
     nextStatus: string,
     /** The update takes away the task's last blocker: that starts it too. */
     startsOtherwise = false,
@@ -8053,6 +8064,15 @@ export function issueRoutes(
     }
     if (nextStatus === "blocked") return true;
     const hold = await getExecutionBlocker(db, issue.companyId, issue.id, { recoveryHoldOnly: true });
+    // Fork: a task whose last automatic run stalled is held by that run's own decision, with no recovery action. Only a person ends it.
+    const stalled = hold?.recoveryActionId || !issue.lastStatusDecisionId ? null : await heldAfterSecondStall(db, issue.companyId, issue.id);
+    if (stalled) {
+      res.status(409).json({
+        error: `Issue stays blocked until its execution recovery hold is released. ${stalled}`,
+        details: { issueId: issue.id, cause: STALLED_CONVERSATION_KEPT, nextAction: stalled },
+      });
+      return false;
+    }
     if (!hold?.recoveryActionId) return true;
     res.status(409).json({
       error: `Issue stays blocked until its execution recovery hold is released. ${hold.nextAction}`,
@@ -20735,6 +20755,9 @@ export function issueRoutes(
               req.body.agentId,
               req.body.expectedStatuses,
               checkoutRunId,
+              // Fork: assertAgentMayLeaveBlocked judged the task as it was read. A hold that has blocked it since then stands.
+              ...(req.body.expectedStatuses.includes("blocked")
+                ? [{ blockedState: { lastStatusDecisionId: issue.lastStatusDecisionId, statusVersion: issue.statusVersion } }] : []),
             );
       } catch (error) {
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {

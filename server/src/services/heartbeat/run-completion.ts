@@ -149,6 +149,7 @@ import { ChatCompletionSupersededError } from "../chat-completion-delivery.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
+import { endedByStallInterrupt } from "../stalled-turn.fork.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
@@ -1285,10 +1286,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         && (isCompanyEmergencyStop(livenessRun) || savedAcrossCompanyStop(livenessRun))) {
         await repairCommittedNativeChatResponse(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id });
       } else try {
+        // Fork: nobody pressed Stop on a turn that the watchdog interrupted, and nothing is finished. Only what the agent wrote
+        // before is its reply. The thread says the rest in Paperclip's own name (tellOfStalledTurn).
+        const stalledTurn = await endedByStallInterrupt(db, livenessRun);
         let finalAgentMessage =
           await measureRunPhase("response.resolve", () => findLatestCompletedFinalAgentMessage(
             livenessRun.id,
             livenessRun.companyId,
+            stalledTurn?.turnId,
           ));
         const externalChatPresentationCandidate = isChatOriginPublicationCandidate(livenessRun.contextSnapshot);
         const externalChatPresentationAuthorization =
@@ -1303,7 +1308,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           livenessRun.contextSnapshot,
           externalChatPresentationAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         );
-        const responseResultJson = livenessRun.runtimeMode === "native"
+        const responseResultJson = stalledTurn ? null : livenessRun.runtimeMode === "native"
           ? await measureRunPhase("response.resolve", () => withAcceptedNativeResult(db, livenessRun, persistedResultJson))
           : persistedResultJson;
         // A parked turn has no final. Use the same display text and request key as recovery.

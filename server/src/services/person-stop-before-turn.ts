@@ -1,6 +1,6 @@
 import { advancePress, stopPress } from "./person-stop-clock.js";
 import { claimCancellationRequest } from "./native-runtime/native-cancellation-request.js";
-import { and, asc, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations,
   type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -12,7 +12,7 @@ import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
-import { releaseSteer, saveReturnedCardClose } from "./steered-wake-release.js";
+import { releaseSteer, returnedByPersonStop, saveReturnedCardClose } from "./steered-wake-release.js";
 import { logger } from "../middleware/logger.js";
 import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
@@ -447,6 +447,60 @@ async function splitMergedChatReceipt(tx: Pick<Db, "select" | "update">, input: 
   return moved;
 }
 
+/** The task's wake that has this message already, for another run or still waiting for one. The message is given back to no second one. */
+export function wakeCarrying(wakes: Array<typeof agentWakeupRequests.$inferSelect>, runId: string, commentId: string, wakeId?: unknown) {
+  return wakes.find(wake => (wake.payload?.mutation !== "interaction" || returnedWakeCardClose(wake.payload))
+    && (wake.id === wakeId || queuedCommentIdsFromWakePayload(wake.payload).includes(commentId))
+    && (wake.runId ? wake.runId !== runId : ["queued", "deferred_issue_execution"].includes(wake.status)));
+}
+
+/** Fork: these wakes without those of the task's earlier runs that are over. When such a run fell before its turn, its wake still names a
+ * message that this run got later. Nobody brings the message from there, so that wake keeps back no message of this run. */
+export async function withoutEarlierRuns(tx: Pick<Db, "select">, run: Pick<Run, "id" | "companyId">, wakes: Array<typeof agentWakeupRequests.$inferSelect>) {
+  const others = [...new Set(wakes.flatMap(wake => wake.runId && wake.runId !== run.id ? [wake.runId] : []))];
+  if (!others.length) return wakes;
+  const earlier = new Set((await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+    inArray(heartbeatRuns.id, others), isNotNull(heartbeatRuns.finishedAt),
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select own.created_at, own.id from heartbeat_runs own where own.company_id = ${run.companyId} and own.id = ${run.id})`)))
+    .map(({ id }) => id));
+  return wakes.filter(wake => !wake.runId || !earlier.has(wake.runId));
+}
+
+/**
+ * Gives a message that was steered into this run and never read back to the receipt it came on; null when it came on none.
+ * A channel's message was steered into this run on its own chat receipt: the verified inbound delivery's id, conversation,
+ * provider and source (github/inbound-steering.ts coalesces that receipt into the run; a person's Steer cancels it, with
+ * the provider's ACK naming it). It goes back to that receipt, as a run's end releases an unanswered steer
+ * (steered-wake-release.ts): the chat's own owner admits it again with that identity and in its saved order. A plain comment
+ * wake would lose the identity, and a later message could join an earlier one's run and be lost with its stale request.
+ * The caller holds the task's and the run's row and those of the task's `wakes`, and records the release on the run
+ * (`steeredWakeReleases`), which keeps the run from counting the message delivered.
+ */
+export async function returnSteeredToOwnReceipt(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: { companyId: string; runId: string;
+  commentId: string; acknowledgement: unknown; wakes: Array<typeof agentWakeupRequests.$inferSelect>; now: Date }): Promise<string | null> {
+  const { companyId, runId, commentId, wakes, now } = input;
+  const ack = asRecord(input.acknowledgement);
+  const queueId = ack?.status === "acknowledged" && typeof ack.queueId === "string" ? ack.queueId : null;
+  // The ACK-linked receipt a Steer left (cancelled, or still waiting with other messages), given back as a run's end does.
+  const acked = queueId ? wakes.find(wake => wake.id === queueId && !wake.runId
+    && ["cancelled", "deferred_issue_execution"].includes(wake.status)) : undefined;
+  const released = acked ? await releaseSteer(tx, { companyId, runId, queueId: acked.id, commentId, now }) : null;
+  // A merged receipt holds other messages whose own receipts the channel coalesced into it; the chat's owner admits
+  // it with its own message alone. Each of them goes back to its own receipt, or it is never admitted.
+  if (released && acked) return (await splitMergedChatReceipt(tx, { companyId, runId, receipt: acked, now })).get(commentId) ?? released;
+  const receipt = wakes.find(wake => wake.runId === runId && wake.status === "coalesced"
+    && wake.idempotencyKey?.startsWith("chat-inbound:") === true
+    && (wake.id === queueId || queuedCommentIdsFromWakePayload(wake.payload).includes(commentId)
+      || asRecord(wake.payload)?.wakeCommentId === commentId));
+  if (!receipt) return null;
+  const kept = { ...(asRecord(receipt.payload) ?? {}) };
+  delete kept.githubSteering;
+  await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, finishedAt: null, error: null,
+    updatedAt: now, payload: { ...kept, steeredWakeReleasedFromRun: runId } })
+    .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, companyId)));
+  return receipt.id;
+}
+
 /** A provider's clear_queue receipt cannot move the person's click cutoff. */
 export async function settleProviderReturnedStopInput(db: Db, run: Run, returnedIds: string[]) {
   const issueId = run.nativeIssueId ?? run.issueId ?? asRecord(run.contextSnapshot)?.issueId;
@@ -461,10 +515,13 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     // messages back too. Pause is not Stop: none goes back to the input box. Each person message waits as
     // one the paused agent refused (as native-predispatch-input.ts saves), and the Resume sends it once.
     const paused = typeof stop?.requestedAt !== "string" && typeof asRecord(current?.resultJson?.pauseTurnStop)?.requestedAt === "string";
-    if (!current || (typeof stop?.requestedAt !== "string" && !paused)) return;
+    // Fork: the watchdog's interrupt of a stalled turn. Nothing goes back to an input box either: the next run, which the
+    // task's decision owes, takes the messages up.
+    const stalled = !paused && typeof stop?.requestedAt !== "string" && typeof asRecord(current?.resultJson?.stallTurnStop)?.turnId === "string";
+    if (!current || (typeof stop?.requestedAt !== "string" && !paused && !stalled)) return;
     const ids = [...new Set(returnedIds.filter(isUuidLike))];
     const comments = ids.length ? await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId, typed: typedInPaperclip(),
-      beforePress: paused ? sql<boolean>`false` : sql<boolean>`${issueComments.createdAt} <= ${stopPress(current.resultJson)}::timestamptz` }).from(issueComments).where(and(inArray(issueComments.id, ids),
+      beforePress: paused || stalled ? sql<boolean>`false` : sql<boolean>`${issueComments.createdAt} <= ${stopPress(current.resultJson)}::timestamptz` }).from(issueComments).where(and(inArray(issueComments.id, ids),
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "user"),
       isNull(issueComments.deletedAt))) : [];
     // A task Pause (a subtree pause hold) ends the turn with Stop's interrupt. Unlike a Stop, nothing goes
@@ -493,6 +550,16 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     const eligible = new Set(comments.filter(comment => comment.beforePress && comment.typed && comment.authorUserId === stop?.userId)
       .map(comment => comment.id));
     const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
+    // Fork: the interrupt of a stalled turn can have saved these messages for the next run just before this Stop. They
+    // are in the person's input box now, so no wake keeps them.
+    if (mine.length) for (const wake of await tx.select().from(agentWakeupRequests).where(queuedStopWakes({ companyId: run.companyId, agentId: run.agentId, issueId }))
+      .orderBy(asc(agentWakeupRequests.id)).for("update")) {
+      const saved = queuedCommentIdsFromWakePayload(wake.payload), left = saved.filter(id => !mine.includes(id.toLowerCase())), now = new Date();
+      if (left.length !== saved.length) await tx.update(agentWakeupRequests).set(left.length
+        ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
+        : { status: "cancelled", finishedAt: now, updatedAt: now })
+        .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId)));
+    }
     // Only the stopper's own earlier messages, typed in Paperclip, go back to their input box. Another person's
     // earlier message, or a channel's (a GitHub review request posted as the stopper's linked account), was
     // steered into the stopped turn too: it is admitted again like a later one, never dropped.
@@ -505,57 +572,31 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     )).orderBy(asc(agentWakeupRequests.id)).for("update") : [];
     const delivered = await deliveredQueuedCommentIds(tx, { companyId: run.companyId, issueId, agentId: run.agentId,
       commentIds: readmit.map(comment => comment.id) });
-    const readmittedKey = paused ? "pauseReturnedReadmitted" : "personStopReadmitted";
+    // Fork: a message that an earlier Stop gave back is its person's to send again. The run's row is locked above.
+    if (stalled) for (const id of await returnedByPersonStop(tx, run.companyId, readmit.map(comment => comment.id))) delivered.add(id);
+    const carriers = stalled ? await withoutEarlierRuns(tx, run, wakes) : wakes;
+    const readmittedKey = paused ? "pauseReturnedReadmitted" : stalled ? "stallReturnedReadmitted" : "personStopReadmitted";
     const readmitted = { ...(asRecord(current.resultJson?.[readmittedKey]) ?? {}) };
     const releases = { ...(asRecord(current.resultJson?.steeredWakeReleases) ?? {}) };
     const acknowledgements = asRecord(current.resultJson?.queuedSteeringAcknowledgements) ?? {};
     const pauseReturned: typeof comments = [];
     for (const comment of readmit) {
       if (delivered.has(comment.id)) continue;
-      const queued = wakes.find(wake => (wake.payload?.mutation !== "interaction" || returnedWakeCardClose(wake.payload)) &&
-        (wake.id === readmitted[comment.id] || queuedCommentIdsFromWakePayload(wake.payload).includes(comment.id))
-        && (wake.runId ? wake.runId !== run.id : ["queued", "deferred_issue_execution"].includes(wake.status)));
+      const queued = wakeCarrying(carriers, run.id, comment.id, readmitted[comment.id]);
       if (queued) { readmitted[comment.id] = queued.id; continue; }
       if (paused) { pauseReturned.push(comment); continue; }
-      // A channel's message was steered into this run on its own chat receipt: the verified inbound delivery's id, conversation,
-      // provider and source (github/inbound-steering.ts coalesces that receipt into the run; a person's Steer cancels it, with
-      // the provider's ACK naming it). It goes back to that receipt, as a run's end releases an unanswered steer
-      // (steered-wake-release.ts): the chat's own owner admits it again with that identity and in its saved order, and
-      // `steeredWakeReleases` keeps this run from counting it delivered. A plain comment wake would lose the identity, and a
-      // later message could join an earlier one's run and be lost with its stale request.
+      // A channel's message goes back to its own chat receipt.
       if (!comment.typed) {
-        const ack = asRecord(acknowledgements[comment.id]);
-        const queueId = ack?.status === "acknowledged" && typeof ack.queueId === "string" ? ack.queueId : null;
-        // The ACK-linked receipt a Steer left (cancelled, or still waiting with other messages), given back as a run's end does.
-        const acked = queueId ? wakes.find(wake => wake.id === queueId && !wake.runId
-          && ["cancelled", "deferred_issue_execution"].includes(wake.status)) : undefined;
         const now = new Date();
-        const released = acked ? await releaseSteer(tx, { companyId: run.companyId, runId: run.id, queueId: acked.id,
-          commentId: comment.id, now }) : null;
-        if (released && acked) {
-          // A merged receipt holds other messages whose own receipts the channel coalesced into it; the chat's owner admits
-          // it with its own message alone. Each of them goes back to its own receipt, or it is never admitted.
-          const split = await splitMergedChatReceipt(tx, { companyId: run.companyId, runId: run.id, receipt: acked, now });
-          const wakeId = split.get(comment.id) ?? released;
+        const wakeId = await returnSteeredToOwnReceipt(tx, { companyId: run.companyId, runId: run.id, commentId: comment.id,
+          acknowledgement: acknowledgements[comment.id], wakes, now });
+        if (wakeId) {
           readmitted[comment.id] = wakeId;
-          if (!releases[comment.id]) releases[comment.id] = { wakeId, at: now.toISOString(), personStop: true };
-          continue;
-        }
-        const receipt = wakes.find(wake => wake.runId === run.id && wake.status === "coalesced"
-          && wake.idempotencyKey?.startsWith("chat-inbound:") === true
-          && (wake.id === queueId || queuedCommentIdsFromWakePayload(wake.payload).includes(comment.id)
-            || asRecord(wake.payload)?.wakeCommentId === comment.id));
-        if (receipt) {
-          const kept = { ...(asRecord(receipt.payload) ?? {}) };
-          delete kept.githubSteering;
-          await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, finishedAt: null, error: null,
-            updatedAt: now, payload: { ...kept, steeredWakeReleasedFromRun: run.id } })
-            .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, run.companyId)));
-          readmitted[comment.id] = receipt.id;
-          if (!releases[comment.id]) releases[comment.id] = { wakeId: receipt.id, at: now.toISOString(), personStop: true };
+          if (!releases[comment.id]) releases[comment.id] = { wakeId, at: now.toISOString(), ...(stalled ? {} : { personStop: true }) };
           continue;
         }
       }
+      if (stalled) { pauseReturned.push(comment); continue; }
       // A marker is custody, not proof of an answer: a cancelled/skipped/failed
       // unbound wake can be replaced. A wake bound to another run is never
       // re-admitted, including while its provider receipt is still in flight.
@@ -571,15 +612,17 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     // An answer that rode a returned message comes back with it: held for the message's next admission.
     // A readmitted carrier (such as another person's Stop) keeps its original hold date so the readmitted
     // message still authorizes its answer on promotion.
-    const handedBackAt = paused ? asRecord(current.resultJson?.pauseTurnStop)?.requestedAt : stop?.requestedAt;
+    // Fork: nor is the interrupt of a stalled turn a Stop. The next run takes the answer, as it takes a message.
+    const handedBackAt = paused ? asRecord(current.resultJson?.pauseTurnStop)?.requestedAt
+      : stalled ? asRecord(current.resultJson?.stallTurnStop)?.requestedAt : stop?.requestedAt;
     if (typeof handedBackAt === "string" && ids.length) {
       await answerCustody.hold(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id }, handedBackAt, ids,
-        paused ? { pause: true } : { readmitted: readmit.map(comment => comment.id) });
+        paused || stalled ? { pause: true } : { readmitted: readmit.map(comment => comment.id) });
     }
     const pausedWait = deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
       { status: "paused", reason: "paused" });
     // Pause is not Stop. Its returned input remains eligible for Resume.
-    if (paused) for (const id of ids.map(id => id.toLowerCase()).filter(id => !comments.some(comment => comment.id === id) && !readmitted[id])) {
+    if (paused || stalled) for (const id of ids.map(id => id.toLowerCase()).filter(id => !comments.some(comment => comment.id === id) && !readmitted[id])) {
       const [spent] = await tx.select({ wake: agentWakeupRequests }).from(agentWakeupRequests).innerJoin(issueThreadInteractions, and(
         eq(issueThreadInteractions.id, id), eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issueId),
         eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"))).where(and(
@@ -590,11 +633,11 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       const reservations = { ...(asRecord(spent.wake.payload?.queuedSteeringReservations) ?? {}) };
       delete reservations[id];
       await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: new Date(),
-        payload: { ...spent.wake.payload, queuedSteeringReservations: reservations, executionWait: pausedWait } })
+        payload: { ...spent.wake.payload, queuedSteeringReservations: reservations, executionWait: paused ? pausedWait : undefined } })
         .where(and(eq(agentWakeupRequests.id, spent.wake.id), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.status, "cancelled")));
       readmitted[id] = spent.wake.id;
     }
-    if (paused) {
+    if (paused || stalled) {
       // One saved message per person, in the order Pi handed them back: the page shows them together as
       // held, and the Resume's one wake adopts every saved message of the task (heartbeat/queue.ts).
       const ordered = ids.map(id => id.toLowerCase()).flatMap(id => pauseReturned.filter(comment => comment.id === id));
@@ -602,18 +645,21 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         const theirs = ordered.filter(comment => comment.authorUserId === author).map(comment => comment.id);
         const payload = withQueuedCommentIdsInWakePayload({ issueId, _paperclipWakeContext: {
           issueId, wakeReason: "issue_commented", forceFreshSession: false },
+          // Fork: after a stall no Resume comes. The end of this run gives the message to the next one.
+          ...(stalled ? {} : {
           // savedAtPauseStop keeps the Resume's claim on it when a later admission rewrites the wait's
           // reason, as for the Pause's own hand-back (native-predispatch-input.ts).
           executionWait: deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
-            { status: "paused", reason: "paused", savedAtPauseStop: true }) }, theirs);
+            { status: "paused", reason: "paused", savedAtPauseStop: true }) }) }, theirs);
         const [wake] = await tx.insert(agentWakeupRequests).values({ companyId: run.companyId, agentId: run.agentId,
           source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
           requestedByActorType: "user", requestedByActorId: author, payload,
-          idempotencyKey: `pause-returned:${run.id}:${theirs[0]}` }).returning({ id: agentWakeupRequests.id });
+          idempotencyKey: `${stalled ? "stall" : "pause"}-returned:${run.id}:${theirs[0]}` }).returning({ id: agentWakeupRequests.id });
         for (const id of theirs) readmitted[id] = wake.id;
       }
       await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
-        jsonb_build_object('pauseReturnedReadmitted', ${JSON.stringify(readmitted)}::jsonb)` }).where(eq(heartbeatRuns.id, run.id));
+        ${JSON.stringify({ [readmittedKey]: readmitted, ...(stalled && Object.keys(releases).length ? { steeredWakeReleases: releases } : {}) })}::jsonb` })
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
     } else await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       ${Object.keys(releases).length ? sql`jsonb_build_object('steeredWakeReleases', ${JSON.stringify(releases)}::jsonb) ||` : sql``}
       jsonb_build_object('personStopReadmitted', ${JSON.stringify(readmitted)}::jsonb, 'personStop',

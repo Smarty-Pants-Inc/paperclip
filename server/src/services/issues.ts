@@ -401,6 +401,7 @@ import {
 import { readLimitFromEnv } from "./env-limits.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
 import { PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX } from "./primary-agent-message-key.js";
+import { assertNoAgentOpensStallHold, endStallHoldAtHandover } from "./stalled-turn.fork.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -14300,6 +14301,11 @@ export function issueService(db: Db) {
             ...(issueData.description !== undefined && issueData.description !== receiptExisting.description ? [issueData.description ?? ""] : []),
           ], lock: true,
         });
+        // Fork: only a person hands on a task that a stall holds.
+        if ((patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
+          || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId)) {
+          await assertNoAgentOpensStallHold(tx, actorAgentId, receiptExisting);
+        }
         if (patch.assigneeAgentId !== undefined || patch.assigneeUserId !== undefined) {
           await assertAgentInteraction(tx as unknown as Db, {
             companyId: receiptExisting.companyId, actorAgentId, operation: "assign", issueId: id,
@@ -14682,6 +14688,7 @@ export function issueService(db: Db) {
             const { invalidateReassignedCrash } = await import("./fresh-continuation-retry-fold.js");
             await invalidateReassignedCrash(tx as unknown as Db, receiptExisting.companyId, id, receiptExisting.assigneeAgentId);
           }
+          await endStallHoldAtHandover(tx, receiptExisting, patch.assigneeAgentId); // Fork: another agent's stall holds nobody.
           // Fork: whoever gets the task also gets what a person wrote on it before the former agent's turn began.
           const { handOverWaitingStarts } = await import("../modules/wake-queue/index.js");
           const handedOver = await handOverWaitingStarts(tx as unknown as Db, { companyId: receiptExisting.companyId, issueId: id,
@@ -15584,6 +15591,8 @@ export function issueService(db: Db) {
           .from(issues).where(and(eq(issues.id, id), eq(issues.companyId, companyId))).for("update");
         const row = await claim();
         if (!row || !before) return row;
+        // Fork: a task that a person took from a stalled agent can come here with that agent's hold.
+        await endStallHoldAtHandover(tx, row, agentId, Boolean(options.actorUserId));
         // Fork: what people wrote while nobody had the task waits for the agent that takes it.
         if (before.assigneeAgentId === null && !row.conversationAgentId) {
           const { handOverWaitingStarts } = await import("../modules/wake-queue/index.js");
@@ -16103,6 +16112,8 @@ export function issueService(db: Db) {
         ) {
           throw conflict("Only assignee can release issue");
         }
+        // Fork: without an assignee nobody would know the stall's hold any more.
+        await assertNoAgentOpensStallHold(tx, actorAgentId, existing);
         if (
           actorAgentId &&
           existing.status === "in_progress" &&

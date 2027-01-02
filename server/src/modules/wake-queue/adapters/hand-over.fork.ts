@@ -154,3 +154,12 @@ export async function handOverWaitingStarts(tx: Db, input: { companyId: string; 
   }
   return saved;
 }
+
+/** The same for the tasks that nobody had and that one transaction gives to an agent. Their waiting requests are all locked first, by id: a
+ * Resume takes those of every task in that order (promoteDeferredWorkIntents), and task by task the two could each wait for the other. */
+export async function handOverWaitingStartsOfAll(tx: Db, input: { companyId: string; issueIds: string[]; toAgentId: string }) {
+  const { companyId, issueIds, toAgentId } = input;
+  if (issueIds.length > 1) await tx.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.companyId, companyId), inArray(sql`${wakes.payload}->>'issueId'`, issueIds),
+    or(eq(wakes.status, "deferred_issue_execution"), inArray(wakes.error, [KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS])))).orderBy(asc(wakes.id)).for("update");
+  for (const issueId of issueIds) await handOverWaitingStarts(tx, { companyId, issueId, fromAgentId: null, toAgentId });
+}

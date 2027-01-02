@@ -315,6 +315,9 @@ export function completedPlanProposalIds(rows: readonly { payload: unknown }[]):
   return ids;
 }
 
+/** Pi ends an interrupted turn with "Stopped.", alone or below what the agent had written. */
+const withoutStopMarker = (text: string) => text === "Stopped." ? "" : text.replace(/\n\nStopped\.$/, "");
+
 export function nativeFinalReplyKey(runId: string, itemId: string) {
   return `native-final:${runId}:${itemId}`;
 }
@@ -326,6 +329,8 @@ export function readCompletedAssistantMessageCandidate(input: {
   nativeSource?: { runId: string; sourceEventId: string | null; protocolSchemaVersion: number | null };
   /** Item ids with a recorded proposal; other replies keep their plan text. */
   proposedItemIds?: ReadonlySet<string>;
+  /** Fork: the turn that the platform's watchdog interrupted. Nobody pressed Stop on it: its reply is what the agent wrote before. */
+  stalledTurnId?: string;
 }): CompletedFinalAgentMessageCandidate | null {
   const prpEvent = record(input.prpEvent);
   const payload = record(prpEvent.payload);
@@ -344,12 +349,13 @@ export function readCompletedAssistantMessageCandidate(input: {
   const itemId = typeof prpEvent.itemId === "string" ? prpEvent.itemId
     : typeof payload.itemId === "string" ? payload.itemId : null;
   const proposed = itemId !== null && input.proposedItemIds?.has(itemId) === true;
-  const text = readCommentText(
-    typeof payload.text === "string" && proposed ? withoutProposedPlanBlock(payload.text) : payload.text,
+  const turnId = readCommentText(prpEvent.turnId);
+  const stalled = input.stalledTurnId !== undefined && turnId === input.stalledTurnId && typeof payload.text === "string";
+  const text = readCommentText(stalled ? withoutStopMarker(payload.text as string)
+    : typeof payload.text === "string" && proposed ? withoutProposedPlanBlock(payload.text) : payload.text,
   );
   if (!text) return null;
   const sourceEventId = readCommentText(prpEvent.sourceEventId);
-  const turnId = readCommentText(prpEvent.turnId);
   const replyKey = itemId && typeof prpEvent.runId === "string" ? nativeFinalReplyKey(prpEvent.runId, itemId) : undefined;
   // Pi gives its standalone Stop item its own exact id. A partial reply plus
   // the same suffix still belongs to the original assistant item.

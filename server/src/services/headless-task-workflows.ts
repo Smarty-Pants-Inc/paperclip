@@ -45,6 +45,7 @@ import {
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { assertNoAgentOpensStallHold, handOnStalledTask } from "./stalled-turn.fork.js";
 import { handOverWaitingStarts } from "../modules/wake-queue/index.js"; // Fork
 import { answerCustody } from "./question-response-delivery.js"; // Fork
 import { holdStoppedAnswersAtHandOver } from "./fallen-card-answer.fork.js"; // Fork
@@ -94,7 +95,7 @@ function assertNoReservedKeys(keys: string[]): void {
   }
 }
 
-async function wakeAssignedAgent(
+export async function wakeAssignedAgent(
   heartbeat: ReturnType<typeof heartbeatService> | undefined,
   opts: {
     issueId: string;
@@ -173,6 +174,7 @@ export async function assignTask(
     if (!issue) {
       throw notFound("Issue not found");
     }
+    await assertNoAgentOpensStallHold(tx, actor.agentId, issue);
 
     const { channel: targetChannel } = await assertIssueChannelScopeAccess(
       tx,
@@ -212,6 +214,10 @@ export async function assignTask(
       : (issue.status as IssueStatus);
     // Fork: the task is locked here. "force" overrules another run, not a person who waits. The status counts too: it can change without a new agent.
     if (actor.principalType === "agent") await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: resolvedAgentId, status: nextStatus }, opts?.actorRunId ?? null);
+
+    // Fork: a task that a stall holds changes hands as on the page. Its status stays until the new agent starts.
+    const handedOn = resolvedAgentId !== issue.assigneeAgentId
+      && await handOnStalledTask(db, tx, issue, { agentId: resolvedAgentId, movedOn: false, actorUserId: actor.userId });
 
     if (clearingLease) {
       if (issue.executionRunId && issue.monitorNextCheckAt) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
@@ -322,6 +328,7 @@ export async function assignTask(
       events,
       resolvedAgentId,
       nextStatus,
+      handedOn,
       channelId: updated!.channelId,
       channelPath: targetChannel?.path ?? null,
     };
@@ -333,7 +340,7 @@ export async function assignTask(
 
   if (
     committed.resolvedAgentId &&
-    (committed.nextStatus === "todo" || committed.nextStatus === "in_progress")
+    (committed.nextStatus === "todo" || committed.nextStatus === "in_progress" || (committed.handedOn && committed.nextStatus === "blocked"))
   ) {
     await wakeAssignedAgent(opts?.heartbeat, {
       issueId: committed.view.id,
@@ -399,6 +406,7 @@ export async function handoffTask(
     if (!issue) {
       throw notFound("Issue not found");
     }
+    await assertNoAgentOpensStallHold(tx, actor.agentId, issue);
 
     const { channel: sourceChannel } = await assertIssueChannelScopeAccess(
       tx,
@@ -507,6 +515,8 @@ export async function handoffTask(
 
     const nextStatus: IssueStatus = input.status ?? "todo";
     const now = new Date();
+    // Fork: a task that a stall holds changes hands as on the page.
+    const handedOn = await handOnStalledTask(db, tx, issue, { agentId: nextAssigneeAgentId, movedOn: nextStatus === "todo", actorUserId: actor.userId });
     if (hadActiveLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
@@ -534,6 +544,7 @@ export async function handoffTask(
       .update(issues)
       .set({
         status: nextStatus,
+        ...(handedOn ? { unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null } : {}),
         channelId: finalChannel ? finalChannel.id : issue.channelId,
         ...(labelsChanged ? { kvLabels: nextKvLabels } : {}),
         assigneeAgentId: nextAssigneeAgentId,
@@ -932,6 +943,7 @@ export async function reopenTask(
     if (!issue) {
       throw notFound("Issue not found");
     }
+    await assertNoAgentOpensStallHold(tx, actor.agentId, issue);
 
     const { channel: targetChannel } = await assertIssueChannelScopeAccess(
       tx,
@@ -990,6 +1002,9 @@ export async function reopenTask(
     const hasOpenBlockers = Number(blockerRows[0]?.cnt ?? 0) > 0;
 
     const now = new Date();
+    // Fork: a task that a stall holds gets going as with To do on the page.
+    const movedOn = targetStatus === "todo"
+      && await handOnStalledTask(db, tx, issue, { agentId: issue.assigneeAgentId, movedOn: true, actorUserId: actor.userId });
     if (
       targetStatus === "todo" &&
       !hasOpenBlockers &&
@@ -1003,6 +1018,7 @@ export async function reopenTask(
       .update(issues)
       .set({
         status: targetStatus,
+        ...(movedOn ? { unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null } : {}),
         ...reviewPatchOnReopen(issue, targetStatus),
         completedAt: null,
         cancelledAt: null,

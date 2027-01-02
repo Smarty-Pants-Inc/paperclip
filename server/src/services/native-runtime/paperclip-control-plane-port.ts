@@ -71,6 +71,7 @@ import {
 import { nativeFreshSessionMarker } from "./continued-session.js";
 import { issueCommentMetadataSchema, type IssueCommentMetadata } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { stalledRunRefusesResult } from "../stalled-turn.fork.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;
@@ -1205,6 +1206,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       // Across processes another server can cancel the run while this owner is
       // suspended. Under the run lock, a cancelled run accepts no late result.
       if (crossProcessWorkEnabled() && run.status === "cancelled") throw new Error("native_result_run_cancelled");
+      // Fork: nor does a run that the watchdog stops as stalled, in any mode: its executor can still have a result under way.
+      const stalled = stalledRunRefusesResult(run);
+      if (stalled) throw new Error(`native_result_${stalled === "cancelled" ? "run_cancelled" : "stop_pending"}`);
       if (recovery && owner) {
         const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
         await validateNativeRunnerCheckpointOwner(tx, recovery.owner, { ...owner, now: clock.now }, false);

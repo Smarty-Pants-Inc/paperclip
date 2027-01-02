@@ -9,7 +9,7 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRunEvents, completionContracts, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, channels, companies, companyMemberships, heartbeatRunEvents, completionContracts, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
 import { completingBackend } from "../__tests__/helpers/completing-native-backend.js";
 import { getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
 import { createIssueQueuedCommentsHarness } from "../__tests__/helpers/issue-queued-comments-harness.js";
@@ -20,6 +20,7 @@ import { configureAgentLifecycle } from "./agent-lifecycle.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import type { HeadlessActorContext } from "./headless-common.js";
+import { dispatchManagedChannelPool } from "./headless-managed-pool.js";
 import { assignTask, handoffTask } from "./headless-task-workflows.js";
 import { createReassignmentStop } from "./heartbeat/runtime-execution.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./heartbeat/run-admission.js";
@@ -525,6 +526,70 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       await settled(s);
       expect(await s.access()).toEqual([[whom === "nobody" ? BEN : MARA], [CLEO, hers]]);
     }, 90_000);
+
+  // A task that nobody has can also go to an agent without a change of the page's field. Those ways pass her words on as well, and only once.
+  const taken: Record<string, (s: Scene) => Promise<unknown>> = {
+    "Ben checks out for him": async s => {
+      const answer = await request(harness.app(s.company, BEN)).post(`/api/issues/${s.task}/checkout`).send({ agentId: s.colleague, expectedStatuses: ["todo"] });
+      expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+    },
+    "his channel's pool gives him": async s => {
+      const [channel] = await s.db.insert(channels).values({ companyId: s.company, path: "north", createdByUserId: BEN, queueConfig: { managedPool: { agentId: s.colleague, maxConcurrency: 1 } } }).returning();
+      await s.db.update(issues).set({ channelId: channel!.id }).where(eq(issues.id, s.task));
+      expect(await dispatchManagedChannelPool(s.db, s.company, channel!.id, { heartbeat: s.beat })).toEqual({ dispatchedIssueIds: [s.task] });
+    },
+  };
+  it.each(Object.keys(taken))("nobody has the task, and the colleague hears Cleo once, on her own access, when %s the task. The one after him doesn't hear her again", async way => {
+    const s = await scene(), hers = await s.write("Please add May.", CLEO), giver = way.startsWith("Ben") ? BEN : MARA;
+    await s.page({ assigneeAgentId: null, status: "todo" });
+    await s.free(s.clerk);
+    await taken[way]!(s);
+    await settled(s);
+    expect([await s.access(), await s.told()]).toEqual([[[giver], [CLEO, hers]], [[giver], [CLEO, hers]]]);
+    await s.free(s.second);
+    await s.page({ assigneeAgentId: s.second, status: "todo" });
+    await settled(s);
+    expect((await s.turns()).filter(([name]) => name === "second")).toEqual([["second"]]);
+  }, 120_000);
+
+  it("a channel's pool that takes two tasks at once doesn't meet a Resume head-on: that one locks the waiting requests of all tasks by their id", async () => {
+    const s = await scene(), ids = [randomUUID(), randomUUID()].sort();
+    const [channel] = await s.db.insert(channels).values({ companyId: s.company, path: "north", createdByUserId: BEN, queueConfig: { managedPool: { agentId: s.colleague, maxConcurrency: 2 } } }).returning();
+    // The pool takes the more urgent task first, and that one's request has the later id.
+    for (const [at, priority] of ["low", "high"].entries()) {
+      const [task] = await s.db.insert(issues).values({ companyId: s.company, title: priority, status: "todo", priority, channelId: channel!.id, responsibleUserId: MARA, createdByUserId: MARA }).returning();
+      const [comment] = await s.db.insert(issueComments).values({ companyId: s.company, issueId: task!.id, authorType: "user", authorUserId: CLEO, body: "Please add May." }).returning();
+      await s.db.insert(agentWakeupRequests).values({ id: ids[at]!, companyId: s.company, agentId: s.clerk, source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: CLEO,
+        payload: { issueId: task!.id, mutation: "comment", commentId: comment!.id, _paperclipWakeContext: { issueId: task!.id, wakeCommentIds: [comment!.id] } } });
+    }
+    const lock = (tx: Pick<Scene["db"], "select">, id: string) => tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)).for("update");
+    let pool: ReturnType<typeof dispatchManagedChannelPool> | undefined;
+    await s.db.transaction(async tx => {
+      await lock(tx, ids[0]!);
+      pool = dispatchManagedChannelPool(s.db, s.company, channel!.id, {});
+      pool.catch(() => undefined);
+      await expect.poll(async () => (await s.db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like '%agent_wakeup_requests%'`)).length, { timeout: 15_000 }).toBe(1);
+      await lock(tx, ids[1]!);
+    });
+    expect((await pool!).dispatchedIssueIds).toHaveLength(2);
+    const saved = await s.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, s.colleague));
+    expect(saved.map(wake => [wake.status, wake.requestedByActorId])).toEqual([["deferred_issue_execution", CLEO], ["deferred_issue_execution", CLEO]]);
+  }, 60_000);
+
+  it("the colleague checks a task out by himself, in a turn of his own: he hears Cleo once, on her own access, after that turn", async () => {
+    const s = await scene(WORKS, 2), hers = await s.write("Please add May.", CLEO);
+    await s.page({ assigneeAgentId: null, status: "todo" });
+    await s.free(s.clerk);
+    await s.occupy(s.colleague);
+    const own = s.busy[s.colleague]!.run;
+    await issueService(s.db).checkout(s.task, s.colleague, ["todo"], own, { companyId: s.company });
+    await s.work();
+    expect([await s.turns(), await s.waiting(s.colleague)]).toEqual([[], [0, 1]]);
+    await s.db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, s.task));
+    await s.free(s.colleague);
+    await settled(s);
+    expect(await s.access()).toEqual([[CLEO, hers]]);
+  }, 90_000);
 
   it("a review's decision that comes with the hand-over reaches the colleague, and he hears Cleo once", async () => {
     const s = await scene(), hers = await s.write("Please add May.", CLEO), executionStage = { wakeRole: "executor", stageId: randomUUID(), stageType: "review", lastDecisionOutcome: "changes_requested", allowedActions: ["address_changes", "resubmit"] };

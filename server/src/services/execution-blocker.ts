@@ -47,6 +47,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, recoveredWorkMessage, savedWorkOffersRetry, verifiedWorkspaceRepairRunIds, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { heldRecoveryStopAt } from "./held-recovery-stop-at.js";
+import { STALL_HOLD_CAUSES } from "./native-runtime/kept-restart-source.fork.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "./system-recovery-state.js";
 import { nativeManualAdmissionHoldMatches } from "./native-runtime/native-runner-ownership.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
@@ -654,11 +655,12 @@ function projectExecutionBlocker(input: {
   workspaceRecoveryState: ExecutionBlocker["workspaceRecovery"]; canReconstructWorkspace: boolean;
   reconstructionPending: boolean; savedMessageCount: number; parkedWakeCount: number; eligibleContinuation: boolean; startAfterStop: StartAfterStop | null | undefined;
   recoveredFailure: boolean; canRetry: boolean; chatBinding: BlockerChatBinding | undefined; heldRefusal: string | undefined;
+  stallHold: BlockerAction | undefined;
 }): ExecutionBlocker {
   const {
     action, restoreHold, conversation, run, runId, withoutWorkspace, workspaceRepairRequired,
     workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, savedMessageCount, parkedWakeCount,
-    eligibleContinuation, recoveredFailure, canRetry, chatBinding, heldRefusal,
+    eligibleContinuation, recoveredFailure, canRetry, chatBinding, heldRefusal, stallHold,
   } = input;
   const cancellation = run ? readRunCancellation(run.resultJson) : null;
   const runError = run && canRetry && isPreDispatchReviewWait(run)
@@ -669,10 +671,11 @@ function projectExecutionBlocker(input: {
       ? "Execution was cancelled; its source was not recorded."
       : run?.error ? withoutSqlStatementText(run.error, readRunFailureCause(run.resultJson)) : run?.error);
   const retryOffered = canRetry && (!chatBinding || recoveredFailure) && heldRetryOffersRetry(heldRefusal);
-  const freshRetry = retryOffered && workspaceRepairRequired && run?.status === "cancelled"
+  const freshRetry = !stallHold && retryOffered && workspaceRepairRequired && run?.status === "cancelled"
     ? "To start a new turn, press Retry. The latest files may be missing in the new workspace." : null;
   const recoveryState = workspaceRecoveryState?.status === "recovered"
-    ? { ...workspaceRecoveryState, message: freshRetry ?? recoveredWorkMessage(run?.status, retryOffered) }
+    // Fork: saved files say nothing about the conversation. A stall's hold on the same run does: whose message continues it.
+    ? { ...workspaceRecoveryState, message: stallHold?.nextAction ?? freshRetry ?? recoveredWorkMessage(run?.status, retryOffered) }
     : workspaceRecoveryState && { ...workspaceRecoveryState, canRetry: workspaceRecoveryState.canRetry && retryOffered,
       ...(workspaceRecoveryState.status === "queued" || workspaceRecoveryState.status === "recovering"
         ? { ...recoveryStop(heldRecoveryStopAt(action.evidence)), ...recoveryGeneration(action.evidence) } : {}) };
@@ -806,6 +809,7 @@ export async function listExecutionBlockersForIssues(
 
   let restoreHoldByIssue: Map<string, BlockerAction>;
   let actionByIssue: Map<string, BlockerAction>;
+  const stallHolds: BlockerAction[] = [];
   let runById: Map<string, BlockerRun>;
   let wakeupRows: Awaited<ReturnType<typeof loadWakeups>>;
   let chatBindingRows: Awaited<ReturnType<typeof loadChatBindings>>;
@@ -895,6 +899,7 @@ export async function listExecutionBlockersForIssues(
     const toVerify: Array<{ action: BlockerAction; meta: ReturnType<typeof classifyBlockerCandidate> }> = [];
     for (const action of candidateActions) {
       const id = action.sourceIssueId;
+      if (["active", "escalated"].includes(action.status) && (STALL_HOLD_CAUSES as readonly string[]).includes(action.cause)) stallHolds.push(action);
       if (ownershipByIssue.has(id) && !options?.conversationResetCommentIds?.has(id)) continue;
       const entry = { action, meta: classifyBlockerCandidate(action) };
       const list = candidatesByIssue.get(id) ?? [];
@@ -1201,6 +1206,7 @@ export async function listExecutionBlockersForIssues(
       parkedWakeCount: parkedWakeCountByIssue.get(ctx.issueId) ?? 0,
       eligibleContinuation, recoveredFailure, startAfterStop: starts.get(ctx.issueId),
       canRetry, chatBinding: eligibleContinuation || canRetry ? chatBindingByIssue.get(ctx.issueId) : undefined, heldRefusal,
+      stallHold: stallHolds.find((hold) => hold.sourceIssueId === ctx.issueId && hold.evidence.runId === ctx.runId),
     }));
   }
   return result;
