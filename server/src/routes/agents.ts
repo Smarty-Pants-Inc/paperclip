@@ -78,6 +78,7 @@ import { antigravityConnectionRefusal } from "../services/native-runtime/antigra
 import { antigravityCandidateTarget, antigravityReleasePending } from "../services/native-runtime/antigravity-release.js";
 import { antigravityRemoteCandidateAdmitted, resolveAntigravityCandidateAdmission, resolveKimiCandidateAdmission } from "../services/native-runtime/acpx-qualification.js";
 import { defaultAiConnectionForHire } from "../services/agent-ai-connection-default.js";
+import { NEW_AGENT_ACCOUNT_MISSING, newAgentAiConnectionWarning } from "../services/new-agent-ai-connection-warning.js";
 import { assertAiConnectionCreateAccess, canInstallSharedAiConnectionForNewAgent, canManageAiConnections, responsibleUserForAiRequest } from "./ai-connections.js";
 import { isAiConnectionCompatible } from "@paperclipai/shared";
 import { applyConnectorSkills, resolveConnectorAssignments, annotateConnectorSkills, isConnectorSkill, withConnectorResources } from "../services/connector-runtime.js";
@@ -2645,6 +2646,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return normalized;
   }
 
+  /** Fork: what the answer about a saved new agent says when it cannot start without a person. Never fails the hire. */
+  async function aiConnectionWarningsForNewAgent(req: Request, agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>): Promise<AgentConfigurationWarning[]> {
+    try {
+      const warning = await newAgentAiConnectionWarning(db, { agent, responsibleUserId: responsibleUserForAiRequest(req), hiredByAgent: req.actor.type === "agent",
+        environmentVariables: async () => {
+          const environmentId = await resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType);
+          return environmentId ? (await environmentsSvc.getById(environmentId))?.envVars : undefined;
+        } });
+      return warning ? [warning] : [];
+    } catch (err) {
+      logger.warn({ err, agentId: agent.id }, "could not check the new agent's AI connection");
+      return [];
+    }
+  }
+
   async function normalizeMediatedAdapterConfigForPersistence(input: {
     companyId: string;
     adapterType: string | null | undefined;
@@ -3956,7 +3972,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // provider. Execution still resolves credentials and creates the normal
       // task connection request; compatibility and access denials stay errors.
       if (newAgent && probe === "none" && binding.provider !== "github" && binding.mode === "responsible_user" && error instanceof HttpError
-        && ["ai_connection_default_missing", "ai_connection_missing", "ai_connection_unavailable", "ai_connection_responsible_user_missing"].includes(String(asRecord(error.details)?.code))) {
+        && NEW_AGENT_ACCOUNT_MISSING.has(String(asRecord(error.details)?.code))) {
         return null;
       }
       throw error;
@@ -5719,7 +5735,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
             const priorApprovalId = (match.details as Record<string, unknown> | null)?.approvalId;
             const existingApproval =
               typeof priorApprovalId === "string" ? await approvalsSvc.getById(priorApprovalId) : null;
-            return { status: 200, body: { agent: existingAgent, approval: existingApproval, idempotent: true } };
+            const warnings = await aiConnectionWarningsForNewAgent(req, existingAgent);
+            return { status: 200, body: { agent: { ...existingAgent, ...(warnings.length ? { configurationWarnings: warnings } : {}) }, approval: existingApproval, idempotent: true } };
           }
         }
       }
@@ -5921,6 +5938,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
 
       await importAgentEnvironmentSkillsBestEffort(db, agent, "agent hire");
+      configurationWarnings.push(...await aiConnectionWarningsForNewAgent(req, agent));
 
       return { status: 201, body: { agent: { ...agent, ...(configurationWarnings.length ? { configurationWarnings } : {}) }, approval } };
     };
@@ -6165,6 +6183,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
     await builtInAgentService(db).ensureCompanyDefaultAgentGrants(companyId);
     await importAgentEnvironmentSkillsBestEffort(db, agent, "agent creation");
+    configurationWarnings.push(...await aiConnectionWarningsForNewAgent(req, agent));
 
     res.status(201).json({ ...redactAgentRowForResponse(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });

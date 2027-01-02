@@ -147,6 +147,15 @@ check `adapterConfig.env` against them:
   `protected_environment_variable`, a `field` such as `adapterConfig.env.KEY`,
   and a `message` that names those environments.
 
+### A new agent without an AI connection
+
+Create and hire answer `201` for an agent that has no usable AI connection yet:
+a personal AI connection of the hiring agent is never passed on. When such an
+agent can't start until a person acts, `configurationWarnings` has an entry with
+code `ai_connection_missing`, field `runtimeConfig.aiConnection`, and a
+`message` that says why and what to do. `hire_agent` repeats it as
+`setupRequired`.
+
 ### Harnesses a Runner environment supports
 
 A plugin environment driver that runs Paperclip Runner tasks can declare
