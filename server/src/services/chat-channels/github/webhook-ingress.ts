@@ -1,5 +1,6 @@
 import { GITHUB_RECOVERY_STATE_KEY, GITHUB_RECOVERY_INTERVAL_MS, GITHUB_RECOVERY_WINDOW_MS,
   GITHUB_RECOVERY_SCAN_LEASE_MS, githubRecoveryWindow, type GitHubRecoveryWindow } from "./webhook-recovery-state.js";
+import { githubCommentState, lateGitHubComment, GITHUB_LATE_COMMENT_MS } from "./comment-source.js";
 import { githubWebhookRecoverySchedule } from "./webhook-recovery-schedule.js";
 import { registerGitHubWebhookRecoveryWork } from "./webhook-recovery-work.js";
 import { notifyGitHubWebhookRecovery } from "./webhook-recovery-notifications.js";
@@ -19,6 +20,7 @@ import { chatCredentialMutationLease } from "../../chat-credential-mutation-leas
 
 import {
   githubBodyMentionsBot,
+  githubMessageAddressesAnotherRecipient,
 } from "../../chat-github-events.js";
 
 import { githubAppJwt } from "../../chat-github-client.js";
@@ -72,7 +74,7 @@ import {
   getGitHubAppWebhookDelivery,
   readGitHubAppWebhookConfig,
   requestGitHubAppWebhookRedelivery,
-  getGitHubRecoveryComment,
+  GitHubWebhookRecoveryError,
   sameGitHubTime,
   type GitHubAppWebhookDelivery,
   type GitHubAppWebhookDeliveryDetail,
@@ -677,14 +679,21 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
   ): Promise<void> {
     const terminalResponse =
       input.response !== undefined && input.response.status < 500;
-    const terminalFailure = input.attempts >= 5;
+    // A temporary outage while looking up a comment must not exhaust the
+    // replay budget and erase the only copy before admission. Reuse the
+    // durable ingress deadline; never replay unchecked text on a read error.
+    const failure = input.error instanceof GitHubWebhookRecoveryError ? input.error : null;
+    const retryLookup = failure && (failure.code === "github_webhook_recovery_transport" ||
+      failure.statusCode === 408 || failure.statusCode === 429 || (failure.statusCode ?? 0) >= 500 ||
+      failure.retryAfterMs !== null);
+    const terminalFailure = input.attempts >= 5 && !retryLookup;
     const cancelled = Boolean(input.cancelledCode);
     const processed = Boolean(input.response?.ok);
     const terminal =
       processed || terminalResponse || terminalFailure || cancelled;
     const retryAt = new Date(
       Date.now() +
-        Math.min(60_000, 1_000 * 2 ** Math.max(0, input.attempts - 1)),
+        Math.max(failure?.retryAfterMs ?? 0, Math.min(60_000, 1_000 * 2 ** Math.max(0, input.attempts - 1))),
     );
     await db.transaction(async (tx) => {
       await notifyChatActionWork(tx, "github_webhook_ingress");
@@ -792,6 +801,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
         .returning({
           id: chatActions.id,
           endpointId: chatActions.endpointId,
+          createdAt: chatActions.createdAt,
           payload: chatActions.payload,
         });
     });
@@ -848,8 +858,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
     }
 
     try {
-      // Replay re-signs the retained body for internal authentication. Only a
-      // recovered delivery also needs an App token to recheck its source.
+      // Only recovered and late comments also need an App token.
       const credentials = await resolveCredentialRefs(
         record.endpoint,
         githubCredentialRefsFor(record.credentialSecretRefs, ["webhookSecret"]),
@@ -868,32 +877,37 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           ),
         )
         .then((rows) => rows[0] ?? null);
-      if (
-        recovery &&
-        (recovery.status === "cancelled" ||
-          !(await githubRecoverySourceIsCurrent(
-            (recovery.payload as GitHubRecoveryReceipt).original,
-            await resolveCredentialRefs(
-              record.endpoint,
-              githubCredentialRefsFor(
-                record.credentialSecretRefs,
-                GITHUB_APP_TOKEN_KEYS,
-              ),
-            ),
-          )))
-      ) {
-        await settleGitHubWebhookIngress(action.id, {
-          attempts,
-          payload,
-          cancelledCode: "github_webhook_recovery_source_changed",
-        });
-        return githubIngressAcceptedResponse();
+      // A manual re-arm keeps the original row's creation time and attempts.
+      // On a retry check again at replay time, even if the first delivery was prompt.
+      const receivedAt = attempts === 1 ? action.createdAt : now;
+      const late = recovery ? null : lateGitHubComment(payload.eventType, payload.body, receivedAt);
+      const source = recovery ? (recovery.payload as GitHubRecoveryReceipt).original : late?.source;
+      let replayBody = payload.body;
+      if (recovery || late) {
+        const state = recovery?.status === "cancelled" || !source ? "unavailable" : await githubCommentState(
+          source,
+          await resolveCredentialRefs(record.endpoint, githubCredentialRefsFor(record.credentialSecretRefs, GITHUB_APP_TOKEN_KEYS)),
+          fetchImpl,
+        );
+        // Never turn another recipient's comment into an unaddressed reply
+        // in a subscribed thread. Requested callbacks keep their strict fence.
+        if (state === "edited" && late &&
+            !(await githubMessageAddressesAnotherRecipient(db, record.endpoint, late.body))) {
+          replayBody = late.notice(record.endpoint.botUsername);
+        } else if (state !== "current") {
+          await settleGitHubWebhookIngress(action.id, {
+            attempts,
+            payload,
+            cancelledCode: "github_webhook_recovery_source_changed",
+          });
+          return githubIngressAcceptedResponse();
+        }
       }
       const signature = `sha256=${createHmac(
         "sha256",
         credentials.webhookSecret,
       )
-        .update(payload.body)
+        .update(replayBody)
         .digest("hex")}`;
       await options.githubWebhookReplayBarrier?.();
       const replayContext = {
@@ -917,7 +931,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
               "x-github-event": payload.eventType,
               "x-hub-signature-256": signature,
             },
-            body: payload.body,
+            body: replayBody,
           },
         ),
         replayContext,
@@ -1088,43 +1102,6 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           ),
         });
     });
-  }
-
-  async function githubRecoverySourceIsCurrent(
-    detail: GitHubAppWebhookDeliveryDetail,
-    credentials: Record<string, string>,
-    sourceFetch: typeof fetch = fetchImpl,
-  ): Promise<boolean> {
-    const comment = detail?.payload?.comment;
-    if (
-      !comment ||
-      !detail.payload.repositoryFullName ||
-      !["issue_comment", "pull_request_review_comment"].includes(detail.event)
-    )
-      return false;
-    const current = await getGitHubRecoveryComment({
-      fetch: sourceFetch,
-      appToken: githubAppJwt(credentials.appId, credentials.privateKey),
-      installationId: credentials.installationId,
-      repositoryFullName: detail.payload.repositoryFullName,
-      event: detail.event as "issue_comment" | "pull_request_review_comment",
-      commentId: comment.id,
-    }).catch((error) => {
-      if (error?.statusCode === 404 || error?.statusCode === 410) return null;
-      throw error;
-    });
-    if (!current) return false;
-    return (
-      current.id === comment.id &&
-      current.userId === comment.userId &&
-      current.userType === "User" &&
-      current.bodySha256 === comment.bodySha256 &&
-      current.createdAt === comment.createdAt &&
-      current.updatedAt === comment.updatedAt &&
-      (detail.event === "issue_comment"
-        ? current.issueNumber === detail.payload.issueNumber
-        : current.pullRequestNumber === detail.payload.pullRequestNumber)
-    );
   }
 
   /**
@@ -1347,7 +1324,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
         const original = originals[0]!;
         if (
           Date.parse(original.deliveredAt) < floor ||
-          Date.parse(original.deliveredAt) > now.getTime() - 10_000 ||
+          Date.parse(original.deliveredAt) > now.getTime() - GITHUB_LATE_COMMENT_MS ||
           original.statusCode === null ||
           original.statusCode < 500 ||
           original.action !== "created" ||
@@ -1384,7 +1361,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           latest.statusCode === null ||
           latest.statusCode < 500 ||
           latest.throttledAt !== null ||
-          Date.parse(latest.deliveredAt) > now.getTime() - 10_000
+          Date.parse(latest.deliveredAt) > now.getTime() - GITHUB_LATE_COMMENT_MS
         )
           continue;
         if (
@@ -1445,7 +1422,14 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           );
           continue;
         }
-        if (!(await githubRecoverySourceIsCurrent(detail, credentials, recoveryFetch))) {
+        const state = await githubCommentState(detail, credentials, recoveryFetch);
+        // Do not request stale text, but don't permanently deny a later
+        // signed manual delivery either. It can carry an edit notice instead.
+        if (state === "edited" && !receipt) {
+          leftOut.push(guid);
+          continue;
+        }
+        if (state !== "current") {
           await rememberGitHubRecoverySkip(
             endpoint,
             context,

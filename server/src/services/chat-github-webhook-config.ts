@@ -404,6 +404,7 @@ async function recoveryRequest<T>(input: {
             retryDelay(response.headers),
             input.uncertainMutation === true &&
               (response.status >= 500 || response.status === 408),
+            callName(input.path),
           );
         }
         return input.project(response, controller.signal);
