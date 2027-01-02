@@ -366,6 +366,22 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     expect([(await s.nextRuns()).length, (await askedPersons(s)).length], await s.story()).toEqual([0, 1]);
   }, LIMIT);
 
+  boxIt("more agents' comments than an hour has starts for begin none, also when none was used: a person is asked", async () => {
+    const s = await review();
+    await s.crashes(async () => {
+      s.holdsStarts();
+      const said = [];
+      for (let n = 0; n <= FRESH_CONTINUATIONS_PER_HOUR; n++) said.push(await s.colleagueSays(`Check entry number ${n}`, s.first, ` ${n}`));
+      s.startsGo();
+      return said[0]!;
+    });
+    expect((await s.fallen()).contextSnapshot?.wakeCommentIds, "the fallen run carried them all").toHaveLength(FRESH_CONTINUATIONS_PER_HOUR + 1);
+    await s.goesOn(34);
+    expect([(await s.nextRuns()).length, (await askedPersons(s)).length], await s.story()).toEqual([0, 1]);
+    await s.goesOn(75);
+    expect([(await s.nextRuns()).length, (await askedPersons(s)).length], `an hour later: ${await s.story()}`).toEqual([0, 1]);
+  }, LIMIT);
+
   boxIt("with two starts left in the hour two agents' comments get a run each, and both are counted", async () => {
     const s = await review();
     await fallsAtTheLimit(s, ["an agent", "another agent"], 2);

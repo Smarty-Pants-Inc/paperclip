@@ -1487,10 +1487,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (hourlyBackoff && !personDelivery) return hourlyBackoff;
   // Fork: each request that comes back gets a run, so there has to be room for all of them. Is there none, then a person's comment passes the limit
   // all the same, and the agents' comments go with their persons' and get no run of their own. Is there one without its person, then all of them
-  // wait until there is room, and a person is asked as before.
-  const beyond = again ? attempts.length + Math.min(again.length, FRESH_CONTINUATIONS_PER_HOUR) - FRESH_CONTINUATIONS_PER_HOUR : 0;
+  // wait until there is room, and a person is asked as before. More of them than an hour has room for never fit: then it always is a person.
+  const beyond = again ? attempts.length + again.length - FRESH_CONTINUATIONS_PER_HOUR : 0;
   const comingBack = again && beyond > 0 ? await goingWithTheirPersons(tx, companyId, again) : again;
-  if (again && !comingBack) return { kind: "backoff", retryAt: new Date(attempts[Math.min(beyond, attempts.length) - 1]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) };
+  if (again && !comingBack) return { kind: "backoff", retryAt: new Date((attempts[beyond - 1] ?? now).getTime() + FRESH_CONTINUATION_WINDOW_MS) };
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
