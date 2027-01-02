@@ -114,7 +114,8 @@ describe.skipIf(!support.supported)("a call that may have gone out isn't sent ag
     return { run, personWrites, signedInAgain };
   }
 
-  const held = "recovery_effect_outcome_unresolved";
+  // The refusal that names the way on (unclear-write-guard.fork.ts). This app has no action that reads, so only a person's answer to the question about this call is one.
+  const held = "earlier_write_unconfirmed";
 
   it("sends a later message after one whose answer came", async () => {
     const { run } = await task();

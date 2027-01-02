@@ -16,7 +16,7 @@
  */
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { activityLog, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueThreadInteractions, toolInvocations, type Db } from "@paperclipai/db";
 import { STALE_EXECUTION_MS } from "./tool-review-interruption.js";
 
 const calls = toolInvocations;
@@ -65,7 +65,7 @@ const inRun = (runId: string | null) => sql`${calls.runId} is not distinct from 
 /** The same call of other runs that may have gone through, and that no later answer or look has settled. */
 async function openWrites(db: Reader, call: Identity) {
   const later = alias(toolInvocations, "later");
-  return db.select({ id: calls.id, status: calls.status, updatedAt: calls.updatedAt, completedAt: calls.completedAt, runEnded: heartbeatRuns.finishedAt })
+  return db.select({ id: calls.id, status: calls.status, createdAt: calls.createdAt, updatedAt: calls.updatedAt, completedAt: calls.completedAt, runEnded: heartbeatRuns.finishedAt })
     .from(calls).leftJoin(heartbeatRuns, eq(heartbeatRuns.id, calls.runId)).where(and(
       sameCall(call), sql`${calls.runId} is distinct from ${call.runId}::uuid`,
       inArray(calls.status, ["authorized", "executing", "failed", "timed_out", "rate_limited", "cancelled"]),
@@ -82,24 +82,24 @@ async function held(db: Reader, call: Identity, open: Awaited<ReturnType<typeof 
     return "This exact call was NOT sent. Another run on this task has sent the same call and may still be running, so it may have gone through. "
       + "Wait until it has ended, then make the same call again: you are told then how to go on.";
   }
-  // The first time the agent was told since then: in this run, or (where only a person can look) in any run on the task.
-  const told = async (thisRun: boolean) => (await db.select({ at: calls.completedAt }).from(calls).where(and(sameCall(call),
-    eq(calls.errorCode, UNCLEAR_WRITE_HELD), gt(calls.completedAt, new Date(ended)), thisRun ? inRun(call.runId) : undefined)).orderBy(asc(calls.completedAt)).limit(1))[0]?.at;
-  const inThisRun = await told(true);
-  if (inThisRun && (await db.select({ id: calls.id }).from(calls).where(and(eq(calls.companyId, call.companyId), eq(calls.issueId, call.issueId!),
+  // The first time this run was told since then.
+  const [told] = await db.select({ at: calls.completedAt }).from(calls).where(and(sameCall(call), inRun(call.runId),
+    eq(calls.errorCode, UNCLEAR_WRITE_HELD), gt(calls.completedAt, new Date(ended)))).orderBy(asc(calls.completedAt)).limit(1);
+  if (told?.at && (await db.select({ id: calls.id }).from(calls).where(and(eq(calls.companyId, call.companyId), eq(calls.issueId, call.issueId!),
     eq(calls.agentId, call.agentId!), eq(calls.connectionId, call.connectionId!), inRun(call.runId), eq(calls.riskLevel, "read"), eq(calls.status, "succeeded"),
-    sql`${calls.startedAt} >= ${inThisRun.toISOString()}::timestamptz`)).limit(1)).length) return null;
+    sql`${calls.startedAt} >= ${told.at.toISOString()}::timestamptz`)).limit(1)).length) return null;
   const before = "This exact call was NOT sent. An earlier run on this task sent the same call and got no clear answer, so it may have gone through. ";
   if (readActions.length) {
     return `${before}Look in the app first, with one of its actions that read (${readActions.slice(0, 3).join(", ")}). `
       + "If it is there, do not send it again. If it is not there, make exactly the same call once more in this run: after the look it is sent.";
   }
-  const everTold = await told(false);
-  if (everTold && (await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, call.companyId), eq(activityLog.entityType, "issue"),
-    eq(activityLog.entityId, call.issueId!), eq(activityLog.actorType, "user"), gt(activityLog.createdAt, everTold),
-    inArray(activityLog.action, ["issue.comment_added", "issue.thread_interaction_answered", "issue.thread_interaction_accepted"]))).limit(1)).length) return null;
-  return `${before}You have no action that reads in this app. Ask a person on this task to look whether it is there. `
-    + "If it is not there, make exactly the same call again after the person has answered: then it is sent.";
+  // Only a person can look. Any other word of theirs on the task says nothing about this call, so the question carries its number.
+  const question = `look-${open.reduce((last, one) => one.createdAt > last.createdAt ? one : last).id}`;
+  const cards = issueThreadInteractions;
+  if ((await db.select({ id: cards.id }).from(cards).where(and(eq(cards.companyId, call.companyId), eq(cards.issueId, call.issueId!),
+    eq(cards.idempotencyKey, question), inArray(cards.status, ["answered", "accepted"]), isNotNull(cards.resolvedByUserId))).limit(1)).length) return null;
+  return `${before}You have no action that reads in this app, so a person has to look. Ask on this task, with request_human_input, whether it is there, `
+    + `and give that question exactly this idempotencyKey: ${question} (a comment does not count). If the answer is that it is not there, make exactly the same call again: then it is sent.`;
 }
 
 /** Asked before a person is bothered with an approval: would this call be held back? */

@@ -21,6 +21,7 @@ import { mcpGatewayProtocolRoutes } from "../routes/tool-gateway.js";
 import { NTFY_METHOD } from "../services/connectors/ntfy/index.js";
 import { credentialDestinations } from "../services/connection-credential-destination.js";
 import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { setPluginConnectorWorkers } from "../services/plugin-connector-runtime.js";
@@ -157,6 +158,13 @@ suite("a write without a clear answer, and the agent's later runs", () => {
           const tool = (await own.listToolsForSession(token)).find(item => item.connectionId === connectionId && item.risk === "write")!;
           return own.executeTool({ sessionToken: token, tool: tool.name, parameters: { text: "We are open" }, ...more })
             .then(answer => `ok: ${JSON.stringify(answer)}`, (error: Error) => `error: ${error.message}`);
+        },
+        /** The agent puts a question to a person, with the runner's own tool. Answers with how the person answers it. */
+        asks: async (idempotencyKey: string) => {
+          const { interaction } = await authority.execute({ tool: "request_human_input", callId: randomUUID(), arguments: { idempotencyKey, interactionKind: "questions", title: "Is the post there?",
+            prompt: "Is it there?", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "there", prompt: "Is it there?", selectionMode: "single",
+              options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] } } }) as { interaction: { id: string } };
+          return () => issueThreadInteractionService(db).answerQuestions({ id: binding.issueId, companyId }, interaction.id, { answers: [{ questionId: "there", optionIds: ["no"] }] }, { userId: "a-person" });
         },
         ends: (status = "failed") => db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(eq(heartbeatRuns.id, row!.id)),
       };
@@ -357,18 +365,27 @@ suite("a write without a clear answer, and the agent's later runs", () => {
     expect(await (await t.run({ agentId: otherAgent })).posts()).toMatch(/^ok/);
   }, 60_000);
 
-  it("where the app has nothing to look with, a person's word on the task is the way on", async () => {
+  it("where the app has nothing to look with, a person's answer to the question about this call is the way on, and no other word of theirs", async () => {
     const t = await task({ reads: false });
     await first(t, "cut", run => run.posts());
-    await t.personWrites();
     const second = await t.run();
     const said = await second.posts();
     expect(said).toMatch(HELD);
-    expect(said).toMatch(/person/);
-    expect(await second.posts()).toMatch(HELD);
-    await second.ends();
     await t.personWrites();
-    expect(await (await t.run()).posts()).toMatch(/^ok/);
+    await (await second.asks("another-question"))();
+    expect(await second.posts()).toMatch(HELD);
+    const answer = await second.asks(/look-[0-9a-f-]{36}/.exec(said)![0]);
+    expect(await second.posts()).toMatch(HELD);
+    await answer();
+    await second.ends("succeeded");
+    const third = await t.run();
+    app.state.answer = "cut";
+    expect(await third.posts()).toMatch(/^error/);
+    app.state.answer = "ok";
+    expect(app.posts).toHaveLength(2);
+    await third.ends();
+    // That answer was about the first post, not about this one.
+    expect(await (await t.run()).posts()).toMatch(HELD);
     expect(app.posts).toHaveLength(2);
   }, 60_000);
 

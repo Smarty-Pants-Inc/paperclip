@@ -598,9 +598,11 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await ctx.rounds())[0]).toMatchObject({ status: "waiting", claimedUntil: null });
     await ctx.nextRun();
     // Fork: an HTTP 500 to the answer does not say whether the app went on with it, so a later run looks first. This app has
-    // no action that reads: a person's word on the task is the look (unclear-write-guard.fork.ts).
-    expect(await ctx.call("create_ticket").catch((error) => error)).toMatchObject({ reasonCode: "earlier_write_unconfirmed" });
-    await db.insert(activityLog).values({ companyId: ctx.org.id, actorType: "user", actorId: "a-person", action: "issue.comment_added", entityType: "issue", entityId: ctx.issue.id });
+    // no action that reads: a person's answer to the question about this call is the look (unclear-write-guard.fork.ts).
+    const held = await ctx.call("create_ticket").catch((error) => error);
+    expect(held).toMatchObject({ reasonCode: "earlier_write_unconfirmed" });
+    await db.insert(issueThreadInteractions).values({ companyId: ctx.org.id, issueId: ctx.issue.id, kind: "ask_user_questions", status: "answered", resolvedByUserId: "a-person",
+      idempotencyKey: /look-[0-9a-f-]{36}/.exec(held.message)![0], payload: { version: 1, questions: [] } });
     expect(await ctx.call("create_ticket")).toMatchObject({ status: "completed", result: { content: 'answer: {"action":"accept","content":{"team":"ops"}}' } });
     expect((await ctx.rounds())[0]).toMatchObject({ status: "sent" });
   });
