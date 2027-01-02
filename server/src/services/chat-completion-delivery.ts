@@ -18,6 +18,7 @@ import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./nati
 import { FIRST_TURN_QUEUED_INPUT_KEY } from "./native-runtime/first-turn-queued-input.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./native-runtime/stopped-follower.js";
+import { recordAnswerNotPosted, tooOldToPost } from "./native-runtime/native-response-publication-receipt.js";
 import { runContextWithRedactionHistory } from "./run-secret-redaction.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
@@ -514,29 +515,20 @@ async function setReopenedReportsAside(tx: Connection, mine: SQL) {
     sql`exists (select 1 from ${issues} where ${issues.companyId} = ${deliveries.companyId} and ${issues.id} = ${deliveries.taskId} and ${issues.status} <> 'done')`));
 }
 
-/** Fork: how long after its end a run's answer about a task that was opened again may still be posted by the repair pass. */
-const REOPENED_ANSWER_WINDOW_MS = 24 * 60 * 60_000;
 const REOPENED_ANSWER_TOO_OLD = "reopened_report_answer_too_old";
-/** Fork: true when the repair pass finds such an answer too late: it would read as said today. The run keeps the reason, and the
- * pass leaves it alone from then on. The page goes on showing the run as before. Ask only with an answer in hand that isn't
+/** Fork: true when the repair pass finds an answer about a task that was opened again a day after it was written: it would read as said today.
+ * The run keeps the reason, and the pass leaves it alone from then on. Ask only with an answer in hand that isn't
  * posted yet: a run that has none left to post isn't refused anything. */
-export async function leavesOldReopenedAnswer(tx: Connection, run: Pick<Run, "id" | "companyId" | "agentId" | "contextSnapshot" | "resultJson" | "finishedAt">) {
+export async function leavesOldReopenedAnswer(tx: Connection, run: Pick<Run, "id" | "companyId" | "agentId" | "contextSnapshot" | "resultJson">, writtenAt: Date) {
   const reported = ids(run as Run);
-  if (!reported.length || !run.finishedAt || run.finishedAt.getTime() > Date.now() - REOPENED_ANSWER_WINDOW_MS) return false;
+  if (!reported.length || !tooOldToPost(writtenAt)) return false;
   const mine = reportsOfRun(run, reported);
   await setReopenedReportsAside(tx, mine);
   const found = await tx.select({ status: deliveries.status, responseCommentId: deliveries.responseCommentId }).from(deliveries)
     .where(and(eq(deliveries.companyId, run.companyId), inArray(sql<string>`${deliveries.id}::text`, reported)));
   // A report whose task was deleted is gone, and as outdated as one that was set aside.
   if (found.length === reported.length && !found.some(report => report.status === "superseded" && !report.responseCommentId)) return false;
-  if ((run.resultJson?.responsePublication as { state?: unknown } | undefined)?.state === "failed") return true;
-  const now = new Date().toISOString();
-  await tx.update(heartbeatRuns).set({ updatedAt: new Date(), resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-    responsePublication: { schema: "paperclip.native_response_publication.v1", state: "failed", attempts: 0, firstAttemptAt: now, lastAttemptAt: now,
-      lastReason: "publication_refused", lastError: null, nextAttemptAt: null, reasonCode: REOPENED_ANSWER_TOO_OLD, failedAt: now } })}::jsonb` })
-    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
-  await appendHeartbeatRunEventBatch(tx as Db, [{ companyId: run.companyId, runId: run.id, agentId: run.agentId, eventType: "lifecycle",
-    stream: "system", level: "warn", message: "The run's answer was not posted", payload: { reason: REOPENED_ANSWER_TOO_OLD } }]);
+  await recordAnswerNotPosted(tx as Db, run, REOPENED_ANSWER_TOO_OLD);
   return true;
 }
 

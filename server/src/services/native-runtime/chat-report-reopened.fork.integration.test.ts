@@ -2,9 +2,9 @@
 // in the chat. Real queue, worker, PostgreSQL, executor and Runner. The sandbox provider and the model are stand-ins.
 // Each moment is held open by the test: nothing here depends on which of two passes of the server comes first.
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { authUsers, chatCompletionDeliveries, chatTaskHandoffs, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults } from "@paperclipai/db";
+import { authUsers, chatCompletionDeliveries, chatTaskHandoffs, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { ChatCompletionSupersededError, chatCompletionDeliveryService, existingChatCompletionReply } from "../chat-completion-delivery.js";
@@ -94,6 +94,12 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
       payload: { prpEvent: { runId: run.id, normalizedSessionId: run.nativeSessionId, turnId: result!.turnId, sourceEventId: "last-words",
         payload: { kind: "agentMessage", channel: "final", providerPhase: "final", text } } } });
   }
+  /** The run's answer was written that long ago. */
+  const writtenHoursAgo = async (run: { id: string }, hours: number) => {
+    const at = new Date(Date.now() - hours * 3_600_000);
+    await t.db.update(nativeRunResults).set({ createdAt: at }).where(eq(nativeRunResults.runId, run.id));
+    await t.db.update(heartbeatRuns).set({ finishedAt: at }).where(and(eq(heartbeatRuns.id, run.id), isNotNull(heartbeatRuns.finishedAt)));
+  };
   const line = (names: string) => ({ authorType: "system", authorAgentId: null, createdByRunId: null, body: `${names} been opened again since.`,
     presentation: { kind: "system_notice" } });
   const name = async (taskId: string) => {
@@ -194,7 +200,7 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
       await lastWords(run, words);
       await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "agent", authorAgentId: t.agentId, createdByRunId: run.id, body: words });
     }
-    await t.db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 25 * 3_600_000) }).where(eq(heartbeatRuns.id, run.id));
+    await writtenHoursAgo(run, 25);
     const work = nativeResponsePresentationWork(t.db);
     for (const entry of await work.load({ companyId: t.companyId, issueId: t.issueId, runId: run.id })) await work.check(entry);
     const [after] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
@@ -261,14 +267,15 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
     expect(await written(run)).toEqual([]);
     await t.db.execute(sql.raw("drop trigger no_reply on issue_comments"));
     await lastWords(run, "The ledgers are counted: 12.");
-    if (later !== "a moment") await t.db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - parseInt(later) * 3_600_000) }).where(eq(heartbeatRuns.id, run.id));
+    if (later !== "a moment") await writtenHoursAgo(run, parseInt(later));
     if (later.endsWith("deletion")) await issueService(t.db).remove(taskId!);
     const work = nativeResponsePresentationWork(t.db), scope = { companyId: t.companyId, issueId: t.issueId, runId: run.id };
     const found = await work.load(scope);
     expect(found).toHaveLength(1);
     await Promise.all([work.check(found[0]!), work.check(found[0]!).catch(() => undefined)]);
     const old = later.startsWith("25 hours");
-    expect(await written(run)).toMatchObject(old ? [] : [{ body: "The ledgers are counted: 12.", createdByRunId: run.id }, line(`${await name(taskId!)} has`)]);
+    expect(await written(run)).toMatchObject(old ? [] : [{ body: "The ledgers are counted: 12.", createdByRunId: run.id }, line(`${await name(taskId!)} has`),
+      ...later === "23 hours" ? [{ authorType: "system", body: expect.stringMatching(/^Written on .* UTC and posted late\.$/) }] : []]);
     expect(await work.load(scope)).toEqual([]);
     const events = await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id)).orderBy(asc(heartbeatRunEvents.seq));
     const [kept, again, ...more] = events.filter(e => e.message === "The run's answer was not posted");
@@ -280,5 +287,39 @@ describeEmbeddedPostgres("a chat's answer about a task that is opened again mean
     expect(((await deliveries(taskId!))[0]?.responseCommentId ?? null) === null).toBe(old);
     expect(kept, "the run keeps that its answer was not posted").toBeDefined();
     expect(JSON.stringify(kept!.payload), "and no text of it").not.toContain("Checked.");
+  }, 240_000);
+
+  // The rescue of the files sets a new end for the run. The answer is as old as it was.
+  boxIt("its files are saved only a day after the answer was written: the answer doesn't come then either, and the chat's turn closes", async () => {
+    const [taskId] = await reported();
+    const last = async () => (await t.runs()).at(-1)!;
+    const saving = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, (await last()).id)))[0];
+    await t.closeWith("The ledgers are counted: 12.");
+    await during("turn.started", async () => reports().deliver((await due(taskId!)).id), async () => {
+      await reopen(taskId!);
+      t.provider.refuse = async ({ direction }) => {
+        if (direction !== "out" || Number((await saving())?.failureDetail?.workspaceFinalizeAttempt ?? 0) > 0) return false;
+        // Only the answer is that old: the run has not ended yet.
+        await t.db.update(nativeRunResults).set({ createdAt: new Date(Date.now() - 25 * 3_600_000) }).where(eq(nativeRunResults.runId, (await last()).id));
+        return true;
+      };
+    });
+    await t.drain();
+    const held = await last();
+    expect(held).toMatchObject({ status: "running", nativePhase: "retryable_failure" });
+    expect(await written(held)).toEqual([]);
+    for (let look = 0; look < 6 && (await last()).status === "running"; look++) {
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.runId, held.id));
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.drainActiveRunExecutions();
+    }
+    const work = nativeResponsePresentationWork(t.db);
+    for (const entry of await work.load()) await work.check(entry);
+    const after = await last();
+    expect(after).toMatchObject({ id: held.id, status: "succeeded", resultJson: { responsePublication: { state: "failed", reasonCode: "reopened_report_answer_too_old" } } });
+    expect(after.finishedAt!.getTime(), "the rescue has set a new end").toBeGreaterThan(Date.now() - 3_600_000);
+    expect(await written(after)).toEqual([]);
+    expect(await deliveries(taskId!)).toMatchObject([{ status: "superseded", responseCommentId: null }]);
+    expect(await chat()).toMatchObject({ status: "in_review", conversationState: "waiting" });
   }, 240_000);
 });
