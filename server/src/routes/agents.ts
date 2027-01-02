@@ -91,7 +91,6 @@ import { executionProjectionForRun, executionProjectionsForRuns } from "../servi
 import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { createIssueLiveRunsReadTiming, createLiveRunsReadTiming } from "../services/live-runs-timing.js";
-import { runModelColumn } from "../services/heartbeat/run-model.js";
 import { deriveTaskKey } from "../services/heartbeat/run-preparation.js";
 import { shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
 import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";

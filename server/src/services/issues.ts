@@ -111,7 +111,7 @@ import {
   assertValidCreatedFromIssueId,
   createdFromIssueCondition,
 } from "./issue-creation-origin.js";
-import { loadRunSourceIssue } from "./issue-creation-source.js";
+import { loadRunBoundIssue, loadRunSourceIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import type { IssueParentAdjustment } from "@paperclipai/shared";
@@ -16711,7 +16711,11 @@ export function issueService(db: Db) {
             || run.responsibleUserId !== current.conversationUserId) {
             throw forbidden("Invalid background chat message authority");
           }
-        } else if (runTaskId !== issueId || run?.contextSnapshot?.conversationSessionGeneration !== current.conversationSessionGeneration) {
+        } else if (runTaskId !== issueId) {
+          const source = run?.companyId === issue.companyId && isUuidLike(runTaskId) ? await loadRunBoundIssue(dbOrTx, run) : null;
+          if (source?.workMode !== "standard" || source.conversationAgentId) throw conflict("Only a turn of this chat can reply here with a comment.");
+          throw conflict("A run on a task cannot reply in this chat with a comment. Use send_chat_message to leave a note for the person this run works for. This is not about an earlier session.");
+        } else if (run?.contextSnapshot?.conversationSessionGeneration !== current.conversationSessionGeneration) {
           throw conflict("Conversation session changed; this reply belongs to an earlier session");
         }
       }
