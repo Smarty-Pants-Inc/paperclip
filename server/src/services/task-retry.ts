@@ -1,4 +1,5 @@
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
@@ -445,11 +446,12 @@ export async function requestTaskRetry(input: TaskRetryRequest) {
 }
 
 // Fork: check under the issue lock at request and again at admission. The
-// automatic Retry receipt itself is not independently saved user input.
+// automatic Retry receipt itself is not independently saved user input, nor is an
+// answer a Stop handed back: it waits for its own person and starts nothing.
 export async function restartHasSavedInput(db: Pick<Db, "select">, companyId: string, issueId: string, key: string | null) {
   const [saved] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, notStopHeldAnswer,
     key ? sql`${agentWakeupRequests.idempotencyKey} is distinct from ${key}` : undefined)).limit(1);
   return Boolean(saved);
 }

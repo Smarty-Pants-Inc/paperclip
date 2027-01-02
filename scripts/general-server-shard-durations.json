@@ -2689,6 +2689,7 @@
     "server/src/services/heartbeat/session-fingerprint-inputs.test.ts": 6841,
     "server/src/services/heartbeat/session-preparation.test.ts": 10067,
     "server/src/services/heartbeat/setup-failure-ends-run.fork.integration.test.ts": 103298,
+    "server/src/services/heartbeat/stop-held-answer-recovery.fork.integration.test.ts": 45000,
     "server/src/services/heartbeat/system-notice-response.test.ts": 1917,
     "server/src/services/heartbeat/task-context.test.ts": 100,
     "server/src/services/heartbeat/task-markdown.test.ts": 10958,

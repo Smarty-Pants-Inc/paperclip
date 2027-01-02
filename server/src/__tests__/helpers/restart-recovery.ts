@@ -203,7 +203,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
 
   // The first turn publishes a real task pointer. Model the next run's
   // durable interruption either before dispatch or after a provider turn.
-  async function interrupted(input: { actor: string; writer?: string; owed?: boolean; hold?: boolean; owned?: boolean; afterTurn?: string }) {
+  async function interrupted(input: { actor: string; writer?: string; owed?: boolean; hold?: boolean; owned?: boolean; afterTurn?: string;
+    /** What people do on the task between the first turn and the one that is lost. */
+    between?: (issueId: string) => Promise<unknown> }) {
     const issueId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Long conversation task", status: "in_progress",
       priority: "medium", assigneeAgentId: agentId, responsibleUserId: owner, statusVersion: 4 });
@@ -215,6 +217,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(prior.status, prior.error ?? "first turn").toBe("succeeded");
     expect(prior.nativeSessionId).toBeTruthy();
     await issueService(db).update(issueId, { companyGuard: companyId, actorUserId: owner, status: "in_progress" });
+    await input.between?.(issueId);
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: commenter,
       body: "The latest person input on this task." }).returning();
     const reason = input.owed ? "issue_commented" : "issue_assigned";
