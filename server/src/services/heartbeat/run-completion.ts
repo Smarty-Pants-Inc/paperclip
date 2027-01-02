@@ -108,6 +108,8 @@ import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, 
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
+import { piRetryNote } from "../native-runtime/native-pi-turn-failure.js";
+import { nativePiTurnFailureMessage } from "../native-runtime/native-runner-lost.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
 import { isLostSave, isUnreadSave, savedConversationRetry } from "../native-runtime/unread-saved-conversation.fork.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
@@ -1066,12 +1068,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     ), runErrorCode, runErrorMessage);
 
     const ledgerScope = runLedgerScope;
+    // The finalizer runs first. Annotate only the stored error, not the adapter result or the next prompt.
+    const piError = outcome === "failed" && adapterResult.nativeFinalization
+      ? nativePiTurnFailureMessage(persistedResultJson?.nativePiTurnFailure) : null;
     const finalRunPatch: Partial<typeof heartbeatRuns.$inferInsert> = {
       // Accounting must acknowledge even a proven pre-provider failure:
       // that transaction releases the reservation without creating a charge.
       costAccountingPending: true,
       finishedAt: new Date(),
-      error: runErrorMessage,
+      error: piError && runErrorMessage === piError ? piError + piRetryNote(latestRun?.resultJson ?? {}) : runErrorMessage,
       errorCode: runErrorCode,
       exitCode: adapterResult.exitCode,
       signal: adapterResult.signal,
@@ -1131,6 +1136,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             ))),
             usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
+            ...(piError && runErrorMessage === piError && terminalRun.resultJson?.nativePiRetryOutcome
+              ? { error: piError + piRetryNote(terminalRun.resultJson) } : {}),
             updatedAt: new Date(),
           })
           .where(and(sameTerminalRun, runLogContentNotDeletedSql))

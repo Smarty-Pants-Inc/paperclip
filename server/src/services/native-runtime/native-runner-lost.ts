@@ -3,8 +3,9 @@
 // on a new Runner, and the next run when that run fails. Otherwise the agent
 // repeats the step that lost the Runner without knowing it.
 
-import { and, desc, eq, isNotNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { describeNativePiTurnFailure, piRetryNote, readNativePiTurnFailure, type NativePiTurnFailure } from "./native-pi-turn-failure.js";
 import type { RunnerReplacedDiagnostic } from "./native-session-diagnostics.js";
 
 const TOOL_CALLS_MAX = 16;
@@ -53,6 +54,9 @@ export function createNativeRunnerLossObservation() {
   let turnStarted = false;
   let turnFailed = false;
   let lost: (RunnerReplacedDiagnostic & { observedAt: string }) | null = null;
+  let piTurnId: string | null = null;
+  let piFailure: Omit<NativePiTurnFailure, "toolCalls" | "openCalls"> | null = null;
+  const openCalls = () => ({ toolCalls: nativeRunnerLostToolCalls({ toolCalls: [...open.values()] }), openCalls: open.size });
   const executionLabel = (payload: Record<string, unknown>): unknown => {
     if (payload.transport === "process" || payload.operation === "execute") return COMMAND_TOOL_LABEL;
     if (payload.transport !== "builtin") return payload.name;
@@ -67,23 +71,45 @@ export function createNativeRunnerLossObservation() {
   };
   const forget = () => {
     open.clear();
-    lost = null;
+    lost = piFailure = piTurnId = null;
     turnStarted = turnFailed = false;
   };
-  // After a loss, a call that ends any other way than normally is the one the loss cut off: keep it.
+  // After a loss, or after Pi ended, a call that ends any other way than normally is the one it cut off: keep it.
   const end = (id: unknown, normally: boolean) => {
-    if (typeof id === "string" && (normally || !lost)) open.delete(id);
+    if (typeof id === "string" && (normally || !(lost || piFailure))) open.delete(id);
   };
   return {
-    observe(event: { eventType: string; payload: unknown }): void {
+    observe(event: { eventType: string; payload: unknown; sourceKind: string; turnId?: string | null }): void {
       const payload = record(event.payload);
+      // A reattached controller may see only the driver's terminal. Bind it to its own turn;
+      // piTurnFailure still checks the final turn ID and cannot borrow calls from a missed start.
+      if (!turnStarted && !turnFailed && event.eventType === "turn.failed" && event.sourceKind === "runner" && event.turnId)
+        piTurnId = event.turnId;
+      // A silent exit precedes a failed turn with no error (or a lost-on-restore code).
+      // Don't borrow an idle exit after a terminal, or override the driver's own failure.
+      if (piTurnId && event.turnId === piTurnId && event.sourceKind === "runner" && !turnFailed) {
+        const failure = readNativePiTurnFailure(event);
+        if (failure) piFailure = { ...failure, observedAt: new Date().toISOString() };
+        else if (event.eventType === "turn.failed" && payload.error != null) {
+          if (piFailure?.kind === "ended" && record(payload.error).code === "provider_turn_lost_on_restore")
+            piFailure.driver = true;
+          else piFailure = null;
+        }
+      }
       switch (event.eventType) {
         case "turn.started":
           // A new turn leaves an earlier one's loss behind. A turn can report its start more than once.
           if (turnFailed) forget();
+          piFailure = null;
+          piTurnId = event.turnId ?? null;
           turnStarted = true;
           return;
+        case "turn.interrupted":
+        case "turn.submitted":
+          piTurnId = piFailure = null;
+          return;
         case "turn.failed":
+          if (event.turnId !== piTurnId) piFailure = null;
           turnFailed = true;
           return;
         case "turn.completed":
@@ -115,19 +141,40 @@ export function createNativeRunnerLossObservation() {
       const unconfirmed = error instanceof Error && RUNNER_END_UNCONFIRMED.test(error.message);
       const loss = unconfirmed ? { exitCode: null, signal: null, unconfirmed: true as const, observedAt: new Date().toISOString() } : lost;
       return loss && turnStarted
-        ? { toolCalls: nativeRunnerLostToolCalls({ toolCalls: [...open.values()] }), openCalls: open.size, ...loss } : null;
+        ? { ...openCalls(), ...loss } : null;
+    },
+    /** A driver exit confirmed by the lost-turn report, before a continuation or a terminal throw. */
+    piDriverLoss(): NativePiTurnFailure | null {
+      return piFailure?.driver && turnFailed && !lost ? { ...openCalls(), ...piFailure } : null;
+    },
+    /** Why a Pi turn failed with its Runner alive; null when Pi and its driver gave no reason. */
+    piTurnFailure(turnId: string | null | undefined): NativePiTurnFailure | null {
+      if (!piFailure || piTurnId !== turnId || !turnFailed || lost) return null;
+      return { ...(turnStarted ? openCalls() : { toolCalls: [], openCalls: 0 }), ...piFailure };
     },
   };
 }
 
 /**
- * Ours: a turn whose Runner was lost keeps its ordinary failure code, so the
- * task's usual automatic continuation still applies; only the message names the
- * lost Runner and the tool call it interrupted when one was open. The cause is
- * not known here, so it names the two likely ones: smaller batches help when
- * memory ran out, and do nothing for a command that ends the Runner by itself.
+ * Keep why the turn failed on its running run, for whatever settles the run later. A failed write never fails the turn's end.
+ * The save of the work folder waits behind this write, so on a busy row it gives up after a second. The database ends the
+ * statement itself, so nothing is written later.
  */
-export function nativeRunnerLostTurnMessage(evidence: unknown): string {
+export async function storeNativeTurnLoss(db: Pick<Db, "transaction">, run: { runId: string; companyId: string },
+  { runnerLost, piTurnFailure }: { runnerLost: NativeRunnerLostEvidence | null; piTurnFailure: NativePiTurnFailure | null }): Promise<void> {
+  const loss = runnerLost ? { nativeRunnerLost: runnerLost } : piTurnFailure ? { nativePiTurnFailure: piTurnFailure } : null;
+  if (loss) await db.transaction(async tx => {
+    // Not lock_timeout: that bounds each lock wait by itself, and one update can wait for several in a row.
+    await tx.execute(sql`set local statement_timeout = '1s'`);
+    await tx.update(heartbeatRuns).set({
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(loss)}::jsonb`,
+    }).where(and(eq(heartbeatRuns.id, run.runId), eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'nativeRunnerLost')`));
+  }).catch(() => undefined);
+}
+
+/** Count and name the same calls whether the whole Runner or only Pi ended. */
+function nativeOpenToolCallsText(evidence: unknown) {
   const labels = nativeRunnerLostToolCalls(evidence);
   const counted = Number(record(evidence).openCalls);
   const open = Math.max(labels.length, Number.isSafeInteger(counted) ? counted : 0);
@@ -140,6 +187,29 @@ export function nativeRunnerLostTurnMessage(evidence: unknown): string {
   const during = open === 0 ? "" : open === 1 ? `, during ${list ? `the tool call ${list}` : "a tool call without a known name"}`
     : `, while ${open >= OPEN_TOOL_CALLS_MAX ? "at least " : ""}${open} tool calls were open${list ? `: ${list}` : ""}`;
   const check = `check what ${open === 0 ? "the turn" : open === 1 ? "that tool call" : "each of those tool calls"} left behind`;
+  return { during, check };
+}
+
+export function nativePiTurnFailureMessage(evidence: unknown): string | null {
+  return evidence ? describeNativePiTurnFailure(evidence, nativeOpenToolCallsText(evidence)) : null;
+}
+
+/** Match only the plain Pi explanation, never a different or already annotated failure. */
+export function projectPiTurnError(error: SQL, piError: string, result: Parameters<typeof piRetryNote>[0]) {
+  const note = piRetryNote(result);
+  return note ? sql`case when ${heartbeatRuns.status} <> 'cancelled' and ${error} = ${piError}
+    then ${piError + note} else ${error} end` : error;
+}
+
+/**
+ * Ours: a turn whose Runner was lost keeps its ordinary failure code, so the
+ * task's usual automatic continuation still applies; only the message names the
+ * lost Runner and the tool call it interrupted when one was open. The cause is
+ * not known here, so it names the two likely ones: smaller batches help when
+ * memory ran out, and do nothing for a command that ends the Runner by itself.
+ */
+export function nativeRunnerLostTurnMessage(evidence: unknown): string {
+  const { during, check } = nativeOpenToolCallsText(evidence);
   if (record(evidence).unconfirmed === true) {
     return `Paperclip lost contact with the runner in the middle of the turn${during}. `
       + "It could not confirm that the runner ended: the box or its machine may have stopped answering. "
@@ -154,17 +224,20 @@ export function nativeRunnerLostTurnMessage(evidence: unknown): string {
 }
 
 /**
- * What to tell a run whose agent's last run on this task lost its Runner. It is read from that run, so every way to the
- * next run has it: the automatic retry, a due monitor or a comment that joined it, and the resume of a held task.
+ * What to tell a run whose agent's last run on this task lost its Runner, or whose Pi turn failed for a reason of its own. It is
+ * read from that run, so every way to the next run has it: the automatic retry, a due monitor or a comment that joined it, and the
+ * resume of a held task.
  * A run that ended before its first turn told the agent nothing, so it does not count as the last one: a start often
  * fails like that while the lost box is still being replaced.
  */
 export async function previousRunnerLoss(db: Pick<Db, "select">, task: { companyId: string; agentId: string; issueId: string }): Promise<string | null> {
-  const [previous] = await db.select({ lost: sql<unknown>`${heartbeatRuns.resultJson}->'nativeRunnerLost'` }).from(heartbeatRuns)
+  const [previous] = await db.select({ status: heartbeatRuns.status, lost: sql<unknown>`${heartbeatRuns.resultJson}->'nativeRunnerLost'`,
+    piFailure: sql<unknown>`${heartbeatRuns.resultJson}->'nativePiTurnFailure'` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.nativeIssueId, task.issueId),
       eq(heartbeatRuns.agentId, task.agentId), isNotNull(heartbeatRuns.startedAt), isNotNull(heartbeatRuns.finishedAt),
       or(eq(heartbeatRuns.status, "succeeded"), sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb`,
-        isNotNull(sql`${heartbeatRuns.resultJson}->'nativeRunnerLost'`))))
+        isNotNull(sql`${heartbeatRuns.resultJson}->'nativeRunnerLost'`), isNotNull(sql`${heartbeatRuns.resultJson}->'nativePiTurnFailure'`))))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  return previous?.lost ? nativeRunnerLostTurnMessage(previous.lost) : null;
+  return previous?.lost ? nativeRunnerLostTurnMessage(previous.lost)
+    : previous?.status === "failed" ? nativePiTurnFailureMessage(previous.piFailure) : null;
 }

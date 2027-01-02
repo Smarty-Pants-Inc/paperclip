@@ -21,6 +21,7 @@ import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
+import { nativePiTurnFailureMessage, projectPiTurnError } from "./native-runner-lost.js";
 import { readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 import { wakeWorkspaceWaitersAfterCommit, wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 
@@ -231,6 +232,17 @@ export async function projectCommittedRun(input: {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, input.run.companyId);
     await notifyExecutionRunWork(tx, { companyId: input.run.companyId, runId: input.run.id });
     await notifyChatRunMilestones(tx, { companyId: input.run.companyId, issueId: input.coordinator.issueId });
+    // A committed decision can outlive the heartbeat that would have written its Pi error.
+    const result = before.resultJson;
+    const piError = terminalState === "failed" && result?.nativePiTurnFailure && !result.nativeRunnerLost
+      && !result.sandboxDiskFull && !result.nativeProviderFailure && !result.providerFailure && !result.nativeTurnFailure
+      ? nativePiTurnFailureMessage(result.nativePiTurnFailure) : null;
+    const failure = terminalState === "failed" ? explainFailedRun(
+      piError ? { ...NATIVE_RUN_FAILED_UNEXPLAINED, error: piError }
+        : explainNativeTurnFailure(readNativeTurnFailureDiagnostic(result?.nativeTurnFailure)) ?? NATIVE_RUN_FAILED_UNEXPLAINED,
+      { preserveCancelled: false },
+    ) : null;
+    if (failure && piError) failure.error = projectPiTurnError(failure.error, piError, result ?? {});
     const [after] = await tx
       .update(heartbeatRuns)
       .set({
@@ -251,8 +263,7 @@ export async function projectCommittedRun(input: {
           : {
               // A failed accepted result keeps any recorded cause, then names a
               // recorded runner turn failure, and otherwise the unexplained failure.
-              ...(terminalState === "failed" ? explainFailedRun(explainNativeTurnFailure(readNativeTurnFailureDiagnostic(
-                before.resultJson?.nativeTurnFailure)) ?? NATIVE_RUN_FAILED_UNEXPLAINED, { preserveCancelled: false }) : {}),
+              ...failure,
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('finalizationPhase', 'committed', 'failureCode', null, 'originalFailureCode', null, 'nextAttemptAt', null)`,
             }),
         updatedAt: now,

@@ -61,7 +61,8 @@ import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CO
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
-import { nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
+import { piRetryOutcome } from "./native-pi-turn-failure.js";
+import { nativePiTurnFailureMessage, nativeRunnerLostTurnMessage, projectPiTurnError } from "./native-runner-lost.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -1783,6 +1784,8 @@ export async function finalizeNativeRun(input: {
   workspaceFinalizeStatus: "succeeded" | "failed";
 
   onlyWhenDue?: boolean;
+  /** The live heartbeat knows it also when the reason could not be stored on the run. */
+  piTurnFailed?: boolean;
   /** Reconciliation owns terminal run projection; the live heartbeat does it afterward. */
   projectRunStatus?: boolean;
   skipNativeResponsePresentation?: boolean;
@@ -2582,7 +2585,10 @@ export async function finalizeNativeRun(input: {
         (effect) => effect.kind === "cancel_continuations",
       );
       const clearExecutionFailure = input.projectRunStatus && finalizationPhase === "committed" && terminalState === "succeeded";
+      const retryOutcome = terminalState === "failed" && (input.piTurnFailed || run.resultJson?.nativePiTurnFailure)
+        ? piRetryOutcome(committed.decision, run.agentId, isConversation(authoritativeIssue)) : null;
       const finalizationMetadata = {
+        ...(retryOutcome ? { nativePiRetryOutcome: retryOutcome } : {}),
         ...(providerExplanation ? { providerFailure: providerExplanation } : {}),
         ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
         ...(turnFailure ? { nativeTurnFailure: turnFailure } : {}),
@@ -2648,9 +2654,12 @@ export async function finalizeNativeRun(input: {
       // message names the loss and the tool call it cut off; the ordinary code still continues the task.
       const runnerLost = !providerFailure && record(run.resultJson).nativeRunnerLost !== undefined
         ? { errorCode: turnExplanation.errorCode, error: nativeRunnerLostTurnMessage(record(run.resultJson).nativeRunnerLost) } : null;
+      const piError = !providerFailure && !turnFailure && nativePiTurnFailureMessage(record(run.resultJson).nativePiTurnFailure);
       const explained = projectsFailedStatus
-        ? explainFailedRun(sandboxDiskFull ?? runnerLost ?? turnExplanation, { error: nextError, errorCode: nextErrorCode })
+        ? explainFailedRun(sandboxDiskFull ?? runnerLost ?? (piError ? { ...turnExplanation, error: piError } : turnExplanation), { error: nextError, errorCode: nextErrorCode })
         : null;
+      if (explained && piError && !sandboxDiskFull && !runnerLost)
+        explained.error = projectPiTurnError(explained.error, piError, finalizationMetadata);
       const projectedError = explained?.error ?? sql`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.error}
         else ${nextError} end`;
       const projectedErrorCode = explained?.errorCode ?? sql`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.errorCode}

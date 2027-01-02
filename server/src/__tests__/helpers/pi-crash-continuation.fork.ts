@@ -28,8 +28,9 @@ type DuringCrash = "workspace" | "message" | "opening" | "opening-two" | "openin
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
-/** `beforeFirstRun` is what the server of the test does at its start. */
-export function piConversationFixture(externalRunner?: ExternalRunner, beforeFirstRun?: (db: ReturnType<typeof createDb>, databaseUrl: string) => Promise<void>) {
+/** `beforeFirstRun` is what the server of the test does at its start. `ownStartHandover`: runs start by the heartbeat's own check. */
+export function piConversationFixture(externalRunner?: ExternalRunner, beforeFirstRun?: (db: ReturnType<typeof createDb>, databaseUrl: string) => Promise<void>,
+  { ownStartHandover = false } = {}) {
   const fixture = nativeRestartFixture();
   // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
   let leave: (() => Promise<void>) | null = null;
@@ -49,8 +50,10 @@ const { spawn } = require('node:child_process');
 const { appendFileSync, existsSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
+const piExit = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'pi-exit';
+const unconfirmed = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'history-unconfirmed';
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
-  ...(policy || readFileSync(${JSON.stringify(mode)}, 'utf8') === 'accepted-then-failed' ? ['--fail-turn-immediately']
+  ...(piExit || unconfirmed || policy || readFileSync(${JSON.stringify(mode)}, 'utf8') === 'accepted-then-failed' ? ['--fail-turn-immediately']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'hold' ? ['--hold-turn', '--held-final-message']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cap' ? [] : ['--terminal-result-file', ${JSON.stringify(report)}]),
   '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -58,6 +61,14 @@ const requests = new Map();
 let threadId;
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
+  if (piExit && frame.method === 'turn/completed' && frame.params.turn.status === 'failed')
+    frame.params.turn.error = { message: 'Pi exited unexpectedly (SIGSEGV)' };
+  // A command is open when Pi's driver ends the turn, because the history store did not confirm it.
+  if (unconfirmed && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
+    frame.params.turn.error = { code: 'pi_history_unverified', why: 'seal_tool_call:deadline_7500ms', message: 'The history store could not verify this Pi turn.' };
+    process.stdout.write(JSON.stringify({ method: 'item/started', params: { threadId: frame.params.threadId, turnId: frame.params.turn.id,
+      item: { id: frame.params.turn.id + '-command', type: 'commandExecution', command: 'made-up-tool --argument blue-heron', status: 'inProgress' } } })+'\\n');
+  }
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
     const code = 'provider_policy_refusal', message = 'Provider declined this request.';
@@ -99,6 +110,7 @@ createInterface({input:process.stdin}).on('line', line => {
     appendFileSync(${JSON.stringify(join(root, "request-order"))}, JSON.stringify(JSON.stringify(params.input ?? []).match(/(?:Earlier|Latest) request from the user, message [a-f0-9-]+:/g) ?? []) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "cut-off-note"))}, String(Number(JSON.stringify(params.input ?? []).includes('was cut off before it finished'))) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "cut-turn"))}, String(JSON.stringify(params.input ?? []).split('The last turn was cut short and may already have taken action.').length - 1) + '\\n');
+    if (piExit || unconfirmed) appendFileSync(${JSON.stringify(join(root, "failed-inputs"))}, JSON.stringify(params.input) + '\\n');
     // The provider got the turn and ended before it accepted it.
     if (readFileSync(${JSON.stringify(mode)}, 'utf8') === 'exit-turn') { child.stdin.end(); process.exit(1); }
   }
@@ -209,7 +221,7 @@ child.on('exit', code => process.exit(code ?? 0));
       duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void>;
       beforeResume?: (execution: NativeExecutionInput) => Promise<void>; everyTurnLeavesOpen?: boolean } = {};
     const heartbeat = heartbeatService(db, {
-      runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
+      ...(ownStartHandover ? {} : { runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null } }),
       beforeRunAttempt: async () => edits.beforeCheckout?.(),
       beforeNativeRuntimeSelection: async () => edits.beforeDispatch?.(),
       nativeSessionBackendFactory: execution => {
