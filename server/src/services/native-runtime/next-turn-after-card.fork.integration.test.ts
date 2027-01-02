@@ -57,7 +57,15 @@ describeEmbeddedPostgres("the next turn after a card", () => {
     const set = (status: string) => person.patch(url).send({ status,
       ...(status === "blocked" ? { unblockDescriptor: { owner: "board", action: "Check the date." } } : {}) }).expect(200);
     const changes = () => db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.updated")));
-    return { ...t, person, ask, set, changes };
+    async function expectNoStart() {
+      resetProcessRunAdmissionForTests();
+      // A held answer can leave more than one cancelled queue entry. None may start.
+      const runs = await t.drain();
+      expect(runs.length).toBeGreaterThan(0);
+      for (const run of runs) expect(run).toMatchObject({ status: "cancelled", startedAt: null });
+      expect(await t.turns()).toHaveLength(0);
+    }
+    return { ...t, person, ask, set, changes, expectNoStart };
   }
 
   for (const card of cards) {
@@ -103,9 +111,7 @@ describeEmbeddedPostgres("the next turn after a card", () => {
         expect(run?.status).toBe("queued");
         if (action === "stop") await t.person.post(`/api/heartbeat-runs/${run!.id}/cancel`).send({}).expect(200);
         else await t.set(action);
-        resetProcessRunAdmissionForTests();
-        expect((await t.drain()).map(run => run.status)).toEqual(["cancelled"]);
-        expect(await t.turns()).toHaveLength(0);
+        await t.expectNoStart();
       } finally { resetProcessRunAdmissionForTests(); await t.close(); }
     });
 
@@ -120,9 +126,7 @@ describeEmbeddedPostgres("the next turn after a card", () => {
         const changes = await t.changes();
         await t.ask(card);
         expect(await t.changes()).toEqual(changes);
-        resetProcessRunAdmissionForTests();
-        expect((await t.drain()).map(run => run.status)).toEqual(["cancelled"]);
-        expect(await t.turns()).toHaveLength(0);
+        await t.expectNoStart();
       } finally { resetProcessRunAdmissionForTests(); await t.close(); }
     });
   }
