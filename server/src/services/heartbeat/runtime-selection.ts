@@ -98,6 +98,7 @@ import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
 import { answersMaybeUsed, answersOnTheWay } from "../answers-not-brought.fork.js";
+import { CHAT_MESSAGES_TOLD_KEY, chatMessagesForTurn } from "../chat-messages-between-turns.fork.js";
 import { EXTERNAL_CHAT_QUESTION_RESPONSE_KEY } from "../native-runtime/external-chat-question-response.js";
 import {
   materializeExternalChatQuestionResponseInput,
@@ -1049,6 +1050,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         : (run.runnerInstanceId ?? randomUUID());
     let nativeSessionId =
       run.nativeSessionId ?? resumableTaskSessionId ?? randomUUID();
+    let chatMessages: Awaited<ReturnType<typeof chatMessagesForTurn>> | null = null;
     let nativeResumeCheckpoint: ReturnType<
       typeof rebindNativeSessionCheckpoint
     > = null;
@@ -1262,6 +1264,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         await answersOnTheWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id }),
       ].filter(Boolean).join("\n") || null;
       if (onTheWay || parseObject(context.paperclipWake).answersOnTheWay) context.paperclipWake = { ...parseObject(context.paperclipWake), answersOnTheWay: onTheWay };
+      // Ours: what others wrote in this chat and the kept conversation hasn't seen. A new one is told beside its history (native-session-handoff.ts).
+      if (isConversation(issueContext) && issueContext?.conversationAgentId === agent.id) {
+        chatMessages = await chatMessagesForTurn(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id, context,
+          previousRunId: previousNativeRun?.id ?? null, mask: maskForProvider });
+      }
       // Ours: a prompt carrying anything that is not this task's own (another task's summary or result, a plug-in's or a
       // connected app's output, the project repositories prepared as this run's person) marks the run before the prompt
       // is built, so its conversation never continues for another person (managed-ai-session-personal-use.ts).
@@ -1276,6 +1283,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           interactionResponses,
           swarmRequest: antigravitySwarm ? antigravitySwarm.request : null,
           configuredSecretNames: input.config.configuredSecretNames ?? [],
+          chatMessages: chatMessages?.text(true),
         } });
       const previousTurnSubmitted = previousNativeRun ? await nativeRunSubmittedTurn(db, previousNativeRun) : false;
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
@@ -1303,7 +1311,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
             // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
             // Fork: masked once for this prompt. It holds the task's whole history.
-            const maskedWake = maskForProvider(context.paperclipWake);
+            const chatMessagesBetweenTurns = chatMessages?.text(resumedSession);
+            const maskedWake = maskForProvider(chatMessagesBetweenTurns ? { ...parseObject(context.paperclipWake), chatMessagesBetweenTurns } : context.paperclipWake);
             const maskedContinuation = parseObject(parseObject(maskedWake).executionContinuation);
             const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
@@ -1643,6 +1652,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             // the full baseline of messages already held by the same session.
             ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
               executionContinuation: storedContinuation,
+              ...(chatMessages ? { [CHAT_MESSAGES_TOLD_KEY]: chatMessages.told(nativeResumeCheckpoint !== null) } : {}),
               // Fork: retire the compatibility reset only together with an
               // actual rebound checkpoint. A lost Retry can then be retried.
               ...(nativeResumeCheckpoint && previousNativeRun && taskResumeSessionId === persistedNativeSessionId &&

@@ -2382,6 +2382,8 @@ export function renderPaperclipWakePrompt(
     asString(parseObject(value).agentFilesNotice, "").trim(),
     // Fork: server-rendered while a person's answer to a card waits for the next turn, or may have been used already.
     asString(parseObject(value).answersOnTheWay, "").trim(),
+    // Fork: server-rendered for a chat: what others wrote there since the conversation's last turn, before the person's words.
+    asString(parseObject(value).chatMessagesBetweenTurns, "").trim(),
     renderPaperclipWakePromptBody(value, options),
     instructions ? `## Assigned connector skills\n\n${instructions}` : "",
     asString(parseObject(parseObject(value).connectionInstructions).text, "").trim(),
