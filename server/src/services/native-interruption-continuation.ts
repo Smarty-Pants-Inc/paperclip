@@ -11,7 +11,7 @@ import { returnOthersInputOfStoppedFall } from "./native-runtime/crash-start-ret
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
-import { crashDecisionCurrent, isAmbiguousNativeInterruption, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
+import { crashDecisionCurrent, crashTaskStatus, isAmbiguousNativeInterruption, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
   systemHeldNativeTerminalHoldCondition, systemHeldProviderCrashCondition, systemSignInWait, systemSignInWaitCondition, SIGN_IN_HANDOFF } from "./native-runtime/native-terminal-hold.js";
 
 export function nativeInterruptionHold() {
@@ -38,7 +38,7 @@ export async function handOffProviderCrash(tx: Db, candidate: typeof issueRecove
   if (!task || !action || typeof runId !== "string") return;
   if (task.assigneeAgentId !== action.returnOwnerAgentId || task.assigneeUserId || task.executionRunId || task.checkoutRunId
     || task.statusVersion !== action.evidence.crashStatusVersion || task.lastStatusDecisionId !== action.evidence.crashStatusDecisionId
-    || !["in_progress", "in_review"].includes(task.status) || await hasNewerIssueRun(tx, { companyId, issueId, runId })) {
+    || !["in_progress", "in_review", crashTaskStatus(action.evidence)].includes(task.status) || await hasNewerIssueRun(tx, { companyId, issueId, runId })) {
     await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", updatedAt: now, resolvedAt: now,
       resolutionNote: "A newer task decision superseded the provider crash." }).where(eq(issueRecoveryActions.id, action.id));
     return;
@@ -67,7 +67,7 @@ export async function handOffChangedCrashProvider(db: Db, run: typeof heartbeatR
       sql`${issueRecoveryActions.evidence}->>'runId' = ${retryOfRunId}`,
       sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${run.id}`,
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'delivered'`)).for("update");
-    if (!action || !crashDecisionCurrent(task, action.evidence)) return;
+    if (!action || !crashDecisionCurrent(task, action.evidence, run.id)) return;
     await blockForProviderCrash(tx as unknown as Db, task, action, retryOfRunId, "provider_changed", new Date());
   });
 }

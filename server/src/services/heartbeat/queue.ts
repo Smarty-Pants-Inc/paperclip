@@ -7300,7 +7300,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // The task lock validated this watchdog's receipt. Carry it through checkout and final dispatch.
               enrichedContextSnapshot.crashStatusVersion = issue.statusVersion;
               enrichedContextSnapshot.crashStatusDecisionId = issue.lastStatusDecisionId;
-              if (answersBlockedTask(action.evidence)) enrichedContextSnapshot.crashTaskStatus = "blocked";
+              if (action.evidence.crashTaskStatus) enrichedContextSnapshot.crashTaskStatus = action.evidence.crashTaskStatus;
             }
             if (enrichedContextSnapshot.recoveryActionId === action.id) reconciledRecoveryActionId = action.id;
           }

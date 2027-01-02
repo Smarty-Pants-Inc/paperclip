@@ -405,7 +405,8 @@ import {
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
-import { answersBlockedTask, automaticCrashResume } from "./native-runtime/native-terminal-hold.js";
+import { currentCrashReceipt } from "./native-runtime/crash-start-moved.fork.js";
+import { answersBlockedTask, automaticCrashResume, crashTaskStatus } from "./native-runtime/native-terminal-hold.js";
 import { handOffChangedCrashProvider } from "./native-interruption-continuation.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
@@ -2993,8 +2994,18 @@ export function heartbeatService(
               if (removal || typeof context.crashStatusVersion !== "number" ||
                   !(context.crashStatusDecisionId === null || typeof context.crashStatusDecisionId === "string"))
                 throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
-              return issuesSvc.checkout(issueId, agent.id, ["in_progress"], run.id, { companyId: agent.companyId,
-                continuationState: { statusVersion: context.crashStatusVersion, lastStatusDecisionId: context.crashStatusDecisionId } });
+              const decisionId = context.crashStatusDecisionId;
+              for (let look = 1; ; look++) {
+                const receipt = await currentCrashReceipt(db, agent.companyId, context), status = crashTaskStatus(receipt);
+                try {
+                  return await issuesSvc.checkout(issueId, agent.id, [status], run.id, { companyId: agent.companyId,
+                    continuationState: { status, statusVersion: Number(receipt.crashStatusVersion), lastStatusDecisionId: decisionId } });
+                } catch (error) {
+                  // Fork: somebody moved the task between this look and the checkout. The start went along (carryCrashStart), so it looks again.
+                  if (look === 3 || !isCheckoutConflictError(error) ||
+                      (await currentCrashReceipt(db, agent.companyId, context)).crashStatusVersion === receipt.crashStatusVersion) throw error;
+                }
+              }
             }
             if (removal) {
               const status = removal.payload?.removalCheckedOut === true ? "in_progress" : "todo";
