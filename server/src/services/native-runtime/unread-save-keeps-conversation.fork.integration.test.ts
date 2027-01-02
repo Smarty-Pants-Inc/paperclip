@@ -11,7 +11,8 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import supertest from "supertest";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
-import { environmentLeases, environments, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, environmentLeases, environments, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { aiConnectionService } from "../ai-connections.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -73,6 +74,10 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
   async function open() {
     fault = null; only = null; asked = 0; deleted.length = 0;
     t = await refusingSandboxTask(fixture);
+    // Only an agent on an AI connection is told of its earlier session, and then also why its conversation is new. Nothing calls this address.
+    const { connectionId, grantId } = await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key", ownership: "shared",
+      name: "Company account", agentIds: [], allAgents: true, routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } } as never, "fixture-key");
+    await t.db.update(agents).set({ runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId, grantId } } }).where(eq(agents.id, t.agentId));
     // As a real provider does: a sandbox comes back with the folder it had.
     t.provider.reopenRecordedFolder = true;
     // With shared work the task's helper is such a server already.

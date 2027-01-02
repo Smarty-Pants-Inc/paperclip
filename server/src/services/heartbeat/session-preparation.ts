@@ -9,7 +9,7 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
-import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { historyForNewConversation } from "../native-runtime/unread-task-history.fork.js"; // Fork
 import { historyExclusions } from "../native-runtime/crash-start-waiting.fork.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -52,7 +52,7 @@ export interface HeartbeatSessionPreparationInput {
     freshByServer?: boolean;
     issueRef: (Pick<typeof issues.$inferSelect, "id"> & { projectId?: string | null }) | null;
     excludedHistoryIds?: ReadonlySet<string>;
-    issueContext: Pick<typeof issues.$inferSelect, "updatedAt"> | null;
+    issueContext: Pick<typeof issues.$inferSelect, "updatedAt"> & { conversationBoundaryCommentId?: string | null } | null; // Fork: also where a chat was started over
     taskProjectContext: (Pick<typeof projects.$inferSelect, "env"> & { id?: string }) | null;
     workspaceProjectContext: (Pick<typeof projects.$inferSelect, "updatedAt"> & { id?: string }) | null;
     wakeCommentId: string | null;
@@ -679,8 +679,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     sessionConfigMetadata.settingsNoticeCarried = settingsLines;
     if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = settingsLines;
   }
-  const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
+  const getFreshSessionHandoff = issueRef ? historyForNewConversation({ // Fork: a read that fails is tried again
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
+    runId: agent.adapterType === "paperclip_runner" ? run.id : undefined,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
       // A chat has no execution continuation to supply the exclusions.
@@ -689,7 +690,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
     notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
-  }) : undefined;
+  }, issueContext?.conversationBoundaryCommentId) : undefined; // Fork: the start goes on also without the history
   const previousSessionParams =
     explicitResumeSessionParams ??
     (isCanonicalSessionIdForAdapter(

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, ne, sql } from "drizzle-orm";
+import { and, desc, eq, ne, sql, type SQLWrapper } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
 import { DEFAULT_TRUST_PRESET, isUuidLike, LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
@@ -182,6 +182,13 @@ export type LastRunRecord = {
   skills: NativeRuntimeContextSnapshot["skills"] | null; connectionInstructions: { text: string } | null; hasRuntimeContext: boolean;
 };
 
+/** Opening, active and accepted steering identities from run_identity_contexts AS context. */
+export function conversationIdentityPredicate(activeId: SQLWrapper) {
+  return sql`((context.cause = 'steering' and context.status = 'accepted') or context.id = ${activeId}
+    or context.revision = (select max(opening.revision) from ${runIdentityContexts} opening where opening.company_id = context.company_id
+      and opening.run_id = context.run_id and opening.cause <> 'steering'))`;
+}
+
 async function readLastRun(db: Pick<Db, "select">, input: { companyId: string; agentId: string; runId: string }): Promise<LastRunRecord | null> {
   const context = sql`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,runtimeContext}'`;
   const [row] = await db.select({
@@ -191,9 +198,7 @@ async function readLastRun(db: Pick<Db, "select">, input: { companyId: string; a
     // that is no steering. A run that follows another person's begins with theirs, a moment before its own instruction replaces it.
     actedFor: sql<(string | null)[]>`array(select context.responsible_user_id from ${runIdentityContexts} context
       where context.company_id = ${input.companyId}::uuid and context.run_id = ${input.runId}::uuid
-        and ((context.cause = 'steering' and context.status = 'accepted') or context.id = ${heartbeatRuns.activeIdentityContextId}
-          or context.revision = (select max(opening.revision) from ${runIdentityContexts} opening where opening.company_id = context.company_id
-            and opening.run_id = context.run_id and opening.cause <> 'steering')))`,
+        and ${conversationIdentityPredicate(heartbeatRuns.activeIdentityContextId)})`,
     executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot} -> 'executionPolicy'`,
     manifest: sql<unknown>`${heartbeatRuns.contextSnapshot} #> '{paperclipSecrets,manifest}'`,
     agentEnvFingerprint: sql<string | null>`${heartbeatRuns.contextSnapshot} #>> '{paperclipHeldConfiguration,agentEnvFingerprint}'`,

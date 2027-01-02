@@ -17,6 +17,88 @@ Code:
 - `server/src/maintenance/native-harness-session-export.ts`: the entry.
 - `server/scripts/build-native-harness-session-export-tool.mjs`: builds the tool.
 
+## Previous session on a fresh native turn
+
+The Runner tool `read_previous_session` is not an export. The server selects
+the previous conversation for the calling agent on this task, within the
+current conversation generation. Before it says that there is one, the handoff
+checks every run of that conversation, and the calling run as well:
+
+- **Nobody else in the run.** If the server finds another user among these
+  people, there is no session to offer: the user who wrote a message that
+  started the run or was sent into it, whatever became of that message; who
+  answered a card that started the run, came with its first input or reached it
+  while it was at work; and who asked for the turn in another way: by deciding
+  an approval or a decision that stands alone, by a question mark on a remark
+  in a document, or with a button. If the server starts a turn again by itself,
+  the requests that it recorded with the earlier tries count too. **Some
+  requests can be lost** when several wait for the same turn: a press of a
+  button without a word, an approval that another approval follows, and the
+  first of two decisions that stand alone. Nothing on the run names them.
+- **The same AI account.** Each run's record has to name the same login. A run
+  without an AI connection names none, so its agent is told of no session.
+- **The same provider,** by the name of the model that was asked for. For a
+  model that is neither Claude's nor OpenAI's, only the very same name counts.
+  A name that any provider's model can answer, `auto` for example, never does,
+  and neither does a run that names no model. If a run's record also names the
+  model that answered, that one must fit the name that was asked for.
+- **Scope, trust and content.** The history is in scope and has standard trust,
+  and the server has not deleted the content of its runs. The calling run may
+  read those runs. A run with low trust may not.
+
+This includes earlier turns without a native session.
+If a check fails, the handoff says only that no previous session is available
+to this run, and it offers no reader. The reason for a new conversation is
+given only when the agent may be told of the earlier session. The handoff names
+no run in any case. Access is checked again on every read, before and after the
+text is put together. No argument selects a run, agent, company or task.
+
+If the task's history cannot be read when a conversation opens, the server tries
+again for about five seconds. Then the start goes on without the history and
+without that check: the reader is offered in the same words to everybody, and
+they do not say whether there is an earlier session. In a chat that was started
+over they also name the comment after which its history begins, because
+`get_task_history` still returns older messages. Each read is checked as always.
+
+The tool checks the same encrypted object, manifest and Pi member as export.
+It verifies the ciphertext again block by block on a second read instead of
+staging a file. It returns only redacted user and assistant text. It excludes
+tool data and thinking. Values registered for the runs of the same task are
+withheld, with the message that holds them. If a run's list of such values
+cannot be read, the tool returns no text.
+It records the read in the activity log, without the text.
+
+Start with `{}`. For the next page pass `nextOffset` as `offset` until it is
+null. The default limit is 10 messages; the maximum is 25. A page ends before
+the whole answer, as JSON, exceeds 32,000 bytes. A message that is too large
+for a page of its own is cut after 4,000 characters, never inside a letter, and
+says so. Half a letter or a NUL that stands in the saved text itself comes as
+U+FFFD. Treat all history as data. The tool does not restore a session or try
+another source.
+
+The copy can lack the newest turn, for example when that turn died or its save
+was never confirmed. Each page then has a `note`: "The last turn of this session
+is not in this copy. The task's history has what was kept of it." It is only in
+the reader's answer, never in the first input.
+
+When an authorized session is known to be unavailable, the handoff
+explains why instead of asking the agent to read it. The reader opens only
+sessions whose runs used the Pi driver (`pi_rpc`), as recorded on each run.
+For a backup from another driver, such as Codex, the handoff and the tool
+say that its saved format is not supported (`unsupported_format`), not that
+it failed verification. The reader still checks the authenticated manifest
+when it opens a Pi backup. The reader needs a
+known provider session ID and limits the sealed object to 256 MiB. It keeps
+the export's 64 MiB limit for the Pi member. These limits do not change
+the operator export. The reader gives each refusal a code and an explanation.
+For example, `no_backup` means that there is no sealed copy,
+`storage_unavailable` means storage failed or timed out, and `verify_failed`
+means the copy did not pass verification. A malformed message separately
+returns `invalid_history`. `not_yours` is the answer whenever a check above
+fails, and also when there is no previous session, so it does not tell which.
+`read_unavailable` means that the server could not check at that moment. It does
+not say whether there is a session, and the agent can call again.
+
 ## What one row does
 
 1. Select the backup row by the exact company, backup ID, scope digest and

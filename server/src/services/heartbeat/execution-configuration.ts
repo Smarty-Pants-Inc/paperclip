@@ -228,8 +228,11 @@ async function prepareHeartbeatExecutionConfigurationInner(
       agentDefaultEnvironmentId: agent.defaultEnvironmentId,
       selection: configurationRows?.environmentSelection ?? null,
     };
-    await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ paperclipSecretIdentity: context.paperclipSecretIdentity, paperclipHeldConfiguration: context.paperclipHeldConfiguration })}::jsonb` })
-      .where(eq(heartbeatRuns.id, run.id));
+    // Fork: a retry starts with a copy of the run before it. An account that this run does not use must not stay on its record.
+    if (!aiBinding) delete context.aiConnection;
+    const recorded = aiBinding ? sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)` : sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'aiConnection'`;
+    await db.update(heartbeatRuns).set({ contextSnapshot: sql`${recorded} || ${JSON.stringify({ paperclipSecretIdentity: context.paperclipSecretIdentity, paperclipHeldConfiguration: context.paperclipHeldConfiguration })}::jsonb` })
+      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)));
   };
   // The dispatch fence compares the rows read above with the rows at dispatch, and the secret manifest the run uses.
   // replacementLaunch: a guarded admission for a Runner launch that replaces a claimed adoption after the

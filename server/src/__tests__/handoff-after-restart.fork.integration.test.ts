@@ -26,16 +26,18 @@ import { writeLoopbackSandboxPlugin } from "./helpers/loopback-sandbox-plugin.js
 
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const HANDOFF = "## Fresh session handoff";
+const READ_PREVIOUS = "Read your previous session with read_previous_session to pick up where you left off.";
 /** Hang guards, far above a normal case. */
 const CASE_MS = 300_000, STEP_MS = 150_000, READY_MS = 180_000;
 type Provider = "codex" | "pi_rpc";
 
 // The provider: it speaks the app-server frames that the Runner's Codex and Pi drivers share, and keeps its conversations on
-// disk. It records what it receives. It waits at a gate where a case made one, and ends when its Runner ends.
+// disk. For Pi it also writes the session file that the server seals after a turn. It records what it receives. It waits at a gate
+// where a case made one, and ends when its Runner ends.
 const standIn = (root: string) => `
-const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
 const { readFile } = require("node:fs/promises");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { createInterface } = require("node:readline");
 const root = ${JSON.stringify(root)};
 const record = value => appendFileSync(root + "/provider.jsonl", JSON.stringify(value) + "\\n");
@@ -44,6 +46,11 @@ const gate = name => existsSync(root + "/" + name) ? readFile(root + "/" + name)
 const saved = () => root + "/threads/" + threadId + ".json";
 const last = () => existsSync(saved()) ? JSON.parse(readFileSync(saved(), "utf8")) : null;
 if (process.argv[2] === "--version") { console.log("codex-cli 0.999.0"); process.exit(0); }
+const runtime = process.env.PAPERCLIP_PI_RUNTIME_DIR;
+const session = runtime && runtime + "/pi-sessions/" + createHash("sha256").update(process.env.PAPERCLIP_NORMALIZED_SESSION_ID).digest("hex");
+if (session) mkdirSync(session, { recursive: true });
+const keep = entry => { if (session) appendFileSync(session + "/session.jsonl", JSON.stringify(entry) + "\\n"); };
+const said = (role, text) => keep({ type: "message", message: { role, content: [{ type: "text", text }] } });
 let threadId = null, turnId = null, tools = [];
 const pending = new Map();
 const call = (name, args) => new Promise(resolve => {
@@ -60,6 +67,13 @@ async function turn(input) {
   const text = (input ?? []).map(part => part.text ?? "").join("\\n");
   record({ kind: "input", threadId, text });
   await gate("turn");
+  // Only this conversation holds it. No answer, comment or summary takes it to a later input.
+  const remark = "remark-" + randomUUID();
+  said("user", text);
+  said("assistant", remark);
+  record({ kind: "remark", threadId, text: remark });
+  if (text.includes("READ-IT") && tools.includes("read_previous_session"))
+    record({ kind: "read", threadId, result: await call("read_previous_session", {}) });
   const reviewer = /ASK-REVIEW ([0-9a-f-]{36})/.exec(text)?.[1];
   const criteria = [...new Set([...text.matchAll(/"criterionIds":\\s*\\[([^\\]]*)\\]/g)].flatMap(match => JSON.parse("[" + match[1] + "]")))];
   if (tools.includes("resolve_review")) await call("resolve_review", { decision: "accept" });
@@ -81,8 +95,9 @@ createInterface({ input: process.stdin }).on("line", async line => {
   else if (method === "thread/start" || method === "thread/resume") {
     tools = (params?.dynamicTools ?? []).map(tool => tool.name);
     threadId = method === "thread/resume" && params?.threadId ? params.threadId : randomUUID();
-    record({ kind: "open", method, threadId });
+    record({ kind: "open", method, threadId, reader: tools.includes("read_previous_session") });
     await gate("open");
+    if (method === "thread/start") keep({ type: "session", id: threadId });
     if (method === "thread/start") writeFileSync(saved(), "null");
     else if (!existsSync(saved())) { send({ id, error: { code: -32600, message: "no rollout found for thread id " + threadId } }); return; }
     send({ id, result: { thread: { id: threadId, sessionId: threadId, cwd: params?.cwd }, model: params?.model ?? "stand-in", modelProvider: "stand-in" } });
@@ -124,7 +139,7 @@ async function sealPiPack(root: string, driver: string) {
   return root;
 }
 
-type Seen = { kind: "open" | "input" | "finish" | "error"; method?: string; threadId: string; text?: string; result?: unknown };
+type Seen = { kind: "open" | "input" | "remark" | "read" | "finish" | "error"; method?: string; threadId: string; reader?: boolean; text?: string; result?: unknown };
 async function freePort() {
   const reservation = createNetServer();
   await new Promise<void>(resolve => reservation.listen(0, "127.0.0.1", resolve));
@@ -282,13 +297,17 @@ describe("a run started again before its provider conversation opened", () => {
   /** A company with one agent on this provider. Each agent has its own sandbox environment. */
   async function company(provider: Provider) {
     const companyId = (await api("POST", "/companies", { name: "Made-up company" })).id;
+    // Only an agent on an AI connection is told of its earlier session. Nothing calls this address.
+    const account = provider === "pi_rpc" ? await api<{ connectionId: string; grantId: string }>("POST", `/companies/${companyId}/ai-connections`, { provider: "openai", method: "api_key",
+      ownership: "shared", name: "Company account", apiKey: "fixture-key", allAgents: true, routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } }) : null;
     // Inserted, because the route first checks a new agent's provider account, and the scripted provider has none.
     const agent = async (name: string) => {
       const environment = await api("POST", `/companies/${companyId}/environments`, { name: `${name} ${companyId}`, driver: "sandbox", config: { provider: "loopback" } });
       const [row] = await db.insert(agents).values({ companyId, name, role: "engineer", status: "active", adapterType: "paperclip_runner",
         defaultEnvironmentId: environment.id, adapterConfig: { provider, lifecycleMode: "per_turn",
           ...(provider === "codex" ? { model: "test-model" } : { model: "example/model", piRpcThinkingLevel: "low" }) },
-        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } }, permissions: {} }).returning({ id: agents.id });
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true }, ...(account ? { aiConnection: { provider: "openai", method: "api_key", mode: "shared",
+          connectionId: account.connectionId, grantId: account.grantId } } : {}) }, permissions: {} }).returning({ id: agents.id });
       return row!.id;
     };
     const agentId = await agent("Worker");
@@ -380,6 +399,25 @@ describe("a run started again before its provider conversation opened", () => {
     expect(await c.runs(issueId)).toHaveLength(2);
     expect(opens(entries)).toEqual(["thread/start", "thread/start"]);
     expectHandoff(entries, marker);
+  }, CASE_MS);
+
+  realProcessIt("the next server tells the new conversation to read the previous session, and it can (pi_rpc)", async () => {
+    const c = await company("pi_rpc"), { issueId, first, threadId } = await c.beforeNewConversation(), before = await seen();
+    const { text: remark } = before.findLast(entry => entry.kind === "remark" && entry.threadId === threadId)!;
+    const stop = await gate("open");
+    await c.comment(issueId, "READ-IT, then check the second span.");
+    const { run, disposition } = await replaceServer(c, issueId, stop), entries = (await seen()).slice(before.length);
+    expect(disposition).toEqual(["bootstrap_incomplete"]);
+    expect(run.nativeSessionId).not.toBe(first.nativeSessionId);
+    // The same run went on: nothing started another one.
+    expect(await c.runs(issueId)).toHaveLength(2);
+    expect(entries.filter(entry => entry.kind === "open").map(entry => [entry.method, entry.reader])).toEqual([["thread/start", true], ["thread/start", true]]);
+    expect(inputs(entries)).toHaveLength(1);
+    const text = inputs(entries)[0]!.text!;
+    expect({ told: copies(text, READ_PREVIOUS), run: copies(text, first.id), remark: copies(text, remark!) }).toEqual({ told: 1, run: 0, remark: 0 });
+    const reads = entries.filter(entry => entry.kind === "read");
+    expect(reads).toHaveLength(1);
+    expect(copies(JSON.stringify(reads[0]!.result), remark!)).toBe(1);
   }, CASE_MS);
 
   realProcessIt("the same server gives the new conversation the handoff after the Runner did not start (codex)", async () => {

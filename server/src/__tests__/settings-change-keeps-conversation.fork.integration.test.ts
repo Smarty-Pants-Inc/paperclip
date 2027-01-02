@@ -446,9 +446,19 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     return { row, turn: turns[0]! };
   };
   const NOT_SAVED = "the last turn of the one before could not be saved", NOT_CONTINUED = "the saved one could not be continued";
+  /** Only an agent on an AI connection is told of its earlier session: that one names the account on each run. */
+  const connect = async (t: Seeded) => {
+    const { connectionId, grantId } = await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key", ownership: "shared",
+      name: "Company account", agentIds: [], allAgents: true, routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } } as never, "fixture-key");
+    await t.db.update(agents).set({ runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId, grantId } } }).where(eq(agents.id, t.agentId));
+  };
   /** The message "One." finds the turn before it unsaved, and fails. */
-  const refusedSave = async () => {
+  const refusedSave = async (ordinary = false) => {
     const t = await seed({ warm: true });
+    if (ordinary) {
+      await t.db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, t.issueId));
+      await connect(t);
+    }
     const first = await t.run();
     expectStarted(first, t.first);
     await t.saveSettings({ idleTimeoutMs: 200_000 });
@@ -456,6 +466,17 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect((await t.message("One."))?.row.status).toBe("failed");
     return { t, first };
   };
+
+  // A retry starts with a copy of the record of the run before it. That run's account must not pass for its own.
+  it("a run without an AI connection does not keep a copied account on its record", async () => {
+    const t = await seed(), copied = { provider: "openai", connectionId: randomUUID(), grantId: randomUUID(), sessionIdentity: "copied" };
+    const { row } = await t.run({ aiConnection: copied, copiedMark: true });
+    expect(row.status, JSON.stringify([row.error, row.errorCode])).toBe("succeeded");
+    expect(row.contextSnapshot, "the copy did reach this run").toHaveProperty("copiedMark");
+    expect(row.contextSnapshot).not.toHaveProperty("aiConnection");
+  }, 120_000);
+
+  // The eleven response-model cases run in previous-session.fork.integration.test.ts: only the real Runner sees the server's tool list.
 
   it("a conversation lost only when the program starts: the message is answered in a new one, and nobody is told that a turn was not saved", async () => {
     const t = await seed({ warm: true });
@@ -473,10 +494,12 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
 
   // The save that "One." waited for in vain gets through with the next message, and only then the program can't open the conversation. So
   // the turn IS saved. A refused start proves no loss: the server tries the saved conversation again before it begins another.
-  it.each(["it comes back", "it is gone"])("the save gets through at last, and the program cannot open the conversation: %s", async end => {
+  // A run of a skill test may read no earlier run, so only the person is told why the conversation is new.
+  it.each(["it comes back", "it is gone", "it is gone, in an ordinary task"])("the save gets through at last, and the program cannot open the conversation: %s", async end => {
+    const ordinary = end.endsWith("ordinary task");
     const delays = warmRetirementSaveWait.delaysMs;
     warmRetirementSaveWait.delaysMs = [5, 5, 5];
-    const { t, first } = await refusedSave();
+    const { t, first } = await refusedSave(ordinary);
     try {
       t.gate.failedSaves = 0;
       t.gate.losesSession = true;
@@ -498,9 +521,10 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       expect(turn.how).toBe("opened");
       expect(row.nativeSessionId).not.toBe(first.row.nativeSessionId);
       expect(turn.message).toContain("Please go on.");
-      // The person and the agent read the same, and it is true.
       await expect.poll(() => plainReason(t, row.id), { timeout: 10_000 }).toBe("the saved conversation could not be continued");
-      expect(turn.message).toContain(NOT_CONTINUED);
+      // An agent that may read the earlier session reads the same reason, and it is true.
+      if (ordinary) expect(turn.message).toContain(NOT_CONTINUED);
+      else expect(turn.message).not.toContain("Why this conversation is new");
       expect(turn.message).not.toContain(NOT_SAVED);
     } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; t.gate.losesSession = false; }
   }, 180_000);
@@ -715,7 +739,10 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       ?.flatMap(section => section.rows).find(row => row.label === "Reason")?.value ?? null;
   };
 
-  const endings: Record<string, { options?: Parameters<typeof seed>[0]; wake?: Record<string, unknown>; act: (t: Seeded, first: Ran) => Promise<string | void>; reason: string | null }> = {
+  const notSaved = { act: async (t: Seeded, first: Ran) => { await t.db.update(heartbeatRuns).set({ runnerProfileJson:
+    sql`${heartbeatRuns.runnerProfileJson} || '{"nativeProviderStateUnsaved": {"code": "native_provider_state_incompatible", "reason": "harness_backup_not_saved"}}'::jsonb` }).where(eq(heartbeatRuns.id, first.row.id)); },
+    reason: "your last turn could not be saved, so this answer comes in a new conversation" };
+  const endings: Record<string, { options?: Parameters<typeof seed>[0]; connected?: boolean; wake?: Record<string, unknown>; act: (t: Seeded, first: Ran) => Promise<string | void>; reason: string | null }> = {
     "a new session asked for": { wake: { forceFreshSession: true }, act: async () => {}, reason: "a new session was asked for" },
     "an assignment that asks for a new session": { wake: { wakeReason: "issue_assigned", forceFreshSession: true }, act: async () => {}, reason: "a new session was asked for" },
     "an assignment after the model account changed": { options: { envKey: "OPENROUTER_API_KEY" }, wake: { wakeReason: "issue_assigned" }, act: t => t.rotate(), reason: "the agent's AI account changed" },
@@ -729,12 +756,12 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     "a checkpoint that cannot be proven": { act: async (t, first) => { await t.db.update(heartbeatRuns).set({ runnerProfileJson:
       sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,identity,agentId}', to_jsonb(${randomUUID()}::text))` }).where(eq(heartbeatRuns.id, first.row.id)); },
       reason: "the saved conversation could not be verified" },
-    "a last turn that was never saved": { act: async (t, first) => { await t.db.update(heartbeatRuns).set({ runnerProfileJson:
-      sql`${heartbeatRuns.runnerProfileJson} || '{"nativeProviderStateUnsaved": {"code": "native_provider_state_incompatible", "reason": "harness_backup_not_saved"}}'::jsonb` }).where(eq(heartbeatRuns.id, first.row.id)); },
-      reason: "your last turn could not be saved, so this answer comes in a new conversation" },
+    "a last turn that was never saved": { ...notSaved, connected: true },
+    "a last turn that was never saved, without an AI connection,": notSaved,
   };
   it.each(Object.entries(endings))("%s begins a new conversation, and the person reads why", async (_name, ending) => {
     const t = await seed(ending.options);
+    if (ending.connected) await connect(t);
     const first = await t.run();
     expectStarted(first, t.first);
     const value = await ending.act(t, first) ?? t.first;
@@ -743,9 +770,9 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     // The line is written beside the run's start, not by it.
     await expect.poll(() => plainReason(t, second.row.id), { timeout: 10_000 }).toBe(ending.reason);
     expect(toldAbout(second)).toBeNull();
-    // The agent is told the same, and only then.
+    // The agent is told of a lost turn, and only then. Without an AI connection it may not read the earlier session, so it is not told why.
     const told = JSON.stringify(second.turn!.message).includes("the last turn of the one before could not be saved");
-    expect(told).toBe(ending.reason?.startsWith("your last turn could not be saved") === true);
+    expect(told).toBe(ending.connected === true);
   }, 120_000);
 
   async function runAssignment(t: Seeded, agentId: string, mutation: "create" | "update") {
