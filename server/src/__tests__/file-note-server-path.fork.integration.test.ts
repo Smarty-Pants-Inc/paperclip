@@ -64,10 +64,10 @@ describe("the note about a prepared file is no answer to the message that opened
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paperclip-file-note-");
     work = mkdtempSync(path.join(os.tmpdir(), "paperclip-file-note-server-"));
-    // The scripted provider asks which message a steered text is, and whether the file is there already. It reads nothing else.
+    // The scripted provider asks which message a steered text is, and whether the file and KIWI are there already. It reads nothing else.
     lookup = createServer((incoming, outgoing) => {
       const text = new URL(incoming.url ?? "/", "http://127.0.0.1").searchParams.get("text") ?? "";
-      void comments().catch(() => []).then(list => outgoing.setHeader("content-type", "application/json").end(JSON.stringify({ filed: files(list) > 0, opening: [...list].reverse().find(comment => !comment.authorAgentId && /CHAT-ROWS/.test(comment.body))?.body ?? "",
+      void comments().catch(() => []).then(list => outgoing.setHeader("content-type", "application/json").end(JSON.stringify({ filed: files(list) > 0, waiting: list.some(comment => !comment.authorAgentId && comment.body.includes("KIWI")), opening: [...list].reverse().find(comment => !comment.authorAgentId && /CHAT-ROWS/.test(comment.body))?.body ?? "",
         id: list.find(comment => text && !comment.authorAgentId && text.startsWith(comment.body))?.id ?? null })));
     });
     await new Promise<void>(resolve => lookup!.listen(0, "127.0.0.1", resolve));
@@ -105,6 +105,8 @@ describe("the note about a prepared file is no answer to the message that opened
     ["the turn fails without a final", "CHAT-ROWS-FILE-FAILS"],
     ["the server and the Runner are lost before the file, the run goes on in a second turn, and its final names only KIWI", "CHAT-ROWS-SERVER-LOST"],
     ["the same loss, and the agent answers both as it was told", "CHAT-ROWS-SERVER-LOST-BOTH"],
+    ["the same loss, and the second turn fails while KIWI waits", "CHAT-ROWS-SERVER-LOST-FAILS"],
+    ["the same loss, and the second turn answers and then fails while KIWI waits", "CHAT-ROWS-SERVER-LOST-ANSWERED"],
   ])("both messages get one answer each, and the file is made once: %s", async (_what, marker) => {
     const agent = await api("POST", `/api/companies/${companyId}/agents`, { name: `Agent ${marker.replace("CHAT-ROWS-", "")}`, role: "engineer", adapterType: "paperclip_runner",
       adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
@@ -127,6 +129,8 @@ describe("the note about a prepared file is no answer to the message that opened
       return quiet >= 10;
     }, 240_000);
     const list = await comments();
-    expect({ ALPHA: answers(list, "ALPHA"), KIWI: answers(list, "KIWI"), files: files(list) }).toEqual({ ALPHA: 1, KIWI: 1, files: 1 });
+    // Nor does a turn start that has nothing left to answer. Only a failed turn whose answer was saved still gets its one automatic retry.
+    const idle = marker.endsWith("ANSWERED") ? expect.any(Number) : 0;
+    expect({ ALPHA: answers(list, "ALPHA"), KIWI: answers(list, "KIWI"), files: files(list), idle: answers(list, "nothing named") }).toEqual({ ALPHA: 1, KIWI: 1, files: 1, idle });
   }, 600_000);
 });

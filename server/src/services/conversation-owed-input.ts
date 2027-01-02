@@ -1,10 +1,10 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { authoredReportReplySql } from "./queued-comment-delivery.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
-import { fileTurnCompletedSql, isFileNoteSql, isWorkspaceReadyNoteSql, steeredReplyCoversSql } from "./steered-reply-coverage.js";
+import { fileTurnCompletedSql, isFileNoteSql, isWorkspaceReadyNoteSql, resumedRunSql, steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
  * can promise another turn. Correlated with the current issue/assignee; no
@@ -138,13 +138,15 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
               or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
             and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
               answer_run.context_snapshot->>'taskId') = reply.issue_id::text
-            -- The run's own note is no reply once a message has joined, unless the turn that prepared the file had completed before that.
+            -- The run's own note is no reply once a message has joined, or once a resumed turn broke off, unless the turn that prepared the file had completed before that.
             and not ((${isWorkspaceReadyNoteSql(sql`reply.presentation`)} or ${isFileNoteSql(sql`reply.metadata`)})
-              and exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+              and ((answer_run.status in ('failed', 'timed_out', 'interrupted', 'cancelled') and ${resumedRunSql({ companyId: sql`answer_run.company_id`, runId: sql`answer_run.id` })}
+                and not (${isFileNoteSql(sql`reply.metadata`)} and ${fileTurnCompletedSql({ companyId: sql`answer_run.company_id`, runId: sql`answer_run.id`, preparedAt: sql`reply.created_at` })}))
+              or exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
                   then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) joined
                 where joined.value->>'status' = 'acknowledged' and not (${isFileNoteSql(sql`reply.metadata`)}
                   and ${fileTurnCompletedSql({ companyId: sql`answer_run.company_id`, runId: sql`answer_run.id`, preparedAt: sql`reply.created_at`,
-                    before: sql`(joined.value->>'acknowledgedAt')::timestamptz` })})))
+                    before: sql`(joined.value->>'acknowledgedAt')::timestamptz` })}))))
             and (case
               -- The run's later presentation or receipts can be for the steer alone. Keep the opening's
               -- own reply from before the first ACK, unless that reply has its own exact attribution.
@@ -192,10 +194,11 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                     or (${openedRun} and coalesce(reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz, true)))), true)
                 and (answer_run.id is null or ${runReceived(sql`person.id::text`)}
                   or (not ${runReceived(null)} and ${personRequestedAfter()}))) end)
-            ${only ? sql`and not coalesce(answer_run.status = 'failed'
-              and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
+            ${only ? sql`and not coalesce(answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
               and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
-              and btrim(reply.body) ~ '^The .+ run (failed|stopped) before it completed[.]$', false)` : sql``}
+              and ((answer_run.status = 'failed' and btrim(reply.body) ~ '^The .+ run (failed|stopped) before it completed[.]$')
+                -- Nor are the last words that a resumed turn had written before it broke off.
+                or (answer_run.status in ('failed', 'timed_out', 'interrupted', 'cancelled') and ${resumedRunSql({ companyId: sql`answer_run.company_id`, runId: sql`answer_run.id` })})), false)` : sql``}
             and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
               then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
               where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = reply.id::text))
@@ -212,11 +215,20 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
 }
 
-/** A first-turn steer may leave its own opening unanswered. Name every opening message still owed, by the same per-message
+/** The chat person's messages that wait for a run of their own behind this one. */
+const waitingBehind = (run: { companyId: unknown; agentId: unknown; contextSnapshot: unknown }) => sql`${agentWakeupRequests.companyId} = ${run.companyId}
+  and ${agentWakeupRequests.agentId} = ${run.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.requestedByActorType} = 'user'
+  and ${agentWakeupRequests.payload}->>'issueId' = ${run.contextSnapshot}->>'issueId' and ${agentWakeupRequests.payload}->>'preDispatchInputOnly' is distinct from 'true'
+  and ${agentWakeupRequests.idempotencyKey} like 'conversation-comment:%'`;
+
+/** A first-turn steer may leave its own opening unanswered. So may a resumed turn that made the next message wait (resumedTurnOwesOpening) and then
+ * broke off: `waiting` is that message's wake. With nobody waiting, a failed turn keeps its opening for the person's Retry. Name every opening message still owed, by the same per-message
  * evidence as Retry, and never revive a different session, a Stop, or an ordinary task. */
 export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId: string, runId: string) {
   const [row] = await db.select({ issueId: issues.id, userId: issues.conversationUserId,
     commentId: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
+    waiting: sql<string | null>`(select ${agentWakeupRequests.id}::text from ${agentWakeupRequests} where ${waitingBehind(heartbeatRuns)}
+      and ${agentWakeupRequests.requestedByActorId} = ${issues.conversationUserId} order by ${agentWakeupRequests.requestedAt}, ${agentWakeupRequests.id} limit 1)`,
     context: heartbeatRuns.contextSnapshot })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
       eq(issues.conversationAgentId, heartbeatRuns.agentId),
@@ -227,17 +239,21 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
           and jsonb_array_length(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') > 0))`,
       sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
       sql`${heartbeatRuns.resultJson}->'personStop'->>'requestedAt' is null`,
-      sql`exists (select 1 from heartbeat_run_events en
+      sql`((${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted', 'cancelled') and ${resumedRunSql({ companyId: heartbeatRuns.companyId, runId: heartbeatRuns.id })}
+          and not exists (select 1 from heartbeat_runs planned where planned.company_id = ${heartbeatRuns.companyId} and planned.retry_of_run_id = ${heartbeatRuns.id}
+            and planned.scheduled_retry_at is not null and planned.status in ('scheduled_retry', 'queued', 'running'))
+          and exists (select 1 from ${agentWakeupRequests} where ${waitingBehind(heartbeatRuns)}))
+        or exists (select 1 from heartbeat_run_events en
         where en.company_id = ${heartbeatRuns.companyId} and en.run_id = ${heartbeatRuns.id} and en.event_type = 'item.started'
           and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
-          and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged')`));
+          and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged'))`));
   if (!row?.userId) return null;
   const context = row.context ?? {};
   const candidates = [row.commentId, context.wakeCommentIds, context.carriedQuestionCommentIds,
     readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: context })?.commentIds]
     .flat().filter((id): id is string => typeof id === "string" && isUuidLike(id));
   const commentIds = await unansweredHandedInputs(db, companyId, row.issueId, candidates);
-  return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds } : null;
+  return commentIds.length ? { issueId: row.issueId, userId: row.userId, waiting: row.waiting, commentIds } : null;
 }
 
 export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {

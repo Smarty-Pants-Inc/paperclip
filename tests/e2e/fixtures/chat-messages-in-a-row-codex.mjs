@@ -13,7 +13,8 @@
 // own register_deliverable tool and waits for KIWI. It answers the opening only if the steered text says that it is still open.
 // CHAT-ROWS-FILE-NOBODY does the same, but its final names nobody; CHAT-ROWS-FILE-FAILS ends without a final. A turn opened by
 // CHAT-ROWS-SERVER-LOST only works on: the test ends the server and the Runner under it. The product then goes on in the same run
-// with a second turn, and that one makes the file, waits for KIWI and answers only KIWI. Any other turn answers at once.
+// with a second turn, and that one makes the file, waits for KIWI and answers only KIWI. With CHAT-ROWS-SERVER-LOST-FAILS the second turn
+// makes the file, too, and fails once KIWI waits; with CHAT-ROWS-SERVER-LOST-ANSWERED it answers the opening before that. Any other turn answers at once.
 // CHAT_ROWS_HOLD_MS is only the longest a turn waits for the steers it expects.
 import { createHash, randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
@@ -130,9 +131,15 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     if (fileMode && !asked.filed) {
       current.mode = fileMode;
       // The resumed turn's input has no words of the opening: the test names them. SERVER-LOST-BOTH follows the line about the open message.
-      if (fileMode === "file-resumed") { current.opening = words(asked.opening); current.both = /LOST-BOTH/.test(asked.opening); }
+      if (fileMode === "file-resumed") { current.opening = words(asked.opening); current.both = /LOST-BOTH/.test(asked.opening); current.fails = /LOST-(FAILS|ANSWERED)/.test(asked.opening); current.answers = /LOST-ANSWERED/.test(asked.opening); }
       if (fileMode === "server-lost") return;
-      void handOverFile(current);
+      void handOverFile(current).then(async () => {
+        while (current.fails && turn === current && !(await ask("")).waiting) await new Promise((resolve) => setTimeout(resolve, 300));
+        if (current.fails) setTimeout(() => {
+          if (current.answers) message(current.id, `${current.id}:m1:b0`, `Reply ${current.id.slice(0, 6)}: ${current.opening.join(" + ")}`, "final_answer", { answers: [] });
+          complete(current, { status: "failed", error: { message: "The scripted provider failed." } });
+        }, 1500);
+      });
     }
     current.timer = setTimeout(() => finalize(current), current.mode === "short" ? 1500 : holdMs);
   } else if (method === "turn/steer") {

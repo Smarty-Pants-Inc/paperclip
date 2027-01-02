@@ -15,6 +15,10 @@ export const fileTurnCompletedSql = (input: { companyId: unknown; runId: unknown
     and turn_event.event_type in ('turn.submitted', 'turn.accepted', 'turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.interrupted')
   order by turn_event.seq limit 1), false)`;
 
+/** A run that goes on after its server was lost has a second turn. */
+export const resumedRunSql = (run: { companyId: unknown; runId: unknown }) => sql`(select count(distinct started.payload#>>'{prpEvent,turnId}') from heartbeat_run_events started
+  where started.company_id = ${run.companyId} and started.run_id = ${run.runId} and started.event_type = 'turn.started') > 1`;
+
 export const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
 
 /**
