@@ -71,7 +71,7 @@ jobs:
           [[ "$source" =~ ^[a-f0-9]{40}$ ]] || none 'No current tip for the target line.'
           where="$(gh api "$REPO/compare/$source...$tip?per_page=1" --jq .status)"
           [[ "$where" == identical || "$where" == behind ]] || none 'The first parent is not on the target line.'
-          printf 'pr=%s\ntip=%s\nline=%s\nsource=%s\n' "$pr" "$tip" "$line" "$source" >> "$GITHUB_OUTPUT"
+          printf 'pr=%s\ntip=%s\nmerge=%s\nline=%s\nsource=%s\n' "$pr" "$tip" "$merge" "$line" "$source" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.look.outputs.pr != ''
@@ -95,6 +95,7 @@ jobs:
           LINE: ${{ steps.look.outputs.line }}
           SOURCE: ${{ steps.look.outputs.source }}
           TIP: ${{ steps.look.outputs.tip }}
+          MERGE: ${{ steps.look.outputs.merge }}
           ENDED: ${{ github.event.workflow_run.conclusion }}
         run: |
           # Diagnostics can quote test output. Never interpret it as workflow commands.
