@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { heartbeatRuns, plugins, toolConnections } from "@paperclipai/db";
+import { agents, agentTaskSessions, heartbeatRuns, issues, plugins, toolConnections } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
 import { accessService } from "../services/access.js";
+import { lockAgentRuntimeEvents } from "../services/agent-runtime-locks.js";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { connectionServer, other, owner } from "./helpers/connection-wait.js";
+import { connectionServer, other, owner, type Account } from "./helpers/connection-wait.js";
 
 const connection = connectionServer();
 type Fixture = Awaited<ReturnType<typeof connection>>;
@@ -283,6 +284,23 @@ it("keeps the hold when somebody renames the connection at the same moment", asy
   expect(row).toMatchObject({ name: "Renamed", config: { aiWorkHold: { by: "Operator" }, ai: { provider: "anthropic" } } });
 }, 60_000);
 
+it("a lift and a change of the same account at the same moment don't block each other", async () => {
+  const f = await connection("LCK");
+  await f.settings({ onHold: true }).expect(200);
+  const [t] = await waiting(f, ["board"]);
+  let lift: Promise<request.Response>;
+  await f.db.transaction(async tx => {
+    // A sign-in takes its locks in this order.
+    await lockAgentRuntimeEvents(tx, f.companyId, { allActive: true });
+    lift = f.settings({ onHold: false }).then(response => response);
+    await f.inLine(1);
+    await tx.update(toolConnections).set({ updatedAt: new Date() }).where(eq(toolConnections.id, f.connectionId));
+  });
+  expect((await lift!).status).toBe(200);
+  await f.work();
+  expect(t!.turns()).toBe(1);
+}, 60_000);
+
 /** The plugin of a connection pool, and what saves a pool of these accounts. */
 async function poolPlugin(f: Fixture) {
   const pluginId = randomUUID(), pluginKey = `test.pool-router.${f.companyId}`, worker = "pool-router.mjs";
@@ -335,6 +353,127 @@ it("a pool with every account on hold gets a free one, and its waiting tasks go 
   expect(tied.turns()).toBe(1);
   expect((await tied.runs()).find(r => r.status === "scheduled_retry")).toMatchObject({ errorCode: "connection_on_hold", scheduledRetryAt: null });
 }, 120_000);
+
+const away = {
+  "signed out": { leave: (f: Fixture, a: Account) => request(f.app).delete(`/api/tool-connections/${a.connectionId}/grants/${a.grantId}`).expect(200),
+    back: (f: Fixture, a: Account) => f.account("Second", null, a.connectionId) },
+  "switched off": { leave: (f: Fixture, a: Account) => request(f.app).patch(`/api/tool-connections/${a.connectionId}`).send({ enabled: false }).expect(200),
+    back: (f: Fixture, a: Account) => request(f.app).patch(`/api/tool-connections/${a.connectionId}`).send({ enabled: true }).expect(200) },
+};
+const usedGrants = async (t: Work) => (await t.runs()).filter(r => r.status === "succeeded")
+  .map(r => (r.contextSnapshot?.aiConnection as { grantId?: string })?.grantId);
+
+it.each(["signed out", "switched off"] as const)("a pool's waiting tasks start on the account that was %s, once it is back", async how => {
+  const f = await connection(how === "signed out" ? "PBS" : "PBO"), second = await f.account("Second");
+  const poolId = await (await poolPlugin(f)).save([f, second]);
+  await away[how].leave(f, second);
+  await f.settings({ onHold: true }).expect(200);
+  const work = await waiting(f, ["board", "chat"], undefined, { mode: "router", connectionId: poolId });
+  await away[how].back(f, second);
+  await f.work();
+  expect(work.map(t => t.turns())).toEqual([1, 1]);
+  for (const t of work) expect(await usedGrants(t)).toEqual([second.grantId]);
+}, 90_000);
+
+it("a pool's waiting task starts on the other account when the one on hold is removed", async () => {
+  const f = await connection("PRM"), second = await f.account("Second");
+  const poolId = await (await poolPlugin(f)).save([f, second]);
+  await away["switched off"].leave(f, second);
+  await f.settings({ onHold: true }).expect(200);
+  const [t] = await waiting(f, ["board"], undefined, { mode: "router", connectionId: poolId });
+  // The other account is back, but nothing told the waiting task.
+  await f.db.update(toolConnections).set({ enabled: true }).where(eq(toolConnections.id, second.connectionId));
+  await request(f.app).delete(`/api/tool-connections/${f.connectionId}`).expect(200);
+  await f.work();
+  expect(await usedGrants(t!)).toEqual([second.grantId]);
+}, 60_000);
+
+it.each(["message", "Retry"])("a person's %s lets a pool's waiting task look at its accounts again, as often as they try", async action => {
+  const f = await connection(action === "message" ? "PMS" : "PRT"), second = await f.account("Second");
+  const poolId = await (await poolPlugin(f)).save([f, second]);
+  await away["switched off"].leave(f, second);
+  await f.settings({ onHold: true }).expect(200);
+  const [t] = await waiting(f, ["board"], undefined, { mode: "router", connectionId: poolId });
+  const ask = () => action === "message" ? t!.reply("Please go on") : t!.retry();
+  for (let i = 0; i < 3; ++i) {
+    await ask();
+    // Each look at the pool ends one run and begins a new wait.
+    await expect.poll(async () => {
+      await f.work(later());
+      const runs = await t!.runs(), wait = runs.find(r => r.status === "scheduled_retry");
+      return [runs.length, wait?.scheduledRetryAt, wait?.errorCode];
+    }, { timeout: 20_000 }).toEqual([i + 3, null, "connection_on_hold"]);
+  }
+  expect(t!.turns()).toBe(0);
+  await f.db.update(toolConnections).set({ enabled: true }).where(eq(toolConnections.id, second.connectionId));
+  await ask();
+  await expect.poll(async () => { await f.work(later()); return t!.turns(); }, { timeout: 20_000 }).toBe(1);
+  expect(await usedGrants(t!)).toEqual([second.grantId]);
+}, 90_000);
+
+it.each(["signed out", "switched off"] as const)("a pool's waiting task goes on waiting after a lift while every account is %s, and starts when one is back", async how => {
+  const f = await connection(how === "signed out" ? "PAS" : "PAO"), second = await f.account("Second");
+  const poolId = await (await poolPlugin(f)).save([f, second]);
+  for (const { connectionId } of [f, second]) await f.settings({ onHold: true }, connectionId).expect(200);
+  const work = await waiting(f, ["board", "chat"], undefined, { mode: "router", connectionId: poolId });
+  for (const account of [f, second]) await away[how].leave(f, account);
+  await f.settings({ onHold: false }).expect(200);
+  await f.work();
+  for (const t of work) {
+    expect(await t.settled()).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: null, error: expect.stringContaining("removed or disconnected") });
+    expect((await request(f.app).get(`/api/issues/${t.issueId}`).expect(200)).body.status).toBe("in_progress");
+    expect(await t.shown()).toMatchObject({ canRetry: false, setupWait: { state: "waiting" } });
+  }
+  // The other one is still on hold: its sign-in alone starts nothing.
+  await away[how].back(f, second);
+  await f.work(later());
+  expect(work.map(t => t.turns())).toEqual([0, 0]);
+  await away[how].back(f, f);
+  await f.work();
+  expect(work.map(t => t.turns())).toEqual([1, 1]);
+  for (const t of work) expect(await usedGrants(t)).toEqual([f.grantId]);
+}, 90_000);
+
+it("an assignment to an agent that had its conversation outside the pool still starts after a lift", async () => {
+  const f = await connection("PNW"), [second, third] = [await f.account("Second"), await f.account("Third")];
+  const t = await f.task("board");
+  await t.dispatch();
+  await f.work();
+  await f.db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: t.agentId, adapterType: "claude_local", taskKey: t.issueId, lastRunId: (await t.runs())[0]!.id,
+    sessionDisplayId: "earlier", sessionParamsJson: { sessionId: "earlier", paperclipAiCredentialIdentity: `${f.grantId}:earlier` } });
+  const poolId = await (await poolPlugin(f)).save([second, third]);
+  await f.db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true }, aiConnection: { mode: "router", connectionId: poolId } } }).where(eq(agents.id, t.agentId));
+  await f.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+  for (const { connectionId } of [second, third]) await f.settings({ onHold: true }, connectionId).expect(200);
+  await t.dispatch();
+  await expect.poll(async () => (await t.runs()).find(r => r.status === "scheduled_retry")).toMatchObject({ scheduledRetryAt: null, errorCode: "connection_on_hold" });
+  // It isn't tied to the first account of the pool either.
+  await request(f.app).delete(`/api/tool-connections/${second.connectionId}`).expect(200);
+  await f.settings({ onHold: false }, third.connectionId).expect(200);
+  await f.work();
+  expect((await usedGrants(t)).sort()).toEqual([f.grantId, third.grantId].sort());
+}, 60_000);
+
+it("an account of the pool that comes back at the moment when a task begins to wait is not missed", async () => {
+  const f = await connection("PRB"), second = await f.account("Second");
+  const poolId = await (await poolPlugin(f)).save([f, second]);
+  await away["switched off"].leave(f, second);
+  await f.settings({ onHold: true }).expect(200);
+  const t = await f.task("board", undefined, { mode: "router", connectionId: poolId });
+  let back: Promise<unknown>;
+  await f.db.transaction(async tx => {
+    await tx.select().from(toolConnections).where(eq(toolConnections.id, second.connectionId)).for("update");
+    back = away["switched off"].back(f, second).then(response => response);
+    await f.inLine(1);
+    // The task has looked at the pool without this account, and saves its wait after the account is back.
+    await t.dispatch();
+    await f.inLine(2);
+  });
+  await back!;
+  await f.heartbeat.drainActiveRunExecutions();
+  await f.work();
+  expect(t.turns()).toBe(1);
+}, 60_000);
 
 it("an edit of the pool at the moment when a task begins to wait is not missed", async () => {
   const f = await connection("PRC");

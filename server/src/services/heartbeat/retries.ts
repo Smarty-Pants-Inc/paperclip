@@ -1410,7 +1410,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
         // A lift that wins this lock cannot miss a late receipt. A lift
         // that loses it sees the committed receipt in the batch.
-        // So does an edit of the pool that this run could take another account from.
+        // So does a change of the pool that this run could take another account from, or of any account in it.
         const pool = connectionWait?.pool;
         const connections = connectionWait ? await lockConnections(tx as unknown as Db, run.companyId, [...connectionWait.connectionIds, ...(pool ? [pool.id] : [])]) : [];
         const scheduledRun = await tx
@@ -1449,7 +1449,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
         if (issueId) await answerCustody.inherit(tx, { companyId: run.companyId, issueId, agentId: run.agentId, runId: scheduledRun.id }, run.id);
         const accounts = connections.filter(({ id }) => id !== pool?.id);
-        const waited = pool && await poolChanged(tx as unknown as Db, run.companyId, pool) ? connections.find(({ id }) => id === pool.id)
+        const waited = pool ? await poolChanged(tx as unknown as Db, run.companyId, pool) ? connections.find(({ id }) => id === pool.id) : undefined
           : accounts.find(({ config }) => !workWaits(config, connectionWait?.grantId)) ?? accounts[0];
         if (waited) await settleConnectionWork(tx as unknown as Db, run.companyId, waited, scheduledRun.id);
         await tx

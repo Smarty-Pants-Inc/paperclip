@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { agents, aiConnectionPools, aiProviderDefaults, authUsers, connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
+import { lockAgentRuntimeEvents } from "../agent-runtime-locks.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 
@@ -16,7 +17,8 @@ export type AccountWait = { open: true; id: string; since: number; next: number;
 export type ConnectionWait = {
   connectionIds: string[];
   grantId?: string;
-  pool?: { id: string; revision: number };
+  /** Not tied to one account yet. `open` are the accounts that could work when the run looked, and still didn't suit it. */
+  pool?: { id: string; revision: number; open: string[] };
   pin?: { poolId: string; grantId: string };
 };
 
@@ -94,9 +96,10 @@ export async function boundAccount(db: Db, companyId: string, userId: string | n
 }
 
 /** Replies and Retry can try a live refused account, never an unchanged
- * manual hold or disconnected grant. A changed binding must be rechecked. */
+ * manual hold or disconnected grant. A changed binding must be rechecked,
+ * and a pool may have another account by now: it decides when the run starts. */
 export const keepConnectionWait = () => sql`(${heartbeatRuns.errorCode} is not distinct from 'connection_on_hold'
-  and ${sameConnectionWait()})`;
+  and ${heartbeatRuns.resultJson} #> '{connectionWait,pool}' is null and ${sameConnectionWait()})`;
 
 /** Orders a hold or a lift against the runs that begin to wait: whoever comes second sees what the first one wrote. */
 export async function lockConnections(tx: Db, companyId: string, connectionIds: string[]) {
@@ -123,8 +126,8 @@ export async function accountActive(db: Db, companyId: string, grantId: string) 
 }
 
 // Publish the earliest new deadline through the same transaction, never a local timer. An answer frees the work of its own
-// account, and a lift the work of every account that isn't refused.
-export async function releaseConnectionWork(tx: Db, companyId: string, connectionId: string, grantId?: string) {
+// account, and a lift the work of every account that isn't refused. `untied` is only the work that can take another account of its pool.
+export async function releaseConnectionWork(tx: Db, companyId: string, connectionId: string, grantId?: string, untied = false) {
   await notifyScheduledRetryDispatch(tx, { companyId });
   await tx.execute(sql`
     with waiting as (
@@ -132,6 +135,7 @@ export async function releaseConnectionWork(tx: Db, companyId: string, connectio
       from heartbeat_runs r left join issues i on i.company_id = r.company_id and i.id = r.issue_id
       where ${waitsFor(companyId, connectionId)} and r.scheduled_retry_at is null and ${accountThere}
         and ${grantId ? sql`r.result_json #>> '{connectionWait,grantId}' = ${grantId}` : sql`r.error_code is distinct from 'account_refused_wait'`}
+        ${untied ? sql`and r.result_json #> '{connectionWait,pool}' is not null` : sql``}
     ), releases as (
       select id, now() + (ordinal / ${connectionPacing.perMinute}) * interval '1 minute' as due from waiting
     )
@@ -165,14 +169,28 @@ export async function accountChanged(tx: Db, companyId: string, connectionId: st
   const [connection] = await lockConnections(tx, companyId, [connectionId]);
   if (!connection) return;
   if (connection.config.aiRefusals) await signalAccounts(tx, companyId);
+  // Whatever changed, a task that isn't tied to this account asks its pool again, also while this one stays on hold.
+  if (workHold(connection.config)) await releaseConnectionWork(tx, companyId, connectionId, undefined, true);
   await settleConnectionWork(tx, companyId, connection);
 }
 
-/** Whether somebody has edited the pool since this run looked at its accounts. */
+/** The accounts of a pool that could work now: signed in, switched on and not on hold. */
+export async function openAccounts(db: Db, companyId: string, members: { binding: { connectionId: string; grantId: string } }[]) {
+  const connections = await readConnections(db, companyId, members.map(({ binding }) => binding.connectionId));
+  const open: string[] = [];
+  for (const { binding: { connectionId, grantId } } of members) {
+    const config = connections.get(connectionId);
+    if (config && !workHold(config) && await accountActive(db, companyId, grantId)) open.push(grantId);
+  }
+  return open;
+}
+
+/** Whether somebody has edited the pool since this run looked at its accounts, or one of them came back. The caller has locked them. */
 export async function poolChanged(tx: Db, companyId: string, pool: NonNullable<ConnectionWait["pool"]>) {
   const [saved] = await tx.select({ revision: aiConnectionPools.revision, config: aiConnectionPools.config }).from(aiConnectionPools)
     .where(and(eq(aiConnectionPools.companyId, companyId), eq(aiConnectionPools.id, pool.id)));
-  return Boolean(saved?.config.enabled) && saved!.revision !== pool.revision;
+  if (!saved?.config.enabled) return false;
+  return saved.revision !== pool.revision || (await openAccounts(tx, companyId, saved.config.members)).some(grantId => !pool.open.includes(grantId));
 }
 
 export async function setWorkHold(db: Db, companyId: string, connectionId: string, enabled: boolean,
@@ -183,6 +201,8 @@ export async function setWorkHold(db: Db, companyId: string, connectionId: strin
   const hold = { since: new Date().toISOString(), by: actor?.name || (agentId ? "an agent" : "an operator") };
   await db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
+    // In the same order as a sign-in, so that the two can't block each other.
+    await lockAgentRuntimeEvents(tx, companyId, { allActive: true });
     const [row] = await lockConnections(tx, companyId, [connectionId]);
     if (!row || Boolean(row.config.aiWorkHold) === enabled) return;
     // What an account answered under the hold doesn't count. After the lift one task tests it, as before.

@@ -3649,7 +3649,9 @@ export function heartbeatService(
             overrides: issueAssigneeOverrides?.adapterConfig ?? {},
             existingGrantId: typeof savedIdentity === "string" ? savedIdentity.split(":")[0] : undefined,
             requireExisting: Boolean(taskSession?.sessionDisplayId) && !assignedToAnother && !shouldResetTaskSessionForWake(context),
-            mayStartAnew: context.wakeReason === "issue_assigned",
+            // Work that waited for any account of its pool was allowed to begin one before the wait.
+            mayStartAnew: context.wakeReason === "issue_assigned" || Boolean(parseObject(run.resultJson?.connectionWait).pool),
+            hasWaited: Boolean(run.resultJson?.connectionWait),
             persisted: routerHasPersistedInput ? context.aiRouterSelection as AiConnectionRouterSelection | undefined : undefined,
           });
           aiBinding = selection.binding;

@@ -7,7 +7,7 @@ import { isCodexLocalKnownModel, codexLocalReasoningEffortsForModel } from "@pap
 import { models as claudeModels, claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
 import { models as grokModels, grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
 import { aiConnectionService } from "./ai-connections.js";
-import { holdMessage, readConnections, releaseConnectionWork, workHold, type ConnectionWait } from "./heartbeat/connection-wait.js";
+import { ACCOUNT_GONE_MESSAGE, accountActive, holdMessage, openAccounts, readConnections, releaseConnectionWork, workHold, type ConnectionWait } from "./heartbeat/connection-wait.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { logActivity } from "./activity-log.js";
 import { forbidden, notFound, conflict, unprocessable } from "../errors.js";
@@ -25,7 +25,7 @@ export class AiConnectionPoolExhausted extends Error {
   constructor(readonly retryAt: string, readonly poolId: string) { super("All eligible pool accounts are over their usage limit. Waiting for usage to reset."); }
 }
 
-/** Every account that this task could use is on hold. */
+/** Every account that this task could use is on hold, or signed out while it waited. */
 export class AiConnectionPoolOnHold extends Error {
   constructor(readonly wait: ConnectionWait, message: string) { super(message); }
 }
@@ -234,7 +234,7 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
     } finally { if (timer) clearTimeout(timer); }
   }
 
-  async function resolve(input: { companyId: string; poolId: string; agentId: string; userId: string | null; adapterType: string; taskKey: string; overrides?: Record<string, unknown>; existingGrantId?: string; requireExisting?: boolean; mayStartAnew?: boolean; persisted?: AiConnectionRouterSelection }) {
+  async function resolve(input: { companyId: string; poolId: string; agentId: string; userId: string | null; adapterType: string; taskKey: string; overrides?: Record<string, unknown>; existingGrantId?: string; requireExisting?: boolean; mayStartAnew?: boolean; hasWaited?: boolean; persisted?: AiConnectionRouterSelection }) {
     const pinWhere = and(eq(aiConnectionTaskPins.companyId, input.companyId), eq(aiConnectionTaskPins.poolId, input.poolId), eq(aiConnectionTaskPins.agentId, input.agentId), eq(aiConnectionTaskPins.taskKey, input.taskKey));
     const validateSelection = async (selection: AiConnectionRouterSelection, client = db) => aiConnectionService(client).select({ companyId: input.companyId, agentId: input.agentId, userId: input.userId, adapterType: input.adapterType, binding: selection.binding, model: selection.runtimeConfig.model, runnerProvider: selection.runtimeConfig.provider, acpxAgent: selection.runtimeConfig.acpxAgent });
     if (input.persisted) {
@@ -262,6 +262,9 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       const pool: AiConnectionPool = { ...row.config, id: row.id, companyId: row.companyId, pluginKey: row.pluginKey, revision: row.revision };
       const deadline = Date.now() + 15_000;
       const candidates: AiConnectionRouterRequest["candidates"] = [];
+      // Read before the accounts are checked: one that comes back meanwhile is then seen when the wait is saved.
+      const open = pin ? [] : await openAccounts(db, input.companyId, pool.members);
+      let tied = Boolean(pin);
       for (const member of pin ? [pin.member] : pool.members) {
         try {
           const effective = poolMemberRuntimeConfig(member, input.adapterType, input.overrides);
@@ -275,15 +278,21 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
         // Fork: another account is another conversation. An assignment may begin one; a message has to ask for it.
         if (!existing && !input.mayStartAnew) throw unprocessable("Reset this task session before adopting the connection pool");
         if (existing) candidates.splice(0, candidates.length, existing);
+        tied = Boolean(existing);
       }
+      const poolWait = { connectionIds: [...new Set(pool.members.map(({ binding }) => binding.connectionId))], pool: { id: row.id, revision: row.revision, open } };
       // The pool passes over an account on hold. A task that is tied to one waits, and so does one that finds no other.
       const connections = await readConnections(db, input.companyId, candidates.map(({ member }) => member.binding.connectionId));
       const holdOn = ({ member }: (typeof candidates)[number]) => workHold(connections.get(member.binding.connectionId) ?? {});
       const free = candidates.filter(candidate => !holdOn(candidate));
-      if (candidates.length > 0 && free.length === 0) throw new AiConnectionPoolOnHold({ connectionIds: [...connections.keys()],
-        ...(pin || input.requireExisting
-          ? { pin: { poolId: row.id, grantId: candidates[0]!.member.binding.grantId } }
-          : { pool: { id: row.id, revision: row.revision } }) }, holdMessage(holdOn(candidates[0]!)!));
+      if (candidates.length > 0 && free.length === 0) throw new AiConnectionPoolOnHold(tied
+        ? { connectionIds: [...connections.keys()], pin: { poolId: row.id, grantId: candidates[0]!.member.binding.grantId } }
+        : poolWait, holdMessage(holdOn(candidates[0]!)!));
+      // A task that has waited goes on waiting until somebody signs in again. Starting it now would only block it.
+      if (candidates.length === 0 && input.hasWaited
+        && (await Promise.all(pool.members.map(({ binding }) => accountActive(db, input.companyId, binding.grantId)))).includes(false)) {
+        throw new AiConnectionPoolOnHold(poolWait, ACCOUNT_GONE_MESSAGE);
+      }
       candidates.splice(0, candidates.length, ...free);
       if (pool.mode === "usage_aware" && input.userId) {
         // At most four provider calls at once; the shared deadline bounds the whole pool.

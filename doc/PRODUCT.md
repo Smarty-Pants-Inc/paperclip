@@ -609,7 +609,8 @@ replies and retries, keeps waiting until the agent has another account or this o
 is connected again. A connection pool passes over an account on hold. A task pinned
 to that account keeps its place through a disconnection and resumes on the same
 account after reconnection and lift. Other tasks of a pool look at its accounts
-again when somebody edits it.
+again when somebody edits it, when any of its accounts changes, and after a person's
+message or Retry. If no account of the pool is signed in by then, they go on waiting.
 **Lift hold** needs no running agent; it schedules waiting chats first, then tasks, in
 groups of ten per minute.
 
