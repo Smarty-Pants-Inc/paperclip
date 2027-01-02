@@ -64,7 +64,7 @@ if (process.env.SERVER_PROCESS_SHARES_WORK) {
 
 type Comment = { owner: string; companyId: string; issueId: string; body: string };
 type Press = Parameters<ReturnType<typeof createQueuedCommentQueue>["steerQueuedComment"]>;
-process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true } | { ask: number; recover: true } | { ask: number; works: true }) => {
+process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true } | { ask: number; recover: true } | { ask: number; works: true } | { ask: number; releasesWaiting: string }) => {
   if ("beginSharing" in message || "endSharing" in message || "reply" in message) return;
   void (async () => {
     if ("drain" in message) return heartbeat.drainActiveRunExecutions();
@@ -80,6 +80,7 @@ process.on("message", (message: { beginSharing: boolean } | { endSharing: boolea
       return;
     }
     if ("takesOver" in message) await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    else if ("releasesWaiting" in message) await heartbeat.resumeDeferredExecutionReceipts({ companyId: message.releasesWaiting });
     else if (!message.wake) return void await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
     else await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();
