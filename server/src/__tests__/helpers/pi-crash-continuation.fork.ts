@@ -34,7 +34,7 @@ export function piConversationFixture(externalRunner?: ExternalRunner, beforeFir
   // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
   let leave: (() => Promise<void>) | null = null;
   afterEach(async () => { await leave?.(); leave = null; });
-  async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
+  async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault, initialModel = "example/model") {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     if (crossProcessWorkEnabled()) leave ??= await joinSplitServers(db, temporary.connectionString);
@@ -107,6 +107,12 @@ createInterface({input:process.stdin}).on('line', line => {
   if (method === 'thread/start' || method === 'thread/resume') {
     appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
     appendFileSync(${JSON.stringify(asked)}, params.model + '\\n');
+    if (refused.startupMessage) {
+      const providerFailure = { schema: 'paperclip.provider-failure.v1', provider: 'pi_rpc', phase: 'startup',
+        category: 'model_unavailable', retryability: 'requires_action', message: refused.startupMessage };
+      process.stdout.write(JSON.stringify({ id, error: { code: -32000, message: refused.startupMessage, data: { providerFailure } } })+'\\n');
+      return;
+    }
     if (method === 'thread/resume') {
       const fault = readFileSync(${JSON.stringify(mode)}, 'utf8');
       if (fault === 'timeout') return;
@@ -131,7 +137,7 @@ child.on('exit', code => process.exit(code ?? 0));
     await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
     const model = duringCrash?.startsWith("compact") ? models.map(m => `openai/${m.id}`).find(model => contextCompactionSupport({
-      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model } }).supported) : "example/model";
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model } }).supported) : initialModel;
     if (!model) throw new Error("No catalog model supports Pi compaction");
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "pi_rpc", model, lifecycleMode: warm ? "warm" : "per_turn", ...(warm ? { idleTimeoutMs: 120_000 } : {}) },
@@ -306,7 +312,7 @@ child.on('exit', code => process.exit(code ?? 0));
       resume: `thread/resume:${checkpoint.sessionId}`, drain, runs, edits, root, calls, turns, mode, wake,
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n"), earlyPass: () => earlyPass,
       /** What the provider says of the refusal, and the calls a refused turn finishes first. */
-      refusing: (how: { category?: string; answeredBy?: string; calls?: string[]; turnId?: string }) => writeFile(refusal, JSON.stringify(how)),
+      refusing: (how: { category?: string; answeredBy?: string; calls?: string[]; turnId?: string; startupMessage?: string }) => writeFile(refusal, JSON.stringify(how)),
       /** The message of each turn. */
       inputs: async () => (await readFile(inputs, "utf8")).trim().split("\n"),
       /** The model each start of the Pi program was asked for. */

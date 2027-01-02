@@ -69,6 +69,35 @@ describeEmbeddedPostgres("another model after a refused turn, with the real Runn
     } finally { gateway.close(); }
   });
 
+  realProcessIt.each(["saved", "new", "unrelated"])("shows only Pi's own catalog explanation at startup: %s", async kind => {
+    const model = "paperclip/claude-sonnet-4-6";
+    const t = await open(undefined, false, false, undefined, model);
+    if (kind === "new") await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+    const detail = `pi_model_not_in_catalog: model set '${model}', routed as 'openai/claude-sonnet-4-6'`;
+    const message = `pi_startup_refused: pi_model_unavailable: model not available; ${detail}`;
+    await t.refusing({ startupMessage: kind === "unrelated" ? message + " extra upstream words" : message });
+    t.edits.refusedModel = model;
+    // A refused open has no session to suspend. Read the run after the driver's own close, not a second fixture close.
+    await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId } });
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+    const failed = (await t.runs()).at(-1)!;
+    expect(failed.status, failed.error ?? "refused start").toBe("failed");
+    expect((await t.opens()).at(-1)).toBe(kind === "new" ? "thread/start:-" : t.resume);
+    if (kind === "new") {
+      expect(failed.errorCode).toBe("provider_session_open_rejected");
+      expect(failed.error).toContain("Provider request failed");
+    } else {
+      expect(failed.errorCode).toBe("native_provider_model_rejected");
+      expect(failed.nativeSessionId).toBe(t.first.nativeSessionId);
+      expect(failed.error).toContain("native_session_recovery_failed: Pi refused the selected model");
+    }
+    expect(failed.error).not.toContain("extra upstream words");
+    if (kind === "unrelated") expect(failed.error).not.toContain(detail);
+    else expect(failed.error).toContain(detail);
+  });
+
   /** One answered turn, then an agent whose model refuses every text. */
   const refusedTask = async (how: { category?: string; answeredBy?: string; calls?: string[] }) => {
     const t = await open();

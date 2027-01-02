@@ -13757,6 +13757,20 @@ export { nativeProviderUsageLimitFromEvent };
  * reason never show the Runner's command JSON; the raw text stays in the
  * recovery history's stderr tail for diagnostics.
  */
+// Pi checks its managed catalog locally, before any provider request. Reconstruct only that
+// diagnostic from the selected model and a known route, never from free-form upstream text.
+function piCatalogRefusal(provider: NativeExecutionInput["provider"], failure: ProviderFailure | null): string {
+  if (provider.kind !== "pi_rpc" || failure?.provider !== "pi_rpc" || failure.phase !== "startup" ||
+      failure.category !== "model_unavailable" || failure.retryability !== "requires_action" ||
+      !/^paperclip\/[a-zA-Z0-9._+/-]{1,160}$/.test(provider.model)) return "";
+  const id = provider.model.slice("paperclip/".length);
+  for (const route of ["openai", "anthropic", "paperclip-chat"]) {
+    const detail = `pi_model_not_in_catalog: model set '${provider.model}', routed as '${route}/${id}'`;
+    if (failure.message === `pi_startup_refused: pi_model_unavailable: model not available; ${detail}`) return `; ${detail}`;
+  }
+  return "";
+}
+
 export function nativeStartupFailureMessage(
   sourceFailureCode: string,
   originalMessage: string,
@@ -21387,8 +21401,9 @@ async function executePaperclipNativeSessionAttempt(
         error instanceof Error ? error.message : String(error),
       ).slice(0, 2_000);
       const turnStartRefusal = sourceFailureCode === NATIVE_TURN_START_REFUSED ? nativeTurnStartRefusalMessage(error) : null;
+      const catalogDetail = piCatalogRefusal(input.execution.provider, providerFailure ?? recoveryProviderFailure);
       const message = turnStartRefusal ?? nativeStartupFailureMessage(sourceFailureCode,
-        redactOutputText(attemptFailure.message).slice(0, 2_000), providerFailure);
+        redactOutputText(attemptFailure.message + catalogDetail).slice(0, 2_000), providerFailure);
       // The stderr tail keeps the error that ended the attempt for diagnostics.
       const sanitizedStderrTail = originalMessage.slice(-4_096);
       const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
