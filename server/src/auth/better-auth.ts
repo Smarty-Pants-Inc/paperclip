@@ -1,7 +1,8 @@
 import type { Request, RequestHandler } from "express";
 import type { IncomingHttpHeaders } from "node:http";
 import { isIP } from "node:net";
-import { betterAuth, type Auth } from "better-auth";
+import { betterAuth, type Auth, type BetterAuthOptions } from "better-auth";
+import { createOidcSignIn } from "./oidc-sign-in.js";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { toNodeHandler } from "better-auth/node";
 import type { Db } from "@paperclipai/db";
@@ -13,6 +14,7 @@ import {
 } from "@paperclipai/db";
 import type { Config } from "../config.js";
 import { isPasswordAuthDisabled } from "./password-auth-policy.js";
+import { activeOidc, ALL_PROVIDER_TOKENS_NULL, refuseUserCreateFromProviderSignIn } from "./oidc-domain.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
 import {
   prepareAuthMutationInvalidation,
@@ -38,7 +40,7 @@ export type { BetterAuthSessionResult, BetterAuthSessionUser };
 
 type BetterAuthHandlerTarget = Extract<Parameters<typeof toNodeHandler>[0], { handler: Auth["handler"] }>;
 
-type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver;
+type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver & Pick<Auth, "options" | "$context">;
 
 const AUTH_COOKIE_PREFIX_FALLBACK = "default";
 const AUTH_COOKIE_PREFIX_INVALID_SEGMENTS_RE = /[^a-zA-Z0-9_-]+/g;
@@ -289,6 +291,8 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       "For local development, set BETTER_AUTH_SECRET=paperclip-dev-secret in your .env file.",
     );
   }
+  const oidc = activeOidc(config);
+  const signIn = oidc && createOidcSignIn(db, oidc, publicUrl);
   const disableSecureCookies = shouldDisableSecureAuthCookies({
     deploymentMode: config.deploymentMode,
     deploymentExposure: config.deploymentExposure,
@@ -297,7 +301,7 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     publicUrl,
   });
 
-  const authConfig = {
+  const authConfig: BetterAuthOptions = {
     baseURL: baseUrl,
     secret,
     trustedOrigins,
@@ -312,16 +316,25 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     }),
     account: {
       additionalFields: {
-        issuer: { type: "string" as const, required: false, input: false, returned: false },
+        issuer: { type: "string", required: false, input: false, returned: false },
       },
+      ...(oidc ? { accountLinking: { enabled: false, disableImplicitLinking: true }, updateAccountOnSignIn: false } : {}),
     },
+    ...(signIn ? { hooks: signIn.hooks } : {}),
     databaseHooks: {
+      ...(oidc ? { user: { create: { before: refuseUserCreateFromProviderSignIn } } } : {}),
       account: {
         create: {
-          before: async (account: { providerId: string; issuer?: unknown }) => ({
-            data: { ...account, issuer: legacyAccountIssuerForCreate(account) },
-          }),
+          before: async (account, context) => {
+            if (oidc && account.providerId === oidc.providerId && context?.path !== "/sign-in/email") return false;
+            return { data: { ...account, issuer: legacyAccountIssuerForCreate(account) } };
+          },
         },
+        ...(oidc ? {
+          update: {
+            before: async (account: object) => ({ data: { ...account, ...ALL_PROVIDER_TOKENS_NULL } }),
+          },
+        } : {}),
       },
     },
     emailAndPassword: {
@@ -359,11 +372,13 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       : {}),
   };
 
+  if (signIn) authConfig.plugins = [...(authConfig.plugins ?? []), signIn.plugin];
+
   if (!baseUrl) {
-    delete (authConfig as { baseURL?: string }).baseURL;
+    delete authConfig.baseURL;
   }
 
-  const sessionCookieNames = sessionCookieNamesForPrefix(authConfig.advanced.cookiePrefix);
+  const sessionCookieNames = sessionCookieNamesForPrefix(deriveAuthCookiePrefix());
   const defaultAuth = betterAuth(authConfig);
   const supportsManagedLoopbackAuth = Boolean(
     !disableSecureCookies &&
@@ -392,6 +407,8 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
   };
 
   const compositeAuth: BetterAuthInstance = {
+    options: defaultAuth.options,
+    $context: defaultAuth.$context,
     handler: (request) => {
       const auth = shouldDisableSecureAuthCookies({
         ...cookieSecurityInput,

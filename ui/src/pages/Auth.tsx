@@ -54,10 +54,14 @@ export function AuthPage() {
     if (session) clearCloudSignInAttempt();
   }, [session]);
 
+  const oidc = healthQuery.data?.oidc;
+  const sso = oidc ? searchParams.get("sso") : null;
+  const connecting = sso === "connect";
+
   const mutation = useMutation({
     mutationFn: async () => {
       if (mode === "sign_in") {
-        await authApi.signInEmail({ email: email.trim(), password });
+        await authApi.signInEmail({ email: email.trim(), password }, connecting);
         return;
       }
       await authApi.signUpEmail({
@@ -75,6 +79,13 @@ export function AuthPage() {
     },
     onError: (err) => {
       setError(describeError(err).body);
+    },
+  });
+
+  const oidcMutation = useMutation({
+    mutationFn: (providerId: string) => authApi.signInOidc({ providerId, callbackURL: nextPath }),
+    onError: () => {
+      setError(`${oidc?.displayName} sign-in is unavailable. Try again or use your email and password.`);
     },
   });
 
@@ -128,9 +139,13 @@ export function AuthPage() {
             {mode === "sign_in" ? "Sign in to Paperclip" : "Create your Paperclip account"}
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {mode === "sign_in"
-              ? "Use your email and password to access this instance."
-              : "Create an account for this instance. Email confirmation is not required in v1."}
+            {connecting
+              ? `To connect ${oidc?.displayName}, enter the same email and your Paperclip password once. Next time you can sign in with ${oidc?.displayName} alone.`
+              : oidc
+                ? `Use your email and password or sign in with ${oidc.displayName}.`
+                : mode === "sign_in"
+                  ? "Use your email and password to access this instance."
+                  : "Create an account for this instance. Email confirmation is not required in v1."}
           </p>
 
           <form
@@ -198,6 +213,16 @@ export function AuthPage() {
                 aria-describedby={error ? errorId : undefined}
               />
             </div>
+            {sso === "invite" && !error && (
+              <p role="alert" className="text-xs text-destructive">
+                Open your invitation link first and create your account there. After that you can sign in with {oidc?.displayName}.
+              </p>
+            )}
+            {sso === "refused" && !error && (
+              <p role="alert" className="text-xs text-destructive">
+                {oidc?.displayName} could not sign you in. Try your organization’s account or use your email and password.
+              </p>
+            )}
             {error && (
               <p id={errorId} role="alert" className="text-xs text-destructive">
                 {error}
@@ -211,25 +236,45 @@ export function AuthPage() {
             >
               {mutation.isPending
                 ? "Working…"
-                : mode === "sign_in"
-                  ? "Sign In"
-                  : "Create Account"}
+                : connecting
+                  ? `Sign in and connect ${oidc?.displayName}`
+                  : mode === "sign_in"
+                    ? "Sign In"
+                    : "Create Account"}
             </Button>
           </form>
 
-          <div className="mt-5 text-sm text-muted-foreground">
-            {mode === "sign_in" ? "Need an account?" : "Already have an account?"}{" "}
-            <button
+          {connecting ? (
+            <Button asChild variant="outline" className="mt-3 w-full">
+              <a href={`/auth?next=${encodeURIComponent(nextPath)}`}>Back to sign in</a>
+            </Button>
+          ) : oidc && mode === "sign_in" && (
+            <Button
               type="button"
-              className="font-medium text-foreground underline underline-offset-2"
-              onClick={() => {
-                setError(null);
-                setMode(mode === "sign_in" ? "sign_up" : "sign_in");
-              }}
+              variant="outline"
+              className="mt-3 w-full"
+              disabled={mutation.isPending || oidcMutation.isPending}
+              onClick={() => oidcMutation.mutate(oidc.providerId)}
             >
-              {mode === "sign_in" ? "Create one" : "Sign in"}
-            </button>
-          </div>
+              Sign in with {oidc.displayName}
+            </Button>
+          )}
+
+          {!oidc && (
+            <div className="mt-5 text-sm text-muted-foreground">
+              {mode === "sign_in" ? "Need an account?" : "Already have an account?"}{" "}
+              <button
+                type="button"
+                className="font-medium text-foreground underline underline-offset-2"
+                onClick={() => {
+                  setError(null);
+                  setMode(mode === "sign_in" ? "sign_up" : "sign_in");
+                }}
+              >
+                {mode === "sign_in" ? "Create one" : "Sign in"}
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

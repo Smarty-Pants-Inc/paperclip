@@ -124,13 +124,13 @@ function logAuthHttpError(method: string, path: string, status: number, statusTe
   });
 }
 
-async function authPost(path: string, body: Record<string, unknown>): Promise<unknown> {
+async function authPost(path: string, body: Record<string, unknown>, headers?: Record<string, string>): Promise<unknown> {
   let res: Response;
   try {
     res = await fetch(`/api/auth${path}`, {
       method: "POST",
       credentials: "include",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
     });
   } catch (networkError) {
@@ -191,8 +191,8 @@ export const authApi = {
     return nested;
   },
 
-  signInEmail: async (input: { email: string; password: string }) => {
-    await authPost("/sign-in/email", input);
+  signInEmail: async (input: { email: string; password: string }, linkOidc = false) => {
+    await authPost("/sign-in/email", input, linkOidc ? { "X-Paperclip-Link-OIDC": "true" } : undefined);
   },
 
   /** The auth library's own route: the signed-in person changes their password. */
@@ -207,6 +207,18 @@ export const authApi = {
 
   signUpEmail: async (input: { name: string; email: string; password: string }) => {
     await authPost("/sign-up/email", input);
+  },
+
+  signInOidc: async (input: { providerId: string; callbackURL: string }) => {
+    const payload = await authPost("/sign-in/social", {
+      provider: input.providerId,
+      callbackURL: input.callbackURL,
+      // A refused person comes back to the sign-in page.
+      errorCallbackURL: "/auth?sso=refused",
+    });
+    const url = (payload as { url?: unknown } | null)?.url;
+    if (typeof url !== "string") throw new Error("Single sign-on is unavailable");
+    window.location.assign(url);
   },
 
   getProfile: async (): Promise<CurrentUserProfile> => {

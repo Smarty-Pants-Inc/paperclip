@@ -1,5 +1,6 @@
 // First: the 1Password provider's token leaves the environment before the server starts any process.
 import "./secrets/onepassword-token-startup.js";
+import { activeOidc } from "./auth/oidc-domain.js";
 import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
 import { takeOnePasswordProviderToken } from "./secrets/onepassword-token.js";
@@ -1133,6 +1134,7 @@ async function startServerWithDatabaseTeardown(
     bindHost: config.host,
     authPublicBaseUrl: config.authPublicBaseUrl,
     chatWebhookPublicBaseUrl: config.chatWebhookPublicBaseUrl,
+    authOidc: activeOidc(config),
     authReady,
     companyDeletionEnabled: config.companyDeletionEnabled,
     companyDeletionDisabled: config.companyDeletionDisabled,

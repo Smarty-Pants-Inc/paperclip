@@ -185,6 +185,7 @@ export async function configure(opts: {
             currentServer: config.server,
             currentAuth: config.auth,
           });
+          if (config.auth?.oidc) auth.oidc = config.auth.oidc;
           config.server = server;
           config.auth = auth;
         }

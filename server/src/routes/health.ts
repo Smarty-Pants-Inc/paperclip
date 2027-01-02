@@ -8,7 +8,7 @@ import type { Db } from "@paperclipai/db";
 import { and, count, eq, gt, isNull, sql } from "drizzle-orm";
 import { healthDb, heartbeatRuns, instanceUserRoles, invites } from "@paperclipai/db";
 import { preparedStatement } from "../services/prepared-statements.js";
-import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
+import type { AuthOidcConfig, DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
 import {
   readPersistedDevServerStatus,
   removeDevServerRestartRequest,
@@ -158,6 +158,7 @@ export function healthRoutes(
   opts: {
     deploymentMode: DeploymentMode;
     deploymentExposure: DeploymentExposure;
+    authOidc?: Pick<AuthOidcConfig, "providerId" | "displayName">;
     authReady: boolean;
     companyDeletionEnabled: boolean;
     serverInfo?: ServerInfoSnapshot;
@@ -172,6 +173,7 @@ export function healthRoutes(
   },
 ) {
   const router = Router();
+  const oidc = opts.authOidc && { providerId: opts.authOidc.providerId, displayName: opts.authOidc.displayName };
 
   router.post("/dev-server/restart", async (req, res) => {
     const actorType = "actor" in req ? req.actor?.type : null;
@@ -523,6 +525,7 @@ export function healthRoutes(
         deploymentExposure: opts.deploymentExposure,
         localAiLoginSupported: supportsLocalAiLogin(opts),
         hostedGoogleAiLoginSupported: supportsHostedGoogleAiLogin(opts),
+        ...(oidc ? { oidc } : {}),
         commit,
         bootstrapStatus,
         bootstrapInviteActive,
@@ -551,6 +554,7 @@ export function healthRoutes(
       localAiLoginSupported: supportsLocalAiLogin(opts),
       hostedGoogleAiLoginSupported: supportsHostedGoogleAiLogin(opts),
       authReady: opts.authReady,
+      ...(oidc ? { oidc } : {}),
       bootstrapStatus,
       bootstrapInviteActive,
       features: {

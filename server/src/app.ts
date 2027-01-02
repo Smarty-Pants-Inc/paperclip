@@ -82,6 +82,7 @@ import {
   DOT_RUNNER_MCP_PATH,
   PUBLIC_MCP_PATH,
   derivePaperclipViteHmrPort,
+  type AuthOidcConfig,
   type DeploymentExposure,
   type DeploymentMode,
   PRIMARY_AGENT_LINK_EXCHANGE_PATH,
@@ -551,6 +552,7 @@ export async function createApp(
     authReady: boolean;
     companyDeletionEnabled: boolean;
     companyDeletionDisabled?: boolean;
+    authOidc?: Pick<AuthOidcConfig, "providerId" | "displayName">;
     announcements?: { enabled: boolean; feedUrl: string };
     instanceId?: string;
     hostVersion?: string;
@@ -616,6 +618,7 @@ export async function createApp(
   const health = healthRoutes(db, {
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
+    authOidc: opts.authOidc,
     authReady: opts.authReady,
     companyDeletionEnabled: opts.companyDeletionEnabled,
     databaseBackupHealth: opts.databaseBackupHealth,

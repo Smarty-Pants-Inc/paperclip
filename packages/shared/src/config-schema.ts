@@ -56,7 +56,20 @@ export const serverConfigSchema = z.object({
   serveUi: z.boolean().default(true),
 }).passthrough();
 
+export const authOidcConfigSchema = z.object({
+  providerId: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/),
+  displayName: z.string().min(1),
+  discoveryUrl: z.string().url(),
+  authorizationUrl: z.string().url().optional(),
+  tokenUrl: z.string().url().optional(),
+  clientId: z.string().min(1),
+  // ASCII is checked on the trimmed value, before the case is folded: a few non-ASCII letters fold to ASCII ones.
+  allowedDomain: z.string().trim().regex(/^[\x21-\x7e]+$/).toLowerCase()
+    .regex(/^(?=.{3,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/),
+}).strict();
+
 export const authConfigSchema = z.object({
+  oidc: authOidcConfigSchema.optional(),
   baseUrlMode: z.enum(AUTH_BASE_URL_MODES).default("auto"),
   publicBaseUrl: z.string().url().optional(),
   disableSignUp: z.boolean().default(false),
@@ -199,6 +212,7 @@ export type StorageLocalDiskConfig = z.infer<typeof storageLocalDiskConfigSchema
 export type StorageS3Config = z.infer<typeof storageS3ConfigSchema>;
 export type SecretsConfig = z.infer<typeof secretsConfigSchema>;
 export type SecretsLocalEncryptedConfig = z.infer<typeof secretsLocalEncryptedConfigSchema>;
+export type AuthOidcConfig = z.infer<typeof authOidcConfigSchema>;
 export type AuthConfig = z.infer<typeof authConfigSchema>;
 export type TelemetryConfig = z.infer<typeof telemetryConfigSchema>;
 export type UpdatesConfig = z.infer<typeof updatesConfigSchema>;

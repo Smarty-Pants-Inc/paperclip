@@ -407,6 +407,58 @@ unavailable qualification. The JSON result records the manifests, daemon hash
 and provider scope. Qualify the candidate before publishing or deploying it;
 a refusal should leave the current deployment serving.
 
+### Sign in with Google Workspace
+
+Use this option only on an authenticated, invitation-only installation. Set
+`PAPERCLIP_AUTH_DISABLE_SIGN_UP=true` (or `auth.disableSignUp: true` in the
+configuration file) and leave password authentication enabled. The server checks
+the effective setting, including environment overrides, before it registers the
+provider or advertises it in health. With open sign-up, neither happens. Google
+cannot create users. This option does not implement invitation handling; the
+installation must already let invitees create accounts while public sign-up is off.
+Test a fresh invitation before enabling Google. The built-in closed sign-up
+handler alone refuses even invited users. If the invitation page reports this,
+keep public sign-up closed and ask the administrator to provide invitation-based
+registration before enabling Google. Do not tell new users to retry Google.
+
+Set these three variables and restart the server. An incomplete set leaves
+Google off. A complete set with an invalid domain stops startup.
+
+| Variable | Description |
+| --- | --- |
+| `PAPERCLIP_AUTH_GOOGLE_CLIENT_ID` | Web application client ID |
+| `PAPERCLIP_AUTH_GOOGLE_CLIENT_SECRET` | Client secret from your secret store |
+| `PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN` | One ASCII Workspace domain, such as `example.com`. No wildcard, list or `@`. |
+
+Register `<public base URL>/api/auth/callback/google` as the redirect URI.
+Choose **Sign in with Google**. The server checks the ID token, including the
+signature, issuer, audience and nonce. The verified email domain and the signed
+Workspace claim (`hd`) must both match. It never accepts an ID token posted by
+the browser or stores provider tokens.
+
+- No account? Open your invitation link first and create your account there. After that you can sign in with Google.
+- First connection? Within five minutes, enter the same email and your Paperclip password and choose **Sign in and connect Google**. The ordinary password sign-in limits apply. Neither an email match nor a session alone connects the accounts.
+- Afterwards, the same Google identity signs in to the same user, without a password. An account without a password cannot make a first connection this way.
+
+The button means *configured*, not *online*. If discovery fails, Better Auth
+tries discovery again on a provider request. If the server cannot start or
+finish sign-in, use email and password. If the browser cannot reach Google,
+go back to the sign-in page. No endpoint override disables token verification.
+
+#### Other OpenID Connect providers
+
+Instead of the Google settings, set `PAPERCLIP_AUTH_OIDC_PROVIDER_ID`,
+`PAPERCLIP_AUTH_OIDC_DISPLAY_NAME`, `PAPERCLIP_AUTH_OIDC_DISCOVERY_URL`,
+`PAPERCLIP_AUTH_OIDC_CLIENT_ID`, `PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN` and
+`PAPERCLIP_AUTH_OIDC_CLIENT_SECRET`. The non-secret fields can also come from
+`auth.oidc` in the config file. Environment OIDC settings take precedence over
+the file, then the Google shortcut. Supply all required fields; invalid OIDC
+settings stop startup. These providers need a signed ID token with a verified
+email and use the same domain, invitation and password rules. Register
+`<public base URL>/api/auth/callback/<provider id>`. Optional
+`PAPERCLIP_AUTH_OIDC_AUTHORIZATION_URL` and `PAPERCLIP_AUTH_OIDC_TOKEN_URL`
+do not replace the discovery document, issuer or keys.
+
 ## Secrets
 
 | Variable | Default | Description |
