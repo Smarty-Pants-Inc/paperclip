@@ -11,6 +11,7 @@ type SeededActorAgent = {
   id: string;
   companyId: string;
   role: string;
+  ownerPrimary?: boolean;
   status: string;
   reportsTo: string | null;
   permissions: Record<string, unknown> | null | undefined;
@@ -71,14 +72,29 @@ export function seedActorAuthorizationContext(
   }
 }
 
-export function readSeededActorAgent(actor: object | null | undefined, db: unknown, agentId: string) {
+function readVerifiedSeededAgent(actor: object | null | undefined, db: unknown, agentId: string) {
   if (!actor || authorizationCheckScopeActive()) return undefined;
   const entry = seededActorContexts.get(actor);
   const agent = entry && entry.db === db ? entry.agent : undefined;
   if (!agent || Date.now() - agent.readAt > AUTHORIZATION_READ_MAX_AGE_MS) return undefined;
-  if (agent.id !== agentId) return undefined;
-  const { readAt: _readAt, ...row } = agent;
+  return agent.id === agentId ? agent : undefined;
+}
+
+export function readSeededActorAgent(actor: object | null | undefined, db: unknown, agentId: string) {
+  const agent = readVerifiedSeededAgent(actor, db, agentId);
+  if (!agent) return undefined;
+  const { readAt: _readAt, ownerPrimary: _ownerPrimary, ...row } = agent;
   return row;
+}
+
+// Only a GET/HEAD can reuse the binding. Check the original sign-in timestamp;
+// inserting this row into the request cache on first use would extend its life.
+export function readSeededReadActor(actor: object, db: unknown, agentId: string) {
+  if (!reads.getStore()?.open) return undefined;
+  const agent = readVerifiedSeededAgent(actor, db, agentId);
+  if (typeof agent?.ownerPrimary !== "boolean") return undefined;
+  const { readAt: _readAt, ownerPrimary, ...row } = agent;
+  return { ...row, ownerPrimary };
 }
 
 function readVerifiedSeededRun(

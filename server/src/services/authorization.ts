@@ -1,6 +1,9 @@
 import { actsForThePerson, withRunLinkThread, dashboardConversationCondition, dashboardConversationConditionForBoard, dashboardConversationReadable, ownerRuleCoversTask, ownerRuleCoversTaskCondition } from "./responsibility-privacy.js";
 import { isCloudSupportSession } from "./cloud-support-session.js";
+import { ownerPrimary, ownerPrimaryGeneration, ownerPrimaryRows } from "./owner-primary-sql.js";
 import {
+  authorizationCheckScopeActive,
+  readSeededReadActor,
   readOncePerAuthorizationCheck,
   readOncePerRequest,
   readSeededActorAgent,
@@ -998,24 +1001,6 @@ const agentFields = {
   permissions: agents.permissions,
 };
 
-// A boolean lookup needs neither the owners' names nor one result per binding.
-// Correlate to the agent row being authorized, never to the person running it.
-const ownerPrimaryRows = sql`
-  from ${userCompanyPreferences} p
-  join ${companyMemberships} m on m.company_id = p.company_id and m.principal_type = 'user'
-    and m.principal_id = p.user_id and m.status = 'active'
-  where p.company_id = ${agents}.company_id and p.primary_agent_id = ${agents}.id
-    and (m.membership_role = 'owner' or exists (
-      select 1 from ${instanceUserRoles} r where r.user_id = p.user_id and r.role = 'instance_admin'
-    ))`;
-const ownerPrimary = sql<boolean>`exists (select 1 ${ownerPrimaryRows})`;
-// A short-lived cache discriminator, not a durable version. Reassigning the same
-// agent changes the preference row version even if both edits share a timestamp.
-const ownerPrimaryGeneration = sql<string | null>`(
-  select string_agg(p.id::text || ':' || p.xmin::text || ':' || m.xmin::text, ',' order by p.id)
-  ${ownerPrimaryRows}
-)`;
-
 const authorizationLoadAgentStatement = preparedStatement((db: AuthorizationDb) =>
   db.select(agentFields).from(agents).where(eq(agents.id, sql.placeholder("agentId")))
     .prepare("authorization_load_agent"),
@@ -1590,7 +1575,11 @@ async function ordinaryIssueReadCondition(db: AuthorizationDb, actor: Authorizat
 
 /** SQL equivalent used for project list/search pushdown. */
 export async function projectReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  if (actor.companyId && await ownerPrimaryAccess(db, actor, actor.companyId)) {
+  return projectConditionForBinding(db, actor, !!actor.companyId && await ownerPrimaryAccess(db, actor, actor.companyId));
+}
+
+async function projectConditionForBinding(db: AuthorizationDb, actor: AuthorizationActor, owner: boolean): Promise<SQL<boolean>> {
+  if (owner) {
     return sql<boolean>`${projects.companyId} = ${actor.companyId}`;
   }
   if (actor.authorizingUserId) return projectPrivacyCondition(actor);
@@ -1669,6 +1658,7 @@ export function authorizationDeniedDetails(decision: AuthorizationDecision) {
 }
 
 type ReadAuthorizationSnapshot = {
+  retainedAgent?: AgentAuthorizationRow;
   boardPermission?: RetainedAuthorizationRows["boardPermission"];
   /** `readable` is absent when the actor's privacy predicate was not evaluated; decide() then reads it. */
   issues: Map<string, IssueAuthorizationRow & IssuePrivacyRow & { readable?: boolean }>;
@@ -1757,7 +1747,8 @@ export function authorizationServiceWithRetainedRows(db: Db | DbTransaction, ret
   }
   if (retained.agent) {
     const { id, companyId, role, status, reportsTo, permissions } = retained.agent;
-    snapshot.agents.set(id, { id, companyId, role, status, reportsTo, permissions });
+    snapshot.retainedAgent = { id, companyId, role, status, reportsTo, permissions };
+    snapshot.agents.set(id, snapshot.retainedAgent);
   }
   if (retained.issue) {
     // Raw rows only: a privacy verdict reaches decide() only through issuePrivacy.
@@ -2445,6 +2436,27 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         permissionKey: input.permissionKey,
         scope: grant.scope ?? null,
       },
+    });
+  }
+
+  async function loadReadActor(actor: AuthorizationActor, agentId: string) {
+    const retained = readSnapshot?.retainedAgent;
+    if (retained?.id === agentId && retained.companyId === actor.companyId) {
+      // The caller already read the agent, but cannot supply a primary verdict.
+      // Check the live membership for every bind, even for a repeated tool call.
+      const rows = await db.execute(sql`select 1 ${ownerPrimaryRows(retained.companyId, agentId)} limit 1`);
+      return { ...retained, ownerPrimary: rows.length > 0 };
+    }
+    const key = readActorKey(agentId);
+    return batchRead(key, async () => {
+      const seeded = readSeededReadActor(actor, db, agentId);
+      if (seeded) return seeded;
+      return readOncePerRequest(key, async () => {
+        const rows = supportsPreparedStatements(db)
+          ? await authorizationLoadReadActorStatement(db).execute({ agentId })
+          : await db.select({ ...agentFields, ownerPrimary }).from(agents).where(eq(agents.id, agentId));
+        return rows[0] ?? null;
+      });
     });
   }
 
@@ -4494,23 +4506,17 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     /** Internal to the resume handler. Never part of the caller's permission scope. */
     primaryPeerIntent?: "resume";
   }, options?: { interactionPolicy: "defer_to_mutation" }): Promise<AuthorizationDecision> {
-    if (!readSnapshot) {
+    if (!readSnapshot || (readSnapshot.retainedAgent && authorizationCheckScopeActive())) {
       const ephemeralSnapshot: ReadAuthorizationSnapshot = {
         issues: new Map(), projects: new Map(), agents: new Map(), runs: new Map(), memo: new Map(),
       };
       return createAuthorizationService(db, ephemeralSnapshot).decide(input, options);
     }
-    // Read the current primary binding in the same statement as the actor. Share the
-    // result only within this batch, not across requests or with a delegated user.
+    // Check eligibility before consulting any batch, sign-in or request facts.
     const readActorId = input.action === "issue:read" || input.action === "project:read"
       ? ownerPrimaryCandidate(input.actor, input.resource.companyId) : null;
     const { agentDecision, readActor } = await measureWorkspaceAuthorization("authorization.base", async () => {
-      const readActor = readActorId ? await batchRead(readActorKey(readActorId), async () => {
-        const rows = supportsPreparedStatements(db)
-          ? await authorizationLoadReadActorStatement(db).execute({ agentId: readActorId })
-          : await db.select({ ...agentFields, ownerPrimary }).from(agents).where(eq(agents.id, readActorId));
-        return rows[0] ?? null;
-      }) : undefined;
+      const readActor = readActorId ? await loadReadActor(input.actor, readActorId) : undefined;
       return { agentDecision: await decideBase(input, input.actor, readActor), readActor };
     });
     const responsibleDecision = await measureWorkspaceAuthorization("authorization.responsible_user", () => applyResponsibleUserIntersection(input, agentDecision));
@@ -4764,8 +4770,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 /** Protect disclosure of workspace records and their task-derived app metadata.
  * Filesystem execution and task-bound file roots use current task access instead. */
 export async function executionWorkspaceReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  const issueCondition = await issueReadSqlCondition(db, actor);
-  const projectCondition = await projectReadSqlCondition(db, actor);
+  // Both predicates protect the same workspace, even outside an HTTP read scope.
+  const { readCondition: issueCondition, generation } = await issueListReadAccess(db, actor);
+  const projectCondition = await projectConditionForBinding(db, actor, generation !== null);
   return sql<boolean>`(
     (${executionWorkspaces.projectId} is null or exists (
       select 1 from ${projects} where ${projects.id} = ${executionWorkspaces.projectId}
