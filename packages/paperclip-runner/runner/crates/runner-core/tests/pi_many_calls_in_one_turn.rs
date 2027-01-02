@@ -1,18 +1,21 @@
 // Fork: an agent on Pi may make as many Paperclip calls in one turn as its work needs. The Runner keeps the newest
 // answers for a retry and lets go of older ones; it no longer stops the turn at 4,096 calls or once 128 MiB of answers
 // and 8 MiB of receipts are full. The real Runner executor runs a stand-in for the Pi proxy through one long turn.
+// One limit is left: a Pi process that made 65,536 calls is replaced between two turns.
 // Linux only: the thousands of durable saves take many minutes on a Windows CI disk.
 #![cfg(target_os = "linux")]
 
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use paperclip_runner_core::codex_provider::CodexProviderConfig;
 use paperclip_runner_core::durable::{Command, CommandExecutor, DurableRunnerConfig};
-use paperclip_runner_core::provider_backend::CodexCommandExecutor;
+use paperclip_runner_core::provider_backend::{CodexCommandExecutor, CODEX_PROVIDER_STATE_FILE};
 use paperclip_runner_core::provider_bridge::{
-    authorized_tool_catalog_digest, AuthorizedTool, AuthorizedToolSet, TOOL_SET_SCHEMA,
+    authorized_tool_catalog_digest, AuthorizedTool, AuthorizedToolSet, ProviderToolBridge,
+    ToolResult, TOOL_SET_SCHEMA,
 };
 use serde_json::{json, Value};
 
@@ -86,6 +89,8 @@ struct Turn {
     reached: Vec<String>,
     /// What the Pi proxy got back for each call of the plan, cut to its start, and its full length.
     replies: Vec<(usize, String)>,
+    /// The tool calls and answers that the Runner had saved at the end.
+    saved: ProviderToolBridge,
 }
 
 /// What happens beside the calls.
@@ -93,8 +98,35 @@ struct Turn {
 struct Besides {
     /// After this many answers the Runner goes away and a new one takes over.
     restart_after: Option<usize>,
-    /// The first call gets its answer only when this many calls have reached Paperclip.
-    first_waits_for: usize,
+    /// These calls get their answers only when the call with the second number has reached Paperclip.
+    late: Option<(RangeInclusive<usize>, usize)>,
+    /// The Pi process already made this many calls, each in a turn of its own. Then the Runner may stop the turn.
+    calls_before: usize,
+}
+
+/// Makes `total` calls in the saved state, one in each turn, the way the Runner makes them.
+fn make_calls_before(state_file: &Path, total: usize) {
+    let mut state: Value = serde_json::from_slice(&fs::read(state_file).unwrap()).unwrap();
+    let mut bridge: ProviderToolBridge =
+        serde_json::from_value(state["toolBridge"].take()).unwrap();
+    for number in 1..=total {
+        bridge.prepare_turn().unwrap();
+        let call = bridge
+            .begin_pi_call(id("a", number), TOOL.into(), json!({}))
+            .unwrap();
+        bridge
+            .apply_result(ToolResult {
+                call_id: call.call_id,
+                operation_id: call.operation_id,
+                result: json!({}),
+                is_error: false,
+            })
+            .unwrap();
+        bridge.settle_turn("done").unwrap();
+    }
+    bridge.prepare_turn().unwrap();
+    state["toolBridge"] = serde_json::to_value(bridge).unwrap();
+    fs::write(state_file, state.to_string()).unwrap();
 }
 
 /// One turn that makes the calls of `plan` one after the other. Paperclip answers the call number n that reaches it
@@ -115,7 +147,11 @@ fn one_turn(name: &str, plan: &[String], answer_bytes: usize, besides: Besides) 
     fs::create_dir_all(&directory).expect("create the test directory");
     let answers = directory.join("answers.log");
     let plan_file = directory.join("plan.json");
-    fs::write(&plan_file, json!(plan).to_string()).unwrap();
+    let mut requests = plan.to_vec();
+    for call in besides.late.iter().flat_map(|(late, _)| late.clone()) {
+        requests[call - 1].insert(0, '+');
+    }
+    fs::write(&plan_file, json!(requests).to_string()).unwrap();
     let provider: CodexProviderConfig = serde_json::from_value(json!({
         "provider": "pi_rpc", "driver": "pi_rpc", "providerVersion": format!("pi-rpc-v{PI_RPC_PROTOCOL}"),
         "command": "node",
@@ -145,6 +181,15 @@ fn one_turn(name: &str, plan: &[String], answer_bytes: usize, besides: Besides) 
             json!({"text": "Read every page in one turn."}),
         ),
     ] {
+        if command_type == "turn.start" && besides.calls_before > 0 {
+            executor.shutdown().unwrap();
+            make_calls_before(
+                &directory.join(CODEX_PROVIDER_STATE_FILE),
+                besides.calls_before,
+            );
+            executor =
+                CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+        }
         executor
             .execute(&command(sequence, command_type, payload))
             .unwrap();
@@ -153,7 +198,7 @@ fn one_turn(name: &str, plan: &[String], answer_bytes: usize, besides: Besides) 
     let filler = "x".repeat(answer_bytes);
     let mut reached = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(1_200);
-    let replies = loop {
+    let replies = 'turn: loop {
         assert!(
             Instant::now() < deadline,
             "stuck after {} calls",
@@ -162,12 +207,14 @@ fn one_turn(name: &str, plan: &[String], answer_bytes: usize, besides: Besides) 
         let events = executor.poll_events().unwrap();
         executor.acknowledge_events(events.len()).unwrap();
         for event in events {
-            assert_ne!(
-                event.payload["code"],
-                "semantic_tool_turn_receipt_limit",
-                "the Runner stopped the turn after {} calls",
-                reached.len()
-            );
+            if event.payload["code"] == "semantic_tool_turn_receipt_limit" {
+                assert!(
+                    besides.calls_before > 0,
+                    "the Runner stopped the turn after {} calls",
+                    reached.len()
+                );
+                break 'turn fs::read_to_string(&answers).unwrap();
+            }
             if event.event_type != "semantic_tool.input" {
                 continue;
             }
@@ -187,12 +234,17 @@ fn one_turn(name: &str, plan: &[String], answer_bytes: usize, besides: Besides) 
                     ))
                     .unwrap();
             };
-            if reached.len() == besides.first_waits_for {
-                answer(&mut executor, 1, &reached[0]);
+            if let Some((late, until)) = &besides.late {
+                if late.contains(&reached.len()) {
+                    continue;
+                }
+                if reached.len() == *until {
+                    for call in late.clone() {
+                        answer(&mut executor, call, &reached[call - 1]);
+                    }
+                }
             }
-            if reached.len() > 1 || besides.first_waits_for == 0 {
-                answer(&mut executor, reached.len(), &call_id);
-            }
+            answer(&mut executor, reached.len(), &call_id);
             if besides.restart_after == Some(reached.len()) {
                 executor.shutdown().unwrap();
                 executor = CodexCommandExecutor::with_runner_config(
@@ -208,6 +260,10 @@ fn one_turn(name: &str, plan: &[String], answer_bytes: usize, besides: Besides) 
         std::thread::sleep(Duration::from_millis(1));
     };
     executor.shutdown().unwrap();
+    let state: Value =
+        serde_json::from_slice(&fs::read(directory.join(CODEX_PROVIDER_STATE_FILE)).unwrap())
+            .unwrap();
+    let saved = serde_json::from_value(state["toolBridge"].clone()).unwrap();
     fs::remove_dir_all(directory).unwrap();
     let mut replies: Vec<(usize, usize, String)> = replies
         .lines()
@@ -222,7 +278,11 @@ fn one_turn(name: &str, plan: &[String], answer_bytes: usize, besides: Besides) 
         .into_iter()
         .map(|(_, length, start)| (length, start))
         .collect();
-    Turn { reached, replies }
+    Turn {
+        reached,
+        replies,
+        saved,
+    }
 }
 
 impl Turn {
@@ -331,16 +391,56 @@ fn a_call_that_is_still_open_outlives_all_newer_ones() {
     // Call 1 gets its answer after call 99. Then it is the newest answer but one, and number 2 is long too old.
     let mut plan: Vec<_> = (1..=100).map(|number| id("a", number)).collect();
     plan.extend([1, 2, 60, 1].map(|number| id("a", number)));
-    let reached = plan[..100].to_vec();
-    plan[0].insert(0, '+');
     let besides = Besides {
-        first_waits_for: 100,
+        late: Some((1..=1, 100)),
         ..Besides::default()
     };
     let turn = one_turn("open", &plan, 2_000, besides);
-    assert_eq!(turn.reached, reached);
+    assert_eq!(turn.reached, plan[..100]);
     for (at, call) in [(0, 1), (99, 100), (100, 1), (102, 60), (103, 1)] {
         turn.answered(at, call, 2_000);
     }
     turn.too_old(101);
+}
+
+#[test]
+fn a_burst_leaves_no_more_than_the_newest_answers() {
+    // Calls 65 to 70 are all open at once. After their answers no new call comes, only retries.
+    let mut plan: Vec<_> = (1..=70).map(|number| id("a", number)).collect();
+    plan.extend_from_within(..);
+    let besides = Besides {
+        late: Some((65..=69, 70)),
+        ..Besides::default()
+    };
+    let turn = one_turn("burst", &plan, 2_000, besides);
+    assert_eq!(turn.reached, plan[..70]);
+    for call in 1..=6 {
+        turn.too_old(69 + call);
+    }
+    for call in 7..=70 {
+        turn.answered(69 + call, call, 2_000);
+    }
+}
+
+#[test]
+fn the_last_call_of_a_pi_process_can_still_be_saved() {
+    // There is room for 65 more: the newest 64 answers and the number that stands for all older ones.
+    let before = 65_536 - 65;
+    let plan: Vec<_> = (1..=70).map(|number| id("a", before + number)).collect();
+    let besides = Besides {
+        calls_before: before,
+        ..Besides::default()
+    };
+    let turn = one_turn("full", &plan, 100, besides);
+    assert_eq!(turn.reached, plan[..65]);
+    for call in 1..=65 {
+        turn.answered(call - 1, call, 100);
+    }
+    // The next Runner can read what this one saved, and it replaces the Pi process before the next turn.
+    let mut saved = turn.saved;
+    saved.attach_existing_run().unwrap();
+    assert_eq!(saved.pending_calls().count(), 0);
+    saved.settle_turn("done").unwrap();
+    saved.prepare_turn().unwrap();
+    assert!(saved.durable_run_receipt_limit_reached());
 }

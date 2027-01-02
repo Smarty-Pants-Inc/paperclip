@@ -6165,6 +6165,16 @@ impl CodexCommandExecutor {
                 )],
             });
         }
+        if next_state.config.provider == "pi_rpc" {
+            next_state
+                .tool_bridge
+                .keep_newest_pi_answers()
+                .map_err(|error| {
+                    DurableRunnerError::invalid(format!(
+                        "failed to release old semantic tool results: {error}"
+                    ))
+                })?;
+        }
         let terminal_tool_authoritative =
             terminal_tool_input
                 .as_ref()

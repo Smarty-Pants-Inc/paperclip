@@ -948,12 +948,8 @@ impl ProviderToolBridge {
         self.pending.contains_key(call_id) || self.has_completed_call(call_id)
     }
 
-    /// Only Pi's ordered request IDs can be compacted. The backend has
-    /// already checked exact result replays. A result is durable before a
-    /// subsequent request can retire it; an interrupted save leaves either
-    /// the original receipt or its fence, never a gap. Never evict pending
-    /// calls, even if a later request finished first. Only an admitted new
-    /// call lets go of old answers: a repeated or refused one changes nothing.
+    /// Admit a call of Pi, whose request IDs are ordered. The backend has
+    /// already checked exact result replays. A repeated call changes nothing.
     pub fn begin_pi_call(
         &mut self,
         call_id: String,
@@ -973,54 +969,48 @@ impl ProviderToolBridge {
                 safe_provider_message: Some("This request is too old to replay; check its outcome before repeating any change.".to_owned()),
             });
         }
-        let retained_result_bytes = self.retained_result_bytes;
-        let old = self.take_old_pi_answers()?;
-        match self.begin_call(call_id, operation_id, input) {
-            Ok(call) => {
-                for id in old.keys() {
-                    if let Some((scope, number)) = pi_request(id) {
-                        let fence = self.retired_pi_calls.entry(scope.to_owned()).or_default();
-                        *fence = (*fence).max(number);
-                    }
-                }
-                let completed = &self.completed;
-                self.pi_answer_order.retain(|id| completed.contains_key(id));
-                Ok(call)
-            }
-            Err(error) => {
-                self.completed.extend(old);
-                self.retained_result_bytes = retained_result_bytes;
-                Err(error)
-            }
-        }
+        // The window is kept whenever an answer settles. Only state saved by an
+        // older Runner can hold more here. Let go of that first, so that it
+        // does not use up the room of this call.
+        self.keep_newest_pi_answers()?;
+        self.begin_call(call_id, operation_id, input)
     }
 
-    /// Take the oldest Pi answers out of `completed` until the newest 64 are
-    /// left, or fewer if their receipts are more than a quarter of the limit.
-    fn take_old_pi_answers(
-        &mut self,
-    ) -> Result<BTreeMap<String, CompletedToolCall>, ProviderBridgeError> {
-        let mut count = self.completed.len();
+    /// Let go of the oldest Pi answers until the newest 64 are left, or fewer
+    /// if their receipts are more than a quarter of the limit. Call it with
+    /// each answer that settles, before the state is saved: one save then
+    /// holds the new answer and either an old receipt or its fence, never a
+    /// gap. Pending calls stay, even if a later request finished first.
+    ///
+    /// It never needs room. A scope gets its first fence only in exchange for
+    /// a receipt, so the identities that `begin_call` counted do not grow.
+    pub fn keep_newest_pi_answers(&mut self) -> Result<(), ProviderBridgeError> {
+        let answers = if self.turn_closed {
+            &mut self.settled_results
+        } else {
+            &mut self.completed
+        };
         let mut bytes = self.retained_result_bytes;
         let too_many = |count: usize, bytes: usize| {
             count > PI_REPLAY_WINDOW || bytes > MAX_SETTLED_RESULT_BYTES / 4
         };
-        if !too_many(count, bytes) {
-            return Ok(BTreeMap::new());
+        if !too_many(answers.len(), bytes) {
+            return Ok(());
         }
+        // An ID without a number keeps its exact receipt. State saved before
+        // the order was kept has answers without a place. They are older than
+        // every answer that has one.
         let ordered = self.pi_answer_order.iter().collect::<BTreeSet<_>>();
-        // State saved before the order was kept has answers without a place.
-        // They are older than every answer that has one.
-        let unordered = self
-            .completed
-            .keys()
-            .filter(|id| pi_request(id).is_some() && !ordered.contains(id));
+        let numbered = answers.keys().filter(|id| pi_request(id).is_some());
+        let mut count = numbered.clone().count();
+        let unordered = numbered.filter(|id| !ordered.contains(id));
         let mut old = Vec::new();
         for id in unordered.chain(&self.pi_answer_order) {
-            if !too_many(count, bytes) {
+            // The newest answer may still be on its way to Pi.
+            if count <= 1 || !too_many(count, bytes) {
                 break;
             }
-            let Some(receipt) = self.completed.get(id) else {
+            let Some(receipt) = answers.get(id) else {
                 continue;
             };
             bytes = bytes
@@ -1029,11 +1019,17 @@ impl ProviderToolBridge {
             count -= 1;
             old.push(id.clone());
         }
+        for id in &old {
+            answers.remove(id);
+            // A closed turn has an exact tombstone for each of its answers.
+            if let (false, Some((scope, number))) = (self.turn_closed, pi_request(id)) {
+                let fence = self.retired_pi_calls.entry(scope.to_owned()).or_default();
+                *fence = (*fence).max(number);
+            }
+        }
+        self.pi_answer_order.retain(|id| answers.contains_key(id));
         self.retained_result_bytes = bytes;
-        Ok(old
-            .into_iter()
-            .filter_map(|id| self.completed.remove_entry(&id))
-            .collect())
+        Ok(())
     }
 
     pub fn begin_call(
@@ -1275,10 +1271,10 @@ impl ProviderToolBridge {
             self.settled_results
                 .insert(result.call_id.clone(), completed);
         } else {
-            if pi_request(&result.call_id).is_some() {
-                self.pi_answer_order.push_back(result.call_id.clone());
-            }
             self.completed.insert(result.call_id.clone(), completed);
+        }
+        if pi_request(&result.call_id).is_some() {
+            self.pi_answer_order.push_back(result.call_id.clone());
         }
         Ok(result.result)
     }
