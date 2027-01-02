@@ -2394,6 +2394,8 @@ export function renderPaperclipWakePrompt(
     asString(parseObject(value).agentInstructionsUpdate, "").trim(),
     // Server-rendered once, on the turn after this agent's own change to its agent files was refused and put back.
     asString(parseObject(value).agentFilesNotice, "").trim(),
+    // Fork: server-rendered for a chat: what others wrote there since the conversation's last turn, before the person's words.
+    asString(parseObject(value).chatMessagesBetweenTurns, "").trim(),
     renderPaperclipWakePromptBody(value, options),
     instructions ? `## Assigned connector skills\n\n${instructions}` : "",
     asString(parseObject(parseObject(value).connectionInstructions).text, "").trim(),

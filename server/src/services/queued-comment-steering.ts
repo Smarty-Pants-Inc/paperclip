@@ -4,6 +4,7 @@ import { providerInputRedactor } from "./provider-input-redaction.js";
 import { queuedFileLines, queuedMessageFiles, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { queuedCommentIdsFromRunContext } from "./issue-queued-comment-queue.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
+import { chatMessagesForSteer, rememberChatMessages } from "./chat-messages-between-turns.fork.js";
 import { sentBeforeAndForgotten } from "./open-steering-acceptance.fork.js";
 import { placedByCaller, reconcileSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
 import {
@@ -314,8 +315,12 @@ export async function deliverSteeredMessage(db: Db, input: {
   const copy = await steerableCopy(input.executor ?? db, input);
   const note = input.openingInstruction === undefined
     ? await steeredOpeningInstruction(input.executor ?? db, input).catch(noOpeningNote) : input.openingInstruction;
-  const message = note ? copy + note.text : copy;
+  // Ours: what others wrote in the chat since the turn was opened. The person's message may answer it.
+  const others = await chatMessagesForSteer(input.executor ?? db, input).catch(() => null);
+  const message = copy + (note?.text ?? "") + (others?.text ?? "");
   const attribution = note?.combinedOpeningId ? { combinedOpeningId: note.combinedOpeningId } : {};
+  // Not awaited: the caller can hold this run's row until it has our answer. Without the record the next turn is told once more.
+  const delivered = () => { if (others) void rememberChatMessages(db, { companyId: input.companyId, runId: input.runId, ids: others.ids }).catch(() => undefined); };
 
   const onAcknowledged = input.onAcknowledged ?? (input.identity ? () => reconcileSteeredIdentity(db, input.identity!) : undefined);
   try {
@@ -326,6 +331,7 @@ export async function deliverSteeredMessage(db: Db, input: {
       expectedTurnId: input.expectedTurnId,
       onAcknowledged,
     });
+    delivered();
     return { ...result, ...attribution };
   } catch (error) {
     const peerEnabled = input.peerIpc ? input.peerIpc.isConfigured() : peerIpcConfigured();
@@ -371,6 +377,7 @@ export async function deliverSteeredMessage(db: Db, input: {
     }
     if (sent.result?.delivered && sent.result.steeredTurnId) {
       if (onAcknowledged) void Promise.resolve().then(onAcknowledged).catch(() => undefined);
+      delivered();
       return { turnId: sent.result.steeredTurnId, ...attribution };
     }
     throw toPeerSteeringError(sent.result?.ignoredReason);
