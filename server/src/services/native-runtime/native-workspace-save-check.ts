@@ -1,8 +1,10 @@
 import { and, eq, sql } from "drizzle-orm";
-import { executionWorkspaces, heartbeatRunEvents, type Db } from "@paperclipai/db";
+import { executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { logger } from "../../middleware/logger.js";
+import { redactNativeReplyText } from "../../redaction.js";
+import { maskProviderCredentials, providerInputRedactor } from "../provider-input-redaction.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
 
@@ -22,6 +24,8 @@ type SaveCheckOutcome = { outcome: "passed" | "refused" | "skipped" | "timed_out
  * back to the agent while it can still repair it. A blocker report is checked
  * too, but hears a refusal only once per run: after the repair, or after that
  * one hand-back, it goes through and hands the task to its owner unchanged.
+ * Files the save cannot read are named once per run too, whatever the report
+ * says: an agent that cannot change another user's file must still finish.
  * Every finish leaves one run event: its outcome (a skip and why included), the
  * refusal's reason code, and its duration. The event never holds file contents,
  * the environment, or a path.
@@ -34,13 +38,14 @@ export async function finishWorkspaceSaveCheck(input: {
 }): Promise<void> {
   const blocked = input.result.reportedWorkDisposition === "blocked";
   const startedAt = Date.now();
-  const record = (outcome: SaveCheckOutcome["outcome"], reason: string | null, handedBack = false, handedBackReason?: string) => {
+  const record = (outcome: SaveCheckOutcome["outcome"], reason: string | null, handedBack = false, handedBackReason?: string, db = input.db) => {
     const durationMs = Date.now() - startedAt;
-    return appendHeartbeatRunEvent(input.db, { companyId: input.binding.companyId, agentId: input.binding.agentId, runId: input.runId,
+    return appendHeartbeatRunEvent(db, { companyId: input.binding.companyId, agentId: input.binding.agentId, runId: input.runId,
       eventType: WORKSPACE_SAVE_CHECK_EVENT_TYPE, stream: "system", level: outcome === "refused" || outcome === "timed_out" ? "warn" : "info",
       message: `workspace save check: ${outcome}${reason ? ` (${reason})` : ""} in ${durationMs} ms`,
       payload: { schema: "paperclip.workspace-save-check.v1", outcome, reason, durationMs, startedAt: new Date(startedAt).toISOString(),
-        ...(blocked ? { disposition: "blocked", handedBack, ...(handedBackReason ? { handedBackReason } : {}) } : {}) },
+        ...(blocked ? { disposition: "blocked" } : {}),
+        ...(blocked || reason === "unreadable_file" ? { handedBack, ...(handedBackReason ? { handedBackReason } : {}) } : {}) },
     }).then(() => true, () => false); // The record cannot change the finish.
   };
   const workspaceId = input.binding.executionWorkspaceId, leaseId = input.remoteTarget?.leaseId;
@@ -52,33 +57,47 @@ export async function finishWorkspaceSaveCheck(input: {
   }
   const checked = await nativeWorkspaceSaveCheck({ db: input.db, companyId: input.binding.companyId, workspaceId, leaseId,
     runner: input.runner, stop: runStopSignal(input.session) });
-  const refusal = "refusal" in checked ? workspaceSaveCheckFeedback(checked) : null;
+  const closed = "refusal" in checked ? checked.closed : undefined;
+  const refusal = closed ? await unreadableFilesFeedback(input.db, input.binding.companyId, input.runId, closed)
+    : "refusal" in checked ? workspaceSaveCheckFeedback(checked) : null;
   const { outcome, reason } = "refusal" in checked
     ? { outcome: refusal ? "refused" as const : "skipped" as const, reason: refusalReason(checked.refusal) } : checked;
   if (!refusal) {
     await record(outcome, reason);
     return;
   }
-  if (!blocked) {
+  if (!blocked && !closed) {
     await record(outcome, reason);
     throw new Error(refusal);
   }
-  // A blocked report hears the refusal once per run. Its record is the mark, so a hand-back that could not be
-  // recorded is not made, nor one whose mark cannot be read (unknown): the report goes through, and the save after the
-  // turn holds the task as before. An unreadable mark is logged and recorded as such; `reason` keeps the refusal's code.
-  const handedBack = await blockedRefusalHandedBack(input.db, input.binding.companyId, input.runId).catch((error: unknown) => {
-    logger.warn({ runId: input.runId, ...errorKind(error) }, "workspace save check: the blocked refusal's hand-back mark is unreadable");
-    return null;
+  // Serialize the mark check with its event on the same run row the append will update.
+  // Two overlapping reports must not both see an empty history. Never hold the lock across sandbox I/O.
+  const handBack = await input.db.transaction(async tx => {
+    const db = tx as unknown as Db;
+    // An owned event append checks the coordinator under KEY SHARE. Take that lock before
+    // the run, in takeover order; the append still verifies the current boot and generation.
+    await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, input.binding.companyId), eq(nativeRunFinalizations.runId, input.runId))).for("key share");
+    await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, input.binding.companyId), eq(heartbeatRuns.id, input.runId))).for("no key update");
+    const first = !await refusalHandedBack(db, input.binding.companyId, input.runId, Boolean(closed));
+    return await record(outcome, reason, first, undefined, db) && first;
+  }).catch(async (error: unknown) => {
+    // An unreadable mark must not trap the agent. Capture still runs after the turn.
+    logger.warn({ runId: input.runId, ...errorKind(error) }, "workspace save check: the refusal's hand-back mark is unreadable");
+    await record(outcome, reason, false, "check_unreadable");
+    return false;
   });
-  const handBack = handedBack === false;
-  if (await record(outcome, reason, handBack, handedBack === null ? "check_unreadable" : undefined) && handBack) throw new Error(refusal);
+  if (handBack) throw new Error(refusal);
 }
 
-async function blockedRefusalHandedBack(db: Db, companyId: string, runId: string): Promise<boolean> {
+async function refusalHandedBack(db: Db, companyId: string, runId: string, unreadable: boolean): Promise<boolean> {
   const [row] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
     eq(heartbeatRunEvents.eventType, WORKSPACE_SAVE_CHECK_EVENT_TYPE),
-    sql`${heartbeatRunEvents.payload}->>'disposition' = 'blocked'`,
+    // A blocked Git refusal doesn't count as the run's one chance to repair permissions.
+    unreadable ? sql`${heartbeatRunEvents.payload}->>'reason' = 'unreadable_file'`
+      : sql`${heartbeatRunEvents.payload}->>'disposition' = 'blocked'`,
     sql`${heartbeatRunEvents.payload}->'handedBack' = 'true'::jsonb`)).limit(1);
   return Boolean(row);
 }
@@ -236,4 +255,38 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
     + `${repair}${paths} Then check that your work is still in place and submit the same report again in this turn. `
     + "If you cannot repair it, report it with paperclip_block. "
     + "Unrepaired, the save is refused after your turn and the task waits on the board.";
+}
+
+/** The provider's session cuts a refused report's text at 1,024 characters (codex-driver-values.ts boundedText). */
+const REPORT_REFUSAL_MAX_CHARS = 1_024;
+
+/** The agent alone reads this. What to do and how many there are come first: it hears this once, and a long name must not
+ * push them out. Then the files with their owner and rights, each one whole, while there is room. */
+async function unreadableFilesFeedback(db: Db, companyId: string, runId: string, closed: NonNullable<RemoteWorkspaceSaveCheck["closed"]>) {
+  const say = `The save after your turn cannot read ${closed.count === 1 ? "1 entry" : `${closed.count} entries`} of this workspace. `
+    + "If authorized, give your user read access (and search access to folders), or move the affected entries outside the workspace. "
+    + "Do not expose private files. Then submit the same report again in this turn. If you cannot fix it, submit it again anyway: "
+    + "the report will go through, but the workspace changes will not be saved and the task will wait for Retry.";
+  // Names are untrusted provider input. Mask the whole path before quoting or fitting it to the report.
+  // If the registries are unavailable, still report the count and repair, never the raw names.
+  let entries: typeof closed.entries = [];
+  try {
+    const mask = await providerInputRedactor(db, { companyId, runId });
+    entries = closed.entries.map(entry => ({ ...entry, path: maskProviderCredentials(entry.path, mask, redactNativeReplyText) }));
+  } catch {
+    logger.warn({ runId }, "workspace save check: names withheld because masking was unavailable");
+  }
+  const list = (names: string[]) => {
+    const more = closed.count - names.length;
+    return `${say}${names.length ? ` From the workspace root: ${names.join(", ")}.` : ""}${
+      more ? ` ${more}${names.length ? " more" : ""} not named here; check permissions locally without printing private names.` : ""}`;
+  };
+  const named: string[] = [];
+  // Masking and quoting can change the order by length. Fit the shortest whole names first.
+  const labels = entries.map(({ path, uid, mode }) =>
+    `${JSON.stringify(path)} (owner ${uid === 0 ? "root" : `uid ${uid}`}, rights ${mode.toString(8).padStart(4, "0")})`);
+  for (const name of labels.sort((a, b) => a.length - b.length)) {
+    if (list([...named, name]).length <= REPORT_REFUSAL_MAX_CHARS) named.push(name);
+  }
+  return list(named);
 }

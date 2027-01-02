@@ -236,6 +236,20 @@ provider cannot confirm the command's result, the failure is the provider's
 unconfirmed-result error instead. Re-creatable data, such as a full clone of a
 large Git repository, keeps saves fast when it lives outside the workspace.
 
+When the finish check finds workspace files or folders the sandbox user cannot
+read, it returns their count and as many whole, masked names as fit to the agent
+once per run. Short names have priority even if longer names were found first.
+This warning is independent of any earlier Git refusal on a blocked report.
+The check includes Git inputs such as the index, configuration and local
+excludes. If masking is unavailable, it gives only the count and advice.
+The agent can repair the workspace or submit the report again.
+The check event records the reason code, not the names. Capture never changes
+permissions or omits unreadable entries to make a save succeed. A refused
+source read stops automatic retries. Retry on the task tries saving once more;
+if the same refusal remains, the last saved state is used and the unsaved
+files are kept aside for recovery. A refused write to staging or to the archive
+is not a source-read refusal.
+
 A save of an unchanged tree does not read the files again. After a full capture
 during which the tree did not change, the sandbox keeps the capture's receipt,
 its manifest and a fingerprint of the tree's metadata in

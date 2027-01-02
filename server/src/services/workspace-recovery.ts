@@ -43,7 +43,7 @@ import { classifyNativeWorkspaceFailure, workspaceGitSettingRefusal, workspaceSa
 import { remoteWorkspaceGitRepositoryRefusal } from "./remote-workspace-snapshot-archive.js";
 
 import { handOffExhaustedSystemRecovery, adoptSystemRecovery, loadSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
-import { SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState, STOP_PROOF_WAIT_CODE, spentProviderSave } from "./system-recovery-state.js";
+import { SYSTEM_RECOVERY_MAX_RETRIES, UNREADABLE_FILE_RECOVERY_CAUSE, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState, STOP_PROOF_WAIT_CODE, spentProviderSave } from "./system-recovery-state.js";
 import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceSaveOwed, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { saveWaitsOnEmergencyStop, stoppedForHolder } from "./own-sandbox-stop.fork.js";
@@ -743,12 +743,13 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       const diskFull = saveRestCause === "sandbox_disk_full" && !cacheReclaimUnconfirmed;
       const gitOperationInProgress = saveRestCause === "git_operation_in_progress";
       const gitObjectMissing = saveRestCause === "git_object_missing";
+      const unreadableFile = saveRestCause === "unreadable_file";
       // The same files refuse the same Git setting on every try: rest at once and name it.
       const gitSettingRefusal = saveRestCause === "unsupported_git_setting" ? workspaceGitSettingRefusal(error) : null;
       const gitRepositoryUnreadable = saveRestCause === "git_repository_unreadable";
       const refusal = gitSettingRefusal ?? remoteWorkspaceGitRepositoryRefusal(error);
       const failure = error instanceof SystemRecoveryFailure ? error
-        : diskFull || gitOperationInProgress || gitObjectMissing || gitRepositoryUnreadable || gitSettingRefusal ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
+        : diskFull || gitOperationInProgress || gitObjectMissing || gitRepositoryUnreadable || unreadableFile || gitSettingRefusal ? new SystemRecoveryFailure("export_interrupted", "user_action_required")
         : classifyWorkspaceRestoreFailure(error) === "restore_invalid_metadata"
           ? new SystemRecoveryFailure("snapshot_verification_failed", "service_required")
         : classification.code === "workspace_sync_out_unsafe_archive"
@@ -774,6 +775,8 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           ? { ...GIT_OBJECT_MISSING_RECOVERY_CAUSE }
         : gitRepositoryUnreadable
           ? { ...GIT_REPOSITORY_UNREADABLE_RECOVERY_CAUSE }
+        : unreadableFile
+          ? { ...UNREADABLE_FILE_RECOVERY_CAUSE }
         : gitSettingRefusal
           ? { ...UNSUPPORTED_GIT_SETTING_RECOVERY_CAUSE }
           : generic

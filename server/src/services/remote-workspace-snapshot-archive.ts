@@ -428,11 +428,19 @@ export async function workspaceArchive(input: {
       || await git(repo, ["ls-files", "--unmerged", "-z"])) fail("git_operation_in_progress: finish or abort the Git operation before saving the workspace");
     return { objects: [{ object, type: "commit" }], metadata: [{ name: "REBASE_HEAD", sha256: entry.sha256 }] };
   };
+  const denied = (error: NodeJS.ErrnoException) => error.code === "EACCES" || error.code === "EPERM";
   const readStableFile = async (source: string, consume?: (bytes: Buffer) => Promise<void>, verifySource = true, logicalPath?: string) => {
     const changed = (check: string, key: string) => failChanged(check, key, logicalPath ?? path.relative(captureRoot, source));
     check();
+    // Only a refused read of an original file is a permanent workspace state. In particular, consume()
+    // can fail writing the archive. Don't catch it or reads of the normalized Git copy in scratch.
+    const readFailure = (error: NodeJS.ErrnoException): never => {
+      if (denied(error) && logicalPath && source === path.join(captureRoot, logicalPath)) fail("unreadable_file");
+      throw error;
+    };
+    const open = () => fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK).catch(readFailure);
     if (!verifySource) {
-      const handle = await fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      const handle = await open();
       try {
         const stat = await handle.stat();
         if (!stat.isFile()) changed("file_open", "type");
@@ -441,7 +449,7 @@ export async function workspaceArchive(input: {
         const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(stat.size || 65536, 1024 * 1024)));
         for (;;) {
           check();
-          const { bytesRead } = await handle.read(buffer, 0, buffer.length, size);
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, size).catch(readFailure);
           if (!bytesRead) break;
           const chunk = buffer.subarray(0, bytesRead);
           digest.update(chunk); size += bytesRead; await consume?.(chunk);
@@ -449,8 +457,8 @@ export async function workspaceArchive(input: {
         return { sha256: digest.digest("hex"), size, mode: stat.mode & 0o777 };
       } finally { await handle.close(); }
     }
-    const original = await fs.lstat(source, { bigint: true });
-    const handle = await fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const original = await fs.lstat(source, { bigint: true }).catch(readFailure);
+    const handle = await open();
     try {
       const before = await handle.stat({ bigint: true });
       if (!before.isFile()) changed("file_open", "type");
@@ -463,7 +471,7 @@ export async function workspaceArchive(input: {
       const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(expectedBytes || 65536, 1024 * 1024)));
       for (;;) {
         check();
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, size);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, size).catch(readFailure);
         if (!bytesRead) break;
         const chunk = buffer.subarray(0, bytesRead);
         digest.update(chunk); size += bytesRead;
@@ -776,6 +784,62 @@ export async function workspaceArchive(input: {
   }
   const excluded = (next: string) => input.exclude?.some(item => next === item || next.startsWith(`${item}/`))
     || next === ".paperclip-runtime" || next.startsWith(".paperclip-runtime/");
+  // Check only: count every refusal, but carry only a bounded sample to the agent's feedback.
+  const reader = process.getuid?.();
+  const closed = { count: 0, entries: [] as Array<{ path: string; uid: number; mode: number }> };
+  const noteClosed = (relative: string, stat: { uid: number; mode: number }) => {
+    closed.count++;
+    if (relative.length > 1024 || (relative && !safeRelative(relative))) return;
+    // Bound the reply without letting the first twenty long paths hide every later short one.
+    const entry = { path: relative || ".", uid: stat.uid, mode: stat.mode & 0o777 };
+    const i = closed.entries.findIndex(other => other.path.length > entry.path.length);
+    if (i < 0 && closed.entries.length === 20) return;
+    closed.entries.splice(i < 0 ? closed.entries.length : i, 0, entry);
+    if (closed.entries.length > 20) closed.entries.pop();
+  };
+  const indexFiles = ["HEAD", "index", "ORIG_HEAD", "MERGE_HEAD", "MERGE_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
+  const mergeFiles = ["REBASE_HEAD", "MERGE_MODE", "AUTO_MERGE"];
+  const gitInputs = new Set([...indexFiles, ...mergeFiles, "config", "config.worktree", "commondir", "shallow",
+    "packed-refs", "info", "objects", "refs", "reftable"]);
+  // Git can fail before it identifies its repository (config, HEAD), or ignore a denial
+  // until a later copy (index, info/exclude). Check the sources here, before invoking
+  // Git. Never infer a source refusal from a child exit, a localized message or a
+  // failed write. Do not descend into links, hooks, reflogs, caches or scratch copies.
+  const checkGitSources = async (directory: string) => {
+    const before = closed.count;
+    const visit = async (name: string): Promise<void> => {
+      check();
+      const source = path.join(directory, ".git", name);
+      const stat = await fs.lstat(source).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      });
+      if (!stat || stat.isSymbolicLink()) return;
+      const folder = stat.isDirectory();
+      if (!folder && !stat.isFile()) return;
+      const rights = folder ? fs.constants.R_OK | fs.constants.X_OK : fs.constants.R_OK;
+      try {
+        if (stat.uid !== reader || ((stat.mode >> 6) & rights) !== rights) await fs.access(source, rights);
+        if (!folder) return;
+        if (await fs.realpath(source) !== source) fail("unsafe_git_link");
+        for (const child of (await fs.readdir(source)).sort()) {
+          if (!name && !gitInputs.has(child) && !/^sharedindex\.[a-f0-9]+$/u.test(child)) continue;
+          if (name === "info" && !["exclude", "attributes", "sparse-checkout"].includes(child)) continue;
+          if (name === "objects" && !/^(?:[a-f0-9]{2}|pack|info)$/u.test(child)) continue;
+          if (name === "objects/info" && !["alternates", "http-alternates"].includes(child)) continue;
+          if (name === "objects/pack" && !/^pack-[a-f0-9]+\.(?:pack|idx|promisor|rev|bitmap|keep)$/u.test(child)) continue;
+          if (/^objects\/[a-f0-9]{2}$/u.test(name) && !/^[a-f0-9]{38}(?:[a-f0-9]{24})?$/u.test(child)) continue;
+          await visit(name ? `${name}/${child}` : child);
+        }
+      } catch (error) {
+        if (!denied(error as NodeJS.ErrnoException)) throw error;
+        if (input.kind !== "check") fail("unreadable_file");
+        noteClosed(path.relative(captureRoot, source).split(path.sep).join("/"), stat);
+      }
+    };
+    await visit("");
+    return closed.count !== before;
+  };
   const walk = async (root: string, skipGit = false, statOnly = false) => {
     const entries: Entry[] = [];
     // One bound for the whole walk, including nested directories. Reserve each
@@ -783,12 +847,22 @@ export async function workspaceArchive(input: {
     const pending = new Set<Promise<void>>();
     let failed = false, failure: unknown;
     const checkWalk = () => { if (failed) throw failure; check(); };
-    const visit = async (relative: string, parentRepository: string | null = null) => {
+    const visit = async (relative: string, parentRepository: string | null = null, unreadableGit = false) => {
       const directory = relative ? path.join(root, relative) : root;
       const directoryStat = await fs.lstat(directory);
       if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) failChanged("directory", "type", relative);
       if (await fs.realpath(directory) !== directory) failChanged("directory", "realpath", relative);
-      const names = (await fs.readdir(directory)).sort();
+      // A listable, empty directory needs no search permission. Learn that it cannot be entered
+      // only when capture actually needs to look up a child, and name the directory just once.
+      const directoryFailure = (error: NodeJS.ErrnoException) => {
+        if (root !== captureRoot || !denied(error)) throw error;
+        if (input.kind !== "check") fail("unreadable_file");
+        noteClosed(relative, directoryStat);
+        return null;
+      };
+      const names = await fs.readdir(directory).catch(directoryFailure);
+      if (!names) return;
+      names.sort();
       if (skipGit && (input.requireNoGit || input.gitSourceRoots) && (names.includes("commondir") || names.includes("gitdir")
         || names.includes("objects") && names.some(name => ["HEAD", "refs", "packed-refs"].includes(name))
         || names.includes("HEAD") && names.includes("config")
@@ -801,9 +875,14 @@ export async function workspaceArchive(input: {
         // Validate the repository before any Git read below, including the
         // tracked check for node_modules, can use a damaged entry. The finish
         // check names the linked or damaged repository in its feedback.
+        const gitEntry = await fs.lstat(path.join(directory, ".git")).catch(directoryFailure);
+        if (!gitEntry) return;
         await (async () => {
-          if ((await fs.lstat(path.join(directory, ".git"))).isSymbolicLink()) fail("unsafe_git_link");
-          await assertRepositoryRoot(directory);
+          if (gitEntry.isSymbolicLink()) fail("unsafe_git_link");
+          // Keep collecting other unreadable files, but don't let a command on a
+          // known-unreadable repository obscure the reason. Capture already stopped.
+          unreadableGit = await checkGitSources(directory);
+          if (!unreadableGit) await assertRepositoryRoot(directory);
         })().catch((error: unknown) => {
           throw error instanceof Error ? Object.assign(error, { repository: repositoryField(directory) }) : error;
         });
@@ -816,8 +895,9 @@ export async function workspaceArchive(input: {
           excludedPaths.add(next); continue;
         }
         const source = path.join(root, next);
-        const stat = await fs.lstat(source);
-        if (skipGit && name === ".git") { if (stat.isSymbolicLink()) fail("unsafe_git_link"); directories.push(relative); continue; }
+        const stat = await fs.lstat(source).catch(directoryFailure);
+        if (!stat) return;
+        if (skipGit && name === ".git") { if (stat.isSymbolicLink()) fail("unsafe_git_link"); if (!unreadableGit) directories.push(relative); continue; }
         if (stat.isDirectory()) {
           // Reinstallable dependency trees: npm packages beside package.json, and
           // a Python virtual environment, which links its interpreter by absolute
@@ -826,7 +906,7 @@ export async function workspaceArchive(input: {
             : path.join(source, "pyvenv.cfg")).catch(() => null);
           if (marker?.isFile() && !marker.isSymbolicLink()) {
             // A failing Git read cannot establish that data is untracked.
-            const tracked = repository ? await git(directory, ["ls-files", "-z", "--", name])
+            const tracked = repository && !unreadableGit ? await git(directory, ["ls-files", "-z", "--", name])
               .catch((error: Error) => { throw Object.assign(error, { repository: repositoryField(repository) }); }) : "";
             if (!tracked) { excludedPaths.add(next); continue; }
           }
@@ -838,7 +918,7 @@ export async function workspaceArchive(input: {
         }
         if (stat.isDirectory()) {
           entries.push({ path: next, type: "directory", mode: stat.mode & 0o777 });
-          await visit(next, repository);
+          await visit(next, repository, unreadableGit);
         } else if (stat.isSymbolicLink()) {
           // Links are recorded, never followed. A link that resolves inside the
           // workspace is kept. One that is absolute or leaves the workspace (a
@@ -850,6 +930,13 @@ export async function workspaceArchive(input: {
         } else if (stat.isFile()) {
           const entry: Entry = { path: next, type: "file" };
           entries.push(entry);
+          // The group bits can be an ACL mask. Only the owner's own read bit is a fast path.
+          if (input.kind === "check" && (stat.uid !== reader || !(stat.mode & 0o400))) {
+            await fs.access(source, fs.constants.R_OK).catch((error: NodeJS.ErrnoException) => {
+              if (!denied(error)) throw error;
+              noteClosed(next, stat);
+            });
+          }
           if (statOnly || singlePass) {
             Object.assign(entry, { sha256: "0".repeat(64), size: stat.size, mode: stat.mode & 0o777 });
             continue;
@@ -913,6 +1000,7 @@ export async function workspaceArchive(input: {
         throw Object.assign(error, { repository: repositoryField(repo), operation, linkedWorktree });
       }
     }
+    if (closed.count) throw Object.assign(new Error("remote_workspace_archive_unreadable_file"), { closed });
     return { schema, manifestDigest: "", byteSize: 0, sha256: "", entries: entries.length };
   }
   if (input.kind === "capture") {
@@ -996,10 +1084,10 @@ export async function workspaceArchive(input: {
         await fs.rename(normalized, destination);
         const sourceGit = (await git(repo, ["rev-parse", "--absolute-git-dir"])).trim();
         const sourceCommon = (await git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
-        for (const name of ["HEAD", "index", "ORIG_HEAD", "MERGE_HEAD", "MERGE_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
+        for (const name of indexFiles) {
           await fs.copyFile(path.join(sourceGit, name), path.join(destination, name)).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
         }
-        for (const name of ["REBASE_HEAD", "MERGE_MODE", "AUTO_MERGE"]) await copyGitFile(path.join(sourceGit, name), path.join(destination, name));
+        for (const name of mergeFiles) await copyGitFile(path.join(sourceGit, name), path.join(destination, name));
         for (const directory of new Set([sourceGit, sourceCommon])) {
           for (const name of await fs.readdir(directory)) if (/^sharedindex\.[a-f0-9]+$/.test(name)) await fs.copyFile(path.join(directory, name), path.join(destination, name));
         }
@@ -1499,7 +1587,7 @@ export function remoteWorkspaceCaptureFailureMessage(error: unknown): string | n
     "remote_workspace_archive_changed", "remote_workspace_archive_unsupported_filename",
     "remote_workspace_archive_online_source_git_requires_shared_fence",
     "remote_workspace_archive_unsafe_git_link", "remote_workspace_archive_invalid_git_repository",
-    "remote_workspace_archive_git_object_missing",
+    "remote_workspace_archive_git_object_missing", "remote_workspace_archive_unreadable_file",
     "remote_workspace_archive_unsafe_symlink",
     "remote_workspace_archive_unsupported_entry", "remote_workspace_archive_source_missing",
     "remote_workspace_archive_source_invalid", "remote_workspace_archive_credential_in_git_remote",
@@ -1571,15 +1659,18 @@ export type RemoteWorkspaceSaveCheck = {
   repository: string | null;
   operation: typeof REMOTE_WORKSPACE_CHECK_OPERATIONS[number] | null;
   linkedWorktree: boolean;
+  /** Files and folders the save cannot read. Their paths are for the agent's feedback only, never for a record. */
+  closed?: { count: number; entries: Array<{ path: string; uid: number; mode: number }> };
 };
 
 /**
  * Runs in the sandbox: capture's refusal rules on one directory, without
- * writing. Prints `{"ok":true}` or the refusal, its repository and operation.
+ * writing. Prints `{"ok":true}` or the refusal and its check-only context.
+ * Unreadable names are untrusted: mask them before showing them to the agent.
  */
 export function remoteWorkspaceCheckScript(): string {
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,timedOut:refusal === null && error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst archive = ${source};\nconst budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), started = Date.now(), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive({kind:'check',cwd:process.argv[1],archivePath:'',timeoutMs}).then(()=>process.stdout.write(JSON.stringify({ok:true}))).catch(error=>{const refusal = captureFailure(error);process.stdout.write(JSON.stringify({ok:false,refusal,repository:typeof error?.repository==='string'?error.repository:null,operation:typeof error?.operation==='string'?error.operation:null,linkedWorktree:error?.linkedWorktree===true,closed:error?.closed??null,timedOut:refusal === null && error?.killed === true && timeoutMs !== undefined && Date.now() - started >= timeoutMs}));});\n`;
 }
 
 /**
@@ -1610,7 +1701,17 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
     && (record.repository === "repo=." || !record.repository.slice("repo=".length).split("/").some(part => part === "." || part === ".."))
     ? record.repository : null;
   const operation = REMOTE_WORKSPACE_CHECK_OPERATIONS.find(name => name === record.operation) ?? null;
-  return { refusal: record.refusal, repository, operation, linkedWorktree: record.linkedWorktree === true };
+  const listed = record.closed as { count?: unknown; entries?: unknown } | null;
+  let closed: RemoteWorkspaceSaveCheck["closed"];
+  if (record.refusal === "remote_workspace_archive_unreadable_file") {
+    if (!listed || typeof listed.count !== "number" || !Number.isSafeInteger(listed.count) || listed.count < 1
+      || !Array.isArray(listed.entries)) return null;
+    const entries = listed.entries.slice(0, Math.min(listed.count, 20)).flatMap(entry =>
+      typeof entry?.path === "string" && entry.path.length <= 1024 && Number.isSafeInteger(entry.uid) && Number.isSafeInteger(entry.mode)
+        ? [{ path: entry.path as string, uid: entry.uid as number, mode: entry.mode & 0o777 }] : []);
+    closed = { count: listed.count, entries };
+  }
+  return { refusal: record.refusal, repository, operation, linkedWorktree: record.linkedWorktree === true, ...(closed ? { closed } : {}) };
 }
 
 export function remoteWorkspaceArchiveScript(): string {

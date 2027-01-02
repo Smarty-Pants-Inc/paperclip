@@ -19,7 +19,8 @@ export type WorkspaceSaveRestCause =
   | "git_operation_in_progress"
   | "git_object_missing"
   | "git_repository_unreadable"
-  | "unsupported_git_setting";
+  | "unsupported_git_setting"
+  | "unreadable_file";
 
 export const REMOTE_WORKSPACE_GIT_OPERATION_IN_PROGRESS_CODE =
   "remote_workspace_archive_git_operation_in_progress";
@@ -73,6 +74,7 @@ export function workspaceSaveRestCause(value: unknown): WorkspaceSaveRestCause |
   // Only a refusal that names the repository is final: the save has asked Git twice by then.
   if (remoteWorkspaceGitRepositoryRefusal(text)) return "git_repository_unreadable";
   if (workspaceGitSettingRefusal(text)) return "unsupported_git_setting";
+  if (text === "remote_workspace_archive_unreadable_file") return "unreadable_file";
   return null;
 }
 

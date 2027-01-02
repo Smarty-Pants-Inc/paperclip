@@ -301,20 +301,39 @@ export function unrecoverableSavedFilesNotice(failure: RecoveryFailure) {
     + "Files that run did not save or push are not included. Its completed actions stay recorded and are not repeated.";
 }
 
-/** A save refused by the workspace's own Git state on every try. A person cannot repair that state inside the
- * sandbox, so a person's Retry (or the Retry their message asks for) saves once more and, refused again,
- * continues from the last saved state (R53). */
-export function gitStateSaveRest(state: SystemRecoveryState | null | undefined): "git_operation_in_progress" | "git_object_missing" | "git_repository_unreadable" | "unsupported_git_setting" | null {
-  const label = state?.failure?.cause?.label;
-  return state?.state === "exhausted" && state.failure?.retryClass === "user_action_required" && !state.freshAttemptRunId
-    && (label === "git_operation_in_progress" || label === "git_object_missing" || label === "git_repository_unreadable" || label === "unsupported_git_setting") ? label : null;
+export const UNREADABLE_FILE_RECOVERY_CAUSE = { label: "unreadable_file", code: null, status: null } as const;
+
+/** The finalizer already tried this save. Publish its refusal with the hold, so adoption cannot
+ * grant a second automatic attempt. A person's Retry starts a fresh generation as usual. */
+export function unreadableFileSaveHold(runId: string) {
+  const attempt = reserveSystemRecoveryAttempt(createSystemRecovery(runId))!;
+  const systemRecovery = failSystemRecovery({ ...attempt, phase: "preserve_files" },
+    new SystemRecoveryFailure("export_interrupted", "user_action_required"), { cause: UNREADABLE_FILE_RECOVERY_CAUSE });
+  const workspaceRecovery = {
+    schema: "paperclip.workspace-recovery.v1", runId, status: "blocked", stage: "restoring_files",
+    attempt: systemRecovery.attempts, attemptLimit: SYSTEM_RECOVERY_MAX_RETRIES + 1, retryable: true, requestIds: [],
+    message: exhaustedSystemRecoveryAction(systemRecovery),
+  };
+  return { systemRecovery, workspaceRecovery };
 }
 
-/** The exact cause of a Git-state save refusal, in plain words. */
+/** A save refused by Git state or file permissions on every try. A person cannot repair that state inside the
+ * sandbox, so a person's Retry (or the Retry their message asks for) saves once more and, refused again,
+ * continues from the last saved state (R53). */
+export function gitStateSaveRest(state: SystemRecoveryState | null | undefined): "git_operation_in_progress" | "git_object_missing" | "git_repository_unreadable" | "unsupported_git_setting" | "unreadable_file" | null {
+  const label = state?.failure?.cause?.label;
+  return state?.state === "exhausted" && state.failure?.retryClass === "user_action_required" && !state.freshAttemptRunId
+    && (label === "git_operation_in_progress" || label === "git_object_missing" || label === "git_repository_unreadable" || label === "unsupported_git_setting" || label === "unreadable_file") ? label : null;
+}
+
+/** The exact cause of a repeatable save refusal, in plain words. */
 export function gitStateSaveRestCauseText(state: SystemRecoveryState) {
-  if (gitStateSaveRest(state) === "git_operation_in_progress")
+  const cause = gitStateSaveRest(state);
+  if (cause === "unreadable_file")
+    return "Saving the agent's files stopped because Paperclip is not allowed to read a file or folder in the workspace.";
+  if (cause === "git_operation_in_progress")
     return "Saving the agent's files stopped because a Git operation (such as a merge or rebase) was still in progress in the workspace.";
-  if (gitStateSaveRest(state) === "git_object_missing")
+  if (cause === "git_object_missing")
     return `Saving the agent's files stopped because a Git object is missing from ${refusedGitRepositoryInWords(state.failure?.refusal)}. `
       + "Restore the missing object from a trusted copy, such as its remote, if you can.";
   if (gitStateSaveRest(state) === "git_repository_unreadable")

@@ -6,6 +6,7 @@ import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
+import { unreadableFileSaveHold } from "../system-recovery-state.js";
 import {
   isWorkspaceGitObjectMissing,
   isWorkspaceGitOperationInProgress,
@@ -378,6 +379,10 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
       + "The agent's result is kept; finish or abort the Git operation before saving the workspace. "
       + `Last cause: ${failureCause}`;
   }
+  if (saveRestCause === "unreadable_file") {
+    return "Saving the workspace stopped because Paperclip is not allowed to read a file or folder. "
+      + "The agent's result is kept. Use Retry on the task to try saving again.";
+  }
   if (saveRestCause === "git_object_missing") {
     return `Saving the workspace stopped because a Git object is missing from ${refusedGitRepositoryInWords(failureCause)}. `
       + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; restore the missing object "
@@ -702,8 +707,8 @@ async function recordRetryableFailure(input: {
     let finalizationFailureCount = input.failureScope === "workspace"
       ? null
       : readFinalizationFailureCount(input.run.resultJson) + 1;
-    const nonRetryableWorkspaceCause =
-      input.failureScope === "workspace" && workspaceSaveRestCause(failureCause) !== null;
+    const saveRestCause = input.failureScope === "workspace" ? workspaceSaveRestCause(failureCause) : null;
+    const nonRetryableWorkspaceCause = saveRestCause !== null;
     const budgetExhausted =
       input.permanent === true ||
       nonRetryableWorkspaceCause ||
@@ -889,6 +894,8 @@ async function recordRetryableFailure(input: {
       }
     }
     if (!supersededByNewerRun) {
+      const hold = failureCode === "native_workspace_sync_out_retry_exhausted" && saveRestCause === "unreadable_file"
+        ? unreadableFileSaveHold(input.run.id) : null;
       await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
         companyId: input.run.companyId,
         sourceIssueId: input.coordinator.issueId,
@@ -900,6 +907,7 @@ async function recordRetryableFailure(input: {
         fingerprint: nativeSha256({ runId: input.run.id, failureCode }),
         evidence: {
           runId: input.run.id,
+          ...hold,
           ...(workspaceFinalizationBlock ? { workspaceFinalizationBlock } : {}),
           coordinatorAttempt: input.coordinator.attempt,
           ...(workspaceFinalizeAttempt === null
@@ -907,11 +915,9 @@ async function recordRetryableFailure(input: {
             : { workspaceFinalizeAttempt }),
           originalFailureCode: input.failureCode,
         },
-        nextAction: exhausted
-          ? input.permanent || nonRetryableWorkspaceCause
-            ? input.nextAction
-            : `Finalization retry budget exhausted. ${input.nextAction}`
-          : input.nextAction,
+        nextAction: hold?.workspaceRecovery.message ?? (exhausted && !input.permanent && !nonRetryableWorkspaceCause
+          ? `Finalization retry budget exhausted. ${input.nextAction}`
+          : input.nextAction),
         wakePolicy: exhausted
           ? null
           : {
