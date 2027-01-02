@@ -41,3 +41,11 @@ export function readBuildCommit(
     return null;
   }
 }
+
+/**
+ * Fork: a build can carry commits that its repository doesn't have. PAPERCLIP_BUILD_BASE_COMMIT then names the
+ * newest commit below them that the repository does have, so that a change can be looked up there.
+ */
+export function readRepositoryBuildCommit(): string | null {
+  return parseBuildCommit(process.env.PAPERCLIP_BUILD_BASE_COMMIT) ?? readBuildCommit();
+}

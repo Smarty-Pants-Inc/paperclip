@@ -834,7 +834,8 @@ export interface IssueExecutionMonitorState {
     versions?: {
       fleet: string; at: number | null; claim?: string;
       names: Record<string, {
-        since?: number; retryAt?: number; login?: string; contains?: Record<string, boolean>;
+        since?: number; unknownSince?: number; retryAt?: number; login?: string;
+        contains?: Record<string, boolean>; twins?: Record<string, string>;
       }>;
     };
     deferredSince?: Record<string, number>;
