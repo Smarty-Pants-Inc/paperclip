@@ -222,6 +222,28 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     expect.soft(told.filter(body => body === PERSON), seen).toHaveLength(1);
   }, 600_000);
 
+  boxIt("still says what was forgotten when the first start in the new sandbox falls while it opens the conversation", async () => {
+    const { first, cut, end } = await lineBreaks();
+    await t.crashNextResume();
+    try {
+      await serverWorksUntil(t, async () => (await t.opens()).some(open => open.event === "resume"), 240_000);
+      await t.say(NEXT);
+      await serverWorksUntil(t, async () => await t.heard(NEXT) > 0, 300_000);
+    } finally { end(); }
+    const { opens, turns, said, last, told, seen } = await outcome();
+    expect(last.status, seen).toBe("succeeded");
+    expect(opens.map(open => open.event), seen).toEqual(["start", "resume", "resume"]);
+    expect.soft(last.nativeSessionId, seen).toBe(first.nativeSessionId);
+    expect.soft(said.before, seen).toBe(1);
+    expect.soft(turns, seen).toHaveLength(3);
+    expect.soft(last.runnerProfileJson?.lastSavedTurn, seen).toMatchObject({ savedRunId: first.id, lostRunId: cut.id });
+    expect.soft(said.text).toContain(TOLD);
+    expect.soft(said.text).toContain(ELSEWHERE);
+    expect.soft(said.text!.split(CUT), "the words of the turn that was cut off, once").toHaveLength(2);
+    expect.soft(said.text!.split(NEXT), "the new message, once").toHaveLength(2);
+    expect.soft(told.filter(body => body === PERSON), seen).toHaveLength(1);
+  }, 600_000);
+
   boxIt("goes back twice at most, also when a person writes after each start that fell", async () => {
     const { old, end } = await lineBreaks();
     const wentBack = async () => (await t.runs()).filter(run => (run.runnerProfileJson?.lastSavedTurn as { cutOff?: true } | undefined)?.cutOff);

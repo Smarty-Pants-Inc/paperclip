@@ -15,6 +15,7 @@ import { logger } from "../../middleware/logger.js";
 import type { environmentRuntimeService } from "../environment-runtime.js";
 import { hasBoundRemoteStopReceipt, hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { reusableSandboxKeptAfterReplacement } from "../reusable-sandbox-kept-marker.js";
+import { readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 
 type Lease = typeof environmentLeases.$inferSelect;
 type Inspect = ReturnType<typeof environmentRuntimeService>["inspectRunLeaseAllocation"];
@@ -41,7 +42,10 @@ export async function cutOffTurn(db: Pick<Db, "select">, { companyId, issueId, r
   if (!cut || !folder?.startsWith("/") || cut.workedIn !== folder) return null;
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
   // A start that didn't get this sandbox again has given it up for good: it is owed another stop then, and keeps the receipt of the one before.
-  const stopped = (lease: Lease) => hasRemoteTerminationReceipt(lease) || reusableSandboxKeptAfterReplacement(lease) && hasBoundRemoteStopReceipt(lease);
+  // Only when the server refuses to destroy it, because the cut turn is in no save, the order for that stop takes the receipt's place until it is
+  // confirmed. A start in that moment would not see the cut turn any more. The provider is asked before the conversation goes back, so the order is enough here.
+  const stopOwed = (lease: Lease) => (readStopOnlyCleanup(lease) as { warmSessionBackupOwed?: unknown } | null)?.warmSessionBackupOwed === true;
+  const stopped = (lease: Lease) => hasRemoteTerminationReceipt(lease) || reusableSandboxKeptAfterReplacement(lease) && (hasBoundRemoteStopReceipt(lease) || stopOwed(lease));
   return leases.length > 0 && leases.every(stopped) ? { leases, actedFor: cut.actedFor } : null;
 }
 
