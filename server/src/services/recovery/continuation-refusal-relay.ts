@@ -71,7 +71,7 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
       details: { commentId: comment.id, source: "child_continuation_refusal", childIssueId: id, band, attempt } });
     await enqueueWake({ tx, companyId, issueId: parent.id, agentId: relay.parent.assigneeAgentId,
       reason: "issue_commented", idempotencyKey: relayKey,
-      payload: { mutation: "comment", commentId: comment.id },
+      payload: { mutation: "comment", commentId: comment.id, stoppedBy: { actorType: "system", actorId: null } },
       contextSnapshot: { commentId: comment.id, wakeCommentId: comment.id, childIssueId: id, childStatus: current.status } });
     return;
   }
