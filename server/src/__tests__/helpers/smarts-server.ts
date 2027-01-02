@@ -101,6 +101,8 @@ export class TestServer {
 
   async end() {
     await this.stop();
+    // An agent's run leaves folders that nobody may open.
+    execFileSync("chmod", ["-R", "u+rwX", this.home]);
     rmSync(this.home, { recursive: true, force: true });
   }
 }
@@ -108,6 +110,8 @@ export class TestServer {
 export class Person {
   private cookies = new Map<string, string>();
   id = "";
+  email = "";
+  readonly password = "made-up-password-1";
   constructor(readonly server: TestServer, readonly name: string) {}
 
   /** The same person with the same sign-in, at another server of the same database. */
@@ -120,7 +124,8 @@ export class Person {
 
   static async signUp(server: TestServer, name: string) {
     const p = new Person(server, name);
-    const account = { name, email: `${name.toLowerCase()}-${randomUUID().slice(0, 8)}@people.invalid`, password: "made-up-password-1" };
+    p.email = `${name.toLowerCase()}-${randomUUID().slice(0, 8)}@people.invalid`;
+    const account = { name, email: p.email, password: p.password };
     // The server lets three people sign up in ten seconds, as it should; the fourth comes a little later.
     await until(`${name} has signed up`, async () => {
       const r = await p.ask("POST", "/api/auth/sign-up/email", account);
@@ -204,6 +209,7 @@ export class Window {
     });
     await until("the welcome", () => w.welcome.t);
     const pulled = await w.request({ t: "pull", doc: "page", sv: Buffer.from(Y.encodeStateVector(w.page)).toString("base64"), parts: true });
+    if (pulled.t === "closed") return w; // they were sent away before the page had arrived
     for (const u of [pulled.data, ...(pulled.more ?? [])]) Y.applyUpdate(w.page, Buffer.from(u, "base64"), "service");
     return w;
   }
@@ -219,6 +225,7 @@ export class Window {
   }
 
   request(msg: Json): Promise<Json> {
+    if (this.closed) return Promise.resolve({ t: "closed" }); // no answer can come any more
     const id = this.nextId++;
     return new Promise((go) => {
       this.waiting.set(id, go);

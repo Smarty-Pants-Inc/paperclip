@@ -5,18 +5,22 @@
 import * as Y from "yjs";
 
 import * as memory from "./memory.ts";
-import { largeToMarkdown, toMarkdown } from "./markdown.ts";
+import { largeToMarkdown, type Markdown, toMarkdown } from "./markdown.ts";
 import * as own from "./own.ts";
 import type { SmartStore } from "./store.ts";
 
-export type Text = { title: string; body: string; state: Uint8Array; seq: string };
+export type Text = Markdown & { state: Uint8Array; seq: string };
 
-/** `use` has the text for as long as it is counted. Throws BlockTooLarge for a page with a single block that is too large. */
-export async function textOf<T>(store: SmartStore, documentId: string, docId: string, use: (text: Text) => Promise<T>): Promise<T> {
-  const size = (await store.sizes(documentId)).find((d) => d.docId === docId);
-  const bytes = (size?.snapshotBytes ?? 0) + (size?.tailBytes ?? 0);
+/**
+ * `use` has the text for as long as it is counted. `through`: as it was right after this edit, not as it is now.
+ * Throws BlockTooLarge for a page with a single block that is too large.
+ */
+export async function textOf<T>(store: SmartStore, documentId: string, docId: string, use: (text: Text) => Promise<T>, through: string | null = null): Promise<T> {
+  const size = through === null ? (await store.sizes(documentId)).find((d) => d.docId === docId) : null;
+  const bytes = through === null ? (size?.snapshotBytes ?? 0) + (size?.tailBytes ?? 0) : ((await store.before(documentId, docId, through))?.bytes ?? 0);
   const options = { picture: await store.pictures(documentId) };
   const stored = async () => {
+    if (through !== null) return { state: (await store.at(documentId, docId, through)) ?? Y.encodeStateAsUpdate(new Y.Doc()), seq: through };
     const { snapshot, updates, lastSeq } = await store.load(documentId, docId);
     const all = [...(snapshot ? [snapshot] : []), ...updates];
     return { state: all.length === 1 ? all[0] : Y.mergeUpdates(all), seq: lastSeq };

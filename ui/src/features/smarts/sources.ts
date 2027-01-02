@@ -36,8 +36,6 @@ export class LiveDocs implements DocSource {
    * carries every deletion of the document, and would otherwise be saved as an edit by whoever only opened it.
    */
   private readonly given = new Map<string, Uint8Array>();
-  /** What the next edit of a document is called in the history. */
-  readonly called = new Map<string, string>();
 
   constructor(private readonly conn: Connection) {}
 
@@ -52,9 +50,9 @@ export class LiveDocs implements DocSource {
     return { data, state: res.sv === null ? Y.encodeStateVectorFromUpdate(data) : fromBase64(res.sv) };
   }
 
-  private edit(docId: string, data: Uint8Array) {
-    const called = this.called.get(docId);
-    return { t: "push", doc: docId, op: `${called ? `${called}:` : ""}${this.session}:${++this.count}`, data: toBase64(data) };
+  /** `called`: what the history knows it by. */
+  private edit(docId: string, data: Uint8Array, called = "") {
+    return { t: "push", doc: docId, op: `${called}${this.session}:${++this.count}`, data: toBase64(data) };
   }
 
   async push(docId: string, data: Uint8Array) {
@@ -71,7 +69,6 @@ export class LiveDocs implements DocSource {
       for (;;) {
         try {
           await this.conn.request(msg);
-          this.called.delete(docId);
           return;
         } catch (err) {
           // No room just now, or no right to write: the edit stays here, counted as not saved, and goes again when that changes.
@@ -87,21 +84,22 @@ export class LiveDocs implements DocSource {
   }
 
   /**
-   * Makes a change that touches several documents, and sends its edits in one message, so that a comment is never saved
-   * without its mark. The editor's own sync sends them once more, one by one; the service knows them by then.
+   * Has an older version's edit saved, before anybody sees it here. Rejects, in words for the person, if it isn't saved or
+   * that isn't certain. It is never kept and sent again: it would come later, over what somebody has written meanwhile.
    */
-  together(docs: Y.Doc[], change: () => void) {
-    const edits: { id: string; data: Uint8Array }[] = [];
-    const offs = docs.map(doc => {
-      const note = (data: Uint8Array) => void edits.push({ id: doc.guid, data });
-      doc.on("update", note);
-      return () => doc.off("update", note);
-    });
-    try { change(); } finally { offs.forEach(off => off()); }
-    const byDoc = new Map<string, Uint8Array[]>();
-    for (const { id, data } of edits) byDoc.set(id, [...(byDoc.get(id) ?? []), data]);
-    if (byDoc.size < 2 || !this.conn.isOpen) return;
-    this.conn.together([...byDoc].map(([id, data]) => this.edit(id, Y.mergeUpdates(data)))).catch(() => {});
+  async restore(docId: string, data: Uint8Array) {
+    const full = this.conn.full$.peek();
+    this.conn.unsaved$.value += 1;
+    try {
+      await this.conn.request(this.edit(docId, data, "restore:"));
+    } catch (err) {
+      if (!(err instanceof Refused) || err.code === "store unavailable") throw new Error("The connection broke at that moment, so it isn’t certain whether that version came back. You’ll see it here once you’re back online.");
+      this.conn.full$.value = full; // nothing of this page waits to be saved because of it
+      throw new Error(err.code === "no-room" ? "Too many documents are open just now, so nothing was restored. Try again in a minute."
+        : err.code === "too-large" ? "With that version this document would be too large, so nothing was restored." : err.say ?? "Nothing was restored. Try again.");
+    } finally {
+      this.conn.unsaved$.value -= 1;
+    }
   }
 
   async subscribe(cb: (docId: string, data: Uint8Array) => void, disconnect: (reason: string) => void) {

@@ -1,11 +1,14 @@
 import { sql } from "drizzle-orm";
-import { bigint, bigserial, check, customType, index, integer, numeric, pgTable, primaryKey, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { bigint, bigserial, check, customType, index, integer, jsonb, numeric, pgSequence, pgTable, primaryKey, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { documentRevisions } from "./document_revisions.js";
 import { documents } from "./documents.js";
 import { issueAttachments } from "./issue_attachments.js";
 
 const bytea = customType<{ data: Buffer }>({ dataType: () => "bytea" });
+
+/** By the id of a comment's thread: each piece of its words, in order, as the characters from and to in the text. */
+export type SmartMarks = Record<string, [number, number][]>;
 
 /**
  * A Smart: one of Paperclip's documents with a live draft behind it. What people
@@ -92,6 +95,12 @@ export const smartWriter = pgTable("smart_writer", {
 }));
 
 /**
+ * Numbers the messages that say that somebody's rights may have changed. They are sent by a trigger on each table that
+ * the answer to `GET /api/smarts/:id/may` is read from (migration "smart_rights"), so that no writer can forget to.
+ */
+export const smartRightsChanges = pgSequence("smart_rights_changes");
+
+/**
  * A finished version: the draft up to one edit, as a whole copy and as text. The
  * documents' process writes it with `body`; Paperclip's server then saves that
  * text like any other write of a document and notes the revision.
@@ -103,6 +112,8 @@ export const smartVersions = pgTable("smart_versions", {
   title: text("title").notNull(),
   /** Null once it's saved: the revision has it. */
   body: text("body"),
+  /** Where in the text the words lie that have a comment: from and to, by comment; nowhere if they had its mark and don't any more. Null if the version is from before this was noted. */
+  marks: jsonb("marks").$type<SmartMarks>(),
   state: bytea("state").notNull(),
   /** Whose version it is: the last person's who typed, or an agent's in one of its runs. */
   byUserId: text("by_user_id"),
@@ -120,4 +131,35 @@ export const smartVersions = pgTable("smart_versions", {
   revisionIdx: index("smart_versions_revision_idx").on(table.revisionId),
   notBoth: check("smart_versions_not_both", sql`num_nonnulls(${table.byUserId}, ${table.byAgentId}) <= 1`),
   waitingIdx: index("smart_versions_waiting_idx").on(table.createdAt).where(sql`${table.revisionId} is null`),
+}));
+
+/**
+ * Comments on words that no finished version has yet. Agents read finished versions, so a comment on something else would
+ * make no sense to them. As soon as the words are in one, or turn out to be gone, the comment moves to Paperclip's own
+ * comments on documents (`document_annotation_threads`) under the same ids, and its row here goes.
+ */
+export const smartComments = pgTable("smart_comments", {
+  /** The comment's id, here and later. */
+  id: uuid("id").primaryKey().defaultRandom(),
+  documentId: uuid("document_id").notNull().references(() => smartDocuments.documentId, { onDelete: "cascade" }),
+  /** The thread's id, here and later. The words carry it as their mark in the page. */
+  threadId: uuid("thread_id").notNull(),
+  /** The words, with what begins a thread; null in an answer. */
+  quote: text("quote"),
+  /** The page's last edit when the thread was begun: a version from there on has the words, or they are gone. */
+  afterSeq: bigint("after_seq", { mode: "bigint" }),
+  body: text("body").notNull(),
+  authorUserId: text("author_user_id"),
+  authorAgentId: uuid("author_agent_id"),
+  createdByRunId: uuid("created_by_run_id"),
+  /** Who has put a question mark on it. The agent hears of it once it can read the words. */
+  askedByUserId: text("asked_by_user_id"),
+  /** Who has resolved the thread meanwhile; on its beginning. */
+  resolvedByUserId: text("resolved_by_user_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => ({
+  documentIdx: index("smart_comments_document_idx").on(table.documentId, table.createdAt),
+  /** One beginning for each thread, however often it is sent. */
+  beginningUq: uniqueIndex("smart_comments_beginning_uq").on(table.threadId).where(sql`${table.quote} is not null`),
+  oneAuthor: check("smart_comments_one_author", sql`num_nonnulls(${table.authorUserId}, ${table.authorAgentId}) = 1`),
 }));

@@ -57,6 +57,24 @@ function htmlAsksNobody() {
   });
 }
 
+/**
+ * The bar over selected words stays away while nobody may write. A code block's own bar doesn't, because its code can
+ * still be copied; only its button for a comment goes.
+ * (At our pinned commit: affine/blocks/code/src/code-toolbar.)
+ */
+type CodeBar = { primaryGroups: { items: { type: string; when?: (bar: { doc: Store }) => boolean }[] }[]; firstUpdated(): void };
+function readersGetNoCommentButton() {
+  void customElements.whenDefined("affine-code-toolbar-widget").then(({ prototype }) => {
+    const widget = prototype as CodeBar, { firstUpdated } = widget;
+    widget.firstUpdated = function () {
+      for (const group of this.primaryGroups) {
+        group.items = group.items.map(item => (item.type === "comment" ? { ...item, when: bar => !bar.doc.readonly && (item.when?.(bar) ?? true) } : item));
+      }
+      firstUpdated.call(this);
+    };
+  });
+}
+
 /** The parts of a line's own editor that this file reaches into, at our pinned commit. */
 type LineEditor = {
   readonly rootElement: HTMLElement | null;
@@ -101,6 +119,7 @@ export function editorManagers() {
     tablesLeaveCursorsAlone();
     cellsAskNobody();
     htmlAsksNobody();
+    readersGetNoCommentButton();
     managers = { store: new StoreExtensionManager(getInternalStoreExtensions()), view: new ViewExtensionManager(partsHere(getInternalViewExtensions())) };
     managers.view.configure(InlineCommentViewExtension, { enabled: true }); // without this, commented words are not marked
     if (IS_MOBILE) void fitSlashMenu();

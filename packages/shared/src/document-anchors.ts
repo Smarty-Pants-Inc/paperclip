@@ -49,6 +49,8 @@ interface Candidate {
 }
 
 const DEFAULT_CONTEXT_LENGTH = 48;
+/** Without the half of an emoji that a cut may leave at either end: PostgreSQL refuses it in jsonb. */
+const whole = (text: string) => text.replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "");
 
 export function normalizeAnchorText(value: string): string {
   return value.replace(/\s+/g, " ").trim();
@@ -113,6 +115,20 @@ export function resolveProjectionRange(
   };
 }
 
+/** What a reader sees of a piece of the Markdown, given by the characters from and to in it; null if that is nothing. */
+export function projectionRangeInMarkdown(
+  projection: DocumentTextProjection,
+  markdownStart: number,
+  markdownEnd: number,
+): DocumentTextRange | null {
+  const { positions, text } = projection;
+  let start = 0;
+  while (start < positions.length && (positions[start]!.sourceStart < markdownStart || text[start] === " ")) start += 1;
+  let end = positions.length;
+  while (end > start && (positions[end - 1]!.sourceEnd > markdownEnd || text[end - 1] === " ")) end -= 1;
+  return resolveProjectionRange(projection, start, end);
+}
+
 export function createDocumentAnchorSelector(
   projection: DocumentTextProjection,
   range: DocumentTextRange,
@@ -122,8 +138,8 @@ export function createDocumentAnchorSelector(
   return {
     quote: {
       exact: range.text,
-      prefix: projection.text.slice(Math.max(0, range.normalizedStart - contextLength), range.normalizedStart),
-      suffix: projection.text.slice(range.normalizedEnd, range.normalizedEnd + contextLength),
+      prefix: whole(projection.text.slice(Math.max(0, range.normalizedStart - contextLength), range.normalizedStart)),
+      suffix: whole(projection.text.slice(range.normalizedEnd, range.normalizedEnd + contextLength)),
     },
     position: {
       normalizedStart: range.normalizedStart,

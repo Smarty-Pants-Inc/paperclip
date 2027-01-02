@@ -33,6 +33,7 @@ import {
   remapDocumentAnchor,
   selectorToAnchorSnapshot,
   verifyDocumentAnchorSelector,
+  type DocumentAnnotationAnchorSelector,
   type DocumentAnnotationAnchorSnapshot,
   type DocumentAnnotationComment,
   type DocumentAnnotationCommentReactionName,
@@ -59,6 +60,11 @@ type ActorInput = {
 export type DocumentAnnotationReactionTarget =
   | { kind: "issue"; issueId: string; key: string }
   | { kind: "routine"; routineId: string; key: string };
+
+/** A comment that was made before it could be saved here: with its own ids, and when it was made. */
+export type EarlierComment = { id: string; createdAt: Date };
+/** Its thread. `gone`: its words are in no version of the document, so it keeps them as a quote only. */
+export type EarlierThread = { threadId: string; comment: EarlierComment; gone: boolean };
 
 type IssueDocumentRow = {
   issueId: string;
@@ -265,6 +271,7 @@ export function documentAnnotationService(db: Db) {
       key: string,
       input: CreateDocumentAnnotationThread,
       actor: ActorInput,
+      earlier?: EarlierThread,
     ) => db.transaction(async (tx) => {
       await tx.execute(sql`
         select ${documents.id}
@@ -287,39 +294,41 @@ export function documentAnnotationService(db: Db) {
         });
       }
 
-      const verification = verifyDocumentAnchorSelector({
+      const verification = earlier?.gone ? null : verifyDocumentAnchorSelector({
         markdown: doc.latestBody,
         selector: input.selector,
       });
-      if (!verification.ok || !verification.anchor) {
+      const anchor = verification ? verification.anchor : selectorToAnchorSnapshot(input.selector);
+      if (!anchor) {
         throw unprocessable("Annotation anchor does not match the current document revision", {
-          reason: verification.reason,
+          reason: verification?.reason,
         });
       }
 
-      const now = new Date();
+      const now = earlier?.comment.createdAt ?? new Date();
       const linkedIssueComment = await assertLinkedIssueComment(issueId, input.issueCommentId, tx);
       const [thread] = await tx
         .insert(documentAnnotationThreads)
         .values({
+          ...(earlier ? { id: earlier.threadId } : {}),
           companyId: doc.companyId,
           issueId,
           documentId: doc.documentId,
           documentKey: doc.documentKey,
           status: "open",
-          anchorState: "active",
-          anchorConfidence: "exact",
+          anchorState: earlier?.gone ? "orphaned" : "active",
+          anchorConfidence: earlier?.gone ? "missing" : "exact",
           originalRevisionId: doc.latestRevisionId,
           originalRevisionNumber: doc.latestRevisionNumber,
           currentRevisionId: doc.latestRevisionId,
           currentRevisionNumber: doc.latestRevisionNumber,
-          selectedText: verification.anchor.selectedText,
-          prefixText: verification.anchor.prefixText,
-          suffixText: verification.anchor.suffixText,
-          normalizedStart: verification.anchor.normalizedStart,
-          normalizedEnd: verification.anchor.normalizedEnd,
-          markdownStart: verification.anchor.markdownStart,
-          markdownEnd: verification.anchor.markdownEnd,
+          selectedText: anchor.selectedText,
+          prefixText: anchor.prefixText,
+          suffixText: anchor.suffixText,
+          normalizedStart: anchor.normalizedStart,
+          normalizedEnd: anchor.normalizedEnd,
+          markdownStart: anchor.markdownStart,
+          markdownEnd: anchor.markdownEnd,
           anchorSelector: input.selector,
           createdByAgentId: actor.agentId ?? null,
           createdByUserId: actor.userId ?? null,
@@ -331,6 +340,7 @@ export function documentAnnotationService(db: Db) {
       const [comment] = await tx
         .insert(documentAnnotationComments)
         .values({
+          ...(earlier ? { id: earlier.comment.id } : {}),
           companyId: doc.companyId,
           threadId: thread.id,
           issueId,
@@ -443,16 +453,18 @@ export function documentAnnotationService(db: Db) {
       threadId: string,
       input: CreateDocumentAnnotationComment,
       actor: ActorInput,
+      earlier?: EarlierComment,
     ) => db.transaction(async (tx) => {
       const thread = await getThreadForIssue(issueId, key, threadId, tx);
       if (!thread) throw notFound("Annotation thread not found");
       await assertAgentInteraction(tx, { companyId: thread.companyId, actorAgentId: actor.agentId,
         operation: "comment", issueId, texts: [input.body], lock: true });
-      const now = new Date();
+      const now = earlier?.createdAt ?? new Date();
       const linkedIssueComment = await assertLinkedIssueComment(issueId, input.issueCommentId, tx);
       const [comment] = await tx
         .insert(documentAnnotationComments)
         .values({
+          ...(earlier ? { id: earlier.id } : {}),
           companyId: thread.companyId,
           threadId: thread.id,
           issueId: thread.issueId,
@@ -840,6 +852,8 @@ export function documentAnnotationService(db: Db) {
       nextRevisionId: string | null;
       nextRevisionNumber: number;
       nextBody: string;
+      /** For a document that knows where the words of a comment have gone: their new place, or null if they are gone. */
+      known?: Map<string, DocumentAnnotationAnchorSelector | null>;
     }) => db.transaction(async (tx) => {
       const threads: DocumentAnnotationThread[] = await tx
         .select(threadSelect)
@@ -855,10 +869,12 @@ export function documentAnnotationService(db: Db) {
       for (const thread of threads) {
         if (thread.currentRevisionId === input.nextRevisionId) continue;
         const previousAnchor = snapshotFromThread(thread);
-        const remap = remapDocumentAnchor({
-          previousAnchor,
-          nextMarkdown: input.nextBody,
-        });
+        const known = input.known?.get(thread.id);
+        const remap = known === undefined
+          ? remapDocumentAnchor({ previousAnchor, nextMarkdown: input.nextBody })
+          : known
+            ? { anchorState: "active", confidence: "exact", anchor: selectorToAnchorSnapshot(known), reason: "exact" } as const
+            : { anchorState: "orphaned", confidence: "missing", anchor: null, reason: "missing" } as const;
         const nextAnchor = remap.anchor;
         const nextSelector = nextAnchor ? anchorSnapshotToSelector(nextAnchor) : thread.anchorSelector;
         const [updated] = await tx

@@ -85,7 +85,8 @@ export type Conn = {
   outbox: Outbox;
   /** When this person last edited the document in this connection; 0 if never. */
   editedAt: number;
-  send: (msg: Record<string, unknown>) => void;
+  /** `alive`: it only shows that this connection is still there. */
+  send: (msg: Record<string, unknown>, alive?: true) => void;
 };
 
 /** `group`: what is saved together or not at all: the edits of one message. */
@@ -184,8 +185,8 @@ export function newConn(ws: WebSocket, user: Person): Conn {
     awarenessClients: new Set(),
     outbox,
     editedAt: 0,
-    send: (msg) => {
-      if (!conn.cut && ws.readyState === ws.OPEN) outbox.reply(JSON.stringify(msg));
+    send: (msg, alive) => {
+      if (!conn.cut && ws.readyState === ws.OPEN) outbox.reply(JSON.stringify(msg), alive);
     },
   };
   return conn;
@@ -739,7 +740,7 @@ export class Room implements memory.Tenant {
       case "seeded":
         return this.afterAsking(conn, () => this.seeded(conn, reqId));
       case "ping":
-        return conn.send({ t: "pong", id: reqId, at: Date.now() });
+        return conn.send({ t: "pong", id: reqId, at: Date.now() }, true);
       default:
         return conn.send({ t: "error", id: reqId, error: "unknown message" });
     }
@@ -1442,6 +1443,8 @@ export class Room implements memory.Tenant {
       return conn.send({ t: "error", error: "malformed presence" });
     }
     let accepted = false;
+    // A page also sends its cursor when it hasn't moved, every 15 seconds: without that the others would take its person for gone.
+    let moved = false;
     for (const e of entries) {
       const cur = this.presence.get(e.clientId);
       // A connection speaks only for itself: presence must name the signed-in person,
@@ -1452,6 +1455,7 @@ export class Room implements memory.Tenant {
       if (e.state !== null) e.state = { ...e.state, user: { ...user, name: conn.user.name } }; // as Paperclip knows them, not as the page says
       const curClock = cur?.clock ?? -1;
       if (curClock < e.clock || (curClock === e.clock && e.state === null && cur?.state !== null)) {
+        moved ||= JSON.stringify(cur?.state ?? null) !== JSON.stringify(e.state);
         this.setPresence(e, conn);
         if (e.state === null) conn.awarenessClients.delete(e.clientId);
         else conn.awarenessClients.add(e.clientId);
@@ -1460,7 +1464,7 @@ export class Room implements memory.Tenant {
     }
     if (accepted) {
       metrics.awarenessRelayed += 1;
-      for (const c of this.conns) if (c !== conn) c.outbox.cursors();
+      for (const c of this.conns) if (c !== conn) c.outbox.cursors(moved);
     }
   }
 

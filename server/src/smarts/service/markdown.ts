@@ -12,13 +12,52 @@ type Block = { get: (key: string) => unknown; entries: () => Iterable<[string, u
 const get = (b: Block, key: string) => b.get(`prop:${key}`);
 const plain = (v: unknown): unknown => (v instanceof Y.AbstractType ? v.toJSON() : v);
 
+/**
+ * Where the words lie that have a comment is noted in the text itself while it is put together: whatever is done to a
+ * line on the way, its notes move along. `placed` takes them out at the end. They are written with characters that
+ * Unicode gives to nobody, so no text has them; if one does all the same, they are left out of it. So is a NUL character,
+ * out of an odd paste for example: PostgreSQL takes it in no text.
+ */
+const BEGINS = "\uFDD0", ENDS = "\uFDD1", OF = "\uFDD2";
+const NOTES = /[\0\uFDD0-\uFDD2]/g;
+const NOTE = /([\uFDD0\uFDD1])([0-9a-f-]{36})\uFDD2/g;
+const HUGGED = /^((?:\s|[\uFDD0\uFDD1][^\uFDD2]*\uFDD2)*)([\s\S]*?)((?:\s|[\uFDD0\uFDD1][^\uFDD2]*\uFDD2)*)$/;
+/** The editor marks words by the id of their comment: true, or false once it is resolved, which may be taken back. */
+const COMMENT = /^comment-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+function noted(s: string, attributes: Record<string, unknown>): string {
+  for (const key in attributes) {
+    const id = key.match(COMMENT)?.[1];
+    if (id) s = `${BEGINS}${id}${OF}${s}${ENDS}${id}${OF}`;
+  }
+  return s;
+}
+
+/** The text without its notes, and what they say: by comment, each piece of its words from and to. */
+function placed(text: string): { body: string; marks: Marks } {
+  text = text.replaceAll("\0", ""); // also out of a caption, a formula or an address, and before anything is counted
+  const marks: Marks = {};
+  const open = new Map<string, number>();
+  const out: string[] = [];
+  let length = 0, from = 0;
+  for (const m of text.matchAll(NOTE)) {
+    out.push(text.slice(from, m.index));
+    length += m.index - from;
+    from = m.index + m[0].length;
+    if (m[1] === BEGINS) open.set(m[2], length);
+    else if (length > (open.get(m[2]) ?? length)) (marks[m[2]] ??= []).push([open.get(m[2])!, length]);
+  }
+  if (!out.length) return { body: text, marks };
+  out.push(text.slice(from));
+  return { body: out.join(""), marks };
+}
+
 /** Words that were in a document that is gone: as Markdown, and as they were. */
 class Words {
   readonly markdown: string;
   private readonly words: string;
   constructor(text: Y.Text) {
     this.markdown = inline(text);
-    const words = text.toString();
+    const words = asTyped(text);
     this.words = words === this.markdown ? this.markdown : words; // most often one string does for both
   }
   toString = () => this.words;
@@ -65,6 +104,27 @@ class Page extends Map<string, Block> {
   }
 }
 
+/** What Markdown can say of words. */
+const WRITTEN = ["bold", "italic", "strike", "link", "code", "latex", "reference"];
+
+/**
+ * The pieces of a line as Markdown sees them: a comment's mark, or an underline, splits no bold words in two. So the notes
+ * of the marks go in here, before the words are wrapped.
+ */
+function joined(delta: Delta): Delta {
+  const pieces: Delta = [];
+  for (const { insert: typed, attributes = {} } of delta) {
+    const plain = typeof typed === "string" && !attributes.latex && !attributes.reference;
+    const insert = plain ? noted(typed.replace(NOTES, ""), attributes) : typed;
+    const last = pieces.at(-1);
+    const same = last && WRITTEN.every((k) => (last.attributes?.[k] || null) === (attributes[k] || null));
+    if (same && plain && typeof last.insert === "string") last.insert += insert as string;
+    else if (same && attributes.latex) last.attributes = { ...last.attributes, ...attributes }; // one formula, as without the mark
+    else pieces.push({ insert, attributes });
+  }
+  return pieces;
+}
+
 /** Characters that would turn plain words into Markdown. */
 const escape = (s: string) => s.replace(/([\\`*_[\]])/g, "\\$1");
 
@@ -72,13 +132,13 @@ export function inline(text: unknown): string {
   if (text instanceof Words || text instanceof Line) return text.markdown;
   if (!(text instanceof Y.Text)) return typeof text === "string" ? escape(text) : "";
   let out = "";
-  for (const { insert, attributes: a = {} } of text.toDelta() as Delta) {
+  for (const { insert, attributes: a = {} } of joined(text.toDelta() as Delta)) {
     if (typeof insert !== "string") continue;
-    if (a.latex) { out += `$${String(a.latex)}$`; continue; }
-    if (a.reference) { out += `[[${String((a.reference as { pageId?: string }).pageId ?? "")}]]`; continue; }
+    if (a.latex) { out += noted(`$${String(a.latex)}$`, a); continue; }
+    if (a.reference) { out += noted(`[[${String((a.reference as { pageId?: string }).pageId ?? "")}]]`, a); continue; }
     if (a.code) { out += `\`${insert}\``; continue; }
-    // Marks must hug the words: "**bold **" is not bold in Markdown.
-    const [, pre, body, post] = insert.match(/^(\s*)([\s\S]*?)(\s*)$/)!;
+    // Marks must hug the words: "**bold **" is not bold in Markdown. A comment's note at the end is no word.
+    const [, pre, body, post] = insert.match(HUGGED)!;
     if (!body) { out += insert; continue; }
     let s = escape(body);
     if (a.bold) s = `**${s}**`;
@@ -88,6 +148,12 @@ export function inline(text: unknown): string {
     out += pre + s + post;
   }
   return out;
+}
+
+/** The words of a text that isn't Markdown, as code is: as they were typed. */
+function asTyped(text: unknown): string {
+  if (!(text instanceof Y.Text)) return String(text ?? "");
+  return (text.toDelta() as Delta).map(({ insert, attributes: a = {} }) => (typeof insert === "string" ? noted(insert.replace(NOTES, ""), a) : "")).join("");
 }
 
 const cellText = (s: string) => s.replace(/\|/g, "\\|").replace(/\n+/g, "<br>").trim();
@@ -100,14 +166,17 @@ function table(rows: string[][]): string {
 
 /** `picture`: the address of a picture, by the editor's name for it. */
 export type Options = { picture: (key: string) => string };
+export type Marks = Record<string, [number, number][]>;
+/** `marks`: where in the text the words lie that have a comment. */
+export type Markdown = { title: string; body: string; marks: Marks };
 
-export function toMarkdown(doc: Y.Doc, options: Options): { title: string; body: string } {
+export function toMarkdown(doc: Y.Doc, options: Options): Markdown {
   const { title, pieces } = inPieces(doc.getMap<Y.Map<unknown>>("blocks"), options);
-  return { title, body: [...pieces].join("") };
+  return { title, ...placed([...pieces].join("")) };
 }
 
 /** The same from a stored update of any size, read a section at a time. */
-export async function largeToMarkdown(update: Uint8Array, options: Options): Promise<{ title: string; body: string }> {
+export async function largeToMarkdown(update: Uint8Array, options: Options): Promise<Markdown> {
   const page = new Page();
   await (await Sections.of(update)).each((blocks, ids) => page.take(blocks, ids));
   const turns = new Turns();
@@ -117,7 +186,7 @@ export async function largeToMarkdown(update: Uint8Array, options: Options): Pro
     body += p;
     if (turns.due()) await turns.next();
   }
-  return { title, body };
+  return { title, ...placed(body) };
 }
 
 function inPieces(blocks: { get: (id: string) => Block | undefined; values: () => Iterable<Block> }, { picture }: Options): { title: string; pieces: Iterable<string> } {
@@ -182,8 +251,8 @@ function inPieces(blocks: { get: (id: string) => Block | undefined; values: () =
         else if (text) yield item(pad(`${text}`));
         for (const s of render(kids(b), indent)) yield item(s);
       } else if (flavour === "affine:code") {
-        const code = String(get(b, "text") ?? "");
-        const fence = code.includes("```") ? "````" : "```";
+        const code = asTyped(get(b, "text"));
+        const fence = code.replace(NOTE, "").includes("```") ? "````" : "```";
         yield item(pad(`${fence}${String(get(b, "language") ?? "")}\n${code}\n${fence}`));
       } else if (flavour === "affine:divider") yield item(pad(`---`));
       else if (flavour === "affine:database") yield item(pad(database(b)));
@@ -207,7 +276,7 @@ function inPieces(blocks: { get: (id: string) => Block | undefined; values: () =
     return joined;
   };
 
-  const title = String(get(page, "title") ?? "").replace(/\s+/g, " ").trim();
+  const title = String(get(page, "title") ?? "").replace(NOTE, "").replace(NOTES, "").replace(/\s+/g, " ").trim();
   const notes = kids(page).filter((b) => b.get("sys:flavour") === "affine:note" && get(b, "displayMode") !== "edgeless");
   function* pieces() {
     let first = true, before = false;

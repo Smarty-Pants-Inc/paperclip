@@ -154,6 +154,13 @@ export class Connection {
     }, HEARTBEAT_MS);
   }
 
+  /** Whether the service answers now. An open connection says little: a dead network may not have been noticed yet. */
+  async answers(): Promise<boolean> {
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const patience = new Promise<false>(resolve => { late = setTimeout(() => resolve(false), HEARTBEAT_TIMEOUT_MS); });
+    return Promise.race([this.request({ t: "ping" }).then(() => true, () => false), patience]).finally(() => clearTimeout(late));
+  }
+
   /** Treats the connection as gone now; a dead network may never say so. */
   drop(reason: string) {
     const ws = this.ws;
@@ -219,15 +226,6 @@ export class Connection {
     const text = JSON.stringify({ ...msg, id });
     this.ws.send(text);
     return text.length > LARGE ? this.patiently(answer, LARGE_TIMEOUT_MS + text.length / SLOWEST) : answer;
-  }
-
-  /** Several edits that are saved together or not at all. Each gets its own answer. */
-  together(msgs: Msg[]): Promise<Msg[]> {
-    if (!this.isOpen) return Promise.reject(new Error("not connected"));
-    const m = msgs.map(msg => ({ ...msg, id: this.nextId++ }));
-    const answers = Promise.all(m.map(({ id }) => this.expect(id)));
-    this.ws!.send(JSON.stringify({ t: "together", m }));
-    return answers;
   }
 
   send(msg: Msg) {

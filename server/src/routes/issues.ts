@@ -203,6 +203,7 @@ import {
   createDocumentAnnotationCommentSchema,
   createDocumentAnnotationThreadSchema,
   documentAnnotationCommentReactionSchema,
+  type DocumentAnnotationCommentReactionName,
   createChildIssueSchema,
   createIssueSchema,
   resolveCreateIssueStatusDefault,
@@ -422,6 +423,7 @@ import {
 import { decideIssueAccess as decideIssueAccessWith, type DecidedIssue } from "./issue-access.js";
 import { smartsAsSwitched } from "../smarts/documents.js";
 import type { SmartsSupervisor } from "../smarts/supervisor.js";
+import { createSmartComments, knownPlaces } from "../smarts/comments.js";
 import { assertFinished, createSmartVersionSaver, NotFinished } from "../smarts/versions.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -4098,7 +4100,7 @@ export function issueRoutes(
     pluginWorkerManager?: PluginWorkerManager;
     taskWatchdogEnqueueWakeup?: TaskWatchdogServiceDeps["enqueueWakeup"] | null;
     /** The documents' process, in a server that runs it. */
-    smarts?: Pick<SmartsSupervisor, "whileFinished" | "saveVersionsBy">;
+    smarts?: Pick<SmartsSupervisor, "whileFinished" | "saveVersionsBy" | "commentBy">;
     recoveryActionEnqueueWakeup?: (
       agentId: string,
       options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1],
@@ -13424,6 +13426,217 @@ export function issueRoutes(
     res.json({ ...doc, annotations });
   });
 
+  type AnnotatedIssue = NonNullable<Awaited<ReturnType<typeof svc.getById>>>;
+  type AnnotationWriter = ReturnType<typeof getActorInfo>;
+
+  /** Everything that follows when somebody has begun a comment on a document of a task, whichever way it came in. */
+  async function afterAnnotationThread(
+    issue: AnnotatedIssue,
+    actor: AnnotationWriter,
+    thread: Awaited<ReturnType<typeof documentAnnotationsSvc.createThread>>,
+  ) {
+    const referenceSummaryBefore =
+      await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    const firstComment = thread.comments[0];
+    if (firstComment)
+      await issueReferencesSvc.syncAnnotationComment(firstComment.id);
+    const referenceSummaryAfter =
+      await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
+      referenceSummaryBefore,
+      referenceSummaryAfter,
+    );
+
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: "issue.document_annotation_thread_created",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        key: thread.documentKey,
+        documentKey: thread.documentKey,
+        documentId: thread.documentId,
+        threadId: thread.id,
+        commentId: firstComment?.id ?? null,
+        revisionNumber: thread.currentRevisionNumber,
+        quote: thread.selectedText.slice(0, 240),
+        ...summarizeIssueReferenceActivityDetails({
+          addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
+            summarizeIssueRelationForActivity,
+          ),
+          removedReferencedIssues: referenceDiff.removedReferencedIssues.map(
+            summarizeIssueRelationForActivity,
+          ),
+          currentReferencedIssues: referenceDiff.currentReferencedIssues.map(
+            summarizeIssueRelationForActivity,
+          ),
+        }),
+      },
+    });
+  }
+
+  /** The same for an answer. */
+  async function afterAnnotationComment(
+    issue: AnnotatedIssue,
+    actor: AnnotationWriter,
+    key: string,
+    comment: Awaited<ReturnType<typeof documentAnnotationsSvc.addComment>>,
+  ) {
+    const referenceSummaryBefore =
+      await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    await issueReferencesSvc.syncAnnotationComment(comment.id);
+    const referenceSummaryAfter =
+      await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
+      referenceSummaryBefore,
+      referenceSummaryAfter,
+    );
+
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: "issue.document_annotation_comment_added",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        key: key,
+        documentKey: key,
+        threadId: comment.threadId,
+        commentId: comment.id,
+        bodySnippet: comment.body.slice(0, 120),
+        ...summarizeIssueReferenceActivityDetails({
+          addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
+            summarizeIssueRelationForActivity,
+          ),
+          removedReferencedIssues: referenceDiff.removedReferencedIssues.map(
+            summarizeIssueRelationForActivity,
+          ),
+          currentReferencedIssues: referenceDiff.currentReferencedIssues.map(
+            summarizeIssueRelationForActivity,
+          ),
+        }),
+      },
+    });
+  }
+
+  /** The same when a thread was resolved, or opened again. */
+  async function afterAnnotationStatus(
+    issue: AnnotatedIssue,
+    actor: AnnotationWriter,
+    thread: Awaited<ReturnType<typeof documentAnnotationsSvc.updateThread>>,
+  ) {
+    await logActivity(db, {
+      companyId: issue.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action:
+        thread.status === "resolved"
+          ? "issue.document_annotation_thread_resolved"
+          : "issue.document_annotation_thread_reopened",
+      entityType: "issue",
+      entityId: issue.id,
+      details: {
+        key: thread.documentKey,
+        documentKey: thread.documentKey,
+        documentId: thread.documentId,
+        threadId: thread.id,
+        status: thread.status,
+      },
+    });
+  }
+
+  /** The same for a reaction. A person's question mark starts the task's agent. */
+  async function afterAnnotationReaction(
+    issue: AnnotatedIssue,
+    actor: AnnotationWriter,
+    key: string,
+    result: Awaited<ReturnType<typeof documentAnnotationsSvc.setCommentReaction>>,
+    reaction: DocumentAnnotationCommentReactionName,
+    present: boolean,
+  ) {
+    if (result.changed) {
+      await logActivity(db, {
+        companyId: issue.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: present
+          ? "issue.document_annotation_comment_reaction_added"
+          : "issue.document_annotation_comment_reaction_removed",
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          key: key,
+          documentKey: key,
+          documentId: result.thread.documentId,
+          threadId: result.thread.id,
+          commentId: result.comment.id,
+          reaction,
+        },
+      });
+    }
+
+    const questionWakeAgentId = result.questionWakeAgentId ?? issue.assigneeAgentId;
+    const chatOwnerAllowed =
+      !issue.conversationAgentId || issue.conversationUserId === actor.actorId;
+    if (
+      present &&
+      result.firstAdd &&
+      !result.questionWakeSuppressed &&
+      reaction === "question" &&
+      actor.actorType === "user" &&
+      questionWakeAgentId &&
+      chatOwnerAllowed &&
+      !isClosedIssueStatus(issue.status)
+    ) {
+      await heartbeat.wakeup(questionWakeAgentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_commented",
+        payload: {
+          issueId: issue.id,
+          annotationCommentId: result.comment.id,
+          annotationThreadId: result.thread.id,
+          annotationReaction: "question",
+          mutation: "annotation_reaction",
+        },
+        allowRunCoalescing: false,
+        ...(result.questionWakeRequestId ? { executionWaitRequestId: result.questionWakeRequestId } : {}),
+        requestedByActorType: actor.actorType,
+        requestedByActorId: actor.actorId,
+        contextSnapshot: {
+          issueId: issue.id,
+          taskId: issue.id,
+          annotationCommentId: result.comment.id,
+          annotationThreadId: result.thread.id,
+          annotationReaction: "question",
+          annotationReactionUserId: actor.actorId,
+          source: "issue.document_annotation_reaction",
+          wakeReason: "issue_commented",
+        },
+      }).catch((err: unknown) => {
+        logger.warn(
+          { err, issueId: issue.id, annotationCommentId: result.comment.id },
+          "failed to wake assignee for an annotation question reaction",
+        );
+      });
+    }
+  }
+
   router.get("/issues/:id/documents/:key/annotations", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
@@ -13473,55 +13686,13 @@ export function issueRoutes(
       }
 
       const { actor, annotationActor } = annotationActorInput(req);
-      const referenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
       const thread = await documentAnnotationsSvc.createThread(
         issue.id,
         keyParsed.data,
         req.body,
         annotationActor,
       );
-      const firstComment = thread.comments[0];
-      if (firstComment)
-        await issueReferencesSvc.syncAnnotationComment(firstComment.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
-
-      await logActivity(db, {
-        companyId: issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action: "issue.document_annotation_thread_created",
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          key: thread.documentKey,
-          documentKey: thread.documentKey,
-          documentId: thread.documentId,
-          threadId: thread.id,
-          commentId: firstComment?.id ?? null,
-          revisionNumber: thread.currentRevisionNumber,
-          quote: thread.selectedText.slice(0, 240),
-          ...summarizeIssueReferenceActivityDetails({
-            addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
-              summarizeIssueRelationForActivity,
-            ),
-            removedReferencedIssues: referenceDiff.removedReferencedIssues.map(
-              summarizeIssueRelationForActivity,
-            ),
-            currentReferencedIssues: referenceDiff.currentReferencedIssues.map(
-              summarizeIssueRelationForActivity,
-            ),
-          }),
-        },
-      });
+      await afterAnnotationThread(issue, actor, thread);
 
       res.status(201).json(thread);
     },
@@ -13592,8 +13763,6 @@ export function issueRoutes(
       }
 
       const { actor, annotationActor } = annotationActorInput(req);
-      const referenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
       const comment = await documentAnnotationsSvc.addComment(
         issue.id,
         keyParsed.data,
@@ -13601,43 +13770,7 @@ export function issueRoutes(
         req.body,
         annotationActor,
       );
-      await issueReferencesSvc.syncAnnotationComment(comment.id);
-      const referenceSummaryAfter =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
-      const referenceDiff = issueReferencesSvc.diffIssueReferenceSummary(
-        referenceSummaryBefore,
-        referenceSummaryAfter,
-      );
-
-      await logActivity(db, {
-        companyId: issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action: "issue.document_annotation_comment_added",
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          key: keyParsed.data,
-          documentKey: keyParsed.data,
-          threadId: comment.threadId,
-          commentId: comment.id,
-          bodySnippet: comment.body.slice(0, 120),
-          ...summarizeIssueReferenceActivityDetails({
-            addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
-              summarizeIssueRelationForActivity,
-            ),
-            removedReferencedIssues: referenceDiff.removedReferencedIssues.map(
-              summarizeIssueRelationForActivity,
-            ),
-            currentReferencedIssues: referenceDiff.currentReferencedIssues.map(
-              summarizeIssueRelationForActivity,
-            ),
-          }),
-        },
-      });
+      await afterAnnotationComment(issue, actor, keyParsed.data, comment);
 
       res.status(201).json(comment);
     },
@@ -13676,27 +13809,7 @@ export function issueRoutes(
         req.body,
         annotationActor,
       );
-      await logActivity(db, {
-        companyId: issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action:
-          thread.status === "resolved"
-            ? "issue.document_annotation_thread_resolved"
-            : "issue.document_annotation_thread_reopened",
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          key: thread.documentKey,
-          documentKey: thread.documentKey,
-          documentId: thread.documentId,
-          threadId: thread.id,
-          status: thread.status,
-        },
-      });
+      await afterAnnotationStatus(issue, actor, thread);
       res.json(thread);
     },
   );
@@ -13747,76 +13860,7 @@ export function issueRoutes(
       present,
       actor: annotationActor,
     });
-    if (result.changed) {
-      await logActivity(db, {
-        companyId: issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action: present
-          ? "issue.document_annotation_comment_reaction_added"
-          : "issue.document_annotation_comment_reaction_removed",
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          key: keyParsed.data,
-          documentKey: keyParsed.data,
-          documentId: result.thread.documentId,
-          threadId: result.thread.id,
-          commentId: result.comment.id,
-          reaction: reactionParsed.data,
-        },
-      });
-    }
-
-    const questionWakeAgentId = result.questionWakeAgentId ?? issue.assigneeAgentId;
-    const chatOwnerAllowed =
-      !issue.conversationAgentId || issue.conversationUserId === actor.actorId;
-    if (
-      present &&
-      result.firstAdd &&
-      !result.questionWakeSuppressed &&
-      reactionParsed.data === "question" &&
-      actor.actorType === "user" &&
-      questionWakeAgentId &&
-      chatOwnerAllowed &&
-      !isClosedIssueStatus(issue.status)
-    ) {
-      await heartbeat.wakeup(questionWakeAgentId, {
-        source: "automation",
-        triggerDetail: "system",
-        reason: "issue_commented",
-        payload: {
-          issueId: issue.id,
-          annotationCommentId: result.comment.id,
-          annotationThreadId: result.thread.id,
-          annotationReaction: "question",
-          mutation: "annotation_reaction",
-        },
-        allowRunCoalescing: false,
-        ...(result.questionWakeRequestId ? { executionWaitRequestId: result.questionWakeRequestId } : {}),
-        requestedByActorType: actor.actorType,
-        requestedByActorId: actor.actorId,
-        contextSnapshot: {
-          issueId: issue.id,
-          taskId: issue.id,
-          annotationCommentId: result.comment.id,
-          annotationThreadId: result.thread.id,
-          annotationReaction: "question",
-          annotationReactionUserId: actor.actorId,
-          source: "issue.document_annotation_reaction",
-          wakeReason: "issue_commented",
-        },
-      }).catch((err: unknown) => {
-        logger.warn(
-          { err, issueId: issue.id, annotationCommentId: result.comment.id },
-          "failed to wake assignee for an annotation question reaction",
-        );
-      });
-    }
-
+    await afterAnnotationReaction(issue, actor, keyParsed.data, result, reactionParsed.data, present);
     res.json(result.comment);
   }
 
@@ -13831,13 +13875,15 @@ export function issueRoutes(
   );
 
   /** Everything that follows when somebody has written a document of a task, whichever way the text came in. */
-  async function afterIssueDocumentWrite({ issue, actor, result, referenceSummaryBefore, lapsed }: {
+  async function afterIssueDocumentWrite({ issue, actor, result, referenceSummaryBefore, lapsed, finishedSmart }: {
     issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>;
     actor: ReturnType<typeof getActorInfo>;
     result: Awaited<ReturnType<typeof documentsSvc.upsertIssueDocument>>;
     referenceSummaryBefore: Awaited<ReturnType<typeof issueReferencesSvc.listIssueReferenceSummary>>;
     /** The approvals of the old text, if they ended together with it. */
     lapsed?: Parameters<typeof logExpiredRequestConfirmations>[0]["interactions"];
+    /** It is a Smart's finished version, which says where the words of its comments are. */
+    finishedSmart?: boolean;
   }) {
     const doc = result.document;
     const redirectedFromLockedDocument =
@@ -13861,6 +13907,7 @@ export function issueRoutes(
           nextRevisionId: doc.latestRevisionId,
           nextRevisionNumber: doc.latestRevisionNumber,
           nextBody: doc.body,
+          known: finishedSmart ? await knownPlaces(db, doc.id, doc.body) : undefined,
         });
 
     await logActivity(db, {
@@ -13973,17 +14020,56 @@ export function issueRoutes(
     return opts.smarts ? opts.smarts.whileFinished(doc.id, lock) : lock(false);
   }
 
-  opts.smarts?.saveVersionsBy(createSmartVersionSaver(db, async ({ issueId, userId }, write) => {
+  /** A person whose doing is saved a little later than they did it. */
+  const personAs = (userId: string): AnnotationWriter => ({ actorType: "user", actorId: userId, sessionId: null, agentId: null, runId: null, agentApiKeyId: null, actorSource: "session" });
+  const smartComments = createSmartComments(db, {
+    async follow(issueId, key, done) {
+      const issue = await svc.getById(issueId);
+      if (!issue) return;
+      for (const d of done) {
+        const actor: AnnotationWriter = "userId" in d.by ? personAs(d.by.userId)
+          : { ...personAs(""), actorType: "agent", actorId: d.by.agentId, agentId: d.by.agentId, runId: d.by.runId, actorSource: "agent_jwt" };
+        if (d.is === "thread") await afterAnnotationThread(issue, actor, d.thread);
+        if (d.is === "answer") await afterAnnotationComment(issue, actor, key, d.comment);
+        if (d.is === "status") await afterAnnotationStatus(issue, actor, d.thread);
+        if (d.is === "asked") await afterAnnotationReaction(issue, actor, key, d.asked, "question", true);
+      }
+    },
+    async waits(issueId, key, { documentId, threadId, by }) {
+      const issue = await svc.getById(issueId);
+      if (!issue) return;
+      // Without a word of it: agents read this too.
+      await logActivity(db, {
+        companyId: issue.companyId, actorType: "user", actorId: by, action: "issue.smart_comment_waits", entityType: "issue", entityId: issue.id,
+        details: { key, documentKey: key, documentId, threadId },
+      });
+    },
+    async mayAsk(issueId, userId) {
+      const issue = await svc.getById(issueId);
+      if (!issue) return false;
+      const membership = await access.getMembership(issue.companyId, "user", userId);
+      if (!(membership?.status === "active" && membership.membershipRole !== "viewer") && !(await access.isInstanceAdmin(userId))) return false;
+      const asThem = { method: "GET", actor: { type: "board", userId, source: "session" } } as unknown as Request;
+      return (await decideIssueAccess(asThem, issue, "issue:read")).allowed;
+    },
+  }, logger);
+  opts.smarts?.commentBy(smartComments);
+
+  const saveSmartVersions = createSmartVersionSaver(db, async ({ issueId, userId }, write) => {
     const issue = await svc.getById(issueId);
     if (!issue) return;
     const referenceSummaryBefore = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
     const result = await write();
     if (!result) return;
     await afterIssueDocumentWrite({
-      issue, result, referenceSummaryBefore, lapsed: result.lapsed,
-      actor: { actorType: "user", actorId: userId, sessionId: null, agentId: null, runId: null, agentApiKeyId: null, actorSource: "session" },
+      issue, result, referenceSummaryBefore, lapsed: result.lapsed, finishedSmart: true,
+      actor: personAs(userId),
     });
-  }, logger));
+  }, logger);
+  opts.smarts?.saveVersionsBy(async () => {
+    await saveSmartVersions();
+    await smartComments.settleAll().catch((err) => logger.error({ err }, "the comments that wait on Smarts could not be read"));
+  });
 
   router.put(
     "/issues/:id/documents/:key",

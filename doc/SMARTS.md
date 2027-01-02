@@ -11,8 +11,10 @@ people write in it at the same time. It is off until the experimental setting
 | `server/src/smarts/service/` | A small program of its own: the live connections, the log of edits, the rooms |
 | `server/src/smarts/supervisor.ts` | Starts, stops and restarts it |
 | `server/src/smarts/passthrough.ts` | Passes the live connections on to it; it listens on `127.0.0.1` only |
+| `server/src/smarts/service/line.ts` | The connection on which the database says that somebody's rights may have changed |
 | `server/src/smarts/service/finish.ts` | When a draft becomes a finished version |
 | `server/src/smarts/versions.ts` | Saves finished versions like any other write of a document |
+| `server/src/smarts/comments.ts` | Comments on its words, and when agents get to read them |
 | `server/src/smarts/make.ts` | The one way to make a new Smart |
 | `server/src/routes/smart-documents.ts` | The addresses of one Smart, `/api/smarts/{id}` |
 | `packages/db/src/schema/smarts.ts` | Its tables. Only Paperclip's migrations create or change them |
@@ -21,9 +23,13 @@ people write in it at the same time. It is off until the experimental setting
 
 - **Who may do what is Paperclip's answer, never the service's own.** It asks
   `GET /api/smarts/{id}/may` with the person's own sign-in: when they open a
-  document, about once a second while it is open, and for every edit after the
-  edit has arrived and before it is saved. That address uses the checks that
-  hold for any document of the task, and reads them fresh from the database.
+  document, for every edit after the edit has arrived and before it is saved, when
+  somebody's rights may have changed, when the sign-in runs out, and before
+  something new reaches them if the last yes is older than 0.9 seconds. That address
+  uses the checks that hold for any document of the task, and reads them fresh from
+  the database. While nothing happens, nothing is asked.
+- **The database says when rights may have changed,** not the code that changes them.
+  See "Changed rights" below.
 - **An edit is saved before it is confirmed or shown to anyone else.** No answer
   from Paperclip is neither a yes nor a no: the edit waits.
 - **One process writes at a time.** The right to write is the row in
@@ -44,6 +50,31 @@ people write in it at the same time. It is off until the experimental setting
 - **The way a draft is stored has a number,** `smart_documents.storage_version`.
   Raise it with a migration whenever an older service could not read or write the
   new form.
+
+## Changed rights
+
+Whoever loses the right to read an open document is out at once, whichever server or
+program took it away. Each table that the answer of `/may` is read from has a trigger
+that sends a message on the channel `smart_rights` (migration `smart_rights`).
+PostgreSQL passes it on when the change is committed. It names nobody: the process
+then asks once about everybody who has a document open.
+
+- **If `/may` or a check it calls reads something new,** add a trigger for it, or the
+  column to the trigger's `WHEN`. `smart-rights.integration.test.ts` fails until then:
+  it takes every other table and column away from the server and asks again.
+- **The messages come on one connection of their own,** held only while a document is
+  open. The right to write is renewed on it every 5 seconds, and each renewal has to
+  hear itself. If it doesn't within 3 seconds, the connection counts as down.
+- **While it's down, nobody's access counts as confirmed:** nothing reaches a page and
+  nothing is saved. Once it's up again, everybody is asked about once. After 20
+  seconds the pages close, and ask why themselves.
+- **The messages are numbered** (`smart_rights_changes`). If a number is missing, that
+  counts as a change.
+- **That connection may not lead through a pooler.** It uses
+  `PAPERCLIP_DATABASE_LISTEN_URL`, as the rest of Paperclip does, or else the
+  database's own address. Where no message comes through, Smarts don't start.
+- **What sends no message:** `TRUNCATE`, and a restore that switches triggers off.
+  Restart the server after either.
 
 ## Finished versions
 
@@ -77,6 +108,62 @@ no new revision, because one would cancel an approval that waits. With a new
 revision, an approval of the old text ends in the same transaction. If a server on
 an older build has saved a text beside the draft, that text stays in the history,
 and the new revision says which one it replaces.
+
+## Bringing an older version back
+
+The page's history is read from the log of edits. Edits that follow each other
+closely are one version there. Whoever may write can bring one back.
+
+- **It is one new edit,** worked out on the page (`ui/src/features/smarts/restore.ts`)
+  and named `restore:`. It changes only what differs. Nothing is removed from the log.
+- **What it replaced ends a version,** however soon it came back, so both can be
+  chosen again.
+- **Paperclip gets both too.** With the next finished version, the process first makes
+  one of the text that was replaced, in the name of whoever wrote it. It reads that
+  from the log, so a restart in between loses nothing. If the text ends up as Paperclip
+  has it already, no version is made, and an approval that waits for it stays.
+- **Each comment goes back to its words,** in the same edit, if they are there once. If not, it stays in the
+  list with its quote, and finds them again when they come back.
+- **It is saved before the page shows it,** and only if the service has just answered. An
+  open connection isn't enough: a dead network may not have been noticed yet. Otherwise
+  nothing is restored, and the page says so. A restore that waited would come later, over
+  what somebody has written meanwhile.
+- **An old version is put together from the nearest whole copy before it:** a finished
+  version of a person, or the stored copy. An agent's own version holds only its change,
+  so it is no place to begin.
+- **Paperclip's own address for restoring a revision** still refuses a Smart (`409`).
+
+## Comments
+
+What people and agents say about words in a Smart are Paperclip's own comments on
+documents (`document_annotation_threads`). Agents read and answer them with the
+addresses they know, and a person's question mark starts the task's agent.
+
+- **The words carry the comment's id as a mark in the page** (`comment-<id>`; `false`
+  once it is resolved). So the mark moves with them, and each finished version notes
+  where they are in its text (`smart_versions.marks`). A comment that moves along with
+  a new version goes there. It isn't looked for by its words, unless it never had a mark.
+- **A comment on words that no finished version has yet waits** in `smart_comments`.
+  People see it in the page; agents don't, because they couldn't read what it is about.
+  Once a finished version has its words, it moves over with its answers, under the same
+  ids. A question mark on it starts the agent then, if whoever put it there still may.
+- **If the words are deleted before that,** it stays with people, and the page says so.
+  Agents get finished text only, and that holds for a comment's quote, too.
+- **Words that are finished already** don't wait: if the line they are in stands in the
+  finished text exactly once, the comment is Paperclip's at once. Its place is added to
+  that version's `marks`, so the server knows of the mark even if the words are gone by
+  the next version. A version without `marks` can't take it; then the comment waits.
+- **If the words are gone,** the comment keeps them as a quote (`orphaned`) and stays in
+  the list. It is never put on the same words elsewhere.
+- **A comment alone makes no new revision.** Its mark changes no letter of the text, also
+  on a part of bold or linked words. The version that has its marks takes the
+  place of the one before it, for the same revision.
+- **A comment that an agent made has no mark.** One open page gives it one, the one with
+  the lowest number among those who may write, if there is no doubt which words are meant.
+- **Who may comment** is whoever may write on the task. On a locked document people can
+  still answer, ask and resolve; a new comment needs a mark in the text.
+- An open page hears of comments as the rest of the app does, by the activity record.
+  A comment that waits is there without its words, because agents read that record too.
 
 ## Running it
 

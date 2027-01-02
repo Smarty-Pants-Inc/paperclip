@@ -16,8 +16,15 @@ import { RightLost, WriteRight } from "./write-right.ts";
 
 /** Database connections of the whole service. Saves of different documents go side by side, each on one. */
 const CONNECTIONS = 10;
+/** Paperclip keeps this much of a title (../not-smart.ts). */
+const TITLE_MAX = 200;
 /** How a draft is stored, as this code knows it (smart_documents.storage_version). Raised together with a database change. */
 export const STORAGE_VERSION = 1;
+/**
+ * The page names an edit so that brings an older version back (ui/src/features/smarts/open-smart.ts, restore). What was
+ * stored right before it, whoever wrote that and however late, is what it replaced.
+ */
+const RESTORES = "op_id like 'restore:%'";
 
 export type StoredUpdate = {
   documentId: string;
@@ -72,6 +79,9 @@ export class DocumentClosed extends Error {
   }
 }
 
+/** A page can hold a NUL character, out of an odd paste for example. PostgreSQL takes it in no text and would refuse the whole version. */
+const withoutNul = (text: string) => text.replaceAll("\0", "");
+
 /** What a base holds, where the database doesn't say. */
 type Holds = { sv: Buffer; deletes: Buffer };
 
@@ -84,10 +94,11 @@ export class SmartStore {
   /** The right to write (write-right.ts). Every save proves it in its own transaction. */
   readonly right: WriteRight;
 
-  constructor(connectionString: string) {
+  /** `listenUrl`: for the one connection that hears the database's messages. It may not lead through a pooler. */
+  constructor(connectionString: string, listenUrl: string) {
     // Each document's save holds one connection until it is on disk.
     this.pool = new pg.Pool({ connectionString, max: CONNECTIONS, application_name: "paperclip-smarts" });
-    this.right = new WriteRight(this.pool);
+    this.right = new WriteRight(this.pool, listenUrl);
     // An idle client whose server went away emits here; without a listener the
     // process would exit. The next query opens a new connection.
     this.pool.on("error", (err) => console.error("[smarts] idle database client error:", kindOf(err)));
@@ -183,18 +194,75 @@ export class SmartStore {
    * take bytes as bytes: with `binary: true` it reads them as UTF-8 and spoils them.)
    * Throws if a newer copy took its place meanwhile: ask for the outline again.
    */
-  async base(documentId: string, docId: string, o: Outline, take: (piece: string, at: number) => void): Promise<void> {
-    for (let from = 0, at = 0; from < o.baseBytes; from += SLICE) {
+  base(documentId: string, docId: string, o: Outline, take: (piece: string, at: number) => void): Promise<void> {
+    return o.copied
+      ? this.slices("state", "smart_snapshots where document_id = $1 and part = $2 and upto_seq = $3", [documentId, docId, o.baseSeq], o.baseBytes, take)
+      : this.slices("update", "smart_updates where document_id = $1 and part = $2 and seq = $3", [documentId, docId, o.baseSeq], o.baseBytes, take);
+  }
+
+  private async slices(column: "state" | "update", row: string, values: unknown[], bytes: number, take: (piece: string, at: number) => void) {
+    const [from, length] = [`$${values.length + 1}::int`, `$${values.length + 2}::int`];
+    for (let start = 0, at = 0; start < bytes; start += SLICE) {
       metrics.dbReads += 1;
-      const res = await this.pool.query<{ data: string }>(
-        o.copied
-          ? "select replace(encode(substring(state from $4::int for $5::int), 'base64'), E'\\n', '') as data from smart_snapshots where document_id = $1 and part = $2 and upto_seq = $3"
-          : "select replace(encode(substring(update from $4::int for $5::int), 'base64'), E'\\n', '') as data from smart_updates where document_id = $1 and part = $2 and seq = $3",
-        [documentId, docId, o.baseSeq, from + 1, SLICE],
-      );
+      const res = await this.pool.query<{ data: string }>(`select replace(encode(substring(${column} from ${from} for ${length}), 'base64'), E'\\n', '') as data from ${row}`, [...values, start + 1, SLICE]);
       if (!res.rows[0]) throw new BaseReplaced("a newer copy took its place");
       take(res.rows[0].data, at);
       at += res.rows[0].data.length;
+    }
+  }
+
+  // ---- the page as it was ----
+
+  /**
+   * Where to begin for the page as it was right after edit `seq`, and how much there is to read: the newest whole copy
+   * that isn't newer than that, a finished version's or the stored one, and the edits after it. Null: nothing was saved by then.
+   */
+  async before(documentId: string, page: string, seq: string): Promise<{ versionId: string | null; baseSeq: string; baseBytes: number; bytes: number } | null> {
+    metrics.dbReads += 1;
+    const { rows } = await this.pool.query<{ id: string | null; seq: string | null; base: number | null; tail: string | null }>(
+      // An agent's own version holds only its change and not what people were typing beside it, so it's no place to begin.
+      `with b as (select id, upto_seq, octet_length(state) as bytes from smart_versions where document_id = $1 and upto_seq <= $3 and by_user_id is not null
+                  union all select null, upto_seq, byte_size from smart_snapshots where document_id = $1 and part = $2 and upto_seq <= $3
+                  order by upto_seq desc limit 1)
+       select b.id, b.upto_seq as seq, b.bytes as base, t.bytes as tail from (select 1) one left join b on true
+         left join lateral (select sum(byte_size) as bytes from smart_updates where document_id = $1 and part = $2 and seq > coalesce(b.upto_seq, 0) and seq <= $3) t on true`,
+      [documentId, page, seq],
+    );
+    const { id, seq: baseSeq, base, tail } = rows[0];
+    if (baseSeq === null && tail === null) return null;
+    return { versionId: id, baseSeq: baseSeq ?? "0", baseBytes: base ?? 0, bytes: (base ?? 0) + Number(tail ?? 0) };
+  }
+
+  /** The page as it was right after edit `seq`, as one Yjs update. The edits are put together a page of them at a time. */
+  at(documentId: string, page: string, seq: string): Promise<Uint8Array | null> {
+    return this.again(async () => {
+      const from = await this.before(documentId, page, seq);
+      if (!from) return null;
+      let whole: Uint8Array | null = null;
+      if (from.baseBytes > 0) {
+        const base = Buffer.from(new ArrayBuffer(from.baseBytes));
+        const [row, values] = from.versionId
+          ? ["smart_versions where id = $1", [from.versionId]]
+          : ["smart_snapshots where document_id = $1 and part = $2 and upto_seq = $3", [documentId, page, from.baseSeq]];
+        await this.slices("state", row, values, from.baseBytes, (piece, at) => base.write(piece, (at / 4) * 3, "base64"));
+        whole = base;
+      }
+      for await (const edits of this.editsSince(documentId, page, from.baseSeq, seq)) whole = Y.mergeUpdates([...(whole ? [whole] : []), ...edits.map((e) => e.update)]);
+      return whole;
+    });
+  }
+
+  /** Every saved edit of a page, in order, without what it says. */
+  async *edits(documentId: string, page: string): AsyncGenerator<{ seq: string; actor_user_id: string; received_at: Date; restores: boolean }[]> {
+    const LIMIT = 5_000;
+    for (let after = "0"; ; ) {
+      const { rows } = await this.pool.query<{ seq: string; actor_user_id: string; received_at: Date; restores: boolean }>(
+        `select seq, actor_user_id, received_at, ${RESTORES} as restores from smart_updates where document_id = $1 and part = $2 and seq > $3 order by seq limit ${LIMIT}`,
+        [documentId, page, after],
+      );
+      yield rows;
+      if (rows.length < LIMIT) return;
+      after = rows.at(-1)!.seq;
     }
   }
 
@@ -452,9 +520,26 @@ export class SmartStore {
     return rows.map((r) => ({ documentId: r.id, first: r.first.getTime(), last: r.last.getTime() }));
   }
 
-  async hasUnfinished(documentId: string, docId: string): Promise<boolean> {
-    const { rowCount } = await this.pool.query("select 1 from smart_documents d join smart_updates u on u.document_id = d.document_id and u.part = $2 and u.seq > d.finished_seq where d.document_id = $1 limit 1", [documentId, docId]);
-    return Boolean(rowCount);
+  /**
+   * What the next version is made of; null if nothing is unfinished. `replaced`: only up to this edit, the last one before
+   * somebody brought an older version back. Otherwise everything.
+   */
+  async nextVersion(documentId: string, docId: string): Promise<{ replaced: string | null } | null> {
+    const { rows } = await this.pool.query<{ replaced: string | null }>(
+      `select last.seq as replaced from smart_documents d
+         join lateral (select seq from smart_updates where document_id = $1 and part = $2 and seq > d.finished_seq order by seq limit 1) first on true
+         left join lateral (select seq from smart_updates where document_id = $1 and part = $2 and seq > first.seq and ${RESTORES} order by seq limit 1) back on true
+         left join lateral (select seq from smart_updates where document_id = $1 and part = $2 and seq < back.seq order by seq desc limit 1) last on true
+        where d.document_id = $1`,
+      [documentId, docId],
+    );
+    return rows[0] ?? null;
+  }
+
+  /** Whether Paperclip's newest version says just this. */
+  async isSaved(documentId: string, { title, body }: { title: string; body: string }): Promise<boolean> {
+    const { rows } = await this.pool.query<{ title: string | null }>("select title from documents where id = $1 and latest_body = $2", [documentId, withoutNul(body)]);
+    return rows.some((d) => (d.title ?? "") === withoutNul(title).slice(0, TITLE_MAX));
   }
 
   /** The address of each picture that agents can open too: the task's attachment that holds it. */
@@ -465,16 +550,16 @@ export class SmartStore {
   }
 
   /** Keeps a finished version until Paperclip's server has saved its text. False if another one was made of these edits already. */
-  async saveVersion(documentId: string, docId: string, text: { title: string; body: string; state: Uint8Array; seq: string }): Promise<boolean> {
+  async saveVersion(documentId: string, docId: string, text: { title: string; body: string; marks: Record<string, [number, number][]>; state: Uint8Array; seq: string }): Promise<boolean> {
     const client = await this.pool.connect();
     try {
       await client.query("begin");
       await this.mayWrite(client, documentId);
       const made = await client.query(
-        `insert into smart_versions (document_id, upto_seq, title, body, state, by_user_id)
-         select $1, $2, $3, $4, $5, (select actor_user_id from smart_updates where document_id = $1 and part = $6 and seq <= $2 and actor_user_id is not null order by seq desc limit 1)
+        `insert into smart_versions (document_id, upto_seq, title, body, state, marks, by_user_id)
+         select $1, $2, $3, $4, $5, $7, (select actor_user_id from smart_updates where document_id = $1 and part = $6 and seq <= $2 and actor_user_id is not null order by seq desc limit 1)
          on conflict (document_id, upto_seq) where by_agent_id is null do nothing`,
-        [documentId, text.seq, text.title, text.body, Buffer.from(text.state.buffer, text.state.byteOffset, text.state.byteLength), docId],
+        [documentId, text.seq, withoutNul(text.title), withoutNul(text.body), Buffer.from(text.state.buffer, text.state.byteOffset, text.state.byteLength), docId, JSON.stringify(text.marks)],
       );
       await client.query("update smart_documents set finished_seq = greatest(finished_seq, $2) where document_id = $1", [documentId, text.seq]);
       await client.query("commit");

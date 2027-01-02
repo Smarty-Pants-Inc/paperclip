@@ -13,6 +13,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { DeploymentMode } from "@paperclipai/shared";
 import { redactSensitiveText } from "../redaction.js";
+import type { SmartCommentsService } from "./comments.js";
 import type { FromService, ToService } from "./messages.js";
 import { kindOf } from "./service/kind-of.js";
 
@@ -47,7 +48,7 @@ export function databaseUrlForService(url: string): string {
   return /[?&]sslmode=/.test(url) && !/[?&]uselibpqcompat=/.test(url) ? `${url}&uselibpqcompat=true` : url;
 }
 
-export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUrl: () => string; isOn: () => Promise<boolean>; log: Log }) {
+export function createSmartsSupervisor(input: { databaseUrl: string; listenUrl: string; paperclipUrl: () => string; isOn: () => Promise<boolean>; log: Log }) {
   const { log } = input;
   let child: ChildProcess | null = null;
   let address: SmartsAddress | null = null;
@@ -59,6 +60,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
   let turn: Promise<void> = Promise.resolve();
   let saveVersions: () => Promise<void> = async () => undefined;
   const asked = new Map<number, (never: boolean) => void>();
+  let comments: SmartCommentsService | null = null;
   let lastAsked = 0;
 
   function launch() {
@@ -126,7 +128,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
       log.error({ err }, "the documents' process did not start");
       if (started.pid === undefined) end(null, null);
     });
-    const msg: ToService = { t: "start", databaseUrl: databaseUrlForService(input.databaseUrl), paperclipUrl, secret };
+    const msg: ToService = { t: "start", databaseUrl: databaseUrlForService(input.databaseUrl), listenUrl: databaseUrlForService(input.listenUrl), paperclipUrl, secret };
     started.send(msg, () => undefined);
   }
 
@@ -171,6 +173,11 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
     saveVersionsBy(save: () => Promise<void>) {
       saveVersions = save;
     },
+    /** How comments are saved (comments.ts). */
+    commentBy(service: SmartCommentsService) {
+      comments = service;
+    },
+    comments: () => comments,
     /**
      * Has a finished version made of what is in this document's draft now, saves it, and then does `work`. What people type
      * meanwhile waits until that is done. `work` also comes without a version: after FINISH_MS, and at once if the process isn't
@@ -206,4 +213,4 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
 export type SmartsSupervisor = ReturnType<typeof createSmartsSupervisor>;
 
 /** In a server that isn't meant to run them. */
-export const NO_SMARTS: Pick<SmartsSupervisor, "address" | "state" | "look"> = { address: () => null, state: () => "off", look: async () => undefined };
+export const NO_SMARTS: Pick<SmartsSupervisor, "address" | "state" | "look" | "comments"> = { address: () => null, state: () => "off", look: async () => undefined, comments: () => null };

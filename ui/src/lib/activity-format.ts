@@ -41,6 +41,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.document_created": "created document for",
   "issue.document_updated": "updated document on",
   "issue.document_locked": "locked document on",
+  "issue.smart_comment_waits": "commented on a document of",
   "issue.document_unlocked": "unlocked document on",
   "issue.document_deleted": "deleted document from",
   "issue.monitor_scheduled": "scheduled monitor on",

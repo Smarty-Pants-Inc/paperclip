@@ -1,7 +1,9 @@
 import "./smarts.css";
 
+import { type QueryClient, QueryObserver } from "@tanstack/react-query";
 import { type Awareness, computed, DocEngineStep, type EditorDoc, effect, IS_MOBILE, nanoid, type ReadonlySignal, signal, type Store, TestWorkspace, Text, Y } from "smarts-editor";
 
+import { queryKeys } from "@/lib/queryKeys";
 import { Comments } from "./comments";
 import { Connection } from "./connection";
 import { editorManagers, makeEditor, scheme$ } from "./editor";
@@ -14,7 +16,7 @@ import { type Around, type Help, type Here, type SaveState, Shell, type View } f
 import { liveAddress, type Smart, SmartRefusal, smartsApi } from "./smarts-api";
 import { LiveDocs, LivePeople, Pictures } from "./sources";
 
-/** The document's page; the root part holds its comments. */
+/** The document's page. */
 const PAGE = "page";
 const RETRY_MOST_MS = 4_000;
 
@@ -92,7 +94,7 @@ async function seedOnce(ws: TestWorkspace, conn: Connection, smart: Smart) {
 }
 
 /** Opens a living document in `root`. The returned object moves it and closes it; closing undoes everything. */
-export function openSmart(root: HTMLElement, id: string, view: View, around: Around): OpenSmart {
+export function openSmart(root: HTMLElement, id: string, view: View, around: Around, queries: QueryClient): OpenSmart {
   root.classList.add("smarts");
   const offs: (() => void)[] = [followTheme(root), markFloats()];
   /** The editor's own objects, let go once nothing on the page uses them any more. */
@@ -200,10 +202,35 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     offs.push(effect(() => { if (sync$.value === "saved") words.saved(); }));
     offs.push(effect(() => { if (conn.may$.value.write && words.waits$.value) void recover(); }));
 
-    const together = (change: () => void) => source.together([...parts.values()], change);
-    const comments = new Comments(ws.doc, store, user, together);
-    const editor = makeEditor(store, comments);
     offs.push(effect(() => { store.readonly = !conn.may$.value.write; }));
+    // The app hears of every comment and every new version of a task's documents. What is read under this key is read again then.
+    const read = new QueryObserver(queries, { queryKey: [...queryKeys.issues.documentAnnotations(smart.task.id, smart.key), "smart"], queryFn: () => smartsApi.comments(smart.id) });
+    const readAgain = () => read.refetch().then(() => {});
+    /** Does it, and shows what came of it. */
+    const done = (what: Promise<void>) => what.then(readAgain);
+    const mine = () => awareness.clientID;
+    const comments = new Comments(store, {
+      begin: async comment => {
+        // The server looks for the mark in what is saved.
+        if (!conn.isOpen) throw new Error("There’s no connection just now, so your comment isn’t sent. Send it again in a moment.");
+        await ws.docSync.waitForSynced();
+        await done(smartsApi.comment(smart.id, comment));
+      },
+      answer: (thread, text) => done(smartsApi.answer(smart.id, thread, text)),
+      ask: (thread, comment) => done(smartsApi.ask(smart.id, thread, comment)),
+      resolve: thread => done(smartsApi.resolve(smart.id, thread)),
+    }, () => ![...awareness.getStates()].some(([client, state]) => state.writes === true && client < mine()));
+    const editor = makeEditor(store, comments);
+    offs.push(
+      effect(() => awareness.setLocalStateField("writes", conn.may$.value.write)),
+      read.subscribe(({ data }) => { if (data) comments.take(data); }),
+      conn.onOpen(() => void readAgain()),
+      // Whoever made the marks for everybody has gone, or this page may write now.
+      effect(() => { if (conn.may$.value.write) comments.lookAtMarks(); }),
+    );
+    const left = ({ removed }: { removed: number[] }) => { if (removed.length) comments.lookAtMarks(); };
+    awareness.on("change", left);
+    offs.push(() => awareness.off("change", left));
     // Locked, or the right to write is gone, while it is open: says why. Later a tap on "Read only" says it again.
     let wrote = conn.may$.peek().write;
     offs.push(effect(() => {
@@ -257,18 +284,32 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
       return { store: oldStore, editor: makeEditor(oldStore, null) };
     };
 
-    /** Puts an old version back as one new edit, so nothing written since is lost from the history. */
-    const restore = async (old: Store) => {
-      await ws.docSync.waitForSynced();
-      // From here to the end in one turn, so that nobody's edit falls in between, and it is all sent as one.
+    /**
+     * Puts an old version back as one new edit, so nothing written since is lost from the history. What this page has typed
+     * is saved first. `still`: whether the person still wants it by then. It is saved before it is shown, and only on a line
+     * that answers: one that waited for the connection would come back later, over what somebody has written meanwhile.
+     */
+    const restore = async (old: Store, still: () => boolean) => {
+      const offline = new Error("There’s no connection just now, so nothing was restored. Try again once you’re back online.");
+      let off = () => {};
+      await Promise.race([ws.docSync.waitForSynced(), new Promise<never>((_, refuse) => {
+        if (conn.isOpen) off = conn.onClose(() => refuse(offline));
+        else refuse(offline);
+      })]).finally(() => off());
+      if (!(await conn.answers())) throw offline;
+      if (!still()) return false;
+      const { write, why } = conn.may$.peek();
+      if (!write) throw new Error(why?.say ?? "You can’t change this document just now.");
       const now = store.spaceDoc;
-      const edit = backTo(old.spaceDoc, now);
+      const edit = backTo(old.spaceDoc, now, next => comments.putBack(now, next));
+      if (!edit) return true; // the page says that already
+      await source.restore(PAGE, edit);
+      if (closed) return false;
       store.captureSync();
       // Applied as edits from elsewhere are, which is how the editor follows changes it didn't make; under this page's name, so that Undo takes it back.
-      comments.keptThrough(() => Y.applyUpdate(now, edit, now.clientID));
-      words.keep(now.guid, edit);
+      Y.applyUpdate(now, edit, now.clientID);
       store.captureSync();
-      source.called.set(PAGE, "restore");
+      return true;
     };
 
     shell = new Shell(root, around, now);
