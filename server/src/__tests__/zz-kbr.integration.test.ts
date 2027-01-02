@@ -195,7 +195,7 @@ describe("a run started again before its provider conversation opened", () => {
       void exited.then(() => reject(new Error(`The server exited before it was ready ${child.exitCode} ${child.signalCode}`)));
       for (const stream of [child.stdout!, child.stderr!]) createInterface({ input: stream }).on("line", line => {
         output.push(line.slice(0, 300));
-        if (process.env.DIAG_OUT && /not_accepted|fresh.session|session reset|resume refused|authority_indeterminate|sandbox lease|Sandbox|replacement|stop_unproven|restore/i.test(line)) void import("node:fs").then(fs => fs.appendFileSync(process.env.DIAG_OUT!, JSON.stringify({ log: line.replace(/\u001b\[[0-9;]*m/g, "").slice(0, 900) }) + "\n"));
+        if (process.env.DIAG_OUT && /not_accepted|fresh run|Remote workspace|keeps its full save|unchanged|continues in|settled/i.test(line) && !/plugin-loader|plugin lifecycle|bundled/.test(line)) void import("node:fs").then(fs => fs.appendFileSync(process.env.DIAG_OUT!, JSON.stringify({ log: line.replace(/\u001b\[[0-9;]*m/g, "").slice(0, 900) }) + "\n"));
         if (output.length > 200) output.shift();
         if (line.includes("Server startup recovery complete")) { started.ready = true; resolve(); }
       });
@@ -475,6 +475,8 @@ describe("a run started again before its provider conversation opened", () => {
         (select string_agg(e.event_type || coalesce('=' || left(e.message, 100), ''), ' | ' order by e.seq) from heartbeat_run_events e where e.run_id = r.id and e.event_type not like 'run.performance%') ev
         from heartbeat_runs r left join native_run_finalizations f on f.run_id = r.id where r.issue_id = ${issueId}::uuid order by r.created_at`);
       const more = await db.execute(sql`select (select json_agg(json_build_object('cause', cause, 'status', status, 'owner', owner_type, 'run', left(evidence->>'runId', 8), 'check', evidence->'freshContinuationCheck', 'deliv', evidence->'continuationDelivery', 'why', evidence->'continuationInvalidatedReason') order by created_at) from issue_recovery_actions where source_issue_id = ${issueId}::uuid) holds,
+        (select json_agg(json_build_object('run', left(l.heartbeat_run_id::text, 8), 'st', l.status, 'box', l.provider_lease_id, 'clean', l.cleanup_status, 'cwd', right(l.metadata->>'remoteCwd', 90), 'term', l.metadata->'remoteExecutionTermination' is not null, 'outcome', l.metadata->'sandboxLeaseAcquisition') order by l.created_at) from environment_leases l where l.issue_id = ${issueId}::uuid) leases,
+        (select json_agg(json_build_object('st', w.status, 'authority', w.metadata->'remoteWorkspace', 'baseline', w.metadata->'remoteWorkspaceUnchangedBaseline', 'keys', (select json_agg(k) from jsonb_object_keys(w.metadata) k))) from execution_workspaces w where w.source_issue_id = ${issueId}::uuid) folders,
         (select json_agg(json_build_object('last', left(last_run_id::text, 8), 'disp', session_display_id)) from agent_task_sessions) pointer,
         (select json_agg(json_build_object('st', status, 'reason', reason, 'run', left(run_id::text, 8), 'err', left(error, 100)) order by created_at) from agent_wakeup_requests where payload->>'issueId' = ${issueId}) wakes`);
       const now = JSON.stringify({ runs: rows.map(r => [r.id.slice(0, 8), r.status, r.errorCode, (r.error ?? "").slice(0, 110)]), heard, task: task!.status });
