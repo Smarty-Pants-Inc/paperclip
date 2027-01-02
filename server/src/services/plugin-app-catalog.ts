@@ -345,7 +345,7 @@ export async function retirePluginAppConnections(db: Db, pluginKey: string): Pro
 export async function refreshPluginConnectionCatalogs(db: Db, pluginKey: string): Promise<number> {
   const prefix = `${pluginAppSlug(pluginKey, "x").slice(0, -1)}%`;
   const rows = await db
-    .select({ id: toolConnections.id, config: toolConnections.config })
+    .select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
     .from(toolConnections)
     .where(and(
       eq(toolConnections.transport, "plugin"),
@@ -359,7 +359,7 @@ export async function refreshPluginConnectionCatalogs(db: Db, pluginKey: string)
   let refreshed = 0;
   for (const row of owned) {
     try {
-      await access.refreshCatalog(row.id);
+      await access.refreshCatalog(row);
       refreshed += 1;
     } catch (error) {
       logger.warn({ err: error, pluginKey, connectionId: row.id }, "Could not refresh a plugin connector catalog");

@@ -12,6 +12,7 @@ import { resolveFreshHeartbeatEnvironmentId, type HeartbeatEnvironmentSelectionS
 import { environmentService } from "../environments.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
+import { isOwnComputerBinding } from "../../modules/external-agents/index.js";
 
 /** A fresh preparation lost to a configuration write; no provider work is owed. */
 export class ConfigurationSupersededFailure extends Error {
@@ -227,10 +228,12 @@ export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awai
     // Compare -> dispatch commit is an UNBOUNDED scheduling / DB-contention
     // window: neither lock_timeout nor statement_timeout supplies a bound.
     const settings = await instanceSettingsService(tx).getReadOnly();
+    if (selection.ownComputer && (!sources || !await isOwnComputerBinding(tx,
+      { companyId: snapshot.companyId, agentId: sources.agentId }, selection.ownComputer, settings))) changed();
     if (!settings || stableHash({ ...selection,
       executionMode: settings.general.executionMode ?? "any",
       // Preparation records the managed floor (Cloud OR flag); compare the same floor.
-      managedSandboxOnly: managedSandboxRequired(settings.experimental),
+      managedSandboxOnly: managedSandboxRequired(settings.experimental) && !selection.ownComputer,
       ...(Object.hasOwn(selection, "instanceDefaultEnvironmentId")
         ? { instanceDefaultEnvironmentId: settings.defaultEnvironmentId ?? null } : {}),
     }) !== stableHash(selection)) changed();
