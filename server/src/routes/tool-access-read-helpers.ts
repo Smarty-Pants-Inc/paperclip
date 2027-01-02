@@ -114,7 +114,7 @@ export async function describeConnectionCapabilitiesRead(params: {
             return ids;
           })
         : Promise.resolve([] as string[]),
-      run(() => management.capability(req.actor, "connections:configure", resource, { readContext, signal: params.signal })),
+      run(() => management.capability(req.actor, "connections:configure", resource, { readContext, signal: params.signal, batchInstallReads: true })),
       run(() => management.capability(
         req.actor,
         "connections:test",
