@@ -534,9 +534,6 @@ async function otherAuthorsAtStop(tx: Parameters<typeof lockQueuedStopWakes>[0],
     eq(agentWakeupRequests.requestedByActorType, "user"), inArray(agentWakeupRequests.id, ids)));
   const opening = new Set([...extractWakeCommentIds(parseObject(run.contextSnapshot)),
     ...queuedCommentIdsFromRunContext(run.contextSnapshot)]);
-  // Fork: the stopped start gave back what it carried for other people. Those words are older than what waits behind them,
-  // and the pass over the saved messages, which was told of them then, starts them all in their order.
-  if (wakes.some(wake => wake.payload?.crashStartReturned === run.id && queuedCommentIdsFromWakePayload(wake.payload).some(id => opening.has(id)))) return [];
   const eligible: string[] = [];
   for (const wake of wakes) {
     const candidate = toDeferredWakeCandidate(wake);
