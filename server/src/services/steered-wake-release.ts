@@ -81,7 +81,7 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
  * the close, which gives the input back (restoreHeldOnClosedCards).
  */
 async function ownCardTakingUp(tx: Tx, companyId: string, runId: string, commentId: string, state: "pending" | "either" = "either") {
-  const read = () => tx.execute(sql`select card.id::text as id, (card.status = 'pending' or ${ANSWER_ON_ITS_WAY}) as pending,
+  const read = () => tx.execute(sql`select card.id::text as id, (card.status = 'pending' or ${ANSWER_ON_ITS_WAY}) as pending, card.status = 'answered' as answered,
       coalesce(card.source_comment_id::text = ${commentId}::text, false) as covers,
       card.payload, card.idempotency_key as "idempotencyKey", card.continuation_policy as "continuationPolicy"
     ${ownCardTakingUpSql({ companyId: sql`${companyId}::uuid`, runId: sql`${runId}::uuid`, commentId: sql`${commentId}::text`, state, untilSent: true })}
@@ -90,9 +90,16 @@ async function ownCardTakingUp(tx: Tx, companyId: string, runId: string, comment
   let rows = await read();
   if (!rows.length) rows = await read();
   // Ours: an answered card whose answer starts no run brings nobody back to the input, so it takes nothing up.
-  const row = (rows as unknown as Array<{ id: string; pending: boolean; covers: boolean } & Parameters<typeof answerStartsNoRun>[0]>)
+  const row = (rows as unknown as Array<{ id: string; pending: boolean; answered: boolean; covers: boolean } & Parameters<typeof answerStartsNoRun>[0]>)
     .find(card => card.pending || !answerStartsNoRun(card));
-  return row ? { id: row.id, pending: row.pending === true, covers: row.covers === true } : null;
+  return row ? { id: row.id, pending: row.pending === true, covers: row.covers === true, settles: row.answered === true && row.covers === true } : null;
+}
+
+/** The run's own answered question about this input whose delivery was given up. */
+async function ownCardGivenUp(tx: Tx, companyId: string, runId: string, commentId: string) {
+  const card = await ownCardTakingUp(tx, companyId, runId, commentId);
+  return card?.settles && (await tx.execute(sql`select 1 from issue_question_response_deliveries delivery where delivery.company_id = ${companyId}::uuid
+    and delivery.interaction_id = ${card.id}::uuid and delivery.status = 'failed'`)).length ? card : null;
 }
 
 /** The request that the person's answer to this question made, by whichever route, while it waits for its turn. */
@@ -649,6 +656,9 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     if (opening) for (const openingId of opening.commentIds) {
       if (released[openingId] || holds[openingId]) continue;
       const waiting = await ownCardTakingUp(tx, input.companyId, run.id, openingId, "pending");
+      // What the question was about is settled by its saved answer, even if that is sent late or given up: a hanging worker may still send it. If something
+      // joined the turn, an opening comes back all the same.
+      if (!acknowledgements.length && (waiting ?? await ownCardGivenUp(tx, input.companyId, run.id, openingId))?.settles) continue;
       // The card may have closed while we waited for its row: read it again, also for what comes back anyway. Without its name the brake would miss this return.
       if (!waiting) opening.closedCardId ??= await ownClosedCardId(tx, input.companyId, run.id);
       if (!waiting && !opening.comesBack && (opening.broke || !opening.closedCardId)) continue;
@@ -688,7 +698,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       // person answers, and it comes back once if the card closes unanswered. A card with no recorded tool call (made before
       // calls were recorded, or by another path) takes up nothing: the message gets its wake back, as before.
       const card = !answered && message && ack.turnId ? await ownCardTakingUp(tx, input.companyId, run.id, ack.commentId) : null;
-      if (card && !card.pending) continue;
+      if (card && (!card.pending || card.settles)) continue;
       if (card) {
         holds[ack.commentId] = { cardId: card.id, covers: card.covers, issueId: message!.issueId, generation, queueId: ack.queueId, at: now.toISOString() };
         held = true;
