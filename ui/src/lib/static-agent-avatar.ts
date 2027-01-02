@@ -1,4 +1,4 @@
-import type { AgentAppearance, AgentAvatarSize, AgentAvatarView, CharacterState } from "@paperclipai/shared";
+import { shownCharacterVersion, type AgentAppearance, type AgentAvatarSize, type AgentAvatarView, type CharacterState } from "@paperclipai/shared";
 import { agentAvatarUrl } from "@/lib/agent-avatar-url";
 import { uiRefresh } from "@/lib/ui-refresh";
 
@@ -10,7 +10,8 @@ export function staticAgentAvatar(
   muted = false,
   view: AgentAvatarView = uiRefresh ? "portrait" : "front",
 ) {
-  const mirrored = uiRefresh && view === "portrait" && !appearance.customAvatarAssetId;
+  // Only Paperclip's own character has a portrait to turn; a pack's still is one picture for every view.
+  const mirrored = uiRefresh && view === "portrait" && !appearance.customAvatarAssetId && shownCharacterVersion(appearance.characterVersion) === "cap-v1";
   const sourceSize = mirrored && size < 48 ? 48 : size;
   return {
     src: agentAvatarUrl(appearance, sourceSize, scale, pose, muted, "transparent", view),
