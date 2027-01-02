@@ -498,6 +498,10 @@ export function projectRoutes(db: Db) {
     const runContext = req.actor.type === "agent" && req.actor.source === "agent_jwt" && req.actor.runId
       ? await projectToolContext(db, req.actor, true) : null;
     await assertProjectDecisionOwner(req, companyId, projectData.decisionOwnerUserId);
+    // Upstream #27055, without its refusal of project variables: agents of this fork set those.
+    if (req.actor.type === "agent" && projectData.executionWorkspacePolicy?.authorizationPolicy != null) {
+      throw forbidden("Agents cannot configure project workspace authorization policies");
+    }
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       [
@@ -655,10 +659,10 @@ export function projectRoutes(db: Db) {
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
     const project = body.env === undefined
-      ? await projectService(db, { companyId: existing.companyId }).update(id, body)
+      ? await projectService(db, { companyId: existing.companyId, byAgent: req.actor.type === "agent" }).update(id, body)
       : await db.transaction(async (tx) => {
         const targetDb = tx as unknown as Db;
-        const updated = await projectService(targetDb, { companyId: existing.companyId }).update(id, body);
+        const updated = await projectService(targetDb, { companyId: existing.companyId, byAgent: req.actor.type === "agent" }).update(id, body);
         if (!updated) return null;
         await secretsSvc.syncEnvBindingsForTarget?.(
           updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },

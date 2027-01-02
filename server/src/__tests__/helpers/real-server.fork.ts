@@ -202,7 +202,7 @@ export async function startServer() {
     };
     const agents = { warm: await agent("Worker", "warm"), perTurn: await agent("Worker per turn", "per_turn") };
     const providerLog = () => existsSync(path.join(providerDir, "provider.log")) ? readFileSync(path.join(providerDir, "provider.log"), "utf8") : "";
-    return { avery, blake, db, companyId, agents, providerDir, providerLog, stop };
+    return { base, avery, blake, db, companyId, agents, providerDir, providerLog, stop };
   } catch (error) {
     await stop();
     throw error;
