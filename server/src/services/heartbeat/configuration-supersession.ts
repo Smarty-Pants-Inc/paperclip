@@ -95,8 +95,6 @@ export async function parkConfigurationSupersession(db: Db, original: Run,
     await notifyScheduledRetryDispatch(tx, { companyId: original.companyId, runId: original.id });
     await tx.update(heartbeatRuns).set({ status: "scheduled_retry", errorCode: "configuration_superseded", error: null,
       scheduledRetryReason: "configuration_superseded", scheduledRetryAt: new Date(Date.now() + 30_000), finishedAt: null,
-      // Fork: the refused launch gave this run 60 seconds to end. It doesn't end, it starts again, and may wait in line for longer.
-      executionControlDeadlineAt: null,
       updatedAt: new Date(),
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ configurationSupersession: receipt })}::jsonb`,
     }).where(eq(heartbeatRuns.id, original.id));
@@ -139,6 +137,9 @@ export async function requeueConfigurationSupersession(db: Db, original: Run): P
     await notifyQueuedRunDispatch(tx, { companyId: original.companyId, runId: original.id });
     await tx.update(heartbeatRuns).set({ status: "queued", errorCode: null, error: null, finishedAt: null,
       scheduledRetryReason: null, scheduledRetryAt: null,
+      // Fork: the refused launch gave this run 60 seconds to end. Back in line it may wait for longer. Until then the deadline stays:
+      // it is what ends a parked start that a person has stopped.
+      executionControlDeadlineAt: null,
       runtimeMode: "legacy", runtimeModeResolvedAt: null, runtimeModeResolverVersion: null, runtimeModeReason: null,
       runnerProfileJson: receipt.originalProfile as Run["runnerProfileJson"],
       runnerInstanceId: null, nativeSessionId: null, nativeIssueId: null, driverKind: null, driverVersion: null,
