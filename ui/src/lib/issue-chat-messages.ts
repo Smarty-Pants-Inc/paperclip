@@ -61,6 +61,8 @@ export interface IssueChatLinkedRun {
   wakeCommentId?: string | null;
   contextCommentId?: string | null;
   retryOfRunId?: string | null;
+  /** The task or chat the run is a reply of; a chat also lists runs that only wrote into it. */
+  contextIssueId?: string | null;
   workPreview?: import("@/api/activity").RunWorkMark[];
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
   nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;

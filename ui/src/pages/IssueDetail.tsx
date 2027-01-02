@@ -2831,13 +2831,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     // Fork: also those behind a head that goes out alone or is held; the queue has no entry for them.
     const waitingIds = new Set([...queuedIds, ...(authoritativeQueuedCommentQueue?.waitingCommentIds ?? [])]);
     const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
-    // Fork: a run has taken the request that this look at the queue names. A message that was queued again after its run has a new one.
-    const queueId = authoritativeQueuedCommentQueue?.queueId;
-    const olderLook = conversationMode && !classicTaskInterfaceEnabled && Boolean(queueId) &&
-      resolvedLinkedRuns.some(run => run.wakeupRequestId === queueId || run.queuedCommentSourceWakeIds?.includes(queueId!));
-    // The page can still wait to hear of that run. A message that was taken after the start of the run this look waits behind shows the same.
-    const lookedBehind = conversationMode && !classicTaskInterfaceEnabled && queueId
-      ? resolvedLinkedRuns.find(run => run.runId === authoritativeQueuedCommentQueue?.targetRunId) : undefined;
+    // A queue can outlive its head on screen: later messages may get different wakes.
+    // Only a new, untaken wake can put a consumed message back in the person's hands.
+    const queueId = conversationMode && !classicTaskInterfaceEnabled && authoritativeQueuedCommentQueue?.queueId;
+    const target = authoritativeQueuedCommentQueue?.targetRunId;
+    const wakeTaken = queueId && resolvedLinkedRuns.some(run =>
+      run.wakeupRequestId === queueId || run.queuedCommentSourceWakeIds?.includes(queueId));
+    const behind = queueId && target && resolvedLinkedRuns.find(run => run.runId === target);
+    const behindAt = behind ? new Date(behind.startedAt ?? behind.createdAt).getTime() : Infinity;
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
       (Boolean(comment.authorAgentId ?? comment.derivedAuthorAgentId) || comment.authorType === "agent")).map(entry => entry.comment.id));
@@ -2888,22 +2889,19 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const pendingPlacement = stagedSend || expectedSteer || localSteeringPlacements.has(comment.id);
       if (inThread) sentCommentIds.add(comment.id);
       const heldForResume = showPausedQueueInThread && comment.authorType === "user" && !comment.deletedAt && queuedIds.has(comment.id);
+      const takenSince = comment.consumedByRunId && queuedIds.has(comment.id) && (wakeTaken ||
+        (comment.consumedByRunId !== target && new Date(comment.conversationAnchorAt ?? 0).getTime() > behindAt));
       // Fork: in a chat, a person's message stands in the log from the moment it is sent, whatever its delivery waits for.
       // The queue still delivers it; it has no second place on the page. The answer to a card stands there as its own bubble:
       // the queue's copy of it is the text for the agent.
       const waitsInLog = conversationMode && !classicTaskInterfaceEnabled && !inThread && comment.authorType === "user" && !comment.deletedAt && !cardAnswerIds.has(comment.id) &&
-        waitingIds.has(comment.id) && !comment.consumedByRunId && !returnedIds.has(comment.id);
+        waitingIds.has(comment.id) && (!comment.consumedByRunId || (queuedIds.has(comment.id) && !takenSince)) && !returnedIds.has(comment.id);
       if (waitsInLog) waitingInLogCommentIds.add(comment.id);
-      // Fork: an older look at the queue can still name a message that a run has taken since. It stands in the log, and waits for nothing.
-      const takenBy = resolvedLinkedRuns.find(run => run.runId === comment.consumedByRunId);
-      const takenAt = new Date(takenBy?.createdAt ?? comment.conversationAnchorAt ?? NaN).getTime();
-      const taken = Boolean(comment.consumedByRunId) && (!takenBy || ["queued", "running", "succeeded"].includes(takenBy.status)) && (olderLook ||
-        Boolean(lookedBehind && comment.consumedByRunId !== lookedBehind.runId && takenAt > new Date(lookedBehind.createdAt).getTime()));
       // An opening already read by the turn that asked a question keeps its place, even if a
       // later turn still owes the reply. It is neither a new send nor an unread input at the tail.
       const openedBeforeQuestion = conversationMode && !classicTaskInterfaceEnabled && comment.authorType === "user" &&
         queuedIds.has(comment.id) && !cardAnswerIds.has(comment.id) && comment.consumedByRunId && questionRuns.has(comment.consumedByRunId);
-      if (inThread || pendingPlacement || heldForResume || waitsInLog || taken || openedBeforeQuestion) hiddenQueuedCommentIds.add(comment.id);
+      if (inThread || pendingPlacement || heldForResume || waitsInLog || takenSince || openedBeforeQuestion) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
