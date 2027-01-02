@@ -2938,6 +2938,20 @@ export async function closeWarmNativeSessionsForEnvironment(input: {
   return closeIdleWarmNativeSessions(input);
 }
 
+/**
+ * Fork: save and close the idle sessions that these agents keep warm on this server's own machine. A Stop waits until the
+ * agent's local processes have ended, and an idle Runner ends only when its session closes. A sandbox's session does not
+ * hold a Stop; its lease looks after it.
+ */
+export async function closeLocalWarmNativeSessionsOfAgents(input: {
+  companyId: string; agentIds: readonly string[]; reason: string; db: Db;
+}): Promise<WarmNativeSessionCloseResult> {
+  return closeIdleWarmNativeSessions({
+    localStop: { companyId: input.companyId, agentIds: new Set(input.agentIds), database: databaseWorkScopeKey(input.db) },
+    reason: input.reason, db: input.db, forceStopUnsettled: false, retryIdleCloseOnFailure: true,
+  });
+}
+
 async function warmSandboxTerminated(db: Db, entry: GivenUpWarmOwner): Promise<boolean> {
   if (!entry.providerLeaseId || !entry.environmentId) return false;
   const leases = await db.select().from(environmentLeases).where(and(
@@ -3249,6 +3263,7 @@ async function closeIdleWarmNativeSessions(input: {
   providerLeaseId?: string;
   runId?: string;
   ownerRunId?: string;
+  localStop?: { companyId: string; agentIds: ReadonlySet<string>; database: object };
   reason: string;
   closeBusyOnRelease?: boolean;
   detachReleased?: boolean;
@@ -3294,6 +3309,8 @@ async function closeIdleWarmNativeSessions(input: {
         } : undefined));
         forgetWarmNativeSession(sessionId, entry);
         if (!detach) runAfterIdleClose(entry);
+        // As on idle expiry, a peer starting the next turn must see the completed save even while this server lives.
+        if (input.localStop) await recordProvenWarmOwnerClose(entry);
         closed += 1;
       } catch (error) {
         if (detach) entry.closeOnReleaseReason = "released Runner local detach is unconfirmed";
@@ -3335,8 +3352,17 @@ async function closeIdleWarmNativeSessions(input: {
     closingWarmNativeSessions.set(sessionId, closing);
     await closing;
   };
+  const { localStop } = input;
+  // The backend records the resolved target at launch. SSH also has no sandbox lease, so absence is not evidence.
+  const matchesStop = (entry: WarmNativeSession) => !localStop || (
+    entry.companyId === localStop.companyId && localStop.agentIds.has(entry.agentId)
+    && entry.sandboxLeaseDb && databaseWorkScopeKey(entry.sandboxLeaseDb) === localStop.database
+    && entry.warmAttachState?.targetKind === "local" && !entry.controllerDetachedForRestart
+  );
   const owners = [...warmNativeSessions].filter(([, entry]) => warmSessionMatchesCloseScope(entry, input)
-    && (input.ownerRunId === undefined || entry.runId === input.ownerRunId));
+    && (input.ownerRunId === undefined || entry.runId === input.ownerRunId) && matchesStop(entry));
+  // A new turn can reclaim the same object. Snapshot the claim, not just the map entry.
+  const claims = localStop ? new Map(owners.map(([id, entry]) => [id, entry.ownerToken])) : undefined;
   if (input.parallelSandboxes || input.abort) {
     // Restart admission is fair: each agent's newest owner first, round-robin
     // across company+agent groups ordered by their newest activity; then each
@@ -3385,6 +3411,8 @@ async function closeIdleWarmNativeSessions(input: {
         await Promise.race(activeCloses);
       }
       if (input.abort?.aborted || (input.canRetire && !input.canRetire())) break;
+      if (claims && (warmNativeSessions.get(sessionId) !== entry || claims.get(sessionId) !== entry.ownerToken
+        || !matchesStop(entry))) continue;
       const detach = shouldDetach(entry);
       const key = closeKey(entry, detach);
       activeKeys.add(key);

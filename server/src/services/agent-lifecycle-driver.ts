@@ -339,7 +339,7 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
             or(sql`not (${result} ? 'pauseStop')`, kept)));
         }
         const blocker = await heartbeat.agentInvocationStopBlocker(ids, reason,
-          { preservePauseDeferred: agent.lifecycleState === "pausing",
+          { companyId: agent.companyId, preservePauseDeferred: agent.lifecycleState === "pausing",
             ...(agent.lifecycleOperation?.id ? { trigger: `lifecycle:${agent.lifecycleOperation.id}` } : {}) });
         if (blocker) return { pending: blocker };
       }

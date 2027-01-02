@@ -23,17 +23,19 @@ if (fixture) {
       "PAPERCLIP_STOP_FAKE_CODEX must name the built fake-codex-app-server binary",
     );
   fs.mkdirSync(path.join(fixtureDir, "codex-home"));
+  // As the real Codex does, the fixture keeps its threads in CODEX_HOME, so a later process can go on with them.
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   fs.writeFileSync(
     path.join(fixtureDir, "codex"),
-    `#!/bin/sh\nexec ${quote(fixture)} --state-file ${quote(fixtureDir)}/state-$$.json --call-log ${quote(logPath)} "$@"\n`,
+    `#!/bin/sh\nexec ${quote(fixture)} --state-file-in-codex-home --durable-turn-ids --call-log ${quote(logPath)} "$@"\n`,
     { mode: 0o755 },
   );
 }
 const server = base.webServer as Exclude<typeof base.webServer, unknown[] | undefined>;
 export default defineConfig({
   ...base,
-  testMatch: ["chat-report-reopened.fork.journey.ts", "agent-chat-runner-reply-permalink.fork.journey.ts", "chat-new-session-reason.fork.journey.ts"],
+  testMatch: ["chat-report-reopened.fork.journey.ts", "agent-chat-runner-reply-permalink.fork.journey.ts", "chat-new-session-reason.fork.journey.ts",
+    "pause-after-turn-resumes.fork.journey.ts"],
   timeout: 180_000,
   webServer: {
     ...server,
