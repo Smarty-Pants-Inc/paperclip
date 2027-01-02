@@ -8,7 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { createDb, type Db } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { heartbeatService } from "../services/heartbeat.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // An agent whose last two runs on a task left nothing visible there rests for two minutes. Another agent's comment in
@@ -26,6 +28,7 @@ type Resting = { agent: string; task: string; quietRuns: string[]; pauseEnds: nu
 
 describe.skipIf(!support.supported)("another agent's comment to an agent that rests after two quiet runs", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: Db;
   let home: string;
   let company: string;
   let stopping = false;
@@ -152,9 +155,9 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
   const until = (time: number) => new Promise<void>(resolve => setTimeout(resolve, Math.max(0, time - Date.now())));
 
   /** A new agent does its first task twice without a word: the assignment, and Paperclip's own reminder to comment. */
-  async function restAfterTwoQuietRuns(name: string): Promise<Resting> {
+  async function restAfterTwoQuietRuns(name: string, status = "todo"): Promise<Resting> {
     const agent = await hire(name, ["-e", workerProgram()]);
-    const task = (await person("POST", `/companies/${company}/issues`, { title: `Task of ${name}`, status: "todo", assigneeAgentId: agent })).id as string;
+    const task = (await person("POST", `/companies/${company}/issues`, { title: `Task of ${name}`, status, assigneeAgentId: agent })).id as string;
     let quiet: Run[] = [];
     await expect.poll(async () => { quiet = await runsOf(agent, task); return quiet.map(run => run.status); },
       { timeout: 90_000, interval: 250 }).toEqual(["succeeded", "succeeded"]);
@@ -164,9 +167,13 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
   }
   const comment = async (who: typeof person, resting: Resting, body: string, more: object = {}) =>
     (await who("POST", `/issues/${resting.task}/comments`, { body, ...more })).id as string;
+  /** The other way to send a comment: in an update of the task, which leaves two entries in the activity log. */
+  const commentInUpdate = async (who: typeof person, resting: Resting, body: string, more: object = {}) =>
+    (await who("PATCH", `/issues/${resting.task}`, { comment: body, ...more })).comment.id as string;
 
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("rewake-pause-");
+    db = createDb(database.connectionString);
     home = await mkdtemp(join(tmpdir(), "rewake-pause-"));
     await writeFile(join(home, "master.key"), randomBytes(32).toString("base64"), { mode: 0o600 });
     await new Promise<void>(resolve => desk.listen(0, "127.0.0.1", resolve));
@@ -188,6 +195,7 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
       await new Promise<void>(resolve => server.child.once("exit", () => resolve()));
     }
     await new Promise<void>(resolve => { desk.close(() => resolve()); desk.closeAllConnections(); });
+    await db?.$client.end({ timeout: 1 });
     await database?.cleanup();
     if (home) {
       // The server can leave read-only files in its home.
@@ -199,6 +207,12 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
   it("starts the agent once with every comment when the pause ends, and only if the task is still its open task", async () => {
     const wakeWithoutNews = (resting: Resting) => leadAgent("POST", `/agents/${resting.agent}/wakeup`, { source: "automation",
       triggerDetail: "system", reason: "issue_continuation_needed", payload: { issueId: resting.task } });
+    // The same from the server itself, as its search for tasks without a run sends it (recovery/assigned-work-sweep.ts).
+    // That search leaves a task alone for longer than this pause, so the test makes the call.
+    const serverWakesWithoutNews = (resting: Resting) => heartbeatService(db).wakeup(resting.agent, {
+      source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      payload: { issueId: resting.task, mutation: "assigned_work_invariant" }, requestedByActorType: "system", requestedByActorId: null,
+      contextSnapshot: { issueId: resting.task, taskId: resting.task, wakeReason: "issue_continuation_needed", source: "issue.assigned_work_invariant" } });
     // One comment, and then a wake that brings nothing: it neither starts the agent nor takes the comment along early.
     const one = await restAfterTwoQuietRuns("One");
     const oneComment = await comment(leadAgent, one, "The figures you wait for are in the shared folder.");
@@ -206,6 +220,26 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
     // Two comments.
     const two = await restAfterTwoQuietRuns("Two");
     const twoComments = [await comment(leadAgent, two, "First: use the new price list."), await comment(leadAgent, two, "Second: send it to me, not to the customer.")];
+    // A comment in an update of the task is one input as well. This is the task's first update since the company has a goal,
+    // and the task takes that goal over by the way.
+    const updated = await restAfterTwoQuietRuns("Updated");
+    await person("POST", `/companies/${company}/goals`, { title: "Sell more bicycles", level: "company", status: "active" });
+    const updatedComment = await commentInUpdate(leadAgent, updated, "The figures are ready.");
+    await wakeWithoutNews(updated);
+    // The same, and then the server's own wake.
+    const swept = await restAfterTwoQuietRuns("Swept");
+    const sweptComment = await commentInUpdate(leadAgent, swept, "The figures are ready.");
+    await serverWakesWithoutNews(swept);
+    // An update that only says again that the task is in progress, and then a plain comment.
+    const restated = await restAfterTwoQuietRuns("Restated", "in_progress");
+    const restatedComments = [await commentInUpdate(leadAgent, restated, "First: use the new price list.", { status: "in_progress" }),
+      await comment(leadAgent, restated, "Second: send it to me, not to the customer.")];
+    await wakeWithoutNews(restated);
+    await serverWakesWithoutNews(restated);
+    // An update that changes the task is news, also for a wake that brings nothing itself.
+    const changed = await restAfterTwoQuietRuns("Changed");
+    const changedComment = await commentInUpdate(leadAgent, changed, "This is what I need now.", { title: "Count the bicycles" });
+    await wakeWithoutNews(changed);
     // The task goes to another agent during the pause.
     const moved = await restAfterTwoQuietRuns("Moved");
     await comment(leadAgent, moved, "Please continue with part two.", { resume: true });
@@ -253,7 +287,7 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
     const carrying = async (resting: Resting) => (await newRuns(resting)).filter(run => run.comments.length > 0);
     await expect.poll(async () => (await carrying(asked)).map(run => run.status), { timeout: 30_000, interval: 500 }).toEqual(["succeeded"]);
 
-    const all = { one, two, moved, closed, asked, pressed, marked, poked };
+    const all = { one, two, updated, swept, restated, changed, moved, closed, asked, pressed, marked, poked };
     await until(Math.max(...Object.values(all).map(resting => resting.pauseEnds)) + NOTHING_FOLLOWS_MS); // test-budget:allow-sleep: the pause is the subject, and nothing may follow it twice.
 
     // Only the runs that carry a comment: Paperclip starts more runs of its own once an agent has worked again.
@@ -263,6 +297,14 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
       .toEqual([{ status: "succeeded", comments: [oneComment], inThePause: false }]);
     expect.soft(await started(two), "two comments arrive in order in one run")
       .toEqual([{ status: "succeeded", comments: twoComments, inThePause: false }]);
+    expect.soft(await started(updated), "a comment in an update starts one run when the pause ends, whatever wake another agent sends")
+      .toEqual([{ status: "succeeded", comments: [updatedComment], inThePause: false }]);
+    expect.soft(await started(swept), "a comment in an update starts one run when the pause ends, whatever wake the server sends")
+      .toEqual([{ status: "succeeded", comments: [sweptComment], inThePause: false }]);
+    expect.soft(await started(restated), "an update that changes nothing is no news, and comments sent both ways arrive in order")
+      .toEqual([{ status: "succeeded", comments: restatedComments, inThePause: false }]);
+    expect.soft(await started(changed), "a real change of the task is news")
+      .toEqual([{ status: "succeeded", comments: [changedComment], inThePause: true }]);
     expect.soft(await started(asked), "the person's message starts the agent in the pause and brings the agent's comment along, once")
       .toEqual([{ status: "succeeded", comments: askedComments, inThePause: true }]);
     const first = (await newRuns(pressed))[0]!;
