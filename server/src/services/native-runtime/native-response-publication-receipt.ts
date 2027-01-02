@@ -52,6 +52,25 @@ function errorText(error: unknown) {
   return text.slice(0, 500);
 }
 
+/** Fork: after a day an answer isn't posted any more, because it would read as said today. */
+export const LATE_ANSWER_WINDOW_MS = 24 * 60 * 60_000;
+export const ANSWER_TOO_OLD = "answer_too_old";
+/** Fork: every way that posts an answer newly asks this, with the time at which it was written: the accepted result's. The run's end doesn't
+ * tell it, because a rescue of the turn's files sets a new one. */
+export const tooOldToPost = (writtenAt: Date) => writtenAt.getTime() < Date.now() - LATE_ANSWER_WINDOW_MS;
+
+/** Fork: the run keeps why its answer was not posted, once, and every later pass leaves it alone. The page goes on showing the run as before.
+ * The caller holds the run's lock. */
+export async function recordAnswerNotPosted(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "resultJson">, reasonCode: string) {
+  const previous = readReceipt(run.resultJson);
+  if (previous?.state === "failed") return;
+  const now = new Date().toISOString();
+  const [updated] = await patchReceipt(tx, run.id, { schema: NATIVE_RESPONSE_PUBLICATION_SCHEMA, state: "failed", attempts: previous?.attempts ?? 0,
+    firstAttemptAt: previous?.firstAttemptAt ?? now, lastAttemptAt: now, lastReason: "publication_refused", lastError: null, nextAttemptAt: null, reasonCode, failedAt: now });
+  if (updated) await appendHeartbeatRunEvent(tx, { companyId: run.companyId, runId: run.id, agentId: run.agentId, eventType: "lifecycle",
+    stream: "system", level: "warn", message: "The run's answer was not posted", payload: { reason: reasonCode } });
+}
+
 function patchReceipt(tx: Db, runId: string, receipt: Receipt) {
   // Never overwrite a materialized reply's run record with retry bookkeeping.
   return tx.update(heartbeatRuns).set({

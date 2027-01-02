@@ -73,7 +73,10 @@ it("reads no more shared blocks than the original agent query without the succee
       console.log("BLOCKS agent", { actual, reference, generic: Number(cached?.generic_plans ?? 0), custom: Number(cached?.custom_plans ?? 0) });
       expect(actual).toBeLessThanOrEqual(reference);
       expect(cached).toBeUndefined();
-      expect(text).toBe(original);
+      // The one change since: a task's turn that ended waiting is looked for as well, for a day.
+      const before = `("disposition" in ('done', 'needs_review') or `;
+      expect(original.split(before)).toHaveLength(2);
+      expect(text).toBe(original.replace(before, `${before}"disposition" = 'yielded' and "heartbeat_runs"."finished_at" > now() - interval '24 hours' or `));
       expect(values).toEqual(args);
     } finally { sent.mockRestore(); }
   } finally { await client.end({ timeout: 1 }); await temporary.cleanup(); }

@@ -372,6 +372,44 @@ for (const surface of ["chat", "task"] as const) {
   }
 }
 
+// The recovery step can save an answer long after it was written. A task's page reads only the comment that it hears of, so it has to hear
+// of the answer and of the line that says when it was written, in that order, and shows both without a reload.
+for (const [size, screen] of [["desktop", DESKTOP], ["phone", PHONE]] as const) {
+  const name = `${size}-task-late-answer`;
+  test(`${name}: an answer that comes late shows with the line that says when it was written`, async ({ browser }, info) => {
+    const context = await browser.newContext({ ...screen, recordVideo: { dir: info.outputPath("film"), size: screen.viewport } });
+    const page = await context.newPage();
+    const reads = await watchRuns(page);
+    const turn = await prepare(page, "task");
+    try {
+      const runId = await turn.startSecondTurn();
+      await turn.endRun();
+      const settledAt = await turn.wakeSettledAt(runId);
+      await expect.poll(() => reads.reading.size === 0 && Date.now() - Math.max(reads.last.startedAt, settledAt) > 3_000, WAIT).toBe(true);
+      reads.mute();
+      await turn.sql`update native_run_results set created_at = now() - interval '3 minutes' where company_id = ${turn.companyId}::uuid and run_id = ${runId}`;
+      await turn.letRecoverySave();
+      await expect.poll(async () => (await turn.replies()).length, WAIT).toBe(2);
+      const reply = (await turn.replies())[1];
+      const line = page.getByText(/^Written on \d{4}-\d\d-\d\d at \d\d:\d\d UTC and posted late\.$/);
+      await expect(page.locator(`#comment-${reply.id}`)).toBeVisible(WAIT);
+      await expect(line).toHaveCount(1, WAIT);
+      await expect(line).toBeVisible(WAIT);
+      const [answerBox, lineBox] = [await page.locator(`#comment-${reply.id}`).boundingBox(), await line.boundingBox()];
+      expect(lineBox!.y, "the line stands under the answer").toBeGreaterThan(answerBox!.y);
+      await expect(footer(page, reply.id)).toContainText("Worked for", WAIT);
+      if (process.env.WC_SHOTS) await page.screenshot({ path: path.join(process.env.WC_SHOTS, `${name}.png`) });
+      await turn.letTurnSave();
+      await turn.turnSaved(runId);
+      expect(await turn.replies()).toHaveLength(2);
+      await expect(line).toHaveCount(1);
+    } finally {
+      await turn.close();
+      await context.close();
+    }
+  });
+}
+
 // An agent that ends its turn to wait for the task's monitor has its report posted as the answer. The person only
 // sees it if whoever saves it says so.
 for (const [size, screen] of [["desktop", DESKTOP], ["phone", PHONE]] as const) {
