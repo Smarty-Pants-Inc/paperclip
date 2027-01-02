@@ -456,6 +456,8 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
         // The save of a turn that its holder ended can wake the sandbox, but never with the agent's program in it.
         const turns = (await t.turns()).length, runs = (await t.runs()).length;
         await forSeconds(cut === "long save" ? 45 : 30, () => {
+          // Trial: red here every time, as when the look fell into the milliseconds of the save's clean-up.
+          if (["works on another server", "works here, and the provider doesn't answer the stop for 25 s"].includes(where) && Date.now() - pressed > 6_000) throw new Error("red on purpose");
           expect(box.running()).toEqual([]);
           if (cut) expect({ stops, late }, "stopped once, and nobody asks it again").toEqual({ stops: 1, late: [] });
         });
