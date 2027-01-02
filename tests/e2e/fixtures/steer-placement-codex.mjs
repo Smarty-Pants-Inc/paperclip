@@ -40,7 +40,12 @@ function start(reply) {
   signal("starting");
 }
 
-createInterface({ input: process.stdin }).on("line", (line) => {
+// A joined-answer journey uses the same provider setup, with its own turn script.
+const answerCase = join(dir, "answer.json");
+if (existsSync(answerCase)) {
+  const { run } = await import("./joined-answer-codex.mjs");
+  run(dir, JSON.parse(readFileSync(answerCase, "utf8")));
+} else createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method, params } = JSON.parse(line);
   if (!method) return;
   note(method);
