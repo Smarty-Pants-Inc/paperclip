@@ -14599,6 +14599,16 @@ export function nativeSessionFailureSourceCode(error: unknown, runnerSandboxDisk
   return nativeSandboxDiskFullSourceCode(classifyNativeSessionFailure(error), error, runnerSandboxDiskFull);
 }
 
+// Fork: only the launcher knows that this error means the process may still appear.
+// Keep the provider's original error through the transport and session wrappers.
+const unconfirmedLaunches = new WeakSet<Error>();
+function launchWasUnconfirmed(error: unknown): boolean {
+  for (let depth = 0; depth < 6 && error instanceof Error; depth++, error = error.cause) {
+    if (unconfirmedLaunches.has(error)) return true;
+  }
+  return false;
+}
+
 // A staging refusal reaches a resumed turn through two startup wrappers. Do
 // not infer an exit from the middle wrapper, or trust a quoted error alone.
 function refusedRecoveryUpload(error: unknown): boolean {
@@ -22265,6 +22275,7 @@ async function executePaperclipNativeSessionAttempt(
               // its own exists. Record the actual startup boundary, not a guess from its error.
               ...(beforeFirstTurn && !updatedRun.resultJson?.firstTurnDispatchCommitted
                 ? { beforeFirstTurn: true, transferRetryAfterMs: transferRetryAfterMs(error),
+                  ...(launchWasUnconfirmed(error) ? { launchUnconfirmed: true } : {}),
                   ...(refusedRecoveryUpload(error) ? { recoveryUploadRefused: true } : {}) } : {}),
               ...(noRunnerAskedFor ? { beforeFirstTurn: true, noRunnerAskedFor: true } : {}),
               // Restart recovery relaunches a remote runner for this retry only
@@ -25975,6 +25986,7 @@ export function createRemoteRunnerProcessLauncher(input: {
     // Set immediately before the launch RPC. Until then no sandbox command
     // could have started runnerd, so a staging failure proves no process.
     let launchDispatched = false;
+    let unconfirmedLaunch: Error | undefined;
     let pendingSignal: NodeJS.Signals | null = null;
     let launchedIdentity: {
       nonce: string;
@@ -26159,9 +26171,11 @@ export function createRemoteRunnerProcessLauncher(input: {
           bypassSession: true,
           onLog: input.onLog,
         }).catch((error: unknown) => {
-          // Fork: the provider can't say whether the command ran. The Runner's own mark says it: wait for that, as after a time-out.
-          if (isPluginRpcTimeout(error) || boatCommandUnconfirmedEvidence(error)) return null;
-          throw error;
+          if (isPluginRpcTimeout(error)) return null;
+          // Fork: a lost reply, like a timeout, leaves this launch's own marker to confirm the process.
+          if (!(error instanceof Error) || boatCommandUnconfirmedEvidence(error) === null) throw error;
+          unconfirmedLaunch = error;
+          return null;
         }).finally(() => { clearTimeout(dialTimer); allowDial(); });
         if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
           throw new Error(
@@ -26222,6 +26236,10 @@ export function createRemoteRunnerProcessLauncher(input: {
           attributes: { cleaned },
         });
         if (!cleaned) {
+          if (unconfirmedLaunch) {
+            unconfirmedLaunches.add(unconfirmedLaunch);
+            throw unconfirmedLaunch;
+          }
           throw new Error(
             "runner_remote_process_identity_unavailable_cleanup_failed",
           );

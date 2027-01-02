@@ -408,5 +408,6 @@
   "server/src/services/native-runtime/chat-message-unheard.fork.integration.test.ts",
   "server/src/services/native-runtime/message-waits-for-result-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/native-harness-restore-later-save.fork.integration.test.ts",
-  "server/src/services/native-runtime/sandbox-access.fork.integration.test.ts"
+  "server/src/services/native-runtime/sandbox-access.fork.integration.test.ts",
+  "server/src/services/native-runtime/lost-command-answer.fork.integration.test.ts"
 ]

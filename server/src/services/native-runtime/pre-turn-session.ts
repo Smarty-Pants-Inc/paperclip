@@ -201,12 +201,12 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
       const exit = retired?.stopEvidence;
       if (!retired || exit?.kind !== "process_exit" || !["not_running", "stopped"].includes(exit.observed) ||
           !exit.nonce || !Number.isSafeInteger(exit.pid) || exit.pid <= 0) return null;
-      // An upload may fail before launch records the incarnation. Recovery can
-      // then prove exit from the box's own marker. Require the startup receipt,
-      // explicit null (not corrupt identity) and the stopped lease as well.
+      // Fork: a launch can arrive too late to record its incarnation. The sandbox marker can
+      // prove the Runner was absent or that recovery stopped it. Still require the startup
+      // receipt, explicit null (not corrupt identity) and the stopped lease.
       if (retired.incarnation
         ? exit.nonce !== retired.incarnation.nonce || exit.pid !== retired.incarnation.pid
-        : record(row.retirement).incarnation !== null || row.detail.beforeFirstTurn !== true || exit.observed !== "not_running") return null;
+        : record(row.retirement).incarnation !== null || row.detail.beforeFirstTurn !== true) return null;
     } else if (!beforeRegistration || row.retirement != null) return null;
     const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, row.companyId),
       eq(environmentLeases.heartbeatRunId, row.id)));
