@@ -44,6 +44,8 @@ queue_rules:
       # reading the change.
       - &check_edits_by_hand
         and:
+          # The base changed after the reading, and the change with it (base-changed.yml). Only a new head clears this.
+          - -check-failure = base-changed
           - '-files ~= ^\.github/workflows/pr\.yml$'
           - '-files ~= ^\.github/workflows/fork-migration-snapshots\.yml$'
           - '-files ~= ^scripts/ci/fork-test-layout\.mjs$'
