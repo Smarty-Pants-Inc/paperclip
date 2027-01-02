@@ -357,12 +357,13 @@ const crashInReview = () => sql`(${issueRecoveryActions.cause} = ${NATIVE_PROVID
 /** Fork: what the last check of a hold found when the agent or the company is paused (fresh-continuation-fallback.ts, personOwnedTaskWait). */
 export const PAUSE_WAIT_REASONS = ["agent_not_available", "company_paused"] as const;
 /** Fork: Pi crashed on a task in review while the agent or the company is paused. The comment is heard when the pause ends, however long it lasts
- * (comment-after-crash.fork.ts), so nobody is asked before that. An agent that is gone does not come back: then a person is asked at the bound. */
+ * (comment-after-crash.fork.ts), so nobody is asked before that. It goes by the last check, which is made once more at the bound
+ * (execution-recovery-resolution.ts). An agent that is gone does not come back: then a person is asked at the bound. */
 function waitsForPauseEnd() {
-  return sql`(${crashInReview()} and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'person_owned'
+  return sql`coalesce(${crashInReview()} and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'person_owned'
     and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' in (${sql.join(PAUSE_WAIT_REASONS.map(reason => sql`${reason}`), sql`, `)})
     and exists (select 1 from agents paused where paused.company_id = ${issueRecoveryActions.companyId} and paused.id = ${issueRecoveryActions.returnOwnerAgentId}
-      and paused.status not in ('terminated', 'pending_approval')))`;
+      and paused.status not in ('terminated', 'pending_approval')), false)`;
 }
 
 /** Fork: when a timed hold goes to the board (epoch ms): at its bound, or, when the hourly back-off had already set the

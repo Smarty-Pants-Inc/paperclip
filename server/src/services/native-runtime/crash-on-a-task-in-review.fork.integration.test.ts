@@ -10,6 +10,7 @@ import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { commentComesBack, CRASH_START_WAIT } from "../../lib/queued-comment-context.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { handOffAgedNativeTerminalHolds } from "../execution-recovery-resolution.js";
 import { FRESH_CONTINUATIONS_PER_HOUR } from "../fresh-continuation-fallback.js";
 import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "./native-terminal-hold.js";
 
@@ -354,8 +355,49 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     const s = await review();
     const said = await fallsAtTheLimit(s, ["an agent", "a person", "a second person"]);
     await heardInThePersonsRuns(s, said, [s.first, s.second]);
-    // The agent's goes with the person for whom the fallen run acted: the second one, who wrote last.
-    expect((await s.nextRuns())[1]!.contextSnapshot?.wakeCommentIds, await s.story()).toEqual([said[0]!.id, said[2]!.id]);
+    // The agent's goes with the person for whom it was written, also when the fallen run acted for the second one, who wrote last.
+    expect((await s.nextRuns()).map(run => run.contextSnapshot?.wakeCommentIds), await s.story()).toEqual([[said[0]!.id, said[1]!.id], [said[2]!.id]]);
+  }, LIMIT);
+
+  boxIt("at the limit an hour an agent's comment goes in nobody else's request: without its own person all of them wait, and a person is asked", async () => {
+    const s = await review();
+    await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR);
+    await s.crashes(async () => {
+      s.holdsStarts();
+      const comment = await s.colleagueSays(WORDS, s.second);
+      await s.says(OTHER_WORDS);
+      s.startsGo();
+      return comment;
+    });
+    await s.goesOn(12);
+    expect([(await s.nextRuns()).length, (await askedPersons(s)).length], await s.story()).toEqual([0, 0]);
+    await s.goesOn(22);
+    expect([(await s.nextRuns()).length, (await askedPersons(s)).length], await s.story()).toEqual([0, 1]);
+  }, LIMIT);
+
+  // The last check said that the limit is reached, and the next one is due only at its end.
+  boxIt.each([["the agent", false], ["the company", true]] as const)("a pause that begins after the limit an hour was found asks nobody either, and the comment is heard after it: %s", async (_, company) => {
+    const s = await review();
+    await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR);
+    const comment = await s.crashes(() => s.colleagueSays(WORDS));
+    await s.goesOn(12);
+    expect((await s.holds()).map(hold => (hold.evidence.freshContinuationCheck as { kind?: string } | undefined)?.kind), await s.story()).toContain("backoff");
+    await (company ? s.companyIs("paused") : s.pauses());
+    await s.goesOn(75);
+    expect([(await s.newTurns()).length, (await askedPersons(s)).length], `during the pause: ${await s.story()}`).toEqual([0, 0]);
+    await (company ? s.companyIs("active") : s.resumes());
+    await s.goesOn(25);
+    await heardOnce(s, comment, "agentsComment");
+    await stayedInReview(s);
+  }, LIMIT);
+
+  boxIt("a crash that the server has never looked at again goes to a person after half an hour", async () => {
+    const s = await review();
+    await s.crashes(() => s.colleagueSays(WORDS));
+    await s.later(31);
+    await handOffAgedNativeTerminalHolds(s.db, new Date());
+    const crash = (await s.holds()).find(hold => hold.cause === CRASHED)!;
+    expect([crash.evidence.freshContinuationCheck, crash.ownerType, (await s.task()).status], await s.story()).toEqual([undefined, "board", "blocked"]);
   }, LIMIT);
 
   // The pause stops what waits for the agent, and after it only what is still owed is sent again.

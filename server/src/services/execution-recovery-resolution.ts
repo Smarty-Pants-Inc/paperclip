@@ -63,6 +63,7 @@ import {
   continueHeldExecutions,
   freshContinuationKeepsSession,
   freshContinuationCheckDue,
+  agentPausedNow,
   recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds,
 } from "./fresh-continuation-fallback.js";
@@ -1078,6 +1079,9 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
       }
       if (Number(held!.handOffAt) > now.getTime()) return; // Fork: the system's own check is still to come.
       if (action.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
+        // Fork: paused since the last check. On a task in review the comment waits for the end of that (native-terminal-hold.ts, waitsForPauseEnd).
+        const paused = task.status === "in_review" ? await agentPausedNow(tx as unknown as Db, { companyId, agentId: run.agentId }) : null;
+        if (paused) return recordFreshContinuationCheck(tx as unknown as Db, { companyId, actionId: id }, { kind: "person_owned", reason: paused }, now);
         // A crash left the task in progress. Block only if the original task decision still stands.
         return handOffProviderCrash(tx as unknown as Db, action, "recovery_time_bound", now);
       }

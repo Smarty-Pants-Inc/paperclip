@@ -55,7 +55,7 @@ import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWrit
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, PAUSE_WAIT_REASONS, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
-import { commentGoesFirst, commentsOfFallenOpening, goingWithAPerson, saveCommentsAgain } from "./native-runtime/comment-after-crash.fork.js";
+import { commentGoesFirst, commentsOfFallenOpening, goingWithTheirPersons, saveCommentsAgain } from "./native-runtime/comment-after-crash.fork.js";
 import { transferRetryAt } from "./native-runtime/transfer-retry-at.fork.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
@@ -695,6 +695,14 @@ async function savedInputContinuationDecision(db: Db, input: { companyId: string
 function holdRunId(evidence: Record<string, unknown>): string | null {
   const value = evidence.runId ?? evidence.sourceRunId;
   return typeof value === "string" ? value : null;
+}
+
+/** Fork: why this agent can't start now although it will again: its own pause or the company's. Null also for one that is gone. */
+export async function agentPausedNow(tx: Db, input: { companyId: string; agentId: string }): Promise<typeof PAUSE_WAIT_REASONS[number] | null> {
+  const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState, company: companies.status }).from(agents)
+    .innerJoin(companies, eq(companies.id, agents.companyId)).where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
+  if (!agent || ["terminated", "pending_approval"].includes(agent.status)) return null;
+  return agent.status === "paused" || agent.lifecycleState !== "ready" ? "agent_not_available" : agent.company !== "active" ? "company_paused" : null;
 }
 
 /** Task-level waits that belong to a person. Read under the task lock. */
@@ -1477,8 +1485,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
     ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
   if (hourlyBackoff && !personDelivery) return hourlyBackoff;
-  // Fork: a person's comment passes the limit, and the agents' comments that come back with it get no run of their own there.
-  const comingBack = again && hourlyBackoff ? goingWithAPerson(again, run.responsibleUserId) : again;
+  // Fork: a person's comment passes the limit, and the agents' comments that come back with it get no run of their own there. Is there one
+  // without its person, then all of them wait for the limit, and a person is asked as before.
+  const comingBack = again && hourlyBackoff ? await goingWithTheirPersons(tx, companyId, again) : again;
+  if (again && !comingBack && hourlyBackoff) return hourlyBackoff;
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.

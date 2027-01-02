@@ -334,8 +334,9 @@ export async function crashScene(stage: Stage) {
     }
     known = (await runs()).length; knownTurns = (await stage.turns()).length; knownOpens = (await stage.opens()).length; knownSteers = (await stage.steers()).length;
     thread = (await stage.turns()).at(-1)!.thread; session = (await runs()).at(-1)!.nativeSessionId; mark = await lastMark(db);
+    // With a question in the turn there is a save from its middle first.
+    if (stage.box) await expect.poll(async () => (await savedConversation() ?? []).filter(entry => entry.message).length, { timeout: 60_000, message: "the good turn is saved" }).toBeGreaterThan(1);
     good = await savedConversation() ?? [];
-    if (stage.box) expect(good.filter(entry => entry.message).length, "the good turn is saved").toBeGreaterThan(1);
     expect((await task()).status).toBe(status);
   }
   /** In its first turn the agent asks a person something, and the question stays open. */

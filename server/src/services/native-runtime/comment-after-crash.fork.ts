@@ -54,12 +54,20 @@ export async function commentsOfFallenOpening(tx: Db, run: Run, issueId: string)
   return again.size ? [...again.values()] : null;
 }
 
-/** Beyond the limit an hour, which a person does not wait for: an agent's comment starts no run of its own there, so the agents' comments go with
- * one person's request, that of the person for whom the fallen run acted if that one wrote. Without a person the writers stay as they are. */
-export function goingWithAPerson(again: CommentAgain[], actedFor: string | null): CommentAgain[] {
-  const persons = again.filter(one => one.writer.type === "user");
-  const host = persons.find(one => one.writer.id === actedFor) ?? persons[0];
-  return host ? persons.map(one => one === host ? { ...one, along: again.filter(other => other.writer.type === "agent") } : one) : again;
+/** For whom these comments were written: the person who wrote, or the one for whom the agent's run acted that wrote. */
+async function personsOf(db: Pick<Db, "select">, companyId: string, ids: string[]): Promise<Map<string, string | null>> {
+  return new Map((await db.select({ id: issueComments.id, person: sql<string | null>`coalesce(${issueComments.authorUserId}, ${heartbeatRuns.responsibleUserId})` }).from(issueComments)
+    .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueComments.companyId), eq(heartbeatRuns.id, issueComments.createdByRunId)))
+    .where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, ids)))).map(row => [row.id, row.person]));
+}
+
+/** Beyond the limit an hour, which a person does not wait for: an agent's comment starts no run of its own there, so each goes with the request of the
+ * person for whom it was written, and with nobody else's. Null when that person's own comment does not come back with it. */
+export async function goingWithTheirPersons(db: Pick<Db, "select">, companyId: string, again: CommentAgain[]): Promise<CommentAgain[] | null> {
+  const agents = again.filter(one => one.writer.type === "agent"), persons = again.filter(one => one.writer.type === "user");
+  const writtenFor = agents.length ? await personsOf(db, companyId, agents.flatMap(one => one.ids)) : new Map<string, string | null>();
+  if ([...writtenFor.values()].some(person => !persons.some(one => one.writer.id === person))) return null;
+  return persons.map(one => ({ ...one, along: agents.map(agent => ({ ...agent, ids: agent.ids.filter(id => writtenFor.get(id) === one.writer.id) })).filter(agent => agent.ids.length) }));
 }
 
 /** Saves each writer's comments again as that writer's own request. The caller holds the task and records their ids on the hold. By that record it is
@@ -155,9 +163,7 @@ export async function commentGoesFirst(db: Db, task: { companyId: string; issueI
  * message is the person's for whom that agent wrote it. */
 export async function staysOutOfCommentsTurn(db: Pick<Db, "select">, run: Pick<Run, "companyId" | "responsibleUserId" | "contextSnapshot">, message: { personId?: string | null; commentId: string }): Promise<boolean> {
   if (typeof run.contextSnapshot?.[COMMENT_AGAIN_KEY] !== "string") return false;
-  const wrote = async (ids: string[]) => (await db.select({ person: sql<string | null>`coalesce(${issueComments.authorUserId}, ${heartbeatRuns.responsibleUserId})` }).from(issueComments)
-    .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueComments.companyId), eq(heartbeatRuns.id, issueComments.createdByRunId)))
-    .where(and(eq(issueComments.companyId, run.companyId), inArray(issueComments.id, ids)))).map(row => row.person);
+  const wrote = async (ids: string[]) => [...(await personsOf(db, run.companyId, ids)).values()];
   const [person] = message.personId ? [message.personId] : await wrote([message.commentId]);
   return !person || !(await wrote(queuedCommentIdsFromRunContext(run.contextSnapshot).filter(isUuidLike))).every(one => one === person);
 }
