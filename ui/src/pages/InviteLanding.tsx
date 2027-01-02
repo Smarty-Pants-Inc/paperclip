@@ -80,10 +80,18 @@ function mapInviteAuthFeedback(
   error: unknown,
   authMode: AuthMode,
   email: string,
+  providerEnabled: boolean,
 ): AuthFeedback {
   const code = getAuthErrorCode(error);
   const message = getAuthErrorMessage(error);
   const emailLabel = email.trim().length > 0 ? email.trim() : "that email";
+
+  if (providerEnabled && authMode === "sign_up" && code === "EMAIL_PASSWORD_SIGN_UP_DISABLED") {
+    return {
+      tone: "error",
+      message: "This server can’t create an account from your invitation. Ask the person who invited you to contact the server administrator about invitation sign-up. If you have an account, choose “I already have an account”.",
+    };
+  }
 
   if (code === "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL") {
     return {
@@ -485,7 +493,7 @@ export function InviteLandingPage() {
       }
     },
     onError: (err) => {
-      const nextFeedback = mapInviteAuthFeedback(err, authMode, email);
+      const nextFeedback = mapInviteAuthFeedback(err, authMode, email, Boolean(healthQuery.data?.oidc));
       if (getAuthErrorCode(err) === "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL") {
         setAuthMode("sign_in");
         setPassword("");

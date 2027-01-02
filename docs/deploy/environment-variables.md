@@ -411,6 +411,10 @@ the effective setting, including environment overrides, before it registers the
 provider or advertises it in health. With open sign-up, neither happens. Google
 cannot create users. This option does not implement invitation handling; the
 installation must already let invitees create accounts while public sign-up is off.
+Test a fresh invitation before enabling Google. The built-in closed sign-up
+handler alone refuses even invited users. If the invitation page reports this,
+keep public sign-up closed and ask the administrator to provide invitation-based
+registration before enabling Google. Do not tell new users to retry Google.
 
 Set these three variables and restart the server. An incomplete set leaves
 Google off. A complete set with an invalid domain stops startup.

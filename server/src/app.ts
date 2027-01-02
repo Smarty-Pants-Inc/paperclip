@@ -617,8 +617,8 @@ export async function createApp(
   const health = healthRoutes(db, {
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
-    authReady: opts.authReady,
     authOidc: opts.authOidc,
+    authReady: opts.authReady,
     companyDeletionEnabled: opts.companyDeletionEnabled,
     databaseBackupHealth: opts.databaseBackupHealth,
     isWarmStandby: isHttpWarmStandby,

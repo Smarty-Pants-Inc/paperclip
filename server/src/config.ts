@@ -76,11 +76,11 @@ export interface Config extends StorageConfig {
   host: string;
   port: number;
   allowedHostnames: string[];
+  authOidc?: AuthOidcConfig;
   authBaseUrlMode: AuthBaseUrlMode;
   authPublicBaseUrl: string | undefined;
   chatWebhookPublicBaseUrl: string | undefined;
   authDisableSignUp: boolean;
-  authOidc?: AuthOidcConfig;
   databaseMode: DatabaseMode;
   databaseUrl: string | undefined;
   databaseMigrationUrl: string | undefined;
@@ -229,6 +229,27 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   const tailnetBindHost = bindReadsTailnetAddress ? detectTailnetBindHost() : undefined;
   const bind = configuredBind ?? inferBindModeFromHost(configuredHost, { tailnetBindHost });
   const customBindHost = process.env.PAPERCLIP_BIND_HOST ?? fileConfig?.server.customBindHost;
+  const oidcEnv = {
+    providerId: process.env.PAPERCLIP_AUTH_OIDC_PROVIDER_ID,
+    displayName: process.env.PAPERCLIP_AUTH_OIDC_DISPLAY_NAME,
+    discoveryUrl: process.env.PAPERCLIP_AUTH_OIDC_DISCOVERY_URL,
+    authorizationUrl: process.env.PAPERCLIP_AUTH_OIDC_AUTHORIZATION_URL,
+    tokenUrl: process.env.PAPERCLIP_AUTH_OIDC_TOKEN_URL,
+    clientId: process.env.PAPERCLIP_AUTH_OIDC_CLIENT_ID,
+    allowedDomain: process.env.PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN?.trim() || undefined,
+  };
+  const oidcFromEnv = authOidcConfigSchema.safeParse(oidcEnv);
+  if (!oidcFromEnv.success && Object.values(oidcEnv).some(Boolean)) {
+    const fields = oidcFromEnv.error.issues.map((issue) => issue.path.join(".")).join(", ");
+    throw new Error(`Invalid PAPERCLIP_AUTH_OIDC_* settings: ${fields}`);
+  }
+  // The Google settings are the easy path to the same provider. The OIDC settings, when present, win.
+  const authOidc = oidcFromEnv.success
+    ? oidcFromEnv.data
+    : (fileConfig?.auth?.oidc ?? googleOidcFromEnv(process.env) ?? undefined);
+  // A default that allows the first account without an invitation is not
+  // an explicit invitation-only policy. Require the operator to close sign-up.
+  const signUpPolicy = process.env.PAPERCLIP_AUTH_DISABLE_SIGN_UP ?? fileConfig?.auth?.disableSignUp;
   const authBaseUrlModeFromEnvRaw = process.env.PAPERCLIP_AUTH_BASE_URL_MODE;
   const authBaseUrlModeFromEnv =
     authBaseUrlModeFromEnvRaw &&
@@ -256,24 +277,6 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     disableSignUpFromEnv !== undefined
       ? disableSignUpFromEnv === "true"
       : (fileConfig?.auth?.disableSignUp ?? false);
-  const oidcEnv = {
-    providerId: process.env.PAPERCLIP_AUTH_OIDC_PROVIDER_ID,
-    displayName: process.env.PAPERCLIP_AUTH_OIDC_DISPLAY_NAME,
-    discoveryUrl: process.env.PAPERCLIP_AUTH_OIDC_DISCOVERY_URL,
-    authorizationUrl: process.env.PAPERCLIP_AUTH_OIDC_AUTHORIZATION_URL,
-    tokenUrl: process.env.PAPERCLIP_AUTH_OIDC_TOKEN_URL,
-    clientId: process.env.PAPERCLIP_AUTH_OIDC_CLIENT_ID,
-    allowedDomain: process.env.PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN?.trim() || undefined,
-  };
-  const oidcFromEnv = authOidcConfigSchema.safeParse(oidcEnv);
-  if (!oidcFromEnv.success && Object.values(oidcEnv).some(Boolean)) {
-    const fields = oidcFromEnv.error.issues.map((issue) => issue.path.join(".")).join(", ");
-    throw new Error(`Invalid PAPERCLIP_AUTH_OIDC_* settings: ${fields}`);
-  }
-  // The Google settings are the easy path to the same provider. The OIDC settings, when present, win.
-  const authOidc = oidcFromEnv.success
-    ? oidcFromEnv.data
-    : (fileConfig?.auth?.oidc ?? googleOidcFromEnv(process.env) ?? undefined);
   const allowedHostnamesFromEnvRaw = process.env.PAPERCLIP_ALLOWED_HOSTNAMES;
   const allowedHostnamesFromEnv = allowedHostnamesFromEnvRaw
     ? allowedHostnamesFromEnvRaw
@@ -415,13 +418,13 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     host: resolvedBind.host,
     port: Number(process.env.PORT) || fileConfig?.server.port || 3100,
     allowedHostnames,
+    authOidc: signUpPolicy === true || signUpPolicy === "true" ? authOidc : undefined,
     authBaseUrlMode,
     authPublicBaseUrl,
     chatWebhookPublicBaseUrl: parseChatWebhookPublicBaseUrl(
       process.env.PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL,
     ),
     authDisableSignUp,
-    authOidc,
     databaseMode: fileDatabaseMode,
     databaseUrl: process.env.DATABASE_URL ?? fileDbUrl,
     databaseMigrationUrl: process.env.DATABASE_MIGRATION_URL,

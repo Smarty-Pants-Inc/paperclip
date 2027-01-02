@@ -69,10 +69,10 @@ export const authOidcConfigSchema = z.object({
 }).strict();
 
 export const authConfigSchema = z.object({
+  oidc: authOidcConfigSchema.optional(),
   baseUrlMode: z.enum(AUTH_BASE_URL_MODES).default("auto"),
   publicBaseUrl: z.string().url().optional(),
   disableSignUp: z.boolean().default(false),
-  oidc: authOidcConfigSchema.optional(),
 }).passthrough();
 
 export const storageLocalDiskConfigSchema = z.object({

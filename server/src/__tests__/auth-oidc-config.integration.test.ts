@@ -72,6 +72,9 @@ describe("OpenID Connect settings", () => {
       PAPERCLIP_AUTH_GOOGLE_CLIENT_SECRET: "fixture",
       PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN: "example.test",
     };
+    isolate(google);
+    vi.stubEnv("PAPERCLIP_AUTH_DISABLE_SIGN_UP", undefined);
+    expect(await advertisedProvider()).toBeUndefined();
     isolate({ ...google, PAPERCLIP_AUTH_DISABLE_SIGN_UP: "false" });
     expect(await advertisedProvider()).toBeUndefined();
     isolate({ ...google, PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN: "" });

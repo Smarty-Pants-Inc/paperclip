@@ -158,8 +158,8 @@ export function healthRoutes(
   opts: {
     deploymentMode: DeploymentMode;
     deploymentExposure: DeploymentExposure;
-    authReady: boolean;
     authOidc?: Pick<AuthOidcConfig, "providerId" | "displayName">;
+    authReady: boolean;
     companyDeletionEnabled: boolean;
     serverInfo?: ServerInfoSnapshot;
     databaseBackupHealth?: InspectDatabaseBackupHealthOptions;

@@ -385,7 +385,8 @@ describe("OpenID Connect sign-in with an allowed domain against the real schema"
       expect(() => loadConfig(null as never)).toThrow(/ALLOWED_DOMAIN/);
     }
     setEnv("PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN", DOMAIN);
-    expect(loadConfig(null as never).authOidc).toMatchObject({ providerId: "google", allowedDomain: DOMAIN });
+    setEnv("PAPERCLIP_AUTH_DISABLE_SIGN_UP", "true");
+    expect(loadConfig(null).authOidc).toMatchObject({ providerId: "google", allowedDomain: DOMAIN });
   });
 
   // A refresh updates the account row with the new tokens and names no provider. Whatever the row held before, and whatever the

@@ -16,7 +16,14 @@ async function existingUser(email: string, password: string) {
       values (${id}, 'Example Member', ${email}, false, now(), now())`;
     await sql`insert into account (id, account_id, provider_id, issuer, user_id, password, created_at, updated_at)
       values (${randomUUID()}, ${id}, 'credential', 'local:credential', ${id}, ${await hashPassword(password)}, now(), now())`;
-    return id;
+    const companyId = randomUUID();
+    await sql`insert into companies (id, name, issue_prefix)
+      values (${companyId}, 'Test Workspace', ${email.startsWith("phone") ? "MOB" : "DSK"})`;
+    await sql`insert into company_memberships (company_id, principal_type, principal_id, status, membership_role)
+      values (${companyId}, 'user', ${id}, 'active', 'owner')`;
+    await sql`insert into principal_permission_grants (company_id, principal_type, principal_id, permission_key)
+      values (${companyId}, 'user', ${id}, 'users:invite')`;
+    return { id, companyId };
   } finally {
     await sql.end();
   }
@@ -30,8 +37,9 @@ for (const [screen, viewport] of Object.entries({
     await page.setViewportSize(viewport);
     const email = `${screen}@example.test`;
     const password = randomUUID();
-    const id = await existingUser(email, password);
-    let selected = "new@example.test";
+    const { id, companyId } = await existingUser(email, password);
+    const newcomer = `new-${screen}@example.test`;
+    let selected = newcomer;
     await page.route("https://accounts.google.com/**", async (route) => {
       const auth = new URL(route.request().url()).searchParams;
       const callback = new URL(auth.get("redirect_uri")!);
@@ -67,11 +75,51 @@ for (const [screen, viewport] of Object.entries({
     await expect(page).not.toHaveURL(/\/auth(\?|$)/);
     const currentUser = async () => (await (await page.request.get("/api/auth/get-session")).json()).user.id;
     expect(await currentUser()).toBe(id);
+    const company = async () => (await (await page.request.get(`/api/companies/${companyId}`)).json()).id;
+    expect(await company()).toBe(companyId);
 
     await context.clearCookies();
     await page.goto("/auth");
     await google.click();
     await expect(page).not.toHaveURL(/\/auth(\?|$)/);
     expect(await currentUser()).toBe(id);
+    expect(await company()).toBe(companyId);
+
+    const invite = await page.request.post(`/api/companies/${companyId}/invites`, {
+      headers: { origin: new URL(page.url()).origin },
+      data: { allowedJoinTypes: "human", humanRole: "operator" },
+    });
+    expect(invite.status()).toBe(201);
+    const { invitePath } = await invite.json();
+    await context.clearCookies();
+    await page.goto(invitePath);
+    await page.getByLabel("Name", { exact: true }).fill("Invited member");
+    await page.getByLabel("Email", { exact: true }).fill(newcomer);
+    const localPassword = randomUUID();
+    await page.getByLabel("Password", { exact: true }).fill(localPassword);
+    const signingUp = page.waitForResponse("**/api/auth/sign-up/email");
+    await page.getByRole("button", { name: "Create account and continue" }).click();
+    const signup = await signingUp;
+    if (signup.status() === 400) {
+      // The built-in closed-signup handler refuses even a valid invitation.
+      expect((await signup.json()).code).toBe("EMAIL_PASSWORD_SIGN_UP_DISABLED");
+      await expect(page.getByRole("alert")).toContainText("Ask the person who invited you to contact the server administrator");
+      await page.getByRole("button", { name: "I already have an account" }).click();
+      await expect(page.getByRole("button", { name: "Sign in and continue" })).toBeVisible();
+    } else {
+      // An invitation-aware installation must return an actual account.
+      expect(signup.status()).toBe(200);
+      const invitedId = (await signup.json()).user.id;
+      await expect(page.getByRole("button", { name: "Accept invite" })).toBeVisible();
+      await context.clearCookies();
+      await page.goto("/auth");
+      selected = newcomer;
+      await google.click();
+      await page.getByLabel("Email").fill(newcomer);
+      await page.getByLabel("Password").fill(localPassword);
+      await connect.click();
+      await expect(page).not.toHaveURL(/\/auth(\?|$)/);
+      expect(await currentUser()).toBe(invitedId);
+    }
   });
 }
