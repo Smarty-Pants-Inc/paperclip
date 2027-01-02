@@ -1,12 +1,33 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, type Db } from "@paperclipai/db";
+import { and, eq, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { activityLog, agentWakeupRequests, type Db } from "@paperclipai/db";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { isRewakeHeldSql, REWAKE_HOLD_KEY, REWAKE_HOLD_REASON } from "../../lib/rewake-hold.js";
 import { wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import type { IssueRewakeThrottleDecision } from "../issue-rewake-throttle.js";
 import { mergeCoalescedContextSnapshot } from "./run-preparation.js";
+
+/** What the server renews by itself when an update only says again what the task's status is. */
+const RENEWED_WITH_THE_SAME_STATUS = "{startedAt,completedAt,cancelledAt,statusVersion,checkoutRunId,executionRunId,executionAgentNameKey,executionLockedAt}";
+
+/**
+ * The activity of another agent that only brings its comment. That comment has a wake of its own, which waits for the end
+ * of the reader's rest, so it is no news for a wake that brings nothing itself.
+ *
+ * A comment can also be sent in an update of the task, which logs an `issue.updated` beside it. The update counts only if it
+ * changed something on the task: neither the times above do, nor the company's goal, which a task without a goal takes over
+ * with any update (`details` names `goalId` itself only if the caller set it). An update without a list of changes counts.
+ */
+export function bringsOnlyAnotherAgentsComment(readerId: string): SQL {
+  const changes = sql`${activityLog.details}->'changes'`;
+  return and(eq(activityLog.actorType, "agent"), ne(activityLog.actorId, readerId), or(
+    eq(activityLog.action, "issue.comment_added"),
+    and(eq(activityLog.action, "issue.updated"), sql`case when jsonb_typeof(${changes}) = 'object' then
+      (${changes}) - ${RENEWED_WITH_THE_SAME_STATUS}::text[] - (case when ${activityLog.details} ? 'goalId' then '' else 'goalId' end) = '{}'::jsonb
+      else false end`),
+  ))!;
+}
 
 /**
  * Save an agent's comment to an agent that rests after quiet runs. The deferred receipt worker starts the reader once,

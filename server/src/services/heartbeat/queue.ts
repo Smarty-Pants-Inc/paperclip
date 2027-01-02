@@ -254,7 +254,7 @@ import {
   isThrottleCandidateIssueRewake,
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
-import { holdCommentUntilRewake } from "./rewake-hold.fork.js";
+import { bringsOnlyAnotherAgentsComment, holdCommentUntilRewake } from "./rewake-hold.fork.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "../execution-control-deadline.js";
 import {
@@ -8162,11 +8162,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                         ),
                         wakeCommentId && opts.requestedByActorType === "agent"
                           ? ne(activityLog.actorType, "agent")
-                          // Another agent's comment has a wake of its own, which waits for the end of this rest. It is no news for a
-                          // wake that brings nothing itself: such a wake would start the reader early and take the comment along.
+                          // A wake that brings nothing itself would start the reader early and take a held comment along.
                           // A person who starts the agent does not wait for the rest.
-                          : opts.requestedByActorType === "user" ? undefined : not(and(eq(activityLog.action, "issue.comment_added"), eq(activityLog.actorType, "agent"),
-                              ne(activityLog.actorId, agentId))!),
+                          : opts.requestedByActorType === "user" ? undefined : not(bringsOnlyAnotherAgentsComment(agentId)),
                       ),
                     )
                     .limit(1)
