@@ -9,8 +9,10 @@
 //    check names it as undecided; this file records the decision instead, on every
 //    route that check reads run rows from, plus the other views of a task's runs
 //    and the chat bootstrap, which carries the same run rows.
+// 3. Upstream's check stops at that one field, so it can't name a second one any more.
+//    "names a run, activity or operation field that nobody has decided about" does.
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, getTableColumns } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -31,6 +33,7 @@ import {
   toolApplications,
   toolConnections,
   toolInvocations,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -41,7 +44,12 @@ import { errorHandler } from "../middleware/index.js";
 import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
-import { SHOWN_RUN_FIELDS } from "../services/cloud-support-session.js";
+import {
+  SHOWN_ACTIVITY_FIELDS,
+  SHOWN_EXECUTION_FIELDS,
+  SHOWN_OPERATION_FIELDS,
+  SHOWN_RUN_FIELDS,
+} from "../services/cloud-support-session.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 
 const FIELD = "nativeAnswerCompletions";
@@ -79,6 +87,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes (fork)", { concurrent: fa
 
   afterEach(async () => {
     await db.delete(activityLog);
+    await db.delete(workspaceOperations);
     await db.delete(heartbeatRunEvents);
     await db.delete(issueComments);
     await db.delete(agentRuntimeState);
@@ -238,5 +247,51 @@ describeEmbeddedPostgres("heartbeat run privacy routes (fork)", { concurrent: fa
         expect(fieldValues(full.body), `${name}: owner session`).toContainEqual([expect.objectContaining({ commentId: f.answerCommentId })]);
       }
     }
+  });
+
+  it("names a run, activity or operation field that nobody has decided about", async () => {
+    const f = await seedFixture();
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.ownerAgentId, runId: f.runId,
+      action: "issue.updated", entityType: "issue", entityId: f.issueId });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, heartbeatRunId: f.runId, issueId: f.issueId,
+      phase: "prepare", status: "succeeded" });
+    // Withheld from a support session. A new field goes here, or to the shown fields if it can never quote what a run read.
+    const withheld = {
+      run: [FIELD, "workPreview", "error", "usageJson", "resultJson", "failureCause", "livenessReason", "nextAction", "scheduledRetryReason",
+        "execution", "environmentLease", "retryExhaustedReason", "retriedBy", "triggerDetail", "currentStatusMessage", "currentToolName",
+        "lastAssistantSnippet", "sessionParamsJson", "sessionDisplayId", "sessionId", "stateJson", "lastError", "goalCapabilityJson", "goalJson",
+        "goalStatus", "goalDesiredState", "goalSourceId", "goalSourceCursor", "goalRevision", "goalObservedAt"],
+      execution: ["nextAction"],
+      activity: ["details", "entity"],
+      operation: ["command", "cwd", "logStore", "logRef", "logSha256", "stdoutExcerpt", "stderrExcerpt", "metadata"],
+    };
+    const owner = createBoardApp(f.companyId, f.ownerUserId, { source: "cloud_tenant", isInstanceAdmin: true });
+    const fields = async (path: string, pick: (body: any) => object = (body) => body[0]) =>
+      Object.keys(pick((await request(owner).get(path).expect(200)).body));
+    const undecided = (found: string[], shown: ReadonlySet<string>, never: string[]) =>
+      [...new Set(found)].filter((field) => shown.has(field) === never.includes(field));
+    const whole = (body: any) => body;
+
+    expect({
+      run: undecided([
+        ...await fields(routes(f).runs),
+        ...await fields(routes(f).liveRuns),
+        ...await fields(routes(f).activeRun, whole),
+        ...await fields(routes(f).runtimeState, whole),
+        ...await fields(routes(f).taskSessions),
+        ...Object.keys(getTableColumns(agentTaskSessions)),
+        ...Object.keys(getTableColumns(agentRuntimeState)),
+      ], SHOWN_RUN_FIELDS, withheld.run),
+      execution: undecided(await fields(routes(f).runs, (body) => body[0].execution), SHOWN_EXECUTION_FIELDS, withheld.execution),
+      activity: undecided([
+        ...Object.keys(getTableColumns(activityLog)),
+        ...await fields(`/api/companies/${f.companyId}/activity`),
+        ...await fields(`/api/companies/${f.companyId}/audit/agent-actions?actorScope=all`, (body) => body.items[0]),
+      ], SHOWN_ACTIVITY_FIELDS, withheld.activity),
+      operation: undecided([
+        ...Object.keys(getTableColumns(workspaceOperations)),
+        ...await fields(`/api/heartbeat-runs/${f.runId}/workspace-operations`),
+      ], SHOWN_OPERATION_FIELDS, withheld.operation),
+    }).toEqual({ run: [], execution: [], activity: [], operation: [] });
   });
 });
