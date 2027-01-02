@@ -606,7 +606,8 @@ describe("a confirmation has one executing turn", () => {
     expect(turns[0]?.text.includes(`no longer count: ${plan.id}`)).toBe(!brings);
   }, 120_000);
 
-  it.each([["a raised budget", "nobody"], ["a raised budget", "another member"], ["a restart", "nobody"], ["a restart", "another member"]])("the server goes on by itself after %s, and %s has written since: her yes goes along only if nobody has", async (after, writer) => {
+  it.each([["a raised budget", "nobody"], ["a raised budget", "another member"], ["a restart", "nobody"], ["a restart", "another member"],
+    ["a raised budget", "she, into that turn,"], ["a restart", "she, into that turn,"]])("the server goes on by itself after %s, and %s has written since: her yes goes along unless that turn hadn't heard it", async (after, writer) => {
     const t = await scenario(false, 1, true);
     const card = await t.decide();
     await t.settle("listed");
@@ -616,6 +617,11 @@ describe("a confirmation has one executing turn", () => {
     const [stopped] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status, errorCode: status === "cancelled" ? "cancelled" : "process_lost", invocationSource: "automation",
       responsibleUserId: t.person, wakeupRequestId: own.id, contextSnapshot: own.payload?._paperclipWakeContext as Record<string, unknown>, finishedAt: new Date() }).returning();
     await t.db.update(agentWakeupRequests).set({ status, runId: stopped!.id, finishedAt: new Date() }).where(eq(agentWakeupRequests.id, own.id));
+    const brings = writer !== "another member";
+    if (writer.startsWith("she")) {
+      const said = await t.say("And check June.");
+      await t.db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [said.id]: { status: "acknowledged" } } } }).where(eq(heartbeatRuns.id, stopped!.id));
+    }
     if (writer === "another member") await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: "Leave the ledger alone.", authorType: "user", authorUserId: raiser });
     const before = (await t.turns()).length;
     if (after === "a raised budget") {
@@ -630,10 +636,34 @@ describe("a confirmation has one executing turn", () => {
     await t.drain();
     const turns = (await t.turns()).slice(before);
     expect(turns).toHaveLength(1);
-    expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(writer === "nobody" ? 1 : 0);
-    expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toEqual(writer === "nobody" || after === "a restart" ? [] : ["Your yes waits: someone has written or pressed Stop since. Write here if it should still be done."]);
-    if (writer === "nobody") return;
+    expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(brings ? 1 : 0);
+    expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toEqual(brings || after === "a restart" ? [] : ["Your yes waits: someone has written or pressed Stop since. Write here if it should still be done."]);
+    if (writer.startsWith("she")) expect(turns[0]?.text).toContain("They have the last word.");
+    if (brings) return;
     expect(turns[0]?.text).toContain(waits);
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it.each(["her own Stop before its turn begins", "a used-up budget before its turn begins", "a used-up budget in the middle of its turn"])("the yes's start is cancelled by %s, and another member writes: his turn holds the yes, and her next message brings it, once", async by => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    const own = await card.wake();
+    const [stopped] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status: "cancelled", errorCode: "cancelled", invocationSource: "automation", responsibleUserId: t.person,
+      wakeupRequestId: own.id, contextSnapshot: own.payload?._paperclipWakeContext as Record<string, unknown>, ...(by.endsWith("in the middle of its turn") ? { startedAt: new Date() } : {}), finishedAt: new Date(),
+      resultJson: by.startsWith("her own Stop") ? { cancelledByActorType: "user", cancelledByUserId: t.person } : { cancellation: { reason: "Budget used up", source: "control_plane", initiator: { type: "system" } } } }).returning();
+    await t.db.update(agentWakeupRequests).set({ status: "cancelled", runId: stopped!.id, finishedAt: new Date() }).where(eq(agentWakeupRequests.id, own.id));
+    const before = (await t.turns()).length;
+    await t.other("Check April.");
+    await t.drain();
+    const his = (await t.turns()).slice(before);
+    expect(his).toHaveLength(1);
+    expect(his[0]?.text).not.toContain(check);
+    expect((await t.runs()).at(-1)?.contextSnapshot?.confirmationTurns).toMatchObject({ held: [card.id], past: [] });
+    await t.message();
+    await t.drain();
     await t.message();
     await t.drain();
     expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toHaveLength(1);
