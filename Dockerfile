@@ -479,24 +479,27 @@ RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote
   && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
   && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
 
+FROM base AS server-cli-cache
+WORKDIR /opt/paperclip-cli
+COPY docker/server-cli/package.json docker/server-cli/package-lock.json docker/server-cli/verify-lock.mjs ./
+RUN node verify-lock.mjs \
+  && npm ci --ignore-scripts --omit=dev --no-audit --no-fund --cache=/cli-cache \
+  && rm -rf node_modules
+
 FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
-# Refreshes the tool layer below when it changes (CI stamps an ISO week, so
-# Debian security updates advance weekly). Without it the cached layer would
-# freeze them until an unrelated cache bust.
-# Fork: the CLI tools have fixed versions. Two builds of one commit then hold the
-# same programs; raise a version here, on purpose. The Debian packages move, so
-# the image lists them in /usr/local/share/paperclip-image-packages.txt.
-ARG CLI_TOOLS_CACHE_EPOCH=""
+WORKDIR /opt/paperclip-cli
+COPY --chmod=644 docker/server-cli/package.json docker/server-cli/package-lock.json docker/server-cli/verify-versions.mjs ./
+RUN --network=none --mount=type=tmpfs,target=/paperclip \
+  --mount=type=bind,from=server-cli-cache,source=/cli-cache,target=/cli-cache,rw \
+  npm ci --offline --omit=dev --no-audit --no-fund --cache=/cli-cache \
+  && for command in claude codex opencode gemini kimi; do ln -s "$PWD/node_modules/.bin/$command" /usr/local/bin/ || exit 1; done \
+  && gosu node node verify-versions.mjs
+
 WORKDIR /app
-# Tool and OS layer BEFORE the app copy: it references nothing from /app, and
-# the app copy changes on every commit — ordered the other way around, this
-# (the single most expensive layer: four CLI toolchains + apt, per arch) can
-# never hit the layer cache and rebuilds on every build.
+ARG CLI_TOOLS_CACHE_EPOCH=""
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
-  && npm install --global --omit=dev @anthropic-ai/claude-code@2.1.353 @openai/codex@0.179.0 opencode-ai@1.19.6 @google/gemini-cli@0.74.1 @moonshot-ai/kimi-code@2.10.1 \
-  && npm cache clean --force \
   && rm -rf /root/.npm /root/.cache \
   && apt-get update \
   && apt-get upgrade -y --no-install-recommends \

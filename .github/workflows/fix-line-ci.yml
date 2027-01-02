@@ -359,6 +359,13 @@ jobs:
             "$base_sha" \
             "${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}"
 
+      - name: Verify server CLI releases
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+        run: bash .github/scripts/check-server-cli-lock.sh
+
       - name: Validate Dockerfile deps stage
         run: |
           node ./scripts/check-docker-deps-stage.mjs
