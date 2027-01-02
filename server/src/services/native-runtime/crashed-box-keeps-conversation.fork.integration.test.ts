@@ -16,6 +16,7 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
 import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { issueRoutes } from "../../routes/issues.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
@@ -30,7 +31,8 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   beforeEach(async () => {
     if (!boxSupported) return;
-    t = await refusingSandboxTask(fixture);
+    // Nobody else's processes: one that another test file left behind would keep the server from proving that the old Runner has ended.
+    t = await refusingSandboxTask(fixture, { ownProcesses: true });
     t.provider.reopenRecordedFolder = true;
     resetBacklogContinuationPacingForTests(t.db);
   });
@@ -346,5 +348,39 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     expect(opens.map(open => open.event), seen).toEqual(["start", own ? "resume" : "start"]);
     expect(last.nativeSessionId === first.nativeSessionId, seen).toBe(own);
     expect(told.filter(body => body === PERSON), seen).toHaveLength(own ? 1 : 0);
+  }, 420_000);
+
+  // Closing a task takes its sandboxes down. This one is still the one in use: its conversation is saved, and the turn that was cut isn't.
+  boxIt.each(["done", "cancelled"])("keeps the sandbox with the turn that was cut when the task is %s", async status => {
+    const { first, box } = await crash(), [id] = [...t.boxes.keys()];
+    await t.say(WORDS);
+    const { last, seen } = await next(240_000);
+    expect(last.status, seen).toBe("succeeded");
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
+      .filter(row => row.status === "current").map(row => row.runId), { timeout: 20_000 }).toEqual([last.id]);
+    expect(putAside(box)).toHaveLength(1);
+    const app = express();
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false,
+      memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] } as never; next(); });
+    app.use("/api", express.json(), issueRoutes(t.db, {} as never, { pluginWorkerManager: t.pluginWorkerManager }));
+    const set = async (to: string) => expect((await request(app).patch(`/api/issues/${t.issueId}`).send({ status: to })).status, to).toBe(200);
+    await set("in_progress");
+    await set(status);
+    // The route answers first, and then it takes the sandbox down. A sandbox that is only stopped waits for the server's cleanup.
+    await expect.poll(async () => {
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      return t.running.has(id!);
+    }, { timeout: 60_000, interval: 1_000 }).toBe(false);
+    for (let pass = 0; pass < 3; pass++) await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(t.boxes.has(id!), "it is stopped, and its disk is there").toBe(true);
+    expect(putAside(box)).toHaveLength(1);
+    // The person opens the task again.
+    await set("in_progress");
+    await t.say("Now check May.");
+    const again = await next(240_000);
+    expect(again.last, again.seen).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect(again.said.before, "the conversation goes on").toBe(2);
+    expect(t.boxes.has(id!), "and its disk is still there").toBe(true);
+    expect(putAside(box)).toHaveLength(1);
   }, 420_000);
 });
