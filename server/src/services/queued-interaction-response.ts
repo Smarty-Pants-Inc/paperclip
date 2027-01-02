@@ -125,19 +125,32 @@ export function settledConfirmation(companyId: string, issueId: string) {
       AND settled.finished_at >= issue_thread_interactions.resolved_at))`;
 }
 
+/** The person sent the card into this turn while it was at work (Steer). That cancels the card's start in the same save. CASE, so that a run's whole
+ * result is only read for a recent card with such a start. */
+const steeredInto = (run: SQL) => sql`(CASE WHEN issue_thread_interactions.resolved_at > now() - interval '7 days' AND coalesce(${run}.finished_at, now()) >= issue_thread_interactions.resolved_at
+  AND EXISTS (SELECT 1 FROM agent_wakeup_requests steered WHERE steered.company_id = issue_thread_interactions.company_id AND steered.payload->>'issueId' = issue_thread_interactions.issue_id::text
+    AND steered.payload->>'interactionId' = issue_thread_interactions.id::text AND steered.status = 'cancelled')
+  THEN coalesce(${run}.result_json->'queuedSteeringAcknowledgements' ? issue_thread_interactions.id::text, false) ELSE false END)`;
 // Never NULL: most runs name no card, and NOT of an unknown would drop them.
 const namesCard = (run: SQL) => sql`(coalesce(${run}.context_snapshot->>'interactionId' = issue_thread_interactions.id::text, false)
-  OR coalesce(${run}.context_snapshot->'interactionIds' ? issue_thread_interactions.id::text, false))`;
+  OR coalesce(${run}.context_snapshot->'interactionIds' ? issue_thread_interactions.id::text, false) OR ${steeredInto(run)})`;
+/** When the person who gave the yes last ordered it again by Retry. What came before that, a Stop or a stopped turn, no longer counts against it. */
+const orderedAgainAt = (companyId: string, issueId: string) => sql`(SELECT max(again.created_at) FROM agent_wakeup_requests pressed
+  JOIN heartbeat_runs again ON again.wakeup_request_id = pressed.id AND again.company_id = pressed.company_id
+  WHERE pressed.company_id = ${companyId} AND pressed.payload->>'issueId' = ${issueId} AND pressed.reason = 'task_retry' AND pressed.requested_by_actor_type = 'user'
+    AND pressed.requested_by_actor_id = issue_thread_interactions.resolved_by_user_id AND pressed.requested_at > issue_thread_interactions.resolved_at AND ${namesCard(sql`again`)})`;
 
 /** A run has brought the card, a turn has used it up, or the person has called it off: by a Stop of a run that brought it, by Cancelled or by
  * `/new`, whose new conversation has nothing to do with what came before. Closing the task as Done is no such word. */
 export function confirmationHadItsTurn(companyId: string, issueId: string, exceptRunId?: string) {
-  return sql<boolean>`(${wakeBearingConfirmation} AND (${boundInteractionRunExists(companyId, issueId, undefined, exceptRunId)} OR ${consumedInteractionResponseExists(companyId, issueId)}
+  return sql<boolean>`(${wakeBearingConfirmation} AND (${boundInteractionRunExists(companyId, issueId, undefined, exceptRunId, orderedAgainAt(companyId, issueId))}
+    OR ${consumedInteractionResponseExists(companyId, issueId)} AND ${orderedAgainAt(companyId, issueId)} IS NULL
     OR EXISTS (SELECT 1 FROM agent_wakeup_requests settled WHERE settled.company_id = ${companyId} AND settled.payload->>'issueId' = ${issueId}
       AND settled.payload->>'interactionId' = issue_thread_interactions.id::text AND (settled.payload->'calledOffByPerson' = 'true'::jsonb
         OR settled.status = 'cancelled' AND settled.error IN ('Interaction response consumed by the successful live run', ${NEW_CONVERSATION})))
     OR EXISTS (SELECT 1 FROM heartbeat_runs stopped WHERE stopped.company_id = ${companyId} AND stopped.context_snapshot->>'issueId' = ${issueId}
-      AND ${namesCard(sql`stopped`)} AND stopped.result_json->'personStop' IS NOT NULL ${exceptRunId ? sql`AND stopped.id <> ${exceptRunId}` : sql``})
+      AND ${namesCard(sql`stopped`)} AND stopped.result_json->'personStop' IS NOT NULL
+      AND stopped.created_at >= coalesce(${orderedAgainAt(companyId, issueId)}, stopped.created_at) ${exceptRunId ? sql`AND stopped.id <> ${exceptRunId}` : sql``})
     OR EXISTS (SELECT 1 FROM issues chat JOIN issue_comments boundary ON boundary.id = chat.conversation_boundary_comment_id AND boundary.company_id = chat.company_id
       WHERE chat.id = ${issueId} AND chat.company_id = ${companyId} AND boundary.created_at > issue_thread_interactions.resolved_at)))`;
 }
@@ -145,12 +158,11 @@ export function confirmationHadItsTurn(companyId: string, issueId: string, excep
 const ownStart = (companyId: string, issueId: string) => sql`own_start.company_id = ${companyId} AND own_start.payload->>'issueId' = ${issueId}
   AND own_start.payload->>'mutation' = 'interaction' AND own_start.payload->>'interactionId' = issue_thread_interactions.id::text
   AND own_start.payload->>'interactionStatus' = 'accepted'`;
-/** The start failed, a budget stopped its turn, it was called off by Done, a later word or a newer Plan, or fell away by itself in the agent's line when the task was Done. */
-const startFell = sql`(own_start.status = 'failed' OR own_turn.status IN ('failed', 'timed_out', 'interrupted')
-  OR own_start.status = 'cancelled' AND own_start.error IN (${CLOSED_BY_PERSON}, ${OLDER_PLAN}, ${STOPPED_BY_GIVER}, ${WRITTEN_OVER})
+/** The start failed or was cancelled, whatever cancelled it, or it fell away by itself in the agent's line when the task was Done. Whether a turn
+ * has had the yes, or a person has called it off, is asked before (`confirmationHadItsTurn`). */
+const startFell = sql`(own_start.status IN ('failed', 'cancelled') OR own_turn.status IN ('failed', 'timed_out', 'interrupted', 'cancelled')
   OR own_start.status = 'skipped' AND (own_turn.error_code = 'issue_terminal_status' AND own_start.error LIKE '%terminal status (done)%'
-    OR own_turn.error_code = 'confirmation_start_ended')
-  OR own_turn.status = 'cancelled' AND EXISTS (SELECT 1 FROM budget_resume_claims budget WHERE budget.run_id = own_turn.id AND budget.company_id = own_turn.company_id))`;
+    OR own_turn.error_code = 'confirmation_start_ended'))`;
 /** A card's start fell. `heard`: with a turn after it that left no record of cards (an earlier version's, or another adapter's) and so has
  * heard of every one. Every other turn says on its context what it did about them (`confirmationTurns`). */
 export function confirmationStartFell(companyId: string, issueId: string, heard: boolean) {
@@ -234,9 +246,12 @@ export function confirmationWrittenOver(companyId: string, issueId: string, how:
           AND hearing.finished_at > said.created_at AND ${gotMessage(sql`hearing`)} AND NOT ${namesCard(sql`hearing`)})`})`;
 }
 
-/** When a person last wrote on the task, stopped a turn of it or closed it. */
+/** When a person last wrote on the task, stopped a turn of it or closed it. What the giver of the yes wrote into a turn that had this yes doesn't
+ * count: that turn went on with both, and the one that repeats it is told that the message has the last word. */
 const lastWordAt = (companyId: string, issueId: string) => sql`greatest(
-  (SELECT max(said.created_at) FROM issue_comments said WHERE said.company_id = ${companyId} AND said.issue_id = ${issueId} AND ${fromPerson}),
+  (SELECT max(said.created_at) FROM issue_comments said WHERE said.company_id = ${companyId} AND said.issue_id = ${issueId} AND ${fromPerson}
+    AND said.created_at > issue_thread_interactions.resolved_at AND NOT (said.author_user_id = issue_thread_interactions.resolved_by_user_id AND EXISTS (SELECT 1 FROM heartbeat_runs heard WHERE heard.company_id = ${companyId}
+      AND heard.context_snapshot->>'issueId' = ${issueId} AND heard.created_at >= issue_thread_interactions.resolved_at AND ${namesCard(sql`heard`)} AND ${gotMessage(sql`heard`)}))),
   ${lastStopAt(companyId, issueId)},
   (SELECT max((closed.payload->>'closedByPersonAt')::timestamptz) FROM agent_wakeup_requests closed
     WHERE closed.company_id = ${companyId} AND closed.payload->>'issueId' = ${issueId} AND closed.payload->>'closedByPersonAt' IS NOT NULL))`;
@@ -290,12 +305,12 @@ export async function confirmationTurns(db: Db, input: { companyId: string; issu
   // A failed turn's own repeat can fail before it has its cards. So look at the turns before it, too. The server's sweeps name the turn that they
   // continue in different fields.
   const repeated = personId && repeatsRunId ? sql<boolean>`EXISTS (WITH RECURSIVE tried AS (
-      SELECT run.id, run.retry_of_run_id, run.context_snapshot, 1 AS n FROM heartbeat_runs run WHERE run.id::text = ${repeatsRunId} AND run.company_id = ${companyId}
-      UNION ALL SELECT run.id, run.retry_of_run_id, run.context_snapshot, tried.n + 1 FROM heartbeat_runs run JOIN tried ON run.company_id = ${companyId} AND tried.n < 8
+      SELECT run.id, run.retry_of_run_id, run.context_snapshot, run.finished_at, run.result_json, 1 AS n FROM heartbeat_runs run WHERE run.id::text = ${repeatsRunId} AND run.company_id = ${companyId}
+      UNION ALL SELECT run.id, run.retry_of_run_id, run.context_snapshot, run.finished_at, run.result_json, tried.n + 1 FROM heartbeat_runs run JOIN tried ON run.company_id = ${companyId} AND tried.n < 8
         AND run.id::text = coalesce(tried.retry_of_run_id::text, tried.context_snapshot->>'retryOfRunId', tried.context_snapshot#>>'{nativeStatusRetry,sourceRunId}',
           CASE WHEN tried.context_snapshot->>'wakeReason' IN ${[...AUTOMATIC_CONTINUATION_WAKE_REASONS]} THEN tried.context_snapshot->>'previousRunId' END))
     SELECT 1 FROM tried WHERE ${namesCard(sql`tried`)}) AND NOT ${confirmationOvertaken(companyId, issueId, runId)}` : sql<boolean>`false`;
-  const cards = await db.select({ card: issueThreadInteractions, live, running: turnIs(sql`('running')`), word, repeated, overtaken: confirmationOvertaken(companyId, issueId, runId), past: confirmationHadItsTurn(companyId, issueId),
+  const cards = await db.select({ card: issueThreadInteractions, live, running: turnIs(sql`('running')`), word, repeated, overtaken: retry?.byServer ? confirmationOvertaken(companyId, issueId, runId) : sql<boolean>`false`, past: confirmationHadItsTurn(companyId, issueId),
     gone: sql<boolean>`(${confirmationOfOlderPlan} OR ${confirmationIsOld} AND NOT ${live})`, old: confirmationIsOld, older: confirmationOfOlderPlan,
     fell: confirmationStartFell(companyId, issueId, false), heard: confirmationStartFell(companyId, issueId, true), askedIn: confirmationAskedIn, worksFor: confirmationWorksFor,
   }).from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
@@ -620,15 +635,17 @@ function deliveredInteractionRunExists(companyId: string, issueId: string) {
     OR ${settledConfirmation(companyId, issueId)} OR ${boundInteractionRunExists(companyId, issueId)})`;
 }
 
-function boundInteractionRunExists(companyId: string, issueId: string, runId?: string, exceptRunId?: string) {
+function boundInteractionRunExists(companyId: string, issueId: string, runId?: string, exceptRunId?: string, since?: SQL) {
   return sql<boolean>`EXISTS (SELECT 1 FROM heartbeat_runs delivered_run
     WHERE delivered_run.company_id = ${companyId}
       AND delivered_run.context_snapshot->>'issueId' = ${issueId}
       ${runId ? sql`AND delivered_run.id = ${runId}` : sql``} ${exceptRunId ? sql`AND delivered_run.id <> ${exceptRunId}` : sql``}
+      ${since ? sql`AND delivered_run.created_at >= coalesce(${since}, delivered_run.created_at)` : sql``}
       AND delivered_run.started_at IS NOT NULL
       AND delivered_run.status IN ('running', 'succeeded')
       AND ((delivered_run.context_snapshot->>'interactionId' = issue_thread_interactions.id::text
         AND delivered_run.context_snapshot->>'interactionStatus' = issue_thread_interactions.status)
+        OR (${wakeBearingConfirmation} AND ${steeredInto(sql`delivered_run`)})
         -- Most runs name no interactionIds. NULL wouldn't end this AND, and Postgres would unpack every run's whole profile.
         OR (${wakeBearingConfirmation} AND coalesce(delivered_run.context_snapshot->'interactionIds' ? issue_thread_interactions.id::text, false)
           AND delivered_run.runner_profile_json#>'{nativeExecutionInput,interactionResponses}' @>
