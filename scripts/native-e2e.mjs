@@ -8,18 +8,24 @@
 //                                         tests/e2e/playwright-*.config.ts
 //                                         is listed, every listed one exists
 //   node scripts/native-e2e.mjs           the guard, then every config
-//   node scripts/native-e2e.mjs --journeys --part=1/2   the guard, then the first
-//                                         of two parts of the configs marked
+//   node scripts/native-e2e.mjs --part=1/7   the guard, then the first of seven
+//                                         parts. "seconds" in the list says how
+//                                         long each config takes on GitHub
+//   node scripts/native-e2e.mjs --journeys --part=1/2   only the configs marked
 //                                         "journeys": those Fix-line CI also
-//                                         runs, before a merge. "seconds" in the
-//                                         list says how long each takes there
+//                                         runs, before a merge
+//     --ended=FILE                        also writes a line there as each
+//                                         config ends
+//   node scripts/native-e2e.mjs --whole=DIR   reads those files of all parts, and
+//                                         is red if a config of the list has no
+//                                         end there, or more than one
 //
 // The job prebuilds server/ui-dist (PAPERCLIP_E2E_SKIP_UI_BUILD=1): the
 // native configs add a NODE_OPTIONS loader that the server's own UI build
 // child inherits and cannot run under. Native configs need
 // PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY (doc/composer-stop.md).
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -109,8 +115,35 @@ async function runConfig(entry) {
   return { name, code: result.code, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };
 }
 
+/** The value of --name=value. */
+const option = (name) => process.argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
+
+function summarize(title, text) {
+  console.log(text);
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## ${title}\n\n${text}\n`);
+}
+
+/** A part that was cut off names nothing by itself: hold what all parts wrote down against the list. */
+function whole(configs, dir) {
+  const files = existsSync(dir) ? readdirSync(dir, { recursive: true }).filter((name) => name.endsWith(".jsonl")) : [];
+  const ends = files.flatMap((name) => readFileSync(path.join(dir, name), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)));
+  let complete = true;
+  const rows = configs.map(({ config, mode }) => {
+    const mine = ends.filter((end) => end.config === config);
+    if (mine.length !== 1) {
+      complete = false;
+      console.log(`::error title=native e2e whole::${config} ${mine.length ? `ended ${mine.length} times` : "did not end in any part"}`);
+    }
+    const shown = (key) => mine.map((end) => end[key]).join(", ") || "-";
+    return `| ${config} | ${mode} | ${shown("part")} | ${shown("seconds")} | ${mine.length ? shown("outcome") : "did not end"} |`;
+  });
+  summarize("Native e2e, all parts", ["| config | mode | part | seconds | result |", "| --- | --- | --- | --- | --- |", ...rows].join("\n"));
+  return complete;
+}
+
 const configs = readList();
 if (!check(configs)) process.exit(1);
+if (option("whole")) process.exit(whole(configs, option("whole")) ? 0 : 1);
 if (process.argv.includes("--check")) {
   console.log(`native e2e listing: ${configs.length} configs, none unlisted`);
   process.exit(0);
@@ -134,8 +167,11 @@ const due = partOf(wanted, [Number(part), Number(parts)]);
 if (!due.length) throw new Error(`part ${part}/${parts} has no config: fewer parts are enough`);
 const ordered = [...due.filter((entry) => entry.mode === "strict"), ...due.filter((entry) => entry.mode === "report")];
 const rows = [];
+const endedFile = option("ended");
+if (endedFile) mkdirSync(path.dirname(endedFile), { recursive: true });
 let strictFailed = false;
 for (const entry of ordered) {
+  const started = Date.now();
   const result = await runConfig(entry);
   rows.push({ ...result, mode: entry.mode, reason: entry.reason ?? "" });
   if (result.outcome !== "passed" && entry.mode === "strict") {
@@ -147,13 +183,12 @@ for (const entry of ordered) {
   }
   // Close this config after its diagnostic, including when it could not start.
   console.log(`ci-count: ${entry.config} ended with ${result.code ?? 1}`);
+  if (endedFile) appendFileSync(endedFile, `${JSON.stringify({ config: entry.config, part: `${part}/${parts}`, seconds: Math.round((Date.now() - started) / 1000), outcome: result.outcome })}\n`);
 }
 
-const summary = [
+summarize("Native e2e", [
   "| config | mode | result | detail |",
   "| --- | --- | --- | --- |",
   ...rows.map((row) => `| ${row.name} | ${row.mode} | ${row.outcome} | ${[...new Set([row.detail, row.mode === "report" ? row.reason : ""])].filter(Boolean).join("; ")} |`),
-].join("\n");
-console.log(summary);
-if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Native e2e\n\n${summary}\n`);
+].join("\n"));
 process.exit(strictFailed ? 1 : 0);
