@@ -96,8 +96,6 @@ export async function readSteeredChatReplies(tx: Db, input: {
   const replies = [];
   const seen = new Set<string>();
   let answeredSteer = false, openingAnswered = false;
-  // The id a steer's delivered copy named the opening by. A report's turn has no wake message; its opening is a sole one.
-  const openingName = context.wakeCommentId ?? (openIds.length === 1 ? openIds[0] : null);
   /** The messages the last block that named steered messages answered: a later block with an empty list continues it (the driver drains its list per block). */
   let continuing: string[] | null = null;
   for (const row of [...input.finals].sort((a, b) => a.seq - b.seq)) {
@@ -119,7 +117,7 @@ export async function readSteeredChatReplies(tx: Db, input: {
       // A steer whose delivered copy asked for one answer with the turn's opening (combinedOpeningId) shares the first
       // final that names it with every opening message, as in steered-reply-coverage.ts.
       const opening: string[] = !openingAnswered && personOpened && firstTurn?.id === input.turnId && acks.some(ack =>
-        answers.includes(ack.id) && ack.combinedOpeningId !== null && ack.combinedOpeningId === openingName) ? standing : [];
+        answers.includes(ack.id) && ack.combinedOpeningId !== null && ack.combinedOpeningId === context.wakeCommentId) ? standing : [];
       questionCommentIds = [...new Set([...opening, ...answers as string[]])];
       openingAnswered ||= opening.length > 0;
       answeredSteer = true;
