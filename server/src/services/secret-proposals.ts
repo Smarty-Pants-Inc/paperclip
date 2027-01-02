@@ -177,7 +177,6 @@ export function createSecretProposalsService(db: Db) {
         issueId: proposal.originIssueId,
         targetAgentId: proposal.targetId,
         configPath: proposal.configPath,
-        valueFingerprintSha256: proposal.valueFingerprintSha256,
       },
     });
   }
@@ -525,8 +524,11 @@ export function createSecretProposalsService(db: Db) {
         : Promise.resolve(null),
     ]);
     if (!proposer) throw notFound("Proposal agent not found");
+    // A short value can be guessed from its plain hash or its length: no answer holds either.
     const {
       valueCiphertext: _ciphertext,
+      valueFingerprintSha256: _fingerprint,
+      valueLength: _length,
       bindingTargetPolicySnapshot: _policy,
       proposerAncestorIdsSnapshot: _proposerAncestors,
       targetAncestorIdsSnapshot: _targetAncestors,

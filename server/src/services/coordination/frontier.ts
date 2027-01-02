@@ -195,8 +195,7 @@ export async function inspectWorkFrontier(
   const { resolvedDbId, resolvedDbPath, rrClauses, isTruncated, rawPairs } = scope;
 
   // Live-refresh outcomes so dynamic predicates and stale reviews are exact
-  const refreshed = await refreshRecordRequirementCaches(db, { companyId, pairs: rawPairs });
-  const evaluatedRows = rawPairs.map((row, index) => ({ ...row, rr: refreshed[index]! }));
+  const evaluatedRows = await refreshRecordRequirementCaches(db, { companyId, pairs: rawPairs });
 
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
@@ -524,6 +523,7 @@ export async function inspectWorkFrontier(
           tx
             .select({
               issueId: issueRequirementLinks.issueId,
+              recordRequirementId: recordRequirements.id,
               reqTitle: requirements.title,
               recTitle: records.title,
               sourceTrust: records.sourceTrust,
@@ -589,7 +589,8 @@ export async function inspectWorkFrontier(
           }
         }
         for (const rb of reqBlockerRows) {
-          if (rb.outcome === "unmet") {
+          // Fork: the outcome shown above, also when it could not be saved.
+          if ((rrById.get(rb.recordRequirementId)?.rr.cachedOutcome ?? rb.outcome) === "unmet") {
             const list = waitingByIssue.get(rb.issueId) ?? [];
             const displayRecTitle = shouldRedactQuarantinedRecordForActor(rb.sourceTrust, actor)
               ? LOW_TRUST_QUARANTINED_BODY

@@ -53,29 +53,36 @@ suite("Retry after a shutdown interrupted workspace restore before provider work
   afterAll(async () => { await temporary?.cleanup(); });
 
   async function interruptedRestore(options: { cancellationSource?: string; terminationReceipt?: boolean;
-    controllerLeaseExpiresAt?: Date; recoveredSnapshotId?: string } = {}) {
+    controllerLeaseExpiresAt?: Date; recoveredSnapshotId?: string; emergency?: "button" | "lifecycle" } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), leaseId = randomUUID(), providerLeaseId = `sandbox-${leaseId}`;
     const finishedAt = new Date(Date.now() - 30_000);
     const restoreRecovery = { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [leaseId] };
-    const snapshotId = randomUUID();
+    const snapshotId = randomUUID(), emergency = options.emergency;
+    const errorCode = emergency === "button" ? "company_emergency_stop" : emergency ? "cancelled" : "server_shutdown_interrupted";
     await db.insert(issues).values({ id: issueId, companyId, title: "Follow-up", status: "blocked",
       assigneeAgentId: agentId, statusVersion: 5 });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "automation",
-      issueId, status: "interrupted", errorCode: "server_shutdown_interrupted", runtimeMode: "legacy",
-      executionStage: "preparing", startedAt: new Date(finishedAt.getTime() - 3_000), finishedAt, nextEventSeq: 1,
+      issueId, status: emergency ? "cancelled" : "interrupted", errorCode, runtimeMode: "legacy",
+      executionStage: emergency ? "settled" : "preparing", startedAt: new Date(finishedAt.getTime() - 3_000), finishedAt, nextEventSeq: 1,
       contextSnapshot: { issueId, wakeReason: "issue_commented" },
       controllerLeaseExpiresAt: options.controllerLeaseExpiresAt ?? null,
       runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" },
-        remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1", state: "saved", epoch: 2, leaseId, providerLeaseId,
+        remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1", state: "saved", epoch: emergency ? 1 : 2, leaseId, providerLeaseId,
           snapshotId, workspaceId: randomUUID(), remoteCwd: "/home/daytona/workspace" } },
-      resultJson: { stopReason: "interrupted", workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: restoreRecovery,
-        cancellation: { reason: "Server shutdown interrupted execution", source: options.cancellationSource ?? "shutdown",
+      resultJson: { stopReason: emergency ? "cancelled" : "interrupted", workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: restoreRecovery,
+        ...(emergency ? { startupCancellation: { beforeNativeSelection: true, requestedAt: finishedAt.toISOString() },
+          startupPreparationSettledAt: new Date(finishedAt.getTime() + 3_000).toISOString() } : {}),
+        ...(emergency === "lifecycle" ? { pauseStop: { holds: ["company_paused"], companyPauseReason: "emergency_stop" } } : {}),
+        cancellation: { reason: emergency === "button" ? "Cancelled by company Emergency STOP: maintenance"
+          : emergency ? "Agent lifecycle stop requested" : "Server shutdown interrupted execution",
+          source: options.cancellationSource ?? (emergency ? "control_plane" : "shutdown"),
           expected: true, initiator: { type: "system" }, recordedAt: finishedAt.toISOString() } } });
     await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, issueId, heartbeatRunId: runId,
-      status: "expired", cleanupStatus: "success", leasePolicy: "reuse_by_environment", provider: "fake", providerLeaseId,
+      status: emergency ? "released" : "expired", cleanupStatus: "success", leasePolicy: "reuse_by_environment", provider: "fake", providerLeaseId,
       releasedAt: new Date(finishedAt.getTime() + 2_000),
-      metadata: options.terminationReceipt === false ? {} : { remoteExecutionTermination: { schema: "paperclip.remote-termination.v1",
-        companyId, runId, leaseId, provider: "fake", providerLeaseId, state: "destroyed", confirmedAt: finishedAt.toISOString() } } });
+      metadata: { driver: "sandbox", remoteExecutionTermination: options.terminationReceipt === false ? undefined : {
+        schema: "paperclip.remote-termination.v1", companyId, runId, leaseId, provider: "fake", providerLeaseId,
+        state: emergency ? "stopped" : "destroyed", confirmedAt: finishedAt.toISOString() } } });
     const holdId = randomUUID(), preservationId = randomUUID();
     await db.insert(workspaceOperations).values([
       { id: preservationId, companyId, issueId, heartbeatRunId: runId, phase: "workspace_recovery", status: "succeeded",
@@ -88,7 +95,7 @@ suite("Retry after a shutdown interrupted workspace restore before provider work
       kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation",
       fingerprint: `legacy-execution:${runId}`, status: "resolved", outcome: "blocked", ownerType: "system",
       nextAction: "Verify the stop receipt and record workspace repair evidence.", resolvedAt: finishedAt,
-      evidence: { runId, attempt: 1, originalFailureCode: "server_shutdown_interrupted", continuationDelivery: "invalidated",
+      evidence: { runId, attempt: 1, originalFailureCode: errorCode, continuationDelivery: "invalidated",
         workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: restoreRecovery,
         automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown" },
         nativeBootstrapFailureBlock: { runId, previousStatus: "in_progress", statusVersion: 5 },
@@ -124,7 +131,20 @@ suite("Retry after a shutdown interrupted workspace restore before provider work
       .toMatchObject({ status: "resolved", outcome: "blocked", evidence: { automaticRecovery: { replay: "blocked" } } });
   }, 60_000);
 
+  it.each(["button", "lifecycle"] as const)("releases a recovered first save after Emergency STOP (%s)", async emergency => {
+    const f = await interruptedRestore({ emergency });
+    expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
+    // Even without a PID, a launch request contradicts the preparation receipt.
+    await db.insert(heartbeatRunEvents).values({ companyId, runId: f.runId, agentId, seq: 1,
+      eventType: "native.process_start_requested", stream: "system", level: "info", message: "launch requested" });
+    expect(await getExecutionBlocker(db, companyId, f.issueId)).toMatchObject({ recoveryActionId: f.holdId });
+  });
+
   it.each([
+    ["Emergency STOP lacks a stop receipt", () => interruptedRestore({ emergency: "button", terminationReceipt: false })],
+    ["Emergency STOP saved another snapshot", () => interruptedRestore({ emergency: "button", recoveredSnapshotId: randomUUID() })],
+    ["Emergency STOP still has a controller", () => interruptedRestore({ emergency: "button", controllerLeaseExpiresAt: new Date(Date.now() + 60_000) })],
+    ["Emergency STOP conflicts with an operator stop", () => interruptedRestore({ emergency: "button", cancellationSource: "operator" })],
     ["a provider turn started", async () => {
       const f = await interruptedRestore();
       await db.insert(heartbeatRunEvents).values({ companyId, runId: f.runId, agentId, seq: 1, eventType: "turn.started",

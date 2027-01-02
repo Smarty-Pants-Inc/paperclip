@@ -196,10 +196,19 @@ export const TaskFailSchema = z
 
 export type TaskFailInput = z.input<typeof TaskFailSchema>;
 
+/**
+ * Keeps the text as it was written, because it is also saved as a comment. A saved card is read without the
+ * spaces around its text, so only the text between them has to fit: what passes here can be read back.
+ */
+const cardText = (max: number) => {
+  const readBack = z.string().trim().min(1).max(max);
+  return z.string().min(1).refine((text) => readBack.safeParse(text).success, `Must hold 1 to ${max} characters, not counting the spaces around it`);
+};
+
 export const OneLineAskSchema = z
   .object({
-    question: z.string().min(1),
-    choices: z.array(z.string().min(1)).optional(),
+    question: cardText(4000),
+    choices: z.array(cardText(1000)).max(129).optional(),
     humanOnly: z.boolean().optional(),
     agent: z.string().min(1).optional(),
     continuationPolicy: z
@@ -209,13 +218,18 @@ export const OneLineAskSchema = z
     claimToken: z.string().min(1).optional(),
     claimEpoch: z.number().int().nonnegative().optional(),
   })
-  .strict();
+  .strict()
+  // Written questions also store a questionSet prompt, whose limit counts UTF-16 code units.
+  .refine(({ question, choices }) => !!choices?.length || question.trim().length <= 4000, {
+    path: ["question"],
+    message: "A written question must be at most 4,000 UTF-16 code units",
+  });
 
 export type OneLineAskInput = z.input<typeof OneLineAskSchema>;
 
 export const OneLineConfirmSchema = z
   .object({
-    prompt: z.string().min(1),
+    prompt: cardText(1000),
     humanOnly: z.boolean().optional(),
     wakeOnAccept: z.boolean().optional(),
     continuationPolicy: z

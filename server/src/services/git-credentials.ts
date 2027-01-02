@@ -12,7 +12,8 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { gitHubAppBotIdentity, isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
+import { gitHubAppBotIdentity, isGitHubAppConnection, type listedGitHubAppInstallation, resolveGitHubAppCredential, resolveGitHubAppInstallation, savedGitHubRepositories } from "./github-app-credentials.js";
+import { keepsTakenOffRefs } from "./connection-taken-off-refs-grant.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
@@ -398,6 +399,11 @@ export async function resolveManagedGitHubIdentitySelection(
   db: Db,
   companyId: string,
   context: {
+    /** Fork: a listing reuses the candidate set and its own installation reads across repositories. */
+    listing?: {
+      installation: typeof listedGitHubAppInstallation;
+      recheck: (connectionId: string) => void;
+    };
     responsibleUserId?: string | null;
     agentId?: string | null;
     allowStandingDelegation?: boolean;
@@ -408,6 +414,8 @@ export async function resolveManagedGitHubIdentitySelection(
   // Separate from run context: only the gateway supplies this after matching an operator binding.
   gatewayIssueReadConnectionId?: string,
 ): Promise<{
+  /** Fork: with `listing`, the choice that a call for this repository gets. Grants and installations are read once. */
+  choose?: (repository?: string) => Promise<{ grant?: typeof connectionGrants.$inferSelect; error?: string }>;
   configured: boolean;
   identitySource?: "personal" | "dedicated";
   grant?: typeof connectionGrants.$inferSelect;
@@ -491,7 +499,7 @@ export async function resolveManagedGitHubIdentitySelection(
     : [];
   const appSharedGrants = grants.filter(grant => {
     const connection = connectionsById.get(grant.connectionId);
-    return grant.kind === "organization" && connection?.credentialPolicy === "shared" && isGitHubAppConnection(connection);
+    return grant.kind === "organization" && !keepsTakenOffRefs(grant) && connection?.credentialPolicy === "shared" && isGitHubAppConnection(connection);
   });
   const audience = appSharedGrants.length ? await db.select().from(connectionGrantMembers).where(and(
     eq(connectionGrantMembers.companyId, companyId), inArray(connectionGrantMembers.grantId, appSharedGrants.map(grant => grant.id)),
@@ -511,6 +519,37 @@ export async function resolveManagedGitHubIdentitySelection(
     }
     return { configured: true, error: "The GitHub issue read requires one active shared App grant" };
   }
+  // Fork: nothing above depends on the repository, so a listing reads it once and then chooses per repository.
+  const reads = new Map<string, Promise<unknown>>();
+  const found: ManagedGitHubCandidates = {
+    githubConnections, connectionsById, disabledDedicated, dedicated, personal, delegated, shared,
+    saved: new Map(activeConnections.map(connection => [connection.id, savedGitHubRepositories(connection)])),
+    once: <T>(key: string, read: () => Promise<T>) => {
+      if (!reads.has(key)) reads.set(key, read());
+      return reads.get(key) as Promise<T>;
+    },
+  };
+  if (!context.listing) return chooseManagedGitHubIdentity(db, companyId, context, found);
+  return { configured: true, choose: repository => chooseManagedGitHubIdentity(db, companyId, { ...context, repository }, found) };
+}
+
+type ManagedGitHubCandidates = Record<"githubConnections", (typeof toolConnections.$inferSelect)[]>
+  & Record<"dedicated" | "personal" | "delegated" | "shared", (typeof connectionGrants.$inferSelect)[]> & {
+    connectionsById: Map<string, typeof toolConnections.$inferSelect>;
+    disabledDedicated: boolean;
+    /** The repositories saved on each active connection. */
+    saved: Map<string, Set<string>>;
+    /** One read per key, shared by every choice made from these candidates. */
+    once: <T>(key: string, read: () => Promise<T>) => Promise<T>;
+  };
+
+/** Fork: the repository's part of the choice above, for a call and for a listing alike. */
+async function chooseManagedGitHubIdentity(
+  db: Db,
+  companyId: string,
+  context: Parameters<typeof resolveManagedGitHubIdentitySelection>[2],
+  { githubConnections, connectionsById, disabledDedicated, dedicated, personal, delegated, shared, saved: savedById, once }: ManagedGitHubCandidates,
+): ReturnType<typeof resolveManagedGitHubIdentitySelection> {
   // An agent's own App grant answers first for the repositories saved on its
   // connection, the ones its token is minted for (no GitHub call here). For
   // another repository a shared App that serves it answers, and if none does,
@@ -520,12 +559,9 @@ export async function resolveManagedGitHubIdentitySelection(
   const servingDedicated = requested ? dedicated.filter(grant => {
     const connection = connectionsById.get(grant.connectionId)!;
     if (!isGitHubAppConnection(connection)) return true;
-    const config = connection.config.methodConfig as Record<string, unknown> | undefined;
-    const saved = typeof config?.repositories === "string"
-      ? config.repositories.split(/[,\n]/).map(repo => repo.trim().toLowerCase()).filter(Boolean)
-      : [];
-    return saved.length === 0 || saved.includes(requested)
-      || (!requested.includes("/") && saved.some(repo => repo.split("/")[0] === requested));
+    const saved = savedById.get(connection.id)!;
+    return saved.size === 0 || saved.has(requested)
+      || (!requested.includes("/") && [...saved].some(repo => repo.split("/")[0] === requested));
   }) : dedicated;
   let candidates = servingDedicated.length > 0 ? servingDedicated : dedicated.length > 0 && shared.length === 0 ? dedicated
     : disabledDedicated || dedicated.length > 0 ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
@@ -535,30 +571,41 @@ export async function resolveManagedGitHubIdentitySelection(
   // delegated account ambiguity continues through the stock resolver below.
   if (candidates === shared && candidates.length > 0
     && new Set(candidates.map(grant => grant.connectionId)).size === candidates.length) {
+    const byAge = (a: typeof shared[number], b: typeof shared[number]) => {
+      const left = connectionsById.get(a.connectionId)!;
+      const right = connectionsById.get(b.connectionId)!;
+      return left.createdAt.getTime() - right.createdAt.getTime() || left.id.localeCompare(right.id);
+    };
     const repository = context.repository?.trim().toLowerCase();
     let matching = candidates;
     if (repository) {
       const owner = repository.split("/")[0];
       const matches = await Promise.all(candidates.map(async grant => {
         const connection = connectionsById.get(grant.connectionId)!;
-        const config = connection.config.methodConfig as Record<string, unknown> | undefined;
-        const listed = typeof config?.repositories === "string"
-          && config.repositories.split(/[,\n]/).some(repo => repo.trim().toLowerCase() === repository);
-        const installation = await resolveGitHubAppInstallation(db, connection, grant).catch(() => null);
-        return { grant, listed, eligible: installation?.account?.login?.toLowerCase() === owner
+        const listed = savedById.get(connection.id)!.has(repository);
+        const installation = context.listing
+          ? await context.listing.installation(db, connection, grant)
+          : await resolveGitHubAppInstallation(db, connection, grant).catch(() => null);
+        return { grant, listed, unavailable: !installation, eligible: installation?.account?.login?.toLowerCase() === owner
           && (!repository.includes("/") || installation.repository_selection === "all" || listed) };
       }));
       const eligible = matches.filter(match => match.eligible);
+      // Fork: a restored App can only displace a saved match if it precedes it.
+      // A later App with no repository of its own need not prevent warm preparation.
+      if (context.listing) {
+        for (const match of matches) {
+          if (match.unavailable && match.listed && match.grant.status === "active"
+            && !eligible.some(other => other.listed && byAge(other.grant, match.grant) < 0)) {
+            context.listing.recheck(match.grant.connectionId);
+          }
+        }
+      }
       const hasSavedMatch = eligible.some(match => match.listed);
       matching = eligible.filter(match => !hasSavedMatch || match.listed).map(match => match.grant);
     }
     if (repository && matching.length === 0 && dedicated.length === 0) return { configured: true, identitySource,
       error: `No managed GitHub identity is available for this run for repository ${repository}` };
-    candidates = matching.length === 0 ? dedicated : matching.filter(grant => grant.id !== context.excludeGrantId).sort((a, b) => {
-      const left = connectionsById.get(a.connectionId)!;
-      const right = connectionsById.get(b.connectionId)!;
-      return left.createdAt.getTime() - right.createdAt.getTime() || left.id.localeCompare(right.id);
-    }).slice(0, 1);
+    candidates = matching.length === 0 ? dedicated : matching.filter(grant => grant.id !== context.excludeGrantId).sort(byAge).slice(0, 1);
   }
   // Reconnecting can create another connection/grant for the same GitHub
   // account. Ambiguity is about provider identities, not the number of rows.
@@ -578,7 +625,7 @@ export async function resolveManagedGitHubIdentitySelection(
   const credentialIds = candidates.flatMap((grant) => grant.credentialSecretRefs
     .filter((ref) => ref.configPath === "oauth.access_token").map((ref) => ref.secretId));
   const credentialRecords = candidates.length > 1 && credentialIds.length > 0
-    ? await db.select({
+    ? await once(`credentials:${credentialIds}`, async () => db.select({
         id: companySecrets.id, status: companySecrets.status, deletedAt: companySecrets.deletedAt,
         scope: companySecrets.scope, ownerUserId: companySecrets.ownerUserId,
         definitionStatus: userSecretDefinitions.status, definitionDeletedAt: userSecretDefinitions.deletedAt,
@@ -587,7 +634,7 @@ export async function resolveManagedGitHubIdentitySelection(
         eq(userSecretDefinitions.companyId, companyId),
       )).where(and(
         eq(companySecrets.companyId, companyId), inArray(companySecrets.id, credentialIds),
-      ))
+      )))
     : [];
   const hasCredentialRecord = (grant: typeof connectionGrants.$inferSelect) => {
     if (candidates.length === 1) return true;

@@ -151,9 +151,11 @@ function createEmptyRelationReadDb() {
     from: vi.fn().mockReturnThis(),
     where: vi.fn(async () => []),
   };
-  return {
+  const db = {
     select: vi.fn().mockReturnValue(query),
+    transaction: vi.fn(async (work: (tx: unknown) => unknown): Promise<unknown> => work(db)),
   };
+  return db;
 }
 
 let loadedIssueRoutes!: (typeof import("../routes/issues.js"))["issueRoutes"];

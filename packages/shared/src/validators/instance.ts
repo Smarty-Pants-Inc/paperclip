@@ -54,6 +54,12 @@ export function readSavedModelAfterRefusal(raw: unknown): Record<string, z.infer
     return list.success ? [[companyId, list.data]] : [];
   }));
 }
+const modelSlotCount = z.number().int().nonnegative();
+export const patchRunSlotsByModelSchema = z.object({
+  claude: modelSlotCount.nullable().optional(),
+  claudeHelpers: modelSlotCount.nullable().optional(),
+  gpt: modelSlotCount.nullable().optional(),
+}).strict();
 
 export const instanceGeneralSettingsSchema = z.object({
   censorUsernameInLogs: z.boolean().default(false),
@@ -66,12 +72,19 @@ export const instanceGeneralSettingsSchema = z.object({
   executionMode: z.enum(["kubernetes", "any"]).optional(),
   // Fork: "Show reasoning" for a person who has not chosen. Absent = Inline.
   reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
+  // Null is a patch instruction to remove a key, never a stored limit.
+  runSlotsByModel: z.object({
+    claude: modelSlotCount.optional(),
+    claudeHelpers: modelSlotCount.optional(),
+    gpt: modelSlotCount.optional(),
+  }).strict().optional(),
   // Kill switch for links between a person's primary agents in two companies. On: every link on this server
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.
   primaryAgentLinksStopped: z.boolean().optional(),
   // A theme the served page offers (its paperclip-ui-themes meta tag); null is the build's own look.
   uiTheme: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/).nullable().default(null),
+  productName: z.string().trim().min(1).max(40).regex(/^[^\p{Cc}\p{Cs}]*$/u).nullable().default(null),
   // Fork: per company, the model and effort a task goes on with after a refused turn. Absent or empty = none.
   modelAfterRefusal: z.record(z.string().uuid(), modelAfterRefusalListSchema).optional(),
 }).strict();
@@ -79,6 +92,7 @@ export const instanceGeneralSettingsSchema = z.object({
 export const patchInstanceGeneralSettingsSchema = z
   .object(shapeWithoutDefaults(instanceGeneralSettingsSchema.shape))
   .partial()
+  .extend({ runSlotsByModel: patchRunSlotsByModelSchema.optional() })
   .strict();
 
 export const instanceExperimentalSettingsSchema = z.object({
@@ -102,6 +116,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableOpenAiDot: z.boolean().default(false),
   enableGrokBot: z.boolean().default(false),
   enableMuse: z.boolean().default(false),
+  enableOwnComputer: z.boolean().default(false),
   enableChatConnectors: z.boolean().default(false),
   // Deprecated compatibility key. GitHub review bots graduated from
   // Experimental and are always enabled; older stored rows, managed configs
@@ -158,6 +173,8 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableMcpTasks: z.boolean().default(false),
   // Trusted /swarm for Google Antigravity agents (Antigravity CLI route). Default off.
   enableAntigravitySwarm: z.boolean().default(false),
+  // A personal assistant connection may read its own person's question cards. Default off.
+  enableAssistantQuestionCards: z.boolean().default(false),
   // Deprecated compatibility key. Runner ingress follows enableNativeRunner;
   // this remains accepted so older stored rows and managed configs keep loading.
   enableRunnerPreviewIngress: z.boolean().default(false),
@@ -216,7 +233,9 @@ export const startTaskDrainRequestSchema = z.object({
 export type InstanceGeneralSettings = z.infer<typeof instanceGeneralSettingsSchema>;
 // The patch schema removes each default so an absent key stays absent. Declare
 // the type from the full settings type, so every field keeps its precise type.
-export type PatchInstanceGeneralSettings = Partial<InstanceGeneralSettings>;
+export type PatchInstanceGeneralSettings = Partial<Omit<InstanceGeneralSettings, "runSlotsByModel">> & {
+  runSlotsByModel?: z.infer<typeof patchRunSlotsByModelSchema>;
+};
 export type InstanceExperimentalSettings = z.infer<typeof instanceExperimentalSettingsSchema>;
 export type PatchInstanceExperimentalSettings = Partial<
   Omit<

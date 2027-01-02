@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { beforeAll, expect, it } from "vitest";
-import { activityLog, authUsers, issueComments, issues, projects, projectWorkspaces } from "@paperclipai/db";
+import { activityLog, agents, authUsers, issueComments, issues, projects, projectWorkspaces } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres, type SeededCompany } from "./helpers/route-test-harness.js";
 
@@ -46,11 +46,10 @@ describeEmbeddedPostgres("the log entry of a person's edit of a task", () => {
     await patch(edited.id, { description: `Waits for ${other.identifier}.`, ...also });
     const entry = await entryOf(edited.id);
     expect(entry.addedReferencedIssues).toEqual([expect.objectContaining({ id: other.id, identifier: other.identifier })]);
-    expect(ids(entry.currentReferencedIssues)).toEqual([other.id]);
     expect(entry.removedReferencedIssues).toBeUndefined();
   });
 
-  it("names the task that a new text no longer mentions, and keeps the ones that the title and a comment name", async () => {
+  it("names the task that a new text no longer mentions, and not the ones that the title and a comment still name", async () => {
     const [removed, titled, commented] = [await task(), await task(), await task()];
     const edited = await task({ title: `Follows ${titled.identifier}`, description: `Waits for ${removed.identifier}.` });
     await request(http).post(`/api/issues/${edited.id}/comments`).send({ body: `See ${commented.identifier} and ${titled.identifier}.` }).expect(201);
@@ -58,8 +57,7 @@ describeEmbeddedPostgres("the log entry of a person's edit of a task", () => {
     const entry = await entryOf(edited.id);
     expect(ids(entry.removedReferencedIssues)).toEqual([removed.id]);
     expect(entry.addedReferencedIssues).toBeUndefined();
-    // The one that is named twice comes first.
-    expect(ids(entry.currentReferencedIssues)).toEqual([titled.id, commented.id]);
+    expect(JSON.stringify(entry)).not.toMatch(new RegExp(`${titled.id}|${commented.id}`));
   });
 
   it("says that the comment reopened a done task", async () => {
@@ -111,6 +109,25 @@ describeEmbeddedPostgres("the log entry of a person's edit of a task", () => {
     expect(comments.map(({ body }) => body)).toEqual("comment" in also ? [also.comment] : []);
     // The parent hears of the stop once.
     expect(await ctx.db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, parent.id))).toHaveLength(cancelled ? 1 : 0);
+  });
+
+  it.each([["has one of its own, after a plain comment", {}, 2], ["says so itself, with the comment's data", { commentKvLabels: { why: "plan" } }, 1]])("says that the comment opened a task again that closed meanwhile: %s", async (_what, also, count) => {
+    const [helper] = await ctx.db.insert(agents).values({ companyId: org.companyId, name: "Helper", role: "general", status: "paused", adapterType: "process" }).returning();
+    const edited = await task();
+    await ctx.db.update(issues).set({ assigneeAgentId: helper!.id }).where(and(eq(issues.companyId, org.companyId), eq(issues.id, edited.id)));
+    let saving!: Promise<unknown>;
+    // Somebody is closing the task. The edit has read it as open and waits for them.
+    await ctx.db.transaction(async tx => {
+      await tx.update(issues).set({ status: "done", completedAt: new Date() }).where(and(eq(issues.companyId, org.companyId), eq(issues.id, edited.id)));
+      saving = patch(edited.id, { title: "Report, second part", comment: "One more thing.", ...also });
+      await expect.poll(async () => (await ctx.db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).length,
+        { timeout: 15_000 }).toBeGreaterThan(0);
+    });
+    await saving;
+    expect(await row(edited.id)).toMatchObject({ title: "Report, second part", status: "todo" });
+    const found = await entries(edited.id);
+    expect([found.length, found[0]!.changes.title.to]).toEqual([count, "Report, second part"]);
+    expect(found.at(-1)).toMatchObject({ source: "comment", reopened: true, reopenedFrom: "done" });
   });
 
   it("does not make the edit wait for a task that the new text names", async () => {

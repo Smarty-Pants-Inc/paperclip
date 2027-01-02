@@ -13,6 +13,8 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
   agentNameKey: string | null;
   claimedAt: Date;
   claimValues: PgUpdateSetSource<typeof heartbeatRuns>;
+  /** Fork: is told which kind of place the review takes (assertServerRunSlotFree). */
+  takesPlace?: (place: { guaranteed: boolean }) => void;
 }): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const context = input.run.contextSnapshot as Record<string, unknown> | null;
   const issueId = context?.issueId;
@@ -37,17 +39,21 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
     )).for("update");
     if (!run || run.status !== "queued" || run.wakeupRequestId !== input.run.wakeupRequestId) return null;
     if ((run.contextSnapshot as Record<string, unknown> | null)?.issueId !== issueId) return null;
-    await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
+    const agentSlot = await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
       await assertNoExternalOverlap(tx, run.companyId, run.agentId);
       // Review validation below also rejects a missing agent.
-      await assertAgentLocalRunSlotFree(tx, run);
+      return assertAgentLocalRunSlotFree(tx, run);
     });
     const locked = await claimNativeReviewExecutionLock(tx as unknown as Db, {
       companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
       contextSnapshot: context, agentNameKey: input.agentNameKey, claimedAt: input.claimedAt,
       // Server lock after the review's reads and before its issue write, the order of an
       // ordinary claim. A refusal throws and unwinds the whole claim.
-      beforeIssueWrite: claimTx => assertServerRunSlotFree(claimTx, run),
+      // It is asked in any case: inside an optional call it would be skipped when nobody wants to know the place.
+      beforeIssueWrite: async claimTx => {
+        const place = await assertServerRunSlotFree(claimTx, run, agentSlot?.checkModels);
+        input.takesPlace?.(place);
+      },
     });
     if (!locked) return null;
     await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });

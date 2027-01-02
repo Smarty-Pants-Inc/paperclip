@@ -1,5 +1,6 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { assertTaskStillWithAgent } from "./free-task-write.fork.js";
 import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
@@ -400,6 +401,8 @@ export function documentService(db: Db) {
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
+      /** Fork: the agent's run doesn't hold the task. */
+      leftFree?: boolean;
     }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
@@ -420,6 +423,7 @@ export function documentService(db: Db) {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           return await db.transaction(async (tx) => {
+          if (input.leftFree && input.createdByAgentId) await assertTaskStillWithAgent(tx, issue, input.createdByAgentId);
           await notifyStatusCardIssueChange(tx, issue.companyId);
           const now = new Date();
           const existing = await tx
@@ -740,6 +744,10 @@ export function documentService(db: Db) {
               continue;
             }
             throw conflict("Document key already exists on this issue", { key });
+          }
+          // Fork: a save that names the revision it read has met another one at the very same moment. It is told what a later one is told.
+          if (input.baseRevisionId && isUniqueViolation(error, "document_revisions_document_revision_uq")) {
+            throw conflict("Document was updated by someone else", { key });
           }
           throw error;
         }

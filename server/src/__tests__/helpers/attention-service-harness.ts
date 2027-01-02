@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe } from "vitest";
 import { agents, companies, createDb, issues } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./external-test-database.js";
@@ -7,6 +7,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./embedded-postgres.js";
+import { truncateTablesWithDeadlockRetry } from "./truncate-with-deadlock-retry.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ATTENTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -28,12 +29,14 @@ export function createAttentionServiceHarness() {
   }, 30_000);
 
   afterEach(async () => {
-    await db.transaction(async (tx) => {
+    // A route can answer while it still decides whom to wake, and no drain sees that yet.
+    const quietly = { execute: (statement: SQL) => db.transaction(async (tx) => {
       // CASCADE emits a notice for every related table; keep cleanup quiet while
       // retaining warnings/errors and the same complete database reset.
       await tx.execute(sql`SET LOCAL client_min_messages = warning`);
-      await tx.execute(sql`TRUNCATE TABLE companies CASCADE`);
-    });
+      return tx.execute(statement);
+    }) };
+    await truncateTablesWithDeadlockRetry(quietly as unknown as typeof db, "TRUNCATE TABLE companies CASCADE");
   });
 
   afterAll(async () => {

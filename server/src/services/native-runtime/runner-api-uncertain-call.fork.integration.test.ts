@@ -340,6 +340,15 @@ describe("an uncertain runner API call across a retry", () => {
       }
       relay.letThrough();
       expect(await late).toMatchObject({ ok: false, status: null, outcome: "unknown" });
+      if (state === "finished") {
+        // The run's key is over with the run: the request does not come as far as its marker, and the call stays free for a retry.
+        expect(relay.answer()).toMatch(/^HTTP\/1\.1 401 /);
+        expect(await activity(fixture.runId, "runner.api_received", "late-comment")).toEqual([]);
+        expect(await commentsOn(retry.authority, fixture.issueId)).toEqual([]);
+        expect(await comment(retry.authority, "late-comment-again", fixture.issueId, "Late note.")).toMatchObject({ ok: true, status: 201 });
+        expect(await commentsOn(retry.authority, fixture.issueId)).toEqual(["Late note."]);
+        return;
+      }
       expect(relay.answer()).toMatch(/^HTTP\/1\.1 409 [\s\S]*"code":"runner_call_run_finished"/);
       // The request arrived (its marker is there), and the server recorded the refusal, not a route's result.
       expect(await activity(fixture.runId, "runner.api_received", "late-comment")).toHaveLength(1);

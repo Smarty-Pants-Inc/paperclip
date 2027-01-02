@@ -863,8 +863,9 @@ describe("typecheckTestProjects", () => {
   });
 
   it("covers every project under tests/, or names why it does not", () => {
-    // This project imports one small server file, so it stays one small program.
-    const singlePrograms = ["tests/runner-acceptance"];
+    // The first imports one small server file, so it stays one small program. The second imports no server file and has
+    // its own packages; fast-flows.yml checks its types right after it has installed them.
+    const singlePrograms = ["tests/runner-acceptance", "tests/fast-flows"];
     const testsRoot = path.join(serverRoot, "..", "tests");
     const projects = readdirSync(testsRoot, { withFileTypes: true })
       .filter((entry) => entry.isDirectory() && existsSync(path.join(testsRoot, entry.name, "tsconfig.json")))
@@ -919,7 +920,7 @@ describe("typecheckTestProjects", () => {
     expect(selectTestProjects(["server/src/services/isolated-unreferenced-feature.ts"])).toEqual([]);
     expect(selectTestProjects(["server/src/services/issues.ts"])).toContain("server/src/__tests__/helpers/maintenance");
     expect(selectTestProjects(["server/src/services/issues.ts"])).toContain("tests/runner-e2e");
-    expect(selectTestProjects(["ui/src/lib/company-routes.ts"])).toEqual(["tests/runner-e2e"]);
+    expect(selectTestProjects(["ui/src/lib/company-routes.ts"])).toEqual(["tests/e2e", "tests/runner-e2e"]);
     expect(selectTestProjects(["ui/src/components/Sidebar.tsx"])).toEqual([]);
     expect(selectTestProjects(["tests/restart-chaos/invariants.ts"])).toEqual(["tests/restart-chaos"]);
     expect(selectTestProjects(["tests/lifecycle-baseline/authority.test.ts"])).toEqual(["tests/lifecycle-baseline"]);

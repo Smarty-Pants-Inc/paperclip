@@ -49,6 +49,7 @@ import { canActorReadIssuePrivacy, currentPrimaryAgentLinkSender, primaryAgentOw
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { issueService } from "./issues.js";
+import { settingsForNewHolder } from "./main-agent-task-settings.fork.js";
 import { readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { nativeRunKeyScope } from "./native-runtime/native-skill-test-scope.js";
 import {
@@ -277,7 +278,8 @@ async function ensureThread(tx: Db, link: PrimaryAgentLinkRow, primaryAgentId: s
     const [thread] = await tx.select().from(issues).where(and(eq(issues.id, link.threadIssueId), eq(issues.companyId, link.companyId))).for("update");
     if (thread) {
       const patch: Partial<typeof issues.$inferInsert> = {};
-      if (thread.assigneeAgentId !== primaryAgentId) Object.assign(patch, { assigneeAgentId: primaryAgentId, assigneeUserId: null });
+      if (thread.assigneeAgentId !== primaryAgentId) Object.assign(patch, { assigneeAgentId: primaryAgentId, assigneeUserId: null },
+        await settingsForNewHolder(tx, { task: thread, agentId: primaryAgentId, actor: {} }));
       if (thread.responsibleUserId !== link.userId) patch.responsibleUserId = link.userId;
       if (reopen && ["done", "cancelled"].includes(thread.status)) Object.assign(patch, { status: "todo", completedAt: null, cancelledAt: null });
       if (Object.keys(patch).length === 0) return thread;

@@ -205,6 +205,40 @@ describe("Paperclip Runner native provider configuration", () => {
       .toMatchObject({ model: "grok-4.7", grokEffort: "high", grokDisableWebSearch: true });
   });
 
+  it("projects only a Gemini task model for Antigravity and retains provider, tool, permissions, sign-in and computer", () => {
+    const base = {
+      provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-carbon-high", acpxPermissionMode: "approve-reads",
+      aiConnection: "saved-google", env: { GEMINI_API_KEY: "agent-key" }, cwd: "/agent/cwd",
+    };
+    const projected = projectPaperclipRunnerTaskConfig("acpx_runtime", base, {
+      model: "gemini-4-neon-high", provider: "codex", acpxAgent: "claude", acpxPermissionMode: "approve-all",
+      effort: "xhigh", aiConnection: "other-google", env: { GEMINI_API_KEY: "task-key" }, cwd: "/other/cwd",
+    });
+    expect(projected).toEqual({ ...base, model: "gemini-4-neon-high" });
+    expect(resolvePaperclipRunnerNativeProviderInput({ backend: "acpx_runtime", adapterConfig: projected }))
+      .toEqual({ provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-neon-high", acpxPermissionMode: "approve-reads" });
+    for (const unset of [undefined, null, {}, { model: null }, { model: "" }, { model: "   " }]) {
+      expect(projectPaperclipRunnerTaskConfig("acpx_runtime", base, unset)).toEqual(base);
+    }
+  });
+
+  it("refuses non-Gemini task models for Antigravity without falling back", () => {
+    const base = { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-carbon-high", acpxPermissionMode: "approve-reads" };
+    for (const badModel of [
+      "claude-opus-5-5", "claude-sonnet-4-6", "gpt-6-astra", "google/gemini-4-neon-high",
+      "gemini-4/claude-opus-5-5", "gemini", "gemini-", "auto", "default", "GEMINI-4-NEON-HIGH",
+    ]) {
+      expect(() => projectPaperclipRunnerTaskConfig("acpx_runtime", base, { model: badModel }))
+        .toThrow(expect.objectContaining({ code: "paperclip_runner_antigravity_model_not_gemini" }));
+      expect(() => projectPaperclipRunnerTaskConfig("acpx_runtime", base, { model: badModel }, "gemini-4-carbon-high"))
+        .toThrow(expect.objectContaining({ code: "paperclip_runner_antigravity_model_not_gemini" }));
+    }
+    expect(() => projectPaperclipRunnerTaskConfig("acpx_runtime", base, { model: 123 }))
+      .toThrow(expect.objectContaining({ code: "paperclip_runner_antigravity_model_not_gemini" }));
+    expect(() => projectPaperclipRunnerTaskConfig("acpx_runtime", { ...base, model: "claude-opus-5-5" }, {}))
+      .toThrow(expect.objectContaining({ code: "paperclip_runner_antigravity_model_not_gemini" }));
+  });
+
   it("uses an OpenCode task model without changing the Runner provider", () => {
     const projected = projectPaperclipRunnerTaskConfig(
       "opencode_server",

@@ -41,7 +41,7 @@ describeEmbeddedPostgres("sealing a native harness backup", () => {
     } };
     await expect(save(changing, randomBytes(200_000))).rejects.toThrow("native_harness_storage_hash_mismatch");
     expect((await db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
-      .where(eq(nativeHarnessBackups.scopeDigest, scopeDigest))).map(row => row.status).sort()).toEqual(["current", "pending"]);
+      .where(eq(nativeHarnessBackups.scopeDigest, scopeDigest))).map(row => row.status).sort()).toEqual(["current", "upload_failed"]);
     const backupRoot = join(runtimeRoot, randomUUID(), "failover-backups");
     expect(await restoreDurableNativeHarnessBackup({ db, storage, companyId, scopeDigest, backupRoot })).toBe(true);
     expect((await readFile(join(backupRoot, "current", session))).equals(kept)).toBe(true);

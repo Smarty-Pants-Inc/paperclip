@@ -4,9 +4,11 @@ import { join } from "node:path";
 import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { heartbeatRunEvents, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions } from "@paperclipai/db";
-import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { shortenProviderWait } from "../../__tests__/helpers/short-provider-wait.fork.js";
+import { describeEmbeddedPostgres, realProcessIt as nativeTest } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { createAgentLifecycle } from "../agent-lifecycle.js";
@@ -24,10 +26,30 @@ import { requestTaskRetry } from "../task-retry.js";
 // run are saved. A person who wrote before that lost the conversation, and a Retry fell. Both wait for that start now, and go with it.
 // The server tries once. When that start falls too, takes longer than twenty minutes or the conversation is gone, the message is
 // answered by itself in a new conversation; nobody has to write again.
+// The Stop route's own server part: the same stand-in model as the fixture's, because in the product both are one server.
+vi.mock("../heartbeat.js", async original => {
+  const real = await original<typeof import("../heartbeat.js")>(), stand = globalThis as { standIn?: unknown };
+  return { ...real, heartbeatService: (db: never, options: { nativeSessionBackendFactory?: unknown } = {}) => {
+    stand.standIn = options.nativeSessionBackendFactory ?? stand.standIn;
+    return real.heartbeatService(db, { ...options, nativeSessionBackendFactory: stand.standIn } as never);
+  } };
+});
 const VIOLET = "Check the violet ledger", ORANGE = "Check the orange ledger";
+/** A conversation is told once what a Stop gave back, with the note that it isn't to be done, and a new one is told again. No turn gets it
+ * without the note or as a requirement. */
+const toldAsStopped = (input: string, text: string, heardBefore = false) => {
+  const noted = new RegExp(`\\[Its sender stopped this [^\\]]*\\] (\\[No other message [^\\]]*\\] )?${text}`, "g");
+  if (heardBefore) expect(input, "said once in a conversation").not.toMatch(noted);
+  else expect(input).toMatch(noted);
+  expect(input.replace(noted, ""), "without the note").not.toContain(text);
+  expect(input, "as a requirement").not.toMatch(/requirement\\*":\\*"\[Its sender stopped this/);
+};
+const realProcessIt = inParts(nativeTest, 3);
+
 describeEmbeddedPostgres("a person comes before the server's own start after a crash", () => {
   const crash = piCrashFixture();
   async function task(fault: "exit" | "timeout" = "exit", during: "workspace" | "opening" | "opening-two" | "opening-three" | "opening-four" | undefined = "workspace") {
+    if (fault === "timeout") shortenProviderWait();
     const t = await crash(fault, during);
     // The plays share one database: a task that an earlier play left waiting would be served in this one.
     await t.db.update(issues).set({ status: "cancelled" }).where(ne(issues.id, t.issueId));
@@ -491,11 +513,11 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
         const writers = messages.map(number => order[number - 1]!);
         expect(writers.map(writer => people[writer])).toContain(wakes.find(wake => wake.id === run.wakeupRequestId)?.requestedByActorId);
         for (const writer of writers) expect(inputs[index]).toContain(words[writer]!);
-        expect(inputs[index]).not.toContain(words[stop]!);
+        toldAsStopped(inputs[index]!, words[stop]!, index > 0 && run.nativeSessionId === runs[index + 2]!.nativeSessionId);
       }
     }, 240_000);
 
-  realProcessIt.each(["opening", "falling", "another waiting"])("the fallen run carried two messages: Stop returns a third without adding it to either later turn (%s)", async when => {
+  realProcessIt.each(["opening", "falling", "another waiting"])("the fallen run carried two messages: Stop returns a third, and neither later turn is asked to do it (%s)", async when => {
     const t = await task("exit", "opening-two"), third = await t.person(), fourth = await t.person();
     const more = "Check the amber ledger";
     expect((await t.took())[1]).toEqual([1, 2]);
@@ -522,10 +544,10 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     expect(inputs[0]).toContain(VIOLET);
     expect(inputs[1]).toContain(ORANGE);
     if (when === "another waiting") expect(inputs.map(input => input.includes(more))).toEqual([false, false, true]);
-    for (const turn of inputs) expect(turn).not.toContain(text);
+    for (const [index, turn] of inputs.entries()) toldAsStopped(turn, text, index > 0 && runs[index + 3]!.nativeSessionId === runs[index + 2]!.nativeSessionId);
   }, 240_000);
 
-  realProcessIt("a message returned during the wait stays out of the next writer's history, even on a later start", async () => {
+  realProcessIt("a message returned during the wait is told to the next writer's turns as stopped, even on a later start", async () => {
     const t = await task("exit", "opening-two");
     const [first, second] = await t.db.select().from(issueComments)
       .where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "user"))).orderBy(asc(issueComments.createdAt));
@@ -546,13 +568,13 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await again(second!.authorUserId as typeof t.owner, "Check February too.");
     const turns = (await t.inputs()).slice(1);
     expect(turns).toHaveLength(2);
-    for (const input of turns) expect(input).not.toContain(VIOLET);
+    for (const input of turns) toldAsStopped(input, VIOLET);
     // A fresh send is a new message even when the words have not changed.
     await again(t.owner, VIOLET);
     expect((await t.inputs()).at(-1)).toContain(VIOLET);
   }, 240_000);
 
-  realProcessIt.each(["cap", "accepted-then-failed"])("a later turn after %s still leaves the returned message out", async fault => {
+  realProcessIt.each(["cap", "accepted-then-failed"])("a later turn after %s is still told that the returned message was stopped", async fault => {
     const t = await task(), second = await t.person();
     let hit = false;
     t.edits.duringSetup = async () => {
@@ -580,10 +602,10 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     expect(inputs).toHaveLength(2);
     expect(inputs[0]).toContain(ORANGE);
     expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", responsibleUserId: second });
-    for (const turn of inputs) expect(turn).not.toContain(VIOLET);
+    for (const turn of inputs) toldAsStopped(turn, VIOLET);
   }, 240_000);
 
-  // Pressed before the start falls, and before it would have gone on. What went back to the person who stopped is in no later turn.
+  // Pressed before the start falls, and before it would have gone on. What went back to the person who stopped is no later turn's work.
   realProcessIt.each([["first", "exit"], ["last", "exit"], ["first", "ok"], ["last", "ok"]] as const)("a Stop while the start opens gives its own message back, and only the other person's is answered (written %s, start: %s)", async (order, start) => {
     const t = await task(), second = await t.person();
     let pressed: Promise<void> | undefined, hers: string | undefined;
@@ -611,7 +633,7 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     expect(runs[3]).toMatchObject({ status: "succeeded", responsibleUserId: second });
     expect((await t.took()).slice(3)).toEqual([[order === "first" ? 2 : 1]]);
     expect(await t.waiting()).toEqual([]);
-    // Then the other person writes once more, and the agent gets the task's whole talk. Hers is in no turn, then or now.
+    // Then the other person writes once more, and the agent gets the task's whole talk. Hers is there as stopped, then and now.
     await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
     const later = await t.write("Check February too.", second, { forceFreshSession: true, explicitFreshSession: true });
     expect((await t.passes()).at(-1)).toMatchObject({ status: "succeeded", responsibleUserId: second, contextSnapshot: { wakeCommentId: later } });
@@ -620,11 +642,10 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     expect(inputs[1]).toContain("Check February too.");
     for (const input of inputs) {
       expect(input).toContain(ORANGE);
-      expect(input).not.toContain(VIOLET);
+      toldAsStopped(input, VIOLET);
     }
     expect((await back()).returned).toEqual([hers]);
     expect(await t.waiting()).toEqual([]);
-    expect(sum((await t.heard()).violet)).toBe(0);
   }, 240_000);
 
   realProcessIt("two persons get a run each", async () => {

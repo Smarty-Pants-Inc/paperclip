@@ -31,7 +31,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { awsSecretsManagerProvider } from "../secrets/aws-secrets-manager-provider.js";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { SecretProviderClientError } from "../secrets/types.js";
-import { secretService } from "../services/secrets.js";
+import { SECRET_ACCESS_EVENT_LIST_LIMIT, secretService } from "../services/secrets.js";
 import { syncAgentAdapterEnvBindings } from "../services/agent-secret-bindings.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -1274,6 +1274,24 @@ describeEmbeddedPostgres("secretService", () => {
       targetId: randomUUID(),
       configPath: "access.invalid-alias",
     })).rejects.toThrow(/invalid agent secret access alias/i);
+  });
+
+
+  it("lists the newest access records of a secret, not all of them", async () => {
+    const companyId = await seedCompany();
+    const svc = secretService(db);
+    const secret = await svc.create(companyId, { name: `busy-${randomUUID()}`, provider: "local_encrypted", value: "v" });
+    const start = Date.now() - 1_000_000;
+    await db.insert(secretAccessEvents).values(Array.from({ length: SECRET_ACCESS_EVENT_LIST_LIMIT + 5 }, (_, index) => ({
+      companyId, secretId: secret.id, provider: "local_encrypted", actorType: "system" as const, consumerType: "environment",
+      consumerId: "sandbox", configPath: `step-${index}`, outcome: "success" as const, createdAt: new Date(start + index * 1_000),
+    })));
+
+    const events = await svc.listAccessEvents(companyId, secret.id);
+
+    expect(events).toHaveLength(SECRET_ACCESS_EVENT_LIST_LIMIT);
+    expect(events[0]?.configPath).toBe(`step-${SECRET_ACCESS_EVENT_LIST_LIMIT + 4}`);
+    expect(events.at(-1)?.configPath).toBe("step-5");
   });
 
   it("resolves env and access bindings through the run-bound agent resolver with dual audit", async () => {

@@ -2,6 +2,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import {
   CRASH_START_WAIT,
   DEFERRED_WAKE_CONTEXT_KEY,
+  HANDED_ON_FOR,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInRunContext,
@@ -56,6 +57,7 @@ export type FreshIssueRunStore<Run> = {
     handoffRunId: string | null;
     receiptScope: { kind: "all" } | { kind: "exact"; wakeId: string } | null;
     checkExecutionBlocker: boolean;
+    reconciledUserId?: string;
     conversationResetCommentId?: string | null;
   }): Promise<{ handoffAgentId: string | null; candidates: DeferredCommentCandidate[] }>;
   readUndeliveredLegacyCommentIds(issueId: string, agentId: string, commentIds: string[]): Promise<string[]>;
@@ -144,7 +146,7 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
-    payload.preDispatchInputOnly !== true &&
+    payload.preDispatchInputOnly !== true && !payload[HANDED_ON_FOR] &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
@@ -196,11 +198,15 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
     const requiredReceiptId = isPromotedDurableChat ? null : rawRequiredReceiptId;
     const exactWakeId = executionWaitRequestId ?? requiredReceiptId;
+    // A recovery keeps its source's access. Don't adopt another person's waiting message
+    // before the same check that applies when it arrives after admission.
+    const reconciledUserId = input.reconciledSourceRunId && canCoalesceComments ? await input.resolveResponsibleUserId() : undefined;
     // A model correction repeats the saved turn, so it reads no newly queued input.
     const commentScope = !input.retryOnlySource && (canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId))
       ? { kind: "all" as const }
       : exactWakeId ? { kind: "exact" as const, wakeId: exactWakeId } : null;
     const readCandidates = () => store.readCommentCandidates({
+      ...(reconciledUserId ? { reconciledUserId } : {}),
       issueId: issue.id,
       agentId,
       handoffRunId,
@@ -312,7 +318,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
 
     if (!canOverlapMilestoneNotify) await store.notifyRunMilestones(issue.id);
-    const responsibleUserId = responsibleUserRes.value;
+    const responsibleUserId = reconciledUserId ?? responsibleUserRes.value;
     const sessionIdBefore = sessionBeforeRes.value;
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
     // Fork: bind to the actual receipt. A later wake copying context has no such authority.

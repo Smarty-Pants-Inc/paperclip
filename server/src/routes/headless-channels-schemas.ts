@@ -67,7 +67,9 @@ import {
   type ActivityPublication,
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { advanceTaskMonitors } from "../services/issue-monitor-wake-when.fork.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
+import { settingsForNewHolder } from "../services/main-agent-task-settings.fork.js";
 import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
@@ -121,6 +123,7 @@ import {
   listCompanySchemas,
   validateSchemaBlocks,
 } from "../services/headless-schemas.js";
+import { questionChoices } from "../services/written-question.fork.js";
 
 function toStringArray(val: unknown): string[] {
   if (val === undefined || val === null) return [];
@@ -161,21 +164,7 @@ function mapInteractionRowToView(
     row.summary ??
     (typeof payload.prompt === "string" ? payload.prompt : "");
 
-  let choices: string[] | undefined;
-  if (Array.isArray(payload.questions) && payload.questions.length > 0) {
-    const firstQ = payload.questions[0] as Record<string, unknown> | undefined;
-    if (firstQ && Array.isArray(firstQ.options)) {
-      choices = firstQ.options
-        .map((opt) =>
-          typeof opt === "string"
-            ? opt
-            : typeof (opt as { label?: unknown })?.label === "string"
-              ? (opt as { label: string }).label
-              : null,
-        )
-        .filter((x): x is string => Boolean(x));
-    }
-  }
+  const choices = questionChoices(payload);
 
   return {
     id: row.id,
@@ -184,7 +173,7 @@ function mapInteractionRowToView(
     kind,
     status,
     prompt,
-    ...(choices && choices.length > 0 ? { choices } : {}),
+    ...(choices ? { choices } : {}),
     resolverPolicy,
     continuationPolicy: row.continuationPolicy,
     answer:
@@ -1227,6 +1216,7 @@ export function headlessChannelsSchemasRoutes(
         }
         if (nextAssigneeAgentId !== undefined) {
           updates.assigneeAgentId = nextAssigneeAgentId;
+          Object.assign(updates, await settingsForNewHolder(tx, { task: locked, agentId: nextAssigneeAgentId, actor }));
         }
         if (typeof b.title === "string" && b.title.trim()) {
           updates.title = b.title.trim();
@@ -1248,6 +1238,8 @@ export function headlessChannelsSchemasRoutes(
           .set(updates)
           .where(eq(issues.id, locked.id))
           .returning();
+
+        if (statusChanging && saved) await advanceTaskMonitors(tx, saved);
 
         // A private project makes this channel-bearing task private; its former open channel path is withdrawn.
         // Fork: so is a replaced title.

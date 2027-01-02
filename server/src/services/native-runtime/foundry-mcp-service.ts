@@ -216,6 +216,9 @@ async function buildFoundryRecordActor(
   };
 }
 
+/** Fork: also what a private task answers to whoever can't open it. */
+const TASK_NOT_FOUND = "Task not found within this company scope";
+
 async function assertFoundryIssueAccess(
   db: Db,
   grant: FoundryRunMcpGrant,
@@ -233,9 +236,10 @@ async function assertFoundryIssueAccess(
   },
   action: "issue:read" | "issue:comment" | "issue:mutate",
 ): Promise<void> {
-  const decision = await authorizationService(db).decide({
+  // Fork: reading is asked first. "issue:comment" and "issue:mutate" don't know which task is private.
+  const ask = (asked: typeof action) => authorizationService(db).decide({
     actor: buildFoundryAgentAuthActor(grant),
-    action,
+    action: asked,
     resource: {
       type: "issue",
       companyId: issue.companyId,
@@ -257,6 +261,9 @@ async function assertFoundryIssueAccess(
       assigneeUserId: issue.assigneeUserId ?? null,
     },
   });
+  let decision = await ask("issue:read");
+  if (decision.allowed && action !== "issue:read") decision = await ask(action);
+  if (["deny_issue_private", "deny_dashboard_conversation_private"].includes(decision.reason)) throw new Error(TASK_NOT_FOUND);
   if (!decision.allowed) {
     throw forbidden(
       decision.explanation ||
@@ -368,7 +375,7 @@ async function resolveCompanyIssueOrThrow(
   }
   const issue = await issuesSvc.getById(targetRef);
   if (!issue || issue.companyId !== grant.companyId) {
-    throw new Error("Task not found within this company scope");
+    throw new Error(TASK_NOT_FOUND);
   }
   if (keyScope.kind === "skill_test" && issue.id !== keyScope.issueId) {
     throw forbidden(

@@ -31,6 +31,7 @@ import { responsibilitiesDisabledError } from "../services/responsibilities-disa
 import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
+import { withoutUnreadableTasks } from "./task-reader-gate.fork.js";
 import { badRequest, forbidden, unauthorized, unprocessable, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -227,11 +228,11 @@ export function routineRoutes(
     const listFilters = { ...filters, ownerUserId, ...(q ? { query: q } : {}), ...(unfiled === "true" ? { unfiled: true } : {}) };
     if (view === "autocomplete") {
       const result = await svc.listAutocomplete(companyId, listFilters);
-      res.json(result);
+      res.json(await withoutUnreadableTasks(db, req, result));
       return;
     }
     const result = await svc.list(companyId, { ...listFilters, ...(view ? { view } : {}) });
-    res.json(result);
+    res.json(await withoutUnreadableTasks(db, req, result));
   });
 
   router.post("/companies/:companyId/routines", validate(createRoutineSchema), async (req, res) => {
@@ -287,7 +288,7 @@ export function routineRoutes(
         svc.hydrateDetail(routine),
         canChangeResponsibleUser(req, routine.companyId),
       ]);
-      res.json({ ...detail, canChangeResponsibleUser: allowedToChangeResponsibleUser });
+      res.json({ ...await withoutUnreadableTasks(db, req, detail), canChangeResponsibleUser: allowedToChangeResponsibleUser });
       return;
     }
     const detail = await getAccessibleResource(req, res, svc.getDetail(id), "Routine not found");
@@ -715,7 +716,7 @@ export function routineRoutes(
     if (!routine) return;
     const limit = Number(req.query.limit ?? 50);
     const result = await svc.listRunsForRoutine(routine, Number.isFinite(limit) ? limit : 50);
-    res.json(result);
+    res.json(await withoutUnreadableTasks(db, req, result));
   });
 
   router.post("/routines/:id/triggers", validate(createRoutineTriggerSchema), async (req, res) => {
