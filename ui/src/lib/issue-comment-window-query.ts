@@ -6,7 +6,15 @@ import { isRestoredSavedRead } from "./persisted-query-cache";
 import { queryKeys } from "./queryKeys";
 
 export function mergeWindowComments(...windows: readonly IssueComment[][]): IssueComment[] {
-  return [...new Map(windows.flat().map((comment) => [comment.id, comment])).values()]
+  const byId = new Map<string, IssueComment>();
+  for (const rows of windows) {
+    for (const comment of rows) {
+      // An older page or local acknowledgement must not undo a confirmed deletion.
+      if (!comment.deletedAt && byId.get(comment.id)?.deletedAt) continue;
+      byId.set(comment.id, comment);
+    }
+  }
+  return [...byId.values()]
     .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() || a.id.localeCompare(b.id));
 }
 

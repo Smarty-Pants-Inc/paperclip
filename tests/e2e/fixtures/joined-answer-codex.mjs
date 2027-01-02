@@ -26,6 +26,7 @@ export function run(dir, { first, second, mode }) {
     }
     take();
   };
+  const save = taskId => call("comment_on_task", { taskId, body: second });
   const finish = () => call("paperclip_finish", {
     schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: mode === "same" ? first : second,
     continuation: { kind: "response_wake", idempotencyKey: "next-message", summary: "Wait for the next message." },
@@ -39,7 +40,7 @@ export function run(dir, { first, second, mode }) {
     if (!method) {
       if (result?.success === false) writeFileSync(join(dir, "refused"), id);
       if (id === "paperclip_finish") done();
-      if (id === "comment_on_task") finish();
+      if (id === "comment_on_task" && mode !== "link") finish();
     } else if (method === "initialize") reply({ user: { sessionId: threadId } });
     else if (method === "thread/start" || method === "thread/resume") {
       threadId = params.threadId ?? threadId;
@@ -56,7 +57,11 @@ export function run(dir, { first, second, mode }) {
       // the original run have finished: a second authoring of the first answer would mask a UI bug.
       if (existsSync(join(dir, "input"))) after("read", () => { answer("Follow-up received."); done(); });
       else if (mode === "only") finish();
-      else answer(first);
+      else if (mode === "persisted") after("task", save);
+      else {
+        answer(first);
+        if (mode === "link") after("task", save);
+      }
     } else if (method === "turn/steer") {
       reply({ accepted: true });
       // Like the messages-in-a-row driver, use the actual comment id (not sent by the Codex facade).
@@ -65,7 +70,7 @@ export function run(dir, { first, second, mode }) {
         hear(input);
         if (mode === "twice") { answer(first, [input]); done(); }
         else if (mode === "silent") done();
-        else if (mode === "saved" || mode === "late") call("comment_on_task", { taskId, body: second });
+        else if (["saved", "late", "deleted"].includes(mode)) save(taskId);
         else finish();
       });
     } else if (id != null) reply({});

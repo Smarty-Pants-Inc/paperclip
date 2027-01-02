@@ -7,7 +7,7 @@ import { json } from "./agent-chat.shared";
 // One fresh company, agent and thread per case on the placement server. Only the model is scripted.
 const first = "The gate opens at nine.";
 const question = "What about the garden?";
-const second = "The garden opens at noon.";
+const garden = "The garden opens at noon.";
 const root = process.env.PAPERCLIP_PLACEMENT_DIR!;
 type Comment = { body: string; id: string };
 type Run = { runId: string; status: string };
@@ -22,11 +22,13 @@ test.beforeAll(async ({ request }) => {
 
 for (const width of [1440, 390]) for (const surface of ["task", "chat"]) {
   const chat = surface === "chat";
-  for (const mode of chat ? ["different", "same", "silent", "twice"] : ["different", "same", "only", "saved", "late"]) {
+  for (const mode of chat ? ["different", "same", "silent", "twice"] : ["different", "same", "only", "saved", "late", "link", "deleted", "persisted"]) {
     test(`${surface} / ${mode} / ${width}`, async ({ page, request }, info) => {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
       const dir = info.outputPath("provider");
       mkdirSync(dir, { recursive: true });
+      const second = mode === "link" ? "See [opening hours](https://paperclip.local/PAP/issues/PAP-1) for the gate." : garden;
+      const single = mode === "only" || mode === "persisted";
       writeFileSync(join(dir, "answer.json"), JSON.stringify({ first, second, mode }));
       writeFileSync(join(root, "current"), dir);
       const post = async (url: string, data: object) => json(await request.post(url, { data }));
@@ -41,6 +43,8 @@ for (const width of [1440, 390]) for (const surface of ["task", "chat"]) {
       const issue = chat ? await post(base + "/chats/" + agent.id, {})
         : await post(base + "/issues", { title, status: "todo", assigneeAgentId: agent.id });
       const api = `/api/issues/${issue.id}`;
+      writeFileSync(join(dir, "task.tmp"), issue.id);
+      renameSync(join(dir, "task.tmp"), join(dir, "task"));
       const comments = async (): Promise<Comment[]> => json(await request.get(api + "/comments"));
       const runs = async (): Promise<Run[]> => json(await request.get(api + "/runs"));
       const send = async (body: string) => {
@@ -57,8 +61,11 @@ for (const width of [1440, 390]) for (const surface of ["task", "chat"]) {
       const gate = Promise.withResolvers<void>();
       let input: string | undefined;
       try {
-        if (mode !== "only") {
+        if (!single) {
           await expect(feed.getByText(first).first()).toBeVisible({ timeout: 45_000 });
+          if (mode === "link") {
+            await expect(feed.locator("a").filter({ hasText: "opening hours" })).toHaveAttribute("href", "/PAP/issues/PAP-1");
+          }
           await send(question);
           const joined = async () => (await comments()).find(c => c.body === question);
           await expect.poll(async () => (await joined())?.id).toBeTruthy();
@@ -80,21 +87,27 @@ for (const width of [1440, 390]) for (const surface of ["task", "chat"]) {
         const items = entries.flatMap(e => e.payload?.prpEvent ?? []);
         const completed = items.filter(i => i.eventType === "item.completed");
         const finals = completed.filter(i => i.payload.kind === "agentMessage" && i.payload.channel === "final");
-        expect(finals).toHaveLength(mode === "only" ? 0 : mode === "twice" ? 2 : 1);
+        expect(finals).toHaveLength(single ? 0 : mode === "twice" ? 2 : 1);
         if (input) expect(completed.findIndex(i => i.itemId?.endsWith(":input:" + input))).toBeGreaterThan(completed.indexOf(finals[0]!));
         if (mode !== "silent" && mode !== "twice") {
           expect(items.find(i => i.eventType === "run.result.accepted")?.payload.result)
             .toMatchObject({ summary: mode === "same" ? first : second, continuation: { kind: "response_wake" } });
         }
-        const saved = (await comments()).filter(c => c.body === second);
+        const saved = (await comments()).filter(c => c.body === second.replace("https://paperclip.local/", "/"));
         if (mode === "different") expect(saved).toHaveLength(0);
-        if (mode === "saved" || mode === "late") expect(saved).toHaveLength(1);
-        const expected = mode === "only" ? [second] : [first, question, ...(mode === "twice" ? [first] :
-          ["different", "saved", "late"].includes(mode) ? [second] : [])];
-        const check = async (step: string) => {
+        const hasSaved = ["saved", "late", "link", "deleted", "persisted"].includes(mode);
+        if (hasSaved) expect(saved).toHaveLength(1);
+        const linkText = "See opening hours for the gate.";
+        const expected = single ? [second] : mode === "link" ? [first, linkText, question] :
+          [first, question, ...(mode === "twice" ? [first] :
+            ["different", "saved", "late", "deleted"].includes(mode) ? [second] : [])];
+        const check = async (step: string, order = expected) => {
           await expect(feed).toBeVisible();
           await expect.poll(async () => (await feed.innerText()).split("\n").map(s => s.trim()).filter(s =>
-            [first, question, second].includes(s)), { message: step, timeout: 20_000 }).toEqual(expected);
+            [first, question, second, linkText].includes(s)), { message: step, timeout: 20_000 }).toEqual(order);
+          if (mode === "link") {
+            await expect(feed.locator("a").filter({ hasText: "opening hours" })).toHaveAttribute("href", "/PAP/issues/PAP-1");
+          }
           await page.screenshot({ path: info.outputPath(step + ".png") });
         };
         if (mode === "late") {
@@ -102,10 +115,28 @@ for (const width of [1440, 390]) for (const surface of ["task", "chat"]) {
           await expect(page.locator("#comment-" + saved[0]!.id)).toHaveCount(0);
           gate.resolve();
         }
-        if (mode === "saved" || mode === "late") await expect(page.locator("#comment-" + saved[0]!.id)).toBeVisible();
+        if (hasSaved) await expect(page.locator("#comment-" + saved[0]!.id)).toBeVisible();
         await check("ended");
+        if (mode === "deleted") {
+          await json(await request.patch(api, { data: { status: "done" } }));
+          await expect(page.getByRole("button", { name: "Change status (current: Done)" }).first()).toBeVisible();
+          await check("closed");
+          // Only the synthetic author can delete its reply. Keep its test credentials out of browser traces.
+          const origin = new URL(page.url()).origin;
+          const author = await fetch(origin + "/api/agents/" + agent.id + "/keys", {
+            method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "test" }),
+          });
+          expect(author.ok).toBe(true);
+          const deleted = await fetch(origin + api + "/comments/" + saved[0]!.id, {
+            method: "DELETE", headers: { authorization: "Bearer " + (await author.json()).token, "x-paperclip-run-id": runId },
+          });
+          expect(deleted.ok).toBe(true);
+          await expect(page.locator("#comment-" + saved[0]!.id)).toHaveCount(0);
+          await check("deleted", [first, question]);
+        }
         await page.reload();
-        await check("reload");
+        await check("reload", mode === "deleted" ? [first, question] : expected);
+        if (mode === "persisted") await expect(page.locator("#comment-" + saved[0]!.id)).toBeVisible();
       } finally {
         gate.resolve();
         writeFileSync(join(dir, "read"), "");

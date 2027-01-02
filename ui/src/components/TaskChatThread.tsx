@@ -4763,8 +4763,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         }
         return finals;
       });
-      const runFinals = segmentFinals.flat();
-      const answerMatches = matchRunAnswers(runFinals,
+      const answerMatches = matchRunAnswers(segmentFinals.flat(),
         runSavedComments(source.id, answerCommentsByRun.get(source.id) ?? [], meta?.resultJson, nativeReplyKeysByCommentId),
         companyPrefix);
       const replyByItem = new Map<string, typeof projectedComments[number]>();
@@ -4876,12 +4875,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // The presentation comment may belong to an earlier input. In an empty last slot
           // use the accepted answer, unless this very text already has a final or saved row.
           // Real finals above keep their own occurrences, even when the words are identical.
-          if (!lastSegment) return undefined;
-          const text = normalizedMessageText(sourceAcceptedResponseWake.summary);
-          if (runFinals.some(item => normalizedMessageText(item.text) === text) ||
-              sourceReplies.some(comment => !progressCommentIds.has(comment.id) && normalizedMessageText(comment.body) === text)) {
-            return undefined;
-          }
+          if (!lastSegment || answerMatches.coversFallback(sourceAcceptedResponseWake.summary,
+            sourceAcceptedResponseWake.acceptedResponseWake?.sourceEventId)) return undefined;
           return paperclipRunnerFinalResponse(parsedSource, { runId: source.id, agentName: meta?.agentName });
         }
         if (sourceYielded) {
@@ -4933,6 +4928,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const finalEntry = segment.entries.findLast(entry => entry.kind === "assistant" && entry.channel === "final");
         // A committed reply is complete even if event history still has its partial stream.
         const savedFinal = finalResponse && messageItemsById.has(finalResponse.id);
+        // A turn can publish its earlier final only at completion, after the next question.
+        // Keep the matched reply in its authored slot, without moving unrelated tool comments.
+        const earlierFinal = sourceAcceptedResponseWake && savedFinal && segmentIndex < lastPopulatedSegmentIndex &&
+          segmentFinals[segmentIndex]!.some(item => answerMatches.commentByFinal.get(item.key) === finalResponse.id);
         const finalStreaming = finalEntry?.kind === "assistant" && finalEntry.delta === true && !savedFinal;
         const runningTool = parsed.some(item => item.kind === "tool" &&
           (item.status === "in_progress" || item.status === "pending"));
@@ -5124,7 +5123,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               // A Stop ends the turn where it already stands: its reply never moves the turn below later items.
               // The turn sorts by its saved reply whether or not its transcript is loaded, so a reload draws
               // the same order as the open page.
-              savedFinal && !personStopped && !replyPlacementByCommentId.has(finalResponse.id)
+              savedFinal && !earlierFinal && !personStopped && !replyPlacementByCommentId.has(finalResponse.id)
                 ? beforeNextRunInput(source.id, toMs(finalResponse.createdAtIso)) : 0)
             : segment.startMs,
         });
