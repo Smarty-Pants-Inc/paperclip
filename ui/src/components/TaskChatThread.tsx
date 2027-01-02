@@ -4794,8 +4794,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         if (!conversationMode && timelineAnchors.length === 0 && responseWakeForSavedReply &&
             final && finalEntry?.kind === "assistant" && finalEntry.channel === "final" && !finalEntry.delta && meta?.agentId) {
           const summary = responseWakeForSavedReply.summary.trim();
-          // The writer does not append a summary already present in the final.
-          if (!normalizedMessageText(final.text).includes(normalizedMessageText(summary))) {
+          // Match closingParts: only a whole, whitespace-delimited summary is already in the final.
+          if (!` ${normalizedMessageText(final.text)} `.includes(` ${normalizedMessageText(summary)} `)) {
             const body = `${final.text.trim()}\n\n${summary}`;
             const candidates = sourceReplies.filter(comment => comment.createdByRunId === source.id &&
               comment.authorAgentId === meta.agentId && !comment.presentation && !comment.clientRequestId &&

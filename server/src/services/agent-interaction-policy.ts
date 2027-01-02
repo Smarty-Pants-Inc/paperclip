@@ -1,5 +1,5 @@
 import { agents, companyMemberships, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
-import { extractAgentMentionIds, isUuidLike, type AgentInteractionPermissionKey } from "@paperclipai/shared";
+import { extractAgentMentionIds, isUuidLike, unlinkAgentMentions, type AgentInteractionPermissionKey } from "@paperclipai/shared";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { forbidden, notFound } from "../errors.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -210,6 +210,25 @@ export async function agentInteractionDenial(
     if (result) return result;
   }
   return null;
+}
+
+/** These texts as the agent may post them on the task: a mention that a switch refuses becomes the plain name, an allowed
+ * one keeps its link. Null if the comment itself is refused. With `lock`, a comment of such a text in the same
+ * transaction cannot be refused any more. */
+export async function withoutRefusedMentions(
+  db: Db | DbTransaction,
+  input: { companyId: string; issueId: string; actorAgentId: string; lock?: boolean },
+  texts: readonly string[],
+): Promise<string[] | null> {
+  let allowed = [...texts];
+  for (;;) {
+    const denial = await agentInteractionDenial(db, { ...input, operation: "comment", texts: allowed });
+    if (!denial) return allowed;
+    const target = denial.operation === "mention" ? denial.targetAgentId : null;
+    const next = target ? allowed.map(text => unlinkAgentMentions(text, target)) : allowed;
+    if (next.every((text, index) => text === allowed[index])) return null;
+    allowed = next;
+  }
 }
 
 export async function assertAgentInteraction(db: Db | DbTransaction, input: AgentInteractionInput): Promise<void> {

@@ -245,6 +245,11 @@ latest decision and no user comment arrived after the run started. A comment,
 an interaction answer or a status change by someone else wakes the agent through
 its normal path.
 
+When such a turn goes on with a person's message after a lost or stopped turn
+(a recovery, a later attempt or that person's own Retry), the same transaction
+saves its answer as the agent's comment, and the task is unread for the person.
+This is a reply only: it changes neither the wait nor who may wake the agent.
+
 Declared continuations that do enqueue a wake (`issue_status_changed` with a
 `continuationKind`) are throttle candidates in the issue rewake throttle. After
 two consecutive successful runs with no issue-visible progress, the wake waits

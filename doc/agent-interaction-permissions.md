@@ -55,6 +55,9 @@ are mentions; an ordinary name in prose is not. Allowed mentions retain their
 existing context-link behavior and do not start execution or forward messages.
 New or changed mention-bearing text is checked; unrelated edits do not rescan
 untouched history. Delegated reports have no automatic exception.
+An agent's closing question is the one text that is changed instead: when it ends
+a turn to wait for a person, a denied mention is saved as the plain name, so the
+question and the wait stand.
 
 Task edits include instructions, status, assignment, hierarchy, dependencies,
 execution policy, documents, attachments, work products, and feedback results.

@@ -224,6 +224,12 @@ export function extractAgentMentionIds(markdown: string): string[] {
   return [...ids];
 }
 
+/** The text with the links to this agent replaced by their label: `[@Ada](agent://…)` becomes `@Ada`. Finds the same links as extractAgentMentionIds. */
+export function unlinkAgentMentions(markdown: string, agentId: string): string {
+  return markdown.replace(new RegExp(AGENT_MENTION_LINK_RE), (link, href: string) =>
+    parseAgentMentionHref(href)?.agentId === agentId ? link.slice(1, link.indexOf("]")) : link);
+}
+
 export function extractUserMentionIds(markdown: string): string[] {
   if (!markdown) return [];
   const ids = new Set<string>();

@@ -121,6 +121,7 @@ import { beginRunPhase, measureRunPhase, withRunResponsePresentationTiming } fro
 import {
   readNativeBoardResponseWaitOrigin,
   readNativeBoardResponseWaitSource,
+  resolveRunResponse,
 } from "./native-board-response-wait.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report.js";
@@ -1528,7 +1529,7 @@ async function recoverCommittedNativeChatResponseInScope(
         const preferredText = externalChatTaskReply || externalChatBlockedReply
           ? resolveHeartbeatRunResponse({ ...responseInput, existingComment: null, preferFinalResponseOverExistingComment: true }).sourceText
           : null;
-        const resolved = resolveHeartbeatRunResponse({
+        const resolved = await resolveRunResponse(tx, { ...input, agentId: run.agentId }, decision.reasonCode, {
           ...responseInput,
           preferFinalResponseOverExistingComment: Boolean(preferredText) &&
             existingComment?.body.trim() !== preferredText?.trim(),
@@ -1599,17 +1600,18 @@ async function recoverCommittedNativeChatResponseInScope(
           }).where(eq(heartbeatRuns.id, run.id));
           return false;
         }
-        if (conversation && resolved.decision.commentAction === "none") {
+        if ((conversation || boardResponseTaskReply) && resolved.decision.commentAction === "none") {
           // The turn's own question or confirmation card presents it, as on
-          // the live path. Record that decision once so the turn settles and
-          // leaves the pending presentation set.
+          // the live path. Or an earlier run already shows a task's answer.
+          // Record that decision once so the turn settles and leaves the
+          // pending presentation set.
           await tx.update(heartbeatRuns).set({
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
               presentationDecision: { ...resolved.decision,
-                reasonCodes: [...resolved.decision.reasonCodes, "committed_conversation_interaction_presented"] },
+                reasonCodes: [...resolved.decision.reasonCodes, conversation ? "committed_conversation_interaction_presented" : "committed_task_response_already_shown"] },
             })}::jsonb`, updatedAt: new Date(),
           }).where(eq(heartbeatRuns.id, run.id));
-          settledWithoutReply = true;
+          settledWithoutReply = conversation;
           return false;
         }
         if (!resolved.text || resolved.decision.commentAction !== "create" || await tooLateToPost()) return false;
