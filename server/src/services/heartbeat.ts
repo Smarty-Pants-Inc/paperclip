@@ -3909,7 +3909,7 @@ export function heartbeatService(
       // completion contract built from the wake's comments.
       if (issueRef) {
         await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
-          identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+          identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0), identityRedactor.aiAddresses);
         // Ours: an answer whose id holds a value this environment just resolved to is left out now (withheld-answers.ts),
         // as the task context leaves out one registered before, rather than refusing the run here.
         ({ continuation: executionContinuation, wakePayload: paperclipWakePayload } = await withholdAfterEnvironment(db,

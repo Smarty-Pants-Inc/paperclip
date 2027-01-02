@@ -15,6 +15,7 @@ import { type Db, aiProviderDefaults, companySecrets, connectionGrants, environm
 import {
   AI_CONNECTION_CAPABILITIES,
   aiConnectionMetadataSchema,
+  aiRoutingBaseUrl,
   aiRoutingHarness,
   parseMicrosoftFoundryProjectEndpoint,
   supportsYouComInference,
@@ -953,6 +954,9 @@ export async function prepareManagedAiRuntime(
         managedAiConnection: { ...attribution, identity, sessionIdentity },
       },
       attribution,
+      // Fork: the connection's own saved address, as the run is given it. One that was made for this run (by a plugin, or a proxy
+      // of the server) can carry a credential and is not named here.
+      ...(routing && effectiveRouting === routing ? { address: aiRoutingBaseUrl(routing, harness) } : {}),
       accountName: selection.connection.name,
       accountOwnerUserId: selection.grant.subjectUserId,
       // An organization grant: the company's own account. Its identity still names the responsible person, as on

@@ -96,6 +96,8 @@ export function runSecretRedactionVersionSql() {
 type RegistryEntry = {
   fingerprintSha256: string;
   material: StoredSecretVersionMaterial;
+  /** Fork: the run registered the value as the address of its AI connection. Without this, it is a secret. */
+  aiAddress?: true;
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -112,7 +114,7 @@ function registryEntries(contextSnapshot: unknown, key = REGISTRY_KEY): Registry
     const entry = asRecord(value);
     const material = asRecord(entry?.material);
     return typeof entry?.fingerprintSha256 === "string" && material
-      ? [{ fingerprintSha256: entry.fingerprintSha256, material }]
+      ? [{ fingerprintSha256: entry.fingerprintSha256, material, ...(entry.aiAddress === true ? { aiAddress: true as const } : {}) }]
       : [];
   });
 }
@@ -305,8 +307,25 @@ async function scrubRunTaskTitles(
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function registerEncryptedValues(db: Db, key: string, companyId: string, runId: string, values: readonly string[], scrubTitles = true) {
+/**
+ * Fork: the entries to add to a run's `entries`, so that these values are registered. `aiAddresses` are those which the caller has
+ * only as the address of the run's AI connection: their entry says so. A value that has such an entry, and now comes as a secret,
+ * gets a second one that doesn't. An entry is never changed, so one from before there was this mark stays a secret's.
+ */
+async function entriesToAdd(entries: readonly RegistryEntry[], fingerprints: ReadonlyMap<string, string>, aiAddresses: readonly string[]) {
   const provider = getSecretProvider("local_encrypted");
+  const added: RegistryEntry[] = [];
+  for (const [fingerprintSha256, value] of fingerprints) {
+    const aiAddress = aiAddresses.includes(value);
+    if (entries.some((entry) => entry.fingerprintSha256 === fingerprintSha256 && (aiAddress || !entry.aiAddress))) continue;
+    const { material } = await provider.createSecret({ value });
+    added.push({ fingerprintSha256, material, ...(aiAddress ? { aiAddress } : {}) });
+  }
+  return added;
+}
+
+async function registerEncryptedValues(db: Db, key: string, companyId: string, runId: string, values: readonly string[], scrubTitles = true,
+  aiAddresses: readonly string[] = []) {
   const fingerprints = new Map(values.filter(Boolean).map((value) =>
     [createHash("sha256").update(value).digest("hex"), value] as const));
   if (fingerprints.size === 0) return;
@@ -319,13 +338,7 @@ async function registerEncryptedValues(db: Db, key: string, companyId: string, r
       .then((rows) => rows[0] ?? null);
     if (!row) throw new Error("Heartbeat run redaction registration failed");
     scrubTarget = row;
-    const registered = new Set(registryEntries(row.contextSnapshot, key).map((entry) => entry.fingerprintSha256));
-    const added: RegistryEntry[] = [];
-    for (const [fingerprintSha256, value] of fingerprints) {
-      if (registered.has(fingerprintSha256)) continue;
-      const prepared = await provider.createSecret({ value });
-      added.push({ fingerprintSha256, material: prepared.material });
-    }
+    const added = await entriesToAdd(registryEntries(row.contextSnapshot, key), fingerprints, aiAddresses);
     if (added.length === 0) return;
     const contextSnapshot = asRecord(row.contextSnapshot) ?? {};
     const currentEntries = Array.isArray(contextSnapshot[key])
@@ -370,10 +383,11 @@ export function createRunOutputSecretStore(db: Db) {
       .map((entry) => provider.resolveVersion({ material: entry.material, externalRef: null })));
   };
   return {
-    registerAll: (companyId: string, runId: string, values: readonly string[]) =>
-      registerEncryptedValues(db, OUTPUT_SECRET_KEY, companyId, runId, values),
+    /** `aiAddresses`: those of the values that are only the address of the run's AI connection (entriesToAdd). */
+    registerAll: (companyId: string, runId: string, values: readonly string[], aiAddresses: readonly string[] = []) =>
+      registerEncryptedValues(db, OUTPUT_SECRET_KEY, companyId, runId, values, true, aiAddresses),
     valuesForRun,
-    registerAndResolveAll: async (companyId: string, runId: string, values: readonly string[]) => {
+    registerAndResolveAll: async (companyId: string, runId: string, values: readonly string[], aiAddresses: readonly string[] = []) => {
       const fingerprints = new Map(values.filter(Boolean).map((value) =>
         [createHash("sha256").update(value).digest("hex"), value] as const));
       if (fingerprints.size === 0) return valuesForRun(companyId, runId);
@@ -386,14 +400,8 @@ export function createRunOutputSecretStore(db: Db) {
           .then((rows) => rows[0] ?? null);
         if (!row) throw new Error("Heartbeat run redaction registration failed");
         const existingEntries = registryEntries(row.contextSnapshot, OUTPUT_SECRET_KEY);
-        const registered = new Set(existingEntries.map((entry) => entry.fingerprintSha256));
         priorEntries = existingEntries.filter((entry) => !fingerprints.has(entry.fingerprintSha256));
-        const added: RegistryEntry[] = [];
-        for (const [fingerprintSha256, value] of fingerprints) {
-          if (registered.has(fingerprintSha256)) continue;
-          const prepared = await provider.createSecret({ value });
-          added.push({ fingerprintSha256, material: prepared.material });
-        }
+        const added = await entriesToAdd(existingEntries, fingerprints, aiAddresses);
         if (added.length === 0) return;
         const contextSnapshot = asRecord(row.contextSnapshot) ?? {};
         const currentEntries = Array.isArray(contextSnapshot[OUTPUT_SECRET_KEY])
@@ -497,6 +505,22 @@ export async function registeredSecretValuesForRuns(db: Db, companyId: string, r
     out.set(row.id, [...new Set(values)].sort((left, right) => right.length - left.length));
   }
   return out;
+}
+
+/**
+ * Fork: the values registered for these runs under both registries, and those of them that the runs have only as the address of an
+ * AI connection: no entry of any of the runs has such a value as a secret. A malformed registry fails the read.
+ */
+export async function registeredValuesAndAiAddresses(db: Db, companyId: string, runIds: readonly string[]): Promise<{ values: string[]; aiAddresses: string[] }> {
+  if (!runIds.length) return { values: [], aiAddresses: [] };
+  const entries = (await readBothRegistries(db, companyId, [...new Set(runIds)])).flatMap((row) => row.entries);
+  const resolve = resolveEntries(), values = new Set<string>(), secrets = new Set<string>();
+  await Promise.all(entries.map(async (entry) => {
+    const value = await resolve(entry);
+    values.add(value);
+    if (!entry.aiAddress) secrets.add(value);
+  }));
+  return { values: [...values], aiAddresses: [...values].filter((value) => !secrets.has(value)) };
 }
 
 export type PreloadedRunRedactionRow = {

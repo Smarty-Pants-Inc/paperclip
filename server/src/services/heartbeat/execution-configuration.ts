@@ -20,6 +20,7 @@ import { permittedWorkingFolderConfig } from "../managed-sandbox-host-floor.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
+import { addManagedAiValues } from "../ai-connection-host-names.fork.js";
 import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-policy.js";
@@ -449,7 +450,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           // configuration), so the gateway's stored summary of each call masks them as well.
           await source.aiValues;
           await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
-            identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+            identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0), identityRedactor.aiAddresses);
           await source.identityReady();
           const masks = await masksNow();
           // Masked in GitHub's answer before the gateway validates or stores it, so whole values are masked before
@@ -629,7 +630,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           ...(preservedSkillSync !== undefined ? { paperclipSkillSync: preservedSkillSync } : {}),
         };
         for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
-        identityRedactor.addSecretValues(secretEnvironmentValues(cached.resolvedConfig.env, secretKeys));
+        addManagedAiValues(identityRedactor, cached.resolvedConfig.env, secretKeys, managedAiRuntime.address);
         context.aiConnection = {
           ...managedAiRuntime.attribution,
           accountName: managedAiRuntime.accountName,
@@ -1107,7 +1108,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       }
       Object.assign(resolvedConfig, managedAiRuntime.config);
     for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
-    identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
+    addManagedAiValues(identityRedactor, resolvedConfig.env, secretKeys, managedAiRuntime.address);
     context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
     aiConnectionSnapshotPatch = {
       aiConnection: context.aiConnection,

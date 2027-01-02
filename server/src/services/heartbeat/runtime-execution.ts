@@ -727,7 +727,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   // Without them the output is withheld, never written raw.
   const addRunToolSecrets = async () => {
     try {
-      identityRedactor.addSecretValues(await createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id));
+      identityRedactor.addRegisteredValues(await createRunOutputSecretStore(db).valuesForRun(run.companyId, run.id));
     } catch {
       runOutputWithheld.add(identityRedactor);
       throw new Error(WITHHELD_RUN_OUTPUT);
@@ -806,6 +806,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           run.companyId,
           run.id,
           outputSecretSources,
+          identityRedactor.aiAddresses,
         )),
         runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
           ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
@@ -835,7 +836,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       const nativeMcpServer = nativeMcpServers[0] ?? null;
       const completedGoalControl = completedGoalControlResult.value;
       if (completedGoalControl) sessionGoalControl = null;
-      identityRedactor.addSecretValues(secretValuesResult.value);
+      identityRedactor.addRegisteredValues(secretValuesResult.value);
       const stopCleanup = stopCleanupResult.value;
       // Goal checkpoints already publish their task session. Goal-less turns
       // need the same durable pointer before cleanup can delay host completion.
