@@ -1108,7 +1108,7 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     ["tries again when GitHub did not answer for the App that serves the repository, instead of refusing", "no answer"],
     ["tries again when the App's key cannot be read, and records nothing of the key store's own error", "unreadable key"],
     ["tries again when the key of an App that GitHub knows already cannot be read", "unreadable key later"],
-  ] as const)("%s", async (_label, cause, reuseLease = false) => {
+  ] as const)("%s", async (_label, cause, reuseLease: boolean = false) => {
     const seeded = await seedRun({ trust: "low" }), { companyId } = seeded;
     if (cause !== "refused") await addTwoSharedApps(seeded);
     if (cause === "no answer") {
