@@ -78,7 +78,7 @@ import { storedAssetKind } from "./tool-access/connections/stored-object-deletio
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply, reopenedReportNotice } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
-import { compileSqlTemplate, executeUnsafeSql, getUnsafeSqlClient, preparedStatement, preparedStatements, type CompiledSqlTemplate } from "./prepared-statements.js";
+import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -4501,16 +4501,6 @@ type IssueBlockerAttentionEdge = {
   /** Fork: an open child that has no `blocks` relation to this task. */
   childOnly?: boolean;
 };
-type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
-  executionWorkspaceId?: string | null;
-  issueId: string | null;
-  blockerIssueId: string;
-};
-type BlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
-  pendingFinalize: boolean;
-  /** Fork: 0 for a `blocks` relation, also when that blocker is a child. 1 for a child only. */
-  edgeKind: number;
-};
 type IssueBlockerAttentionActivePathRow = {
   issueId: string | null;
   reason?: string | null;
@@ -4578,23 +4568,16 @@ export type PreloadedBlockerAttentionFacts = {
 };
 
 export type PreloadedBlockerAttentionGraph =
-  | { status: "loaded"; edges: BlockerGraphEdgeRow[] }
+  | ({ status: "loaded" } & Awaited<ReturnType<typeof readBlockerGraph>>)
   | { status: "capped" };
 
 export type ListBlockerAttentionOptions = {
   preloaded?: PreloadedBlockerAttentionFacts;
-  /** Optional single-query recursive graph result already preloaded for `roots` in the same read pass. */
+  /** Graph preloaded for the same roots in the same read pass. */
   preloadedGraph?: PreloadedBlockerAttentionGraph;
-  /** Escape hatch to go straight to the canonical depth-by-depth BFS loop (e.g. after cap fallback or in parity tests). */
+  /** Bypass preloading and walk the frontier on demand. */
   disableRecursiveFastPath?: boolean;
 };
-
-function literalPositiveIntLimit(value: number): number {
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new RangeError(`Expected positive integer SQL limit, received ${value}`);
-  }
-  return sql.raw(String(value)) as unknown as number;
-}
 
 async function activeRunMapForIssues(
   dbOrTx: any,
@@ -5109,342 +5092,103 @@ async function listIssueBlockerAttentionMap(
   issueRows: IssueBlockerAttentionInputNode[],
   options?: ListBlockerAttentionOptions,
 ) {
-  const { attention, deferredRootIds } = await readIssueBlockerAttentionBatch(dbOrTx, companyId, issueRows, options);
-  if (deferredRootIds.size === 0 || issueRows.length < 2) return attention;
-
-  // A shared budget can cut off otherwise small trees. Retry only those roots,
-  // breadth first, so one oversized tree cannot consume all the retries.
-  const split = (rows: IssueBlockerAttentionInputNode[], deferred: Set<string>) => {
-    const unread = rows.filter(row => deferred.has(row.id));
-    return chunkList(unread, Math.max(1, Math.ceil(unread.length / 2)));
-  };
-  const pending = split(issueRows, deferredRootIds);
-  // Enough for two halves and four quarters. A shared tree may never fit.
-  const maxExtraReads = 6;
-  for (let i = 0; i < pending.length && i < maxExtraReads; i++) {
-    const rows = pending[i]!;
-    const batch = await readIssueBlockerAttentionBatch(dbOrTx, companyId, rows, {
-      ...options, preloadedGraph: undefined,
-    });
-    // Keep the original evidence for any tree we still couldn't fully read.
-    for (const [id, state] of batch.attention) {
-      if (!batch.deferredRootIds.has(id)) attention.set(id, state);
-    }
-    if (rows.length > 1 && batch.deferredRootIds.size) pending.push(...split(rows, batch.deferredRootIds));
-  }
-  return attention;
+  return (await readIssueBlockerAttentionBatch(dbOrTx, companyId, issueRows, options)).attention;
 }
 
-type RecursiveBlockerGraphEdgeRow = BlockerGraphEdgeRow & {
-  capped: boolean;
+// Both the overlapped Inbox read and the on-demand list use one breadth-first
+// walk. Page the frontier, not the roots: a common dependency enters it once.
+const BLOCKER_GRAPH_NODE_LIMIT = 32_000;
+export const BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE = BLOCKER_GRAPH_NODE_LIMIT;
+const BLOCKER_GRAPH_LINK_LIMIT = 64_000;
+
+type BlockerGraphRow = IssueBlockerAttentionNode & {
+  sources: [string, boolean][];
+  unresolved: boolean;
 };
 
-/**
- * Single-round-trip `WITH RECURSIVE` traversal of the bounded blocker graph
- * (explicit `blocks` relations + open non-hidden child tasks up to
- * `BLOCKER_ATTENTION_MAX_DEPTH`), evaluating `pendingFinalizeBlockerCondition`
- * in Postgres for `done` workspace blockers so already-finalized blockers are
- * never sent over the wire or expanded.
- *
- * Bounds both `bounded_walk` (to `remainingNodeBudget + 1`, never > 2,001 rows)
- * and `raw_edges` (to `maxEdges + 1` = 4,001 rows) BEFORE deduplication/sorting,
- * short-circuiting edge expansion and sorting to zero work whenever the walk
- * caps out. Returns `null` when capped so callers fall back to the canonical
- * depth-by-depth BFS loop with exact per-root truncation order.
- */
-type BlockerGraphBindCtx = {
-  companyId: string;
-  rootIds: string[];
-};
-
-const BLOCKER_GRAPH_COMPANY_SENTINEL = "00000000-0000-4000-8000-000000000001";
-const BLOCKER_GRAPH_ROOTS_SENTINEL = ["00000000-0000-4000-8000-000000000002"];
-const MAX_BLOCKER_GRAPH_TEMPLATES = 64;
-const blockerGraphTemplates = new Map<number, CompiledSqlTemplate<BlockerGraphBindCtx>>();
-
-function buildBlockerGraphDrizzleSql(
+async function readBlockerGraph(
+  db: { execute: <T>(query: SQL) => Promise<T[]> },
   companyId: string,
   rootIds: string[],
-  walkRowCap: number,
-  maxEdges: number,
-): SQL {
-  return sql`
-    with recursive
-    admitted_roots(id) as (
-      select unnest(${sql.param(rootIds)}::uuid[])
-    ),
-    walk(node_id, depth) as (
-      select id, 0 as depth from admitted_roots
-      union
-      select next_edge.blocker_id, w.depth + 1
-      from walk w
-      cross join lateral (
-        select blocker_id
+  knownIds = rootIds,
+) {
+  const seen = new Set(knownIds);
+  const expanded = new Set<string>();
+  const observedNodes = new Map<string, IssueBlockerAttentionNode>();
+  const edgesByIssueId = new Map<string, IssueBlockerAttentionEdge[]>();
+  const pendingFinalizeBlockerIssueIds = new Set<string>();
+  let edgeCount = 0;
+  let fetchedRows = 0;
+  let frontier = rootIds;
+  walk: for (let depth = 0; depth < BLOCKER_ATTENTION_MAX_DEPTH && frontier.length; depth++) {
+    const next: string[] = [];
+    for (const page of chunkList(frontier, BLOCKER_ATTENTION_MAX_NODES)) {
+      // Limit candidate links before grouping and checking file saves.
+      // A child with a relation counts only as an explicit dependency.
+      const rows = await db.execute<BlockerGraphRow>(sql`
+        with links as materialized (
+          select ir.related_issue_id as source, ir.issue_id as target, false as child_only
+          from ${issueRelations} ir
+          join ${issues} bi on bi.id = ir.issue_id and bi.company_id = ${companyId}
+          where ir.company_id = ${companyId} and ir.type = 'blocks'
+            and ir.related_issue_id = any(${sql.param(page)}::uuid[])
+            and ir.issue_id <> ir.related_issue_id
+            and ${explicitBlockerCandidateCondition("bi")}
+          union all
+          select child.parent_id, child.id, true
+          from ${issues} child
+          where child.company_id = ${companyId} and child.parent_id = any(${sql.param(page)}::uuid[])
+            and child.parent_id <> child.id and ${openChildBlockerCondition("child")}
+            and not exists (
+              select 1 from ${issueRelations} ir where ir.company_id = ${companyId}
+                and ir.type = 'blocks' and ir.related_issue_id = child.parent_id and ir.issue_id = child.id
+            )
+          limit ${BLOCKER_GRAPH_LINK_LIMIT - fetchedRows + 1}
+        )
+        select bi.id, bi.company_id as "companyId", bi.parent_id as "parentId",
+          bi.identifier, bi.title, bi.status, bi.execution_run_id as "executionRunId",
+          bi.assignee_agent_id as "assigneeAgentId", bi.assignee_user_id as "assigneeUserId",
+          bi.monitor_next_check_at as "monitorNextCheckAt", bi.execution_policy as "executionPolicy",
+          bi.execution_state as "executionState", grouped.sources,
+          case when bi.status = 'done' then
+            ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
+          else true end as unresolved
         from (
-          (
-            select bi.id as blocker_id
-            from ${issueRelations} ir
-            inner join ${issues} bi
-              on bi.id = ir.issue_id
-              and bi.company_id = ${companyId}::uuid
-            where ir.company_id = ${companyId}::uuid
-              and ir.type = 'blocks'
-              and ir.related_issue_id = w.node_id
-              and bi.id <> w.node_id
-              and bi.status <> 'done'
-            limit ${sql.raw(String(walkRowCap))}
-          )
-          union all
-          (
-            select child.id as blocker_id
-            from ${issues} child
-            where child.company_id = ${companyId}::uuid
-              and child.parent_id = w.node_id
-              and child.id <> w.node_id
-              and ${openChildBlockerCondition("child")}
-              and not exists (
-                select 1
-                from ${issueRelations} ir_dup
-                where ir_dup.company_id = ${companyId}::uuid
-                  and ir_dup.type = 'blocks'
-                  and ir_dup.related_issue_id = w.node_id
-                  and ir_dup.issue_id = child.id
-              )
-            limit ${sql.raw(String(walkRowCap))}
-          )
-          union all
-          (
-            select bi.id as blocker_id
-            from ${issueRelations} ir
-            inner join ${issues} bi
-              on bi.id = ir.issue_id
-              and bi.company_id = ${companyId}::uuid
-            where ir.company_id = ${companyId}::uuid
-              and ir.type = 'blocks'
-              and ir.related_issue_id = w.node_id
-              and bi.id <> w.node_id
-              and bi.status = 'done'
-              and ${isDoneBlockerPendingFinalizeSql(companyId, sql`bi.id`, sql`bi.execution_workspace_id`)}
-            limit ${sql.raw(String(walkRowCap))}
-          )
-        ) step_edges
-        limit ${sql.raw(String(walkRowCap))}
-      ) next_edge
-      where w.depth < ${sql.raw(String(BLOCKER_ATTENTION_MAX_DEPTH))}
-    ),
-    bounded_walk as materialized (
-      select node_id, depth
-      from walk
-      limit ${sql.raw(String(walkRowCap))}
-    ),
-    walk_status as materialized (
-      select (count(*) >= ${sql.raw(String(walkRowCap))}) as capped
-      from bounded_walk
-    ),
-    reachable_nodes as materialized (
-      select distinct bw.node_id
-      from bounded_walk bw
-      where not (select capped from walk_status)
-    ),
-    expandable_nodes as materialized (
-      select distinct bw.node_id
-      from bounded_walk bw
-      where bw.depth < ${sql.raw(String(BLOCKER_ATTENTION_MAX_DEPTH))}
-        and not (select capped from walk_status)
-    ),
-    bounded_raw_edges as materialized (
-      select *
-      from (
-        select
-          ir.related_issue_id as "issueId",
-          bi.id as "blockerIssueId",
-          bi.id as "id",
-          bi.company_id as "companyId",
-          bi.parent_id as "parentId",
-          bi.identifier as "identifier",
-          bi.title as "title",
-          bi.status as "status",
-          bi.execution_run_id as "executionRunId",
-          bi.execution_workspace_id as "executionWorkspaceId",
-          bi.assignee_agent_id as "assigneeAgentId",
-          bi.assignee_user_id as "assigneeUserId",
-          bi.monitor_next_check_at as "monitorNextCheckAt",
-          bi.execution_policy as "executionPolicy",
-          bi.execution_state as "executionState",
-          (bi.status = 'done') as "pendingFinalize",
-          0 as "edgeKind"
-        from expandable_nodes en
-        inner join ${issueRelations} ir
-          on ir.company_id = ${companyId}::uuid
-          and ir.type = 'blocks'
-          and ir.related_issue_id = en.node_id
-        inner join ${issues} bi
-          on bi.id = ir.issue_id
-          and bi.company_id = ${companyId}::uuid
-        inner join reachable_nodes rn
-          on rn.node_id = bi.id
-        where bi.status <> 'done'
-          or bi.execution_workspace_id is not null
-        union all
-        select
-          child.parent_id as "issueId",
-          child.id as "blockerIssueId",
-          child.id as "id",
-          child.company_id as "companyId",
-          child.parent_id as "parentId",
-          child.identifier as "identifier",
-          child.title as "title",
-          child.status as "status",
-          child.execution_run_id as "executionRunId",
-          child.execution_workspace_id as "executionWorkspaceId",
-          child.assignee_agent_id as "assigneeAgentId",
-          child.assignee_user_id as "assigneeUserId",
-          child.monitor_next_check_at as "monitorNextCheckAt",
-          child.execution_policy as "executionPolicy",
-          child.execution_state as "executionState",
-          false as "pendingFinalize",
-          1 as "edgeKind"
-        from expandable_nodes en
-        inner join ${issues} child
-          on child.company_id = ${companyId}::uuid
-          and child.parent_id = en.node_id
-          and ${openChildBlockerCondition("child")}
-      ) raw_edges
-      limit ${sql.raw(String(maxEdges + 1))}
-    ),
-    edge_status as materialized (
-      select ((select capped from walk_status) or count(*) > ${sql.raw(String(maxEdges))}) as capped
-      from bounded_raw_edges
-    ),
-    deduped_edges as (
-      select distinct on ("issueId", "blockerIssueId")
-        "issueId",
-        "blockerIssueId",
-        "id",
-        "companyId",
-        "parentId",
-        "identifier",
-        "title",
-        "status",
-        "executionRunId",
-        "executionWorkspaceId",
-        "assigneeAgentId",
-        "assigneeUserId",
-        "monitorNextCheckAt",
-        "executionPolicy",
-        "executionState",
-        "pendingFinalize",
-        "edgeKind"
-      from bounded_raw_edges
-      where not (select capped from edge_status)
-      order by "issueId", "blockerIssueId", "edgeKind" asc
-    )
-    (
-      select
-        e."issueId",
-        e."blockerIssueId",
-        e."id",
-        e."companyId",
-        e."parentId",
-        e."identifier",
-        e."title",
-        e."status",
-        e."executionRunId",
-        e."executionWorkspaceId",
-        e."assigneeAgentId",
-        e."assigneeUserId",
-        e."monitorNextCheckAt",
-        e."executionPolicy",
-        e."executionState",
-        e."pendingFinalize",
-        e."edgeKind",
-        false as "capped"
-      from deduped_edges e
-      order by e."edgeKind" asc, case when e."status" <> 'done' then 0 else 1 end, e."blockerIssueId" asc, e."issueId" asc
-    )
-    union all
-    (
-      select
-        null::uuid as "issueId",
-        null::uuid as "blockerIssueId",
-        null::uuid as "id",
-        null::uuid as "companyId",
-        null::uuid as "parentId",
-        null::text as "identifier",
-        null::text as "title",
-        null::text as "status",
-        null::uuid as "executionRunId",
-        null::uuid as "executionWorkspaceId",
-        null::uuid as "assigneeAgentId",
-        null::text as "assigneeUserId",
-        null::timestamptz as "monitorNextCheckAt",
-        null::jsonb as "executionPolicy",
-        null::jsonb as "executionState",
-        false as "pendingFinalize",
-        0 as "edgeKind",
-        true as "capped"
-      where (select capped from edge_status)
-    )
-  `;
-}
-
-function getCompiledBlockerGraphTemplate(walkRowCap: number, maxEdges: number): CompiledSqlTemplate<BlockerGraphBindCtx> {
-  let template = blockerGraphTemplates.get(walkRowCap);
-  if (!template) {
-    template = compileSqlTemplate<BlockerGraphBindCtx>(
-      buildBlockerGraphDrizzleSql(BLOCKER_GRAPH_COMPANY_SENTINEL, BLOCKER_GRAPH_ROOTS_SENTINEL, walkRowCap, maxEdges),
-      (param) => {
-        if (param === BLOCKER_GRAPH_COMPANY_SENTINEL) return (ctx) => ctx.companyId;
-        if (param === BLOCKER_GRAPH_ROOTS_SENTINEL) return (ctx) => ctx.rootIds;
-        return null;
-      },
-    );
-    if (blockerGraphTemplates.size >= MAX_BLOCKER_GRAPH_TEMPLATES) {
-      const oldest = blockerGraphTemplates.keys().next().value;
-      if (oldest !== undefined) blockerGraphTemplates.delete(oldest);
+          select target, json_agg(json_build_array(source, child_only)) as sources
+          from links group by target
+        ) grouped join ${issues} bi on bi.id = grouped.target and bi.company_id = ${companyId}
+        order by bi.status = 'done', bi.id
+      `);
+      fetchedRows += rows.reduce((sum, row) => sum + row.sources.length, 0);
+      if (fetchedRows > BLOCKER_GRAPH_LINK_LIMIT) break walk;
+      for (const id of page) expanded.add(id);
+      for (const { sources, unresolved, ...node } of rows) {
+        if (!unresolved) continue;
+        if (!seen.has(node.id)) {
+          if (seen.size >= BLOCKER_GRAPH_NODE_LIMIT) {
+            for (const [source] of sources) expanded.delete(source);
+            continue;
+          }
+          seen.add(node.id);
+          next.push(node.id);
+        }
+        if (node.status === "done") pendingFinalizeBlockerIssueIds.add(node.id);
+        observedNodes.set(node.id, node);
+        for (const [issueId, childOnly] of sources) {
+          const edges = edgesByIssueId.get(issueId) ?? [];
+          edges.push({ issueId, blockerIssueId: node.id, childOnly });
+          edgesByIssueId.set(issueId, edges);
+          edgeCount++;
+        }
+      }
     }
-    blockerGraphTemplates.set(walkRowCap, template);
+    frontier = next;
   }
-  return template;
-}
-
-async function readBlockerGraphSingleQuery(
-  dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
-  companyId: string,
-  rootIds: string[],
-  existingNodeIds?: ReadonlySet<string>,
-): Promise<BlockerGraphEdgeRow[] | null> {
-  const baseNodeCount = existingNodeIds ? existingNodeIds.size : rootIds.length;
-  if (rootIds.length === 0 || baseNodeCount >= BLOCKER_ATTENTION_MAX_NODES) return null;
-  const maxEdges = BLOCKER_ATTENTION_MAX_NODES * 2;
-  // Cap `(node_id, depth)` rows strictly to the remaining node budget plus
-  // `rootIds.length` (at most `BLOCKER_ATTENTION_MAX_NODES + 1` = 2,001 rows)
-  // so dense or cyclic graphs bail out quickly into the canonical fallback
-  // instead of re-expanding nodes across all 8 depths.
-  const remainingNodes = BLOCKER_ATTENTION_MAX_NODES - baseNodeCount;
-  const walkRowCap = Math.min(BLOCKER_ATTENTION_MAX_NODES, rootIds.length + remainingNodes) + 1;
-  const unsafeClient = getUnsafeSqlClient(dbOrTx);
-  const rows = unsafeClient
-    ? await executeUnsafeSql<RecursiveBlockerGraphEdgeRow>(
-        unsafeClient,
-        getCompiledBlockerGraphTemplate(walkRowCap, maxEdges).sql,
-        getCompiledBlockerGraphTemplate(walkRowCap, maxEdges).bind({ companyId, rootIds }),
-      )
-    : await dbOrTx.execute<RecursiveBlockerGraphEdgeRow>(
-        buildBlockerGraphDrizzleSql(companyId, rootIds, walkRowCap, maxEdges),
-      );
-  if (rows.length >= maxEdges || rows.some((row) => row.capped)) {
-    return null;
+  // Keep the explicit dependency first when choosing a sample for a card.
+  for (const edges of edgesByIssueId.values()) {
+    if (edges.length > 1) edges.sort((a, b) => Number(a.childOnly) - Number(b.childOnly));
   }
-  const distinctNodeIds = new Set<string>(existingNodeIds ?? rootIds);
-  for (const id of rootIds) distinctNodeIds.add(id);
-  for (const row of rows) {
-    distinctNodeIds.add(row.blockerIssueId);
-    if (distinctNodeIds.size >= BLOCKER_ATTENTION_MAX_NODES) {
-      return null;
-    }
-  }
-  return rows;
+  return { expanded, observedNodes, edgesByIssueId, pendingFinalizeBlockerIssueIds, edgeCount, fetchedRows };
 }
 
 export async function preloadBlockerAttentionGraph(
@@ -5452,18 +5196,11 @@ export async function preloadBlockerAttentionGraph(
   companyId: string,
   roots: ReadonlyArray<Pick<IssueBlockerAttentionInputNode, "id" | "companyId" | "status">>,
 ): Promise<PreloadedBlockerAttentionGraph | undefined> {
-  if (!dbOrTx || typeof (dbOrTx as { execute?: unknown }).execute !== "function") return undefined;
-  const blockedRootIds = roots
-    .filter((row) => row.companyId === companyId && row.status === "blocked")
-    .map((row) => row.id);
-  if (blockedRootIds.length === 0) return { status: "loaded", edges: [] };
-  if (blockedRootIds.length >= BLOCKER_ATTENTION_MAX_NODES) return { status: "capped" };
-  const edges = await readBlockerGraphSingleQuery(
-    dbOrTx as { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
-    companyId,
-    blockedRootIds,
-  );
-  return edges === null ? { status: "capped" } : { status: "loaded", edges };
+  const db = dbOrTx as Parameters<typeof readBlockerGraph>[0];
+  if (typeof db?.execute !== "function") return undefined;
+  const ids = roots.filter(row => row.companyId === companyId && row.status === "blocked")
+    .slice(0, BLOCKER_GRAPH_NODE_LIMIT).map(row => row.id);
+  return { status: "loaded", ...await readBlockerGraph(db, companyId, ids) };
 }
 
 async function readIssueBlockerAttentionBatch(
@@ -5481,18 +5218,17 @@ async function readIssueBlockerAttentionBatch(
       attentionMap.set(row.id, createIssueBlockerAttention());
     }
   }
-  const deferredRootIds = new Set<string>(roots.slice(BLOCKER_ATTENTION_MAX_NODES).map(root => root.id));
-  let edgeCount = 0, fetchedRows = 0;
-  const result = () => ({ attention: attentionMap, deferredRootIds, nodeCount: nodesById.size, edgeCount, fetchedRows });
-  if (roots.length === 0) return { attention: attentionMap, deferredRootIds, nodeCount: 0, edgeCount, fetchedRows };
-
+  const deferredRootIds = new Set(roots.slice(BLOCKER_GRAPH_NODE_LIMIT).map(root => root.id));
   const nodesById = new Map<string, IssueBlockerAttentionNode>();
-  const edgesByIssueId = new Map<string, IssueBlockerAttentionEdge[]>();
-  // Returned rows are already bounded by the residual fetch budget. Keep their
-  // positive live-work evidence even when they cannot enter the traversal graph.
-  const observedNodes = new Map<string, IssueBlockerAttentionNode>();
-  const observedChildrenByParent = new Map<string, Set<string>>();
-  const admittedRoots = roots.slice(0, BLOCKER_ATTENTION_MAX_NODES);
+  let edgeCount = 0, fetchedRows = 0;
+  const result = () => {
+    if (deferredRootIds.size) {
+      logger.warn({ count: deferredRootIds.size }, "Incomplete blocker walks; omitted from attention");
+    }
+    return { attention: attentionMap, deferredRootIds, nodeCount: nodesById.size, edgeCount, fetchedRows };
+  };
+  if (roots.length === 0) return result();
+  const admittedRoots = roots.slice(0, BLOCKER_GRAPH_NODE_LIMIT);
   for (const root of admittedRoots) nodesById.set(root.id, { ...root });
 
   let graphRoots = admittedRoots;
@@ -5525,308 +5261,15 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
-  type Traversal = { rootId: string; nodes: Set<string>; expanded: Set<string>; frontier: string[]; truncated: boolean };
-  const traversals = new Map<string, Traversal>(graphRoots.map(root => [root.id, {
-    rootId: root.id, nodes: new Set([root.id]), expanded: new Set<string>(), frontier: bareHeldRoots.has(root.id) ? [] : [root.id], truncated: false,
-  }]));
-  const expanded = new Set<string>();
-  const queried = new Set<string>();
-  const pendingFinalizeBlockerIssueIds = new Set<string>();
-  const checkedDoneBlockerIds = new Set<string>();
-  const recursiveFastEdges =
-    !options?.disableRecursiveFastPath && graphRoots.length > 0
-      ? options?.preloadedGraph !== undefined
-        ? options.preloadedGraph.status === "loaded"
-          ? options.preloadedGraph.edges
-          : null
-        : typeof dbOrTx.execute === "function"
-          ? await readBlockerGraphSingleQuery(
-              dbOrTx,
-              companyId,
-              graphRoots.map((root) => root.id),
-              new Set(nodesById.keys()),
-            )
-          : null
-      : null;
-  if (recursiveFastEdges !== null) {
-    fetchedRows = recursiveFastEdges.length;
-    for (const row of recursiveFastEdges) {
-      if (!row.issueId) continue;
-      if (row.pendingFinalize) pendingFinalizeBlockerIssueIds.add(row.blockerIssueId);
-      observedNodes.set(row.blockerIssueId, row);
-      const observed = observedChildrenByParent.get(row.issueId) ?? new Set<string>();
-      observed.add(row.blockerIssueId);
-      observedChildrenByParent.set(row.issueId, observed);
-      if (!nodesById.has(row.blockerIssueId)) {
-        nodesById.set(row.blockerIssueId, {
-          id: row.blockerIssueId,
-          companyId: row.companyId,
-          parentId: row.parentId,
-          identifier: row.identifier,
-          title: row.title,
-          status: row.status,
-          executionRunId: row.executionRunId,
-          assigneeAgentId: row.assigneeAgentId,
-          assigneeUserId: row.assigneeUserId,
-          monitorNextCheckAt: row.monitorNextCheckAt ?? null,
-          executionPolicy: row.executionPolicy ?? null,
-          executionState: row.executionState ?? null,
-        });
-      }
-      const edges = edgesByIssueId.get(row.issueId) ?? [];
-      if (edges.some((edge) => edge.blockerIssueId === row.blockerIssueId)) continue;
-      edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId, childOnly: row.edgeKind === 1 });
-      edgesByIssueId.set(row.issueId, edges);
-      edgeCount += 1;
-    }
-    for (let depth = 0; depth < BLOCKER_ATTENTION_MAX_DEPTH; depth += 1) {
-      let anyActive = false;
-      for (const traversal of traversals.values()) {
-        if (traversal.truncated || traversal.frontier.length === 0) continue;
-        anyActive = true;
-        const nextFrontier = new Set<string>();
-        for (const id of traversal.frontier) {
-          // The uncapped recursive read proves completeness even for a root with no edges.
-          expanded.add(id);
-          traversal.expanded.add(id);
-          for (const edge of edgesByIssueId.get(id) ?? []) {
-            if (traversal.nodes.has(edge.blockerIssueId) || !nodesById.has(edge.blockerIssueId)) continue;
-            traversal.nodes.add(edge.blockerIssueId);
-            nextFrontier.add(edge.blockerIssueId);
-          }
-        }
-        traversal.truncated = traversal.nodes.size > BLOCKER_ATTENTION_MAX_NODES;
-        traversal.frontier = traversal.truncated ? [] : [...nextFrontier];
-      }
-      if (!anyActive) break;
-    }
-  } else {
-  const checkPendingFinalizeRows = async (rows: IssueBlockerAttentionQueryRow[]) => {
-    const uncheckedPairs = rows.flatMap((row) => {
-      if (row.status !== "done" || !row.executionWorkspaceId || checkedDoneBlockerIds.has(row.blockerIssueId)) {
-        return [];
-      }
-      checkedDoneBlockerIds.add(row.blockerIssueId);
-      return [{ blockerIssueId: row.blockerIssueId, executionWorkspaceId: row.executionWorkspaceId }];
-    });
-    if (uncheckedPairs.length > 0) {
-      const pendingFinalize = await listPendingFinalizeBlockerIssueIds(dbOrTx, companyId, uncheckedPairs);
-      for (const id of pendingFinalize) pendingFinalizeBlockerIssueIds.add(id);
-    }
-  };
-  for (let depth = 0; depth < BLOCKER_ATTENTION_MAX_DEPTH; depth += 1) {
-    const active = [...traversals.values()].filter(traversal => !traversal.truncated && traversal.frontier.length > 0);
-    if (active.length === 0) break;
-    const unread = new Set<string>();
-    for (const traversal of active) for (const id of traversal.frontier) if (!expanded.has(id)) unread.add(id);
-    const frontier = [...unread];
-
-    for (const chunk of chunkList(
-      frontier,
-      ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
-    )) {
-      const remaining = Math.min(BLOCKER_ATTENTION_MAX_NODES - nodesById.size,
-        BLOCKER_ATTENTION_MAX_NODES * 2 - edgeCount);
-      if (remaining <= 0) break;
-      const rowLimit = remaining + 1;
-      const explicitFetchLimit = Math.max(rowLimit, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE);
-      const explicitSelectFields = {
-        issueId: issueRelations.relatedIssueId,
-        blockerIssueId: issues.id,
-        id: issues.id,
-        companyId: issues.companyId,
-        parentId: issues.parentId,
-        identifier: issues.identifier,
-        title: issues.title,
-        status: issues.status,
-        executionRunId: issues.executionRunId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-        assigneeAgentId: issues.assigneeAgentId,
-        assigneeUserId: issues.assigneeUserId,
-        monitorNextCheckAt: issues.monitorNextCheckAt,
-        executionPolicy: issues.executionPolicy,
-        executionState: issues.executionState,
-      };
-      const explicitBlockerRowsPromise: Promise<IssueBlockerAttentionQueryRow[]> = dbOrTx
-        .select(explicitSelectFields)
-        .from(issueRelations)
-        .innerJoin(issues, eq(issues.id, issueRelations.issueId))
-        .where(
-          and(
-            eq(issueRelations.companyId, companyId),
-            sql`${issueRelations.type} = 'blocks'`,
-            inArray(issueRelations.relatedIssueId, chunk),
-            eq(issues.companyId, companyId),
-            explicitBlockerCandidateCondition(),
-          ),
-        )
-        .orderBy(
-          sql`case when ${issues.status} <> 'done' then 0 else 1 end`,
-          asc(issues.id),
-          asc(issueRelations.relatedIssueId),
-        )
-        .limit(literalPositiveIntLimit(explicitFetchLimit));
-      const selectDoneWorkspaceBlockersPage = (
-        cursor: { blockerIssueId: string; issueId: string | null } | null,
-        pageLimit: number,
-      ): Promise<IssueBlockerAttentionQueryRow[]> =>
-        dbOrTx
-          .select(explicitSelectFields)
-          .from(issueRelations)
-          .innerJoin(issues, eq(issues.id, issueRelations.issueId))
-          .where(
-            and(
-              eq(issueRelations.companyId, companyId),
-              sql`${issueRelations.type} = 'blocks'`,
-              inArray(issueRelations.relatedIssueId, chunk),
-              eq(issues.companyId, companyId),
-              sql`(${issues.status} = 'done' and ${issues.executionWorkspaceId} is not null)`,
-              cursor?.issueId
-                ? sql`(${issues.id}, ${issueRelations.relatedIssueId}) > (${cursor.blockerIssueId}::uuid, ${cursor.issueId}::uuid)`
-                : undefined,
-            ),
-          )
-          .orderBy(asc(issues.id), asc(issueRelations.relatedIssueId))
-          .limit(literalPositiveIntLimit(pageLimit));
-      const childRowsPromise: Promise<IssueBlockerAttentionQueryRow[]> = dbOrTx
-        .select({
-          issueId: issues.parentId,
-          blockerIssueId: issues.id,
-          id: issues.id,
-          companyId: issues.companyId,
-          parentId: issues.parentId,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          executionRunId: issues.executionRunId,
-          assigneeAgentId: issues.assigneeAgentId,
-          assigneeUserId: issues.assigneeUserId,
-          monitorNextCheckAt: issues.monitorNextCheckAt,
-          executionPolicy: issues.executionPolicy,
-          executionState: issues.executionState,
-        })
-        .from(issues)
-        .where(
-          and(
-            eq(issues.companyId, companyId),
-            inArray(issues.parentId, chunk),
-            openChildBlockerCondition(),
-          ),
-        )
-        .limit(literalPositiveIntLimit(rowLimit));
-      const [explicitBlockerRows, childRows] = await Promise.all([
-        explicitBlockerRowsPromise,
-        childRowsPromise,
-      ]);
-
-      for (const id of chunk) queried.add(id);
-      const allUnresolvedExplicitRows = explicitBlockerRows.filter((row) => row.status !== "done");
-      const initialDoneWorkspaceRows = explicitBlockerRows.filter(
-        (row) => row.status === "done" && Boolean(row.executionWorkspaceId),
-      );
-      const appendPendingFinalizeRows = async (rows: IssueBlockerAttentionQueryRow[]) => {
-        for (const candidateChunk of chunkList(rows, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE / 2)) {
-          if (allUnresolvedExplicitRows.length >= rowLimit) break;
-          await checkPendingFinalizeRows(candidateChunk);
-          for (const row of candidateChunk) {
-            if (pendingFinalizeBlockerIssueIds.has(row.blockerIssueId)) {
-              allUnresolvedExplicitRows.push(row);
-            }
-          }
-        }
-      };
-      const hitExplicitFetchCap = explicitBlockerRows.length >= explicitFetchLimit;
-      if (allUnresolvedExplicitRows.length < rowLimit && initialDoneWorkspaceRows.length > 0) {
-        await appendPendingFinalizeRows(initialDoneWorkspaceRows);
-      }
-      let exhaustedDonePages = !hitExplicitFetchCap;
-      if (hitExplicitFetchCap && allUnresolvedExplicitRows.length < rowLimit) {
-        const maxDoneRowsToScan = BLOCKER_ATTENTION_MAX_NODES * 4;
-        let scannedDoneRows = initialDoneWorkspaceRows.length;
-        let cursor = initialDoneWorkspaceRows.at(-1) ?? null;
-        while (
-          allUnresolvedExplicitRows.length < rowLimit &&
-          scannedDoneRows < maxDoneRowsToScan
-        ) {
-          const pageLimit = Math.min(
-            ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE / 2,
-            maxDoneRowsToScan - scannedDoneRows,
-          );
-          const donePage = await selectDoneWorkspaceBlockersPage(cursor, pageLimit);
-          scannedDoneRows += donePage.length;
-          if (donePage.length > 0) {
-            await appendPendingFinalizeRows(donePage);
-            cursor = donePage.at(-1) ?? cursor;
-          }
-          if (donePage.length < pageLimit) {
-            exhaustedDonePages = true;
-            break;
-          }
-        }
-      }
-      const explicitComplete =
-        exhaustedDonePages && allUnresolvedExplicitRows.length < rowLimit;
-      const unresolvedExplicitBlockerRows = allUnresolvedExplicitRows.slice(0, rowLimit);
-      fetchedRows += unresolvedExplicitBlockerRows.length + childRows.length;
-      let complete = explicitComplete && childRows.length < rowLimit;
-      for (const [index, row] of [...unresolvedExplicitBlockerRows, ...childRows].entries()) {
-        if (!row.issueId) continue;
-        observedNodes.set(row.blockerIssueId, row);
-        const observed = observedChildrenByParent.get(row.issueId) ?? new Set<string>();
-        observed.add(row.blockerIssueId);
-        observedChildrenByParent.set(row.issueId, observed);
-        if (!nodesById.has(row.blockerIssueId)) {
-          if (nodesById.size >= BLOCKER_ATTENTION_MAX_NODES) { complete = false; continue; }
-          nodesById.set(row.blockerIssueId, {
-            id: row.blockerIssueId, companyId: row.companyId, parentId: row.parentId, identifier: row.identifier,
-            title: row.title, status: row.status, executionRunId: row.executionRunId,
-            assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId,
-            monitorNextCheckAt: row.monitorNextCheckAt ?? null,
-            executionPolicy: row.executionPolicy ?? null,
-            executionState: row.executionState ?? null,
-          });
-        }
-        const edges = edgesByIssueId.get(row.issueId) ?? [];
-        if (edges.some(edge => edge.blockerIssueId === row.blockerIssueId)) continue;
-        if (edgeCount >= BLOCKER_ATTENTION_MAX_NODES * 2) { complete = false; continue; }
-        // Relations come first, so a child that is also a blocker keeps its relation.
-        edges.push({ issueId: row.issueId, blockerIssueId: row.blockerIssueId,
-          childOnly: index >= unresolvedExplicitBlockerRows.length });
-        edgesByIssueId.set(row.issueId, edges);
-        edgeCount++;
-      }
-      if (complete) for (const id of chunk) expanded.add(id);
-
-    }
-
-    for (const traversal of active) {
-      if (traversal.frontier.some(id => !expanded.has(id))) {
-        for (const id of traversal.frontier) if (queried.has(id)) {
-          traversal.expanded.add(id);
-          for (const edge of edgesByIssueId.get(id) ?? []) if (nodesById.has(edge.blockerIssueId)) traversal.nodes.add(edge.blockerIssueId);
-        }
-        traversal.truncated = true;
-        traversal.frontier = [];
-        deferredRootIds.add(traversal.rootId);
-        continue;
-      }
-      const nextFrontier = new Set<string>();
-      for (const id of traversal.frontier) {
-        traversal.expanded.add(id);
-        for (const edge of edgesByIssueId.get(id) ?? []) {
-          if (traversal.nodes.has(edge.blockerIssueId) || !nodesById.has(edge.blockerIssueId)) continue;
-          traversal.nodes.add(edge.blockerIssueId);
-          nextFrontier.add(edge.blockerIssueId);
-        }
-      }
-      traversal.truncated = traversal.nodes.size > BLOCKER_ATTENTION_MAX_NODES;
-      traversal.frontier = traversal.truncated ? [] : [...nextFrontier];
-    }
-  }
-  }
-  for (const traversal of traversals.values()) {
-    if (traversal.frontier.length > 0) traversal.truncated = true;
-  }
+  const graph = !options?.disableRecursiveFastPath && options?.preloadedGraph?.status === "loaded"
+    ? options.preloadedGraph
+    : await readBlockerGraph(dbOrTx, companyId, graphRoots.map(root => root.id), [...nodesById.keys()]);
+  const { observedNodes, edgesByIssueId, pendingFinalizeBlockerIssueIds, expanded } = graph;
+  edgeCount = graph.edgeCount;
+  fetchedRows = graph.fetchedRows;
+  // A root proved empty by the probe can itself be another root's blocker.
+  for (const id of attentionMap.keys()) if (nodesById.has(id)) expanded.add(id);
+  for (const [id, node] of observedNodes) nodesById.set(id, node);
 
   const evidenceNodes = new Map<string, IssueBlockerAttentionNode>();
   for (const root of graphRoots) evidenceNodes.set(root.id, nodesById.get(root.id) ?? root);
@@ -5843,7 +5286,7 @@ async function readIssueBlockerAttentionBatch(
     if (node.assigneeAgentId) agentIds.add(node.assigneeAgentId);
   }
 
-  // `classifyPath` and `pathHasLiveWork` only inspect downstream blocker/child
+  // `classifyPath` and `inspect` only inspect downstream blocker/child
   // nodes (`observedNodes`). Bare roots also need their own recovery fact,
   // but still skip the downstream interaction, approval and agent queries.
   const explicitWaitCandidateIds = [...observedNodes.values()]
@@ -6313,13 +5756,17 @@ async function readIssueBlockerAttentionBatch(
     sampleStalledBlockerIdentifier: string | null;
     terminalBlockerIssueId?: string | null;
   };
-  const classifyPath = (
-    nodeId: string,
-    seen: Set<string>,
-    truncated: boolean,
-  ): PathClassification => {
+  const classifications = new Map<string, PathClassification>();
+  const classifyPath = (nodeId: string, seen: Set<string>): PathClassification => {
+    const cached = classifications.get(nodeId);
+    if (cached) return cached;
+    const result = classifyNode(nodeId, seen);
+    if (paths.has(nodeId)) classifications.set(nodeId, result);
+    return result;
+  };
+  const classifyNode = (nodeId: string, seen: Set<string>): PathClassification => {
     const sample = blockerSampleIdentifier(nodesById.get(nodeId));
-    if (truncated || seen.has(nodeId)) {
+    if (seen.has(nodeId)) {
       return {
         covered: false,
         stalled: false,
@@ -6424,7 +5871,7 @@ async function readIssueBlockerAttentionBatch(
       const nextSeen = new Set(seen);
       nextSeen.add(nodeId);
       const classified = downstream.map((edge) =>
-        classifyPath(edge.blockerIssueId, nextSeen, truncated),
+        classifyPath(edge.blockerIssueId, nextSeen),
       );
       const stalledChild = classified.find(
         (result) => result.stalled || result.sampleStalledBlockerIdentifier,
@@ -6496,43 +5943,42 @@ async function readIssueBlockerAttentionBatch(
   const nodeHasLiveWork = (node: IssueBlockerAttentionNode) =>
     node.status === "in_progress" || activeIssueIds.has(node.id) ||
     explicitWaitingIssueIds.has(node.id) || Boolean(node.assigneeUserId);
-  const observedChildHasLiveWork = (parentId: string) =>
-    [...observedChildrenByParent.get(parentId) ?? []].some(id => {
-      const node = observedNodes.get(id);
-      return node?.companyId === companyId && nodeHasLiveWork(node);
-    });
-  const pathHasLiveWork = (nodeId: string, seen: Set<string>, traversal: Traversal): boolean => {
-    if (seen.has(nodeId) || !traversal.nodes.has(nodeId)) return false;
-    const node = nodesById.get(nodeId);
-    if (!node || node.companyId !== companyId) return false;
-    if (nodeHasLiveWork(node)) return true;
-
-    if (!traversal.expanded.has(nodeId)) return false;
-    if (observedChildHasLiveWork(nodeId)) return true;
-    const nextSeen = new Set(seen);
-    nextSeen.add(nodeId);
-    return (edgesByIssueId.get(node.id) ?? []).some((edge) => {
-      const blocker = nodesById.get(edge.blockerIssueId);
-      if (
-        blocker?.status === "done" &&
-        !pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
-      )
-        return false;
-      return pathHasLiveWork(edge.blockerIssueId, nextSeen, traversal);
-    });
-  };
-
-  const issueIdForSample = (sample: string | null | undefined) => {
-    if (!sample) return null;
-    for (const node of nodesById.values()) {
-      if (node.id === sample || node.identifier === sample) return node.id;
+  // Share completed subtrees, never a result that depended on which node
+  // closed a cycle. Bound even a dense cyclic graph with many simple paths.
+  type PathInfo = { height: number; downstreamLive: boolean; cyclic: boolean };
+  const paths = new Map<string, PathInfo>();
+  let visitsLeft = BLOCKER_GRAPH_LINK_LIMIT * BLOCKER_ATTENTION_MAX_DEPTH;
+  const inspect = (id: string, seen: Set<string>): PathInfo | null => {
+    if (seen.has(id)) return { height: 0, downstreamLive: false, cyclic: true };
+    const cached = paths.get(id);
+    if (cached) return cached.height + seen.size <= BLOCKER_ATTENTION_MAX_DEPTH ? cached : null;
+    if (!expanded.has(id) || seen.size >= BLOCKER_ATTENTION_MAX_DEPTH) return null;
+    const info = { height: 1, downstreamLive: false, cyclic: false };
+    seen.add(id);
+    for (const edge of edgesByIssueId.get(id) ?? []) {
+      if (--visitsLeft < 0) return null;
+      const child = inspect(edge.blockerIssueId, seen);
+      if (!child) return null;
+      info.height = Math.max(info.height, child.height + 1);
+      info.downstreamLive ||= child.downstreamLive || nodeHasLiveWork(nodesById.get(edge.blockerIssueId)!);
+      info.cyclic ||= child.cyclic;
     }
-    return null;
+    seen.delete(id);
+    if (!info.cyclic) paths.set(id, info);
+    return info;
   };
 
-  for (const root of roots) {
+  const sampleIds = new Map<string, string>();
+  for (const node of nodesById.values()) sampleIds.set(node.identifier ?? node.id, node.id);
+
+  for (const root of admittedRoots) {
     if (attentionMap.has(root.id)) continue;
-    const traversal = traversals.get(root.id)!;
+    const path = inspect(root.id, new Set());
+    if (!path) {
+      deferredRootIds.add(root.id);
+      attentionMap.set(root.id, createIssueBlockerAttention());
+      continue;
+    }
     const topLevelEdges = (edgesByIssueId.get(root.id) ?? []).filter((edge) => {
       const blocker = nodesById.get(edge.blockerIssueId);
       return (
@@ -6566,7 +6012,7 @@ async function readIssueBlockerAttentionBatch(
 
     const classified = topLevelEdges.map((edge) => ({
       edge,
-      result: classifyPath(edge.blockerIssueId, new Set([root.id]), traversal.truncated),
+      result: classifyPath(edge.blockerIssueId, new Set([root.id])),
     }));
     const coveredBlockerCount = classified.filter(
       (entry) => entry.result.covered,
@@ -6605,7 +6051,7 @@ async function readIssueBlockerAttentionBatch(
         blockerSampleIdentifier(sampleNode));
     const terminalBlockerIssueId =
       sampleEntry?.result.terminalBlockerIssueId ??
-      issueIdForSample(sampledTerminalIdentifier);
+      (sampledTerminalIdentifier ? sampleIds.get(sampledTerminalIdentifier) ?? null : null);
     const terminalBlockerNode = terminalBlockerIssueId
       ? (nodesById.get(terminalBlockerIssueId) ?? null)
       : null;
@@ -6652,9 +6098,7 @@ async function readIssueBlockerAttentionBatch(
           stalledEntry?.result.sampleStalledBlockerIdentifier ??
           sampleStalledFromChain ??
           null,
-        blockingTreeLive: rootCovered || observedChildHasLiveWork(root.id) || topLevelEdges.some((edge) =>
-          pathHasLiveWork(edge.blockerIssueId, new Set([root.id]), traversal),
-        ),
+        blockingTreeLive: rootCovered || path.downstreamLive,
         directBlockerIssueId: sampleEntry?.edge.blockerIssueId ?? null,
         terminalBlockerIssueId,
         terminalBlocker: terminalBlockerNode
@@ -7434,11 +6878,6 @@ type BlockedInboxGraphIssueRow = Pick<
   keyof typeof blockedInboxGraphIssueSelection
 >;
 
-export const BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE = Math.max(
-  1,
-  Math.floor(BLOCKER_ATTENTION_MAX_NODES / 4),
-);
-
 export async function resolveBlockedInboxBlockerAttention<TRow extends { id: string }>(
   remainingBlockedRows: readonly TRow[],
   readBatch: (
@@ -7449,27 +6888,9 @@ export async function resolveBlockedInboxBlockerAttention<TRow extends { id: str
   }>,
 ): Promise<Map<string, IssueBlockerAttention>> {
   if (remainingBlockedRows.length === 0) return new Map();
-  const blockerAttention = new Map<string, IssueBlockerAttention>();
-  for (const chunk of chunkList(
-    [...remainingBlockedRows],
-    BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE,
-  )) {
-    const batch = await readBatch(chunk);
-    for (const [issueId, state] of batch.attention) {
-      if (!batch.deferredRootIds.has(issueId)) {
-        blockerAttention.set(issueId, state);
-      }
-    }
-    if (batch.deferredRootIds.size > 0) {
-      for (const row of chunk) {
-        if (!batch.deferredRootIds.has(row.id)) continue;
-        const single = await readBatch([row]);
-        const singleState = single.attention.get(row.id);
-        if (singleState) blockerAttention.set(row.id, singleState);
-      }
-    }
-  }
-  return blockerAttention;
+  // The reader pages the shared frontier and represents incomplete roots
+  // with the neutral state. Splitting the roots here would re-read shared work.
+  return (await readBatch([...remainingBlockedRows])).attention;
 }
 
 async function listIssueBlockedInboxAttentionMap(

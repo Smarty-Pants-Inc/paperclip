@@ -49,7 +49,7 @@ import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { listActiveChatEndpoints, listExternalReviewWaits, type ExternalWaitActiveEndpointRow } from "./native-runtime/external-review-wait.js";
-import { BLOCKER_ATTENTION_MAX_NODES, issueService, preloadBlockerAttentionGraph, type PreloadedBlockerAttentionFacts, type PreloadedBlockerAttentionGraph } from "./issues.js";
+import { issueService, preloadBlockerAttentionGraph, type PreloadedBlockerAttentionFacts, type PreloadedBlockerAttentionGraph } from "./issues.js";
 import { blockerHoldCondition, blockerHoldFields } from "./issue-blocker-attention-probe.js";
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
@@ -397,7 +397,7 @@ async function loadBlockedGraphLane(
   preloaded: PreloadedBlockerAttentionFacts,
   preloadedGraph?: PreloadedBlockerAttentionGraph,
 ) {
-  const { readDb, companyId, readCondition, includeAllSources, timing } = options;
+  const { readDb, companyId, includeAllSources, timing } = options;
   if (!includeAllSources || fastRoots.length === 0) {
     return {
       blockedIssues: [] as BlockedAttentionIssue[],
@@ -406,25 +406,10 @@ async function loadBlockedGraphLane(
     };
   }
   const issuesSvc = issueService(readDb);
-  // Classification is order-invariant when the graph fits within the traversal cap.
-  if (fastRoots.length <= BLOCKER_ATTENTION_MAX_NODES) {
-    const batch = await timing.time("lane_blocker_graph", () =>
-      issuesSvc.listBlockerAttentionBatch(companyId, fastRoots, readDb, {
-        preloaded, ...(preloadedGraph !== undefined ? { preloadedGraph } : {}),
-      }),
-    );
-    if (batch.deferredRootIds.size === 0 && batch.nodeCount < BLOCKER_ATTENTION_MAX_NODES && batch.edgeCount < BLOCKER_ATTENTION_MAX_NODES * 2) {
-      return { blockedIssues: fastRoots as BlockedAttentionIssue[], countedBlockerAttention: batch.attention, usedFastBlockedOrder: true };
-    }
-  }
-  // Graph hit the cap: fall back to canonical root order and depth-by-depth BFS without repeating the capped recursive query.
-  const orderedRoots = await timing.time("lane_blocked_roots", () =>
-    issuesSvc.listBlockerAttentionRoots(companyId, { status: "blocked", readCondition }),
+  const batch = await timing.time("lane_blocker_graph", () =>
+    issuesSvc.listBlockerAttentionBatch(companyId, fastRoots, readDb, { preloaded, preloadedGraph }),
   );
-  const countedBlockerAttention = await timing.time("lane_blocker_graph", () =>
-    issuesSvc.listBlockerAttention(companyId, orderedRoots, readDb, { preloaded, disableRecursiveFastPath: true }),
-  );
-  return { blockedIssues: orderedRoots as BlockedAttentionIssue[], countedBlockerAttention, usedFastBlockedOrder: false };
+  return { blockedIssues: fastRoots as BlockedAttentionIssue[], countedBlockerAttention: batch.attention, usedFastBlockedOrder: true };
 }
 
 function loadJoinLane(options: AttentionSourceLaneOptions) {
@@ -782,7 +767,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
 
     const preloadedBlockedGraphPromise: Promise<PreloadedBlockerAttentionGraph | undefined> = includeAllSources
       ? fastBlockedRootsPromise.then((roots) =>
-          roots.length > 0 && roots.length < BLOCKER_ATTENTION_MAX_NODES
+          roots.length > 0
             ? timing.time("lane_blocker_graph", () => preloadBlockerAttentionGraph(readDb, companyId, roots))
             : undefined,
         )
