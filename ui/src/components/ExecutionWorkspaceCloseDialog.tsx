@@ -83,6 +83,12 @@ export function ExecutionWorkspaceCloseDialog({
       });
     },
   });
+  // The next opening checks again, so a refusal counts only until this one ends.
+  const changeOpen = (nextOpen: boolean) => {
+    if (closeWorkspace.isPending) return;
+    closeWorkspace.reset();
+    onOpenChange(nextOpen);
+  };
 
   const readiness = readinessQuery.data ?? null;
   const blockingIssues = readiness?.linkedIssues.filter((issue) => !issue.isTerminal) ?? [];
@@ -95,9 +101,7 @@ export function ExecutionWorkspaceCloseDialog({
     readiness.state === "blocked";
 
   return (
-    <Dialog open={open} onOpenChange={(nextOpen) => {
-      if (!closeWorkspace.isPending) onOpenChange(nextOpen);
-    }}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent className="max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{actionLabel}</DialogTitle>
@@ -121,16 +125,20 @@ export function ExecutionWorkspaceCloseDialog({
           />
         ) : readiness ? (
           <div className="space-y-4">
-            <div className={`rounded-xl border px-4 py-3 text-sm ${readinessTone(readiness.state)}`}>
+            <div className={`rounded-xl border px-4 py-3 text-sm ${readinessTone(closeWorkspace.isError ? "blocked" : readiness.state)}`}>
               <div className="font-medium">
-                {readiness.state === "blocked"
+                {closeWorkspace.isError
+                  ? "Failed to close workspace"
+                  : readiness.state === "blocked"
                   ? "Close is blocked"
                   : readiness.state === "ready_with_warnings"
                     ? "Close is allowed with warnings"
                     : "Close is ready"}
               </div>
               <div className="mt-1 text-xs opacity-80">
-                {readiness.isSharedWorkspace
+                {closeWorkspace.isError
+                  ? describeError(closeWorkspace.error).body
+                  : readiness.isSharedWorkspace
                   ? "This is a shared workspace session. Archiving it removes this session record but keeps the underlying project workspace."
                   : readiness.git?.workspacePath && readiness.git.repoRoot && readiness.git.workspacePath !== readiness.git.repoRoot
                     ? "This execution workspace has its own checkout path and can be archived independently."
@@ -313,7 +321,7 @@ export function ExecutionWorkspaceCloseDialog({
         <DialogFooter>
           <Button
             variant="outline"
-            onClick={() => onOpenChange(false)}
+            onClick={() => changeOpen(false)}
             disabled={closeWorkspace.isPending}
           >
             Cancel
