@@ -187,9 +187,11 @@ createInterface({ input: process.stdin }).on("line", line => {
   if (String(id).startsWith("model-call-")) return log({ event: "answer", thread, text: JSON.stringify(answer) });
   if (!method && report && id === report.id + "-again") line = line.replace(JSON.stringify(id), JSON.stringify(report.id));
   // The answer to the model's report. A model that is told to mend its folder does so and reports again in the same turn.
-  if (!method && id === report?.id && line.includes("the save would refuse it as it is now")) {
+  if (!method && id === report?.id && (line.includes("the save would refuse it as it is now") || line.includes("cannot read 1 entry"))) {
     log({ event: "refused", thread, text: line });
-    renameSync("not\\\\portable.txt", "portable.txt");
+    if (line.includes("cannot read 1 entry")) {
+      if (existsSync(shared + "/repair")) require("node:fs").chmodSync("work/.git/info/exclude", 0o600);
+    } else renameSync("not\\\\portable.txt", "portable.txt");
     const again = { ...report, id: id + "-again", params: { ...report.params, callId: report.params.callId + "-again" } };
     process.stdout.write(JSON.stringify(again).replaceAll("codex-thread-1", thread) + "\\n");
     return;
@@ -264,6 +266,14 @@ createInterface({ input: process.stdin }).on("line", line => {
       renameSync(shared + "/write-month", shared + "/month-written");
       if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
       appendFileSync("month.txt", "March");
+    }
+    if (existsSync(shared + "/unreadable")) {
+      renameSync(shared + "/unreadable", shared + "/unreadable-written");
+      if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
+      require("node:child_process").execFileSync("git", ["init", "-q", "work"]);
+      mkdirSync("work/.git/info", { recursive: true });
+      writeFileSync("work/.git/info/exclude", "scratch-file");
+      require("node:fs").chmodSync("work/.git/info/exclude", 0);
     }
     if (existsSync(shared + "/unportable")) {
       renameSync(shared + "/unportable", shared + "/unportable-written");
@@ -915,6 +925,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
     /** An endless turn then ends when it is told to stop. Otherwise it does not answer that either. */
     answersStop: () => writeFile(join(shared, "answers-stop"), ""),
+    /** The model leaves an unreadable Git source, then resubmits with or without fixing it. */
+    closeGitFileOnNextTurn: async (repair: boolean) => {
+      if (repair) await writeFile(join(shared, "repair"), "");
+      await writeFile(join(shared, "unreadable"), "");
+    },
     /** The next turn leaves a file whose name no save can carry, until it is told so. */
     writeUnportableNameOnNextTurn: () => writeFile(join(shared, "unportable"), ""),
     /** What the model was told when its report was handed back. */
