@@ -1,4 +1,4 @@
-import { ENDED_ANSWER_STATES, SENDABLE_ANSWER_STATES } from "./answer-delivery-states.fork.js";
+import { ENDED_ANSWER_STATES, SENDABLE_ANSWER_STATES, wakeOfNoUnknownAnswer } from "./answer-delivery-states.fork.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
@@ -119,12 +119,58 @@ export async function holdStoppedAnswers(tx: Pick<Db, "update">, wakes: WakeRow[
           and asked.id::text = ${payload}->>'interactionId' and (asked.source_run_id = ${stop.runId}::uuid
             or ${toldToLeaveAnswer(own[0]!.companyId, sql`${stop.runId}::uuid`, sql`asked.resolved_at`)}))) then ${payload}
       else ${payload} || ${JSON.stringify({ heldByPersonStop: stop.runId })}::jsonb end`,
-  }).where(and(inArray(agentWakeupRequests.id, own.map(wake => wake.id)), sql`exists (select 1 from issue_thread_interactions card
+  }).where(and(wakeOfNoUnknownAnswer, inArray(agentWakeupRequests.id, own.map(wake => wake.id)), sql`exists (select 1 from issue_thread_interactions card
     where card.company_id = ${companyId} and card.id::text = ${payload}->>'interactionId' and card.resolved_at <= ${stop.pressedAt}::timestamptz)`));
 }
 
 type AnswerStep = { companyId: string; wakeId: string; context: Record<string, unknown>; responsibleUserId: string };
 type AnswerRelease = { companyId: string; agentId: string; issueId: string; runId: string };
+
+// A failed run can still have delivered its input. Use the same evidence at release and
+// at admission, whichever takes the issue lock first. The run alias here is h.
+const mayHaveRead = (card: string | ReturnType<typeof sql>) => sql`
+  -- A proved local refusal never sent the order. A lost acknowledgement might have.
+  (h.runtime_mode is distinct from 'native' and (h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb
+    or (h.runtime_mode_resolved_at is not null and h.started_at is not null)))
+  or (h.error_code is distinct from 'native_turn_start_refused' and h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb)
+  or h.result_json#>'{executionRecovery,providerWorkStarted}' = 'true'::jsonb
+  or exists (select 1 from native_run_results result where result.company_id = h.company_id and result.run_id = h.id)
+  or exists (select 1 from heartbeat_run_events turn where turn.company_id = h.company_id and turn.run_id = h.id
+    and ((turn.event_type like 'turn.%' and (turn.event_type <> 'turn.submitted' or h.error_code is distinct from 'native_turn_start_refused'))
+      or turn.event_type like 'tool.%' or turn.event_type like 'semantic_tool.%'
+      or turn.event_type like 'item.%' or turn.event_type in ('provider.event', 'provider.rpc_result', 'run.result.proposed')
+      or (turn.event_type = 'interaction.response_read' and turn.payload->>'interactionId' = ${card}
+        and turn.payload->>'status' = 'answered')))`;
+
+// Only a reservation made here, for this run's own message. A newer server's
+// reservation (stopHeldAnswerIds alone) must never be claimed by this server.
+const ownReservation = sql`d.status = 'reserved' and d.delivery_mode = 'coalesced'
+  and d.company_id = h.company_id and d.target_run_id = h.id
+  and to_jsonb(d)->>'held_at' is not null and to_jsonb(d)->>'authorizing_receipt_id' = h.wakeup_request_id::text
+  and h.context_snapshot->'savedInteractionIds' ? d.interaction_id::text`;
+
+/** The request stays deferred until the turn is heard. A server change before
+ * release can therefore return the reservation to held without rebuilding it. */
+export async function finishCarriedAnswers(tx: Pick<Db, "execute">, companyId: string, runId: string, accepted = false) {
+  const heard = accepted ? sql`true` : sql`(h.status = 'succeeded' or ${mayHaveRead(sql`d.interaction_id::text`)}) is true`;
+  const rows = await tx.execute(sql`with owned as (
+    select d.id, ${heard} as heard from issue_question_response_deliveries d join heartbeat_runs h on d.target_run_id = h.id
+    where h.company_id = ${companyId} and h.id = ${runId} and ${ownReservation} for update of d
+  ), settled as (
+    update issue_question_response_deliveries d set
+      status = case when owned.heard then 'delivered' else 'held' end,
+      target_run_id = case when owned.heard then d.target_run_id end,
+      acknowledged_at = case when owned.heard then now() end,
+      updated_at = now(), attempt_count = d.attempt_count + 1
+    from owned where d.id = owned.id returning d.status, d.correlation_id, d.issue_id
+  ), joined as (
+    update agent_wakeup_requests w set status = 'coalesced', run_id = ${runId}, finished_at = now(), updated_at = now()
+    from settled s where s.status = 'delivered' and w.company_id = ${companyId} and w.idempotency_key = s.correlation_id
+      and w.payload->>'issueId' = s.issue_id::text and w.payload#>>'{executionWait,reason}' = 'person_stop_answer'
+      and w.status = 'deferred_issue_execution' and w.run_id is null
+  ) select 1 from settled where status = 'held' limit 1`);
+  return rows.length > 0;
+}
 
 /** Both sides of the race take the task lock. Admission can win before release, or find a wake
  * an older server left bound. A Stop belongs to the person; an ordinary failure belongs to the task. */
@@ -135,24 +181,28 @@ async function unheardAnswers(tx: Db, input: AnswerStep | AnswerRelease) {
     or ${r.resultJson}#>>'{cancellation,source}' = 'operator' or ${r.resultJson}#>>'{startupCancellation,requestedBy,type}' = 'board'
     or ${r.resultJson} ?| array['personStop', 'personStopHeld'] or exists (select 1 from person_stop_receipts s where s.run_id = ${r.id})) is true`;
   const ended = inArray(r.status, ["failed", "timed_out", "interrupted", "cancelled"]);
-  const query = tx.select({ id: w.id, runId: w.runId, payload: w.payload, adapterType: agents.adapterType }).from(w)
+  const projected = sql<boolean>`${w.payload}#>>'{executionWait,reason}' is not distinct from 'person_stop_answer'`;
+  const query = tx.select({ id: w.id, runId: w.runId, payload: w.payload, adapterType: agents.adapterType, projected }).from(w)
     .innerJoin(agents, and(eq(agents.id, w.agentId), eq(agents.companyId, w.companyId)))
     .leftJoin(r, and(eq(r.id, w.runId), eq(r.companyId, w.companyId), eq(r.agentId, w.agentId),
       sql`coalesce(${r.nativeIssueId}::text, ${r.issueId}::text, ${r.contextSnapshot}->>'issueId') = ${w.payload}->>'issueId'`));
   const fallen = and(ended, sql`not (${stopped})`);
-  const waiting = and(isNull(w.runId), eq(w.status, "deferred_issue_execution"), sql`${w.payload} ? 'answerRetryOfRunId'`);
-  const ownStop = and(eq(step.requestedByActorType, "user"), eq(step.requestedByActorId, w.requestedByActorId),
-    or(and(ended, stopped), heldByStop));
+  const deferred = and(isNull(w.runId), eq(w.status, "deferred_issue_execution"));
+  const waiting = and(deferred, sql`${w.payload} ? 'answerRetryOfRunId'`);
+  const samePerson = and(eq(step.requestedByActorType, "user"), eq(step.requestedByActorId, w.requestedByActorId));
+  const ownStop = and(samePerson, or(and(ended, stopped), heldByStop));
+  const eligible = or(and(projected, samePerson, deferred),
+    and(sql`not (${projected})`, or(fallen, waiting, ownStop)));
   const scoped = "wakeId" in input ? query.innerJoin(step, and(eq(step.companyId, w.companyId), eq(step.id, input.wakeId),
     eq(step.agentId, w.agentId), sql`${step.id} <> ${w.id} and coalesce(${step.payload}->>'issueId', ${compactLine(input.context.issueId)}::text) = ${w.payload}->>'issueId'`,
-    eq(w.requestedByActorId, input.responsibleUserId), or(fallen, waiting, ownStop))) : query;
+    eq(w.requestedByActorId, input.responsibleUserId), eligible)) : query;
   const held = await scoped.where(and(eq(w.companyId, input.companyId), eq(w.requestedByActorType, "user"),
-      "runId" in input ? and(eq(w.runId, input.runId), eq(w.agentId, input.agentId), sql`${w.payload}->>'issueId' = ${input.issueId}`, fallen) : undefined,
+      "runId" in input ? and(sql`not (${projected})`, eq(w.runId, input.runId), eq(w.agentId, input.agentId), sql`${w.payload}->>'issueId' = ${input.issueId}`, fallen) : undefined,
       sql`${w.idempotencyKey} like 'question-response:%' and ${w.idempotencyKey} = 'question-response:' || (${w.payload}->>'interactionId')
         and ${w.payload}->>'interactionStatus' = 'answered' and ${w.payload}->'externalChatContinuation' is distinct from 'true'::jsonb
         and coalesce(${w.payload}->'queuedSteeringReservations', '{}'::jsonb) = '{}'::jsonb`,
-      sql`not exists (select 1 from issue_question_response_deliveries d where d.company_id = ${w.companyId}
-        and d.interaction_id = ${canonicalExecutionUuid(sql`${w.payload}->>'interactionId'`)} and (d.status = 'failed' or d.delivery_mode = 'steered'))`,
+      or(projected, and(wakeOfNoUnknownAnswer, sql`not exists (select 1 from issue_question_response_deliveries d where d.company_id = ${w.companyId}
+        and d.interaction_id = ${canonicalExecutionUuid(sql`${w.payload}->>'interactionId'`)} and (d.status = 'failed' or d.delivery_mode = 'steered'))`)),
       sql`not exists (select 1 from agent_wakeup_requests other where other.company_id = ${w.companyId} and other.idempotency_key = ${w.idempotencyKey}
         and other.id <> ${w.id} and other.idempotency_key like 'question-response:%' and other.status not in ('skipped', 'failed', 'cancelled'))`,
       sql`not exists (select 1 from issue_comments said where said.company_id = ${w.companyId}
@@ -167,6 +217,28 @@ async function unheardAnswers(tx: Db, input: AnswerStep | AnswerRelease) {
   for (const answer of held) {
     const issueId = String(answer.payload?.issueId), card = String(answer.payload?.interactionId);
     if (owed.some(other => other.payload?.interactionId === card)) continue;
+    if (answer.projected) {
+      // A newer server reserves by updating this same held row. Lock and recheck it before
+      // including the card in a run. Read optional columns through JSON on an older schema.
+      if (answer.payload?.mutation !== "interaction") continue;
+      const [locked] = await tx.execute(sql`select d.id from issue_question_response_deliveries d
+        join issue_thread_interactions i on i.company_id = d.company_id and i.issue_id = d.issue_id and i.id = d.interaction_id
+        where d.company_id = ${input.companyId} and d.issue_id::text = ${issueId} and d.correlation_id = ${`question-response:${card}`}
+          and i.id::text = ${card} and i.resolved_by_user_id = to_jsonb(d)->>'answering_user_id' and i.resolved_by_agent_id is null
+          and to_jsonb(d)->>'held_at' is not null and to_jsonb(d) ? 'authorizing_receipt_id'
+          -- Reassignment can recreate the wake after a reset. The card still predates it.
+          and not exists (select 1 from issue_comments reset where reset.company_id = d.company_id and reset.issue_id = d.issue_id
+            and btrim(reset.body, ${RESET_WHITESPACE}) = '/new' and reset.created_at > i.created_at)
+          and (d.status = 'held' or exists (select 1 from heartbeat_runs h where ${ownReservation}
+            and h.status in ('failed', 'timed_out', 'interrupted', 'cancelled') and (${mayHaveRead(card)}) is not true))
+          and ${"wakeId" in input ? sql`exists (select 1 from issue_comments c where c.company_id = d.company_id and c.issue_id = d.issue_id
+            and c.id = ${canonicalExecutionUuid(sql`${compactLine(input.context.wakeCommentId)}::text`)}
+            and c.author_user_id = ${input.responsibleUserId} and c.author_user_id = i.resolved_by_user_id and c.author_agent_id is null
+            and c.author_type = 'user' and c.deleted_at is null and c.conversation_session_generation is null
+            and c.created_at >= (to_jsonb(d)->>'held_at')::timestamptz)` : sql`true`}
+        for update of d`);
+      if (!locked) continue;
+    }
     // Try the bound run first, but a retry may have replaced the actual taker. Order only IDs,
     // then open one context at a time until we have proof (including on older, failed runs).
     const [taker] = await tx.execute(sql`
@@ -181,18 +253,7 @@ async function unheardAnswers(tx: Db, input: AnswerStep | AnswerRelease) {
           and (h.id = ${answer.runId}::uuid or h.context_snapshot->'interactionIds' ? ${card}
             or (h.context_snapshot->>'interactionId' = ${card} and h.context_snapshot->>'interactionStatus' = 'answered'))
           and (h.status in ('queued', 'running', 'scheduled_retry', 'succeeded')
-            -- A proved local refusal never sent the order. A lost acknowledgement might have.
-            or (h.runtime_mode is distinct from 'native' and (h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb
-              or (h.runtime_mode_resolved_at is not null and h.started_at is not null)))
-            or (h.error_code is distinct from 'native_turn_start_refused' and h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb)
-            or h.result_json#>'{executionRecovery,providerWorkStarted}' = 'true'::jsonb
-            or exists (select 1 from native_run_results result where result.company_id = h.company_id and result.run_id = h.id)
-            or exists (select 1 from heartbeat_run_events turn where turn.company_id = h.company_id and turn.run_id = h.id
-              and ((turn.event_type like 'turn.%' and (turn.event_type <> 'turn.submitted' or h.error_code is distinct from 'native_turn_start_refused'))
-                or turn.event_type like 'tool.%' or turn.event_type like 'semantic_tool.%'
-                or turn.event_type like 'item.%' or turn.event_type in ('provider.event', 'provider.rpc_result', 'run.result.proposed')
-                or (turn.event_type = 'interaction.response_read' and turn.payload->>'interactionId' = ${card}
-                  and turn.payload->>'status' = 'answered'))))
+            or ${mayHaveRead(card)})
         offset 0
       ) limit 1`);
     if (taker) continue;
@@ -248,11 +309,20 @@ export async function takeHeldAnswers(tx: Db, next: AnswerStep) {
       ...(own ? {} : { interactionId: cards.at(-1), interactionKind: "ask_user_questions", interactionStatus: "answered" }) },
     bind: async (runId: string) => {
       const at = new Date();
+      const projected = taken.filter(answer => answer.projected).map(answer => String(answer.payload?.interactionId));
+      // Only a verified newer-schema hold has these columns. Use the same reservation
+      // as the other server, including the receipt it will need to seal the answer.
+      if (projected.length) await tx.execute(sql`update issue_question_response_deliveries
+        set status = 'reserved', delivery_mode = 'coalesced', target_run_id = ${runId}, target_turn_id = null,
+          authorizing_receipt_id = ${next.wakeId}, acknowledged_at = null, attempt_count = attempt_count + 1, updated_at = now()
+        where company_id = ${next.companyId} and interaction_id = any(${sql.param(projected)}::uuid[])`);
+      const ordinary = taken.filter(answer => !answer.projected);
+      if (!ordinary.length) return;
       await tx.update(w).set({ status: "coalesced", runId, finishedAt: at, updatedAt: at, error: null,
         // Admission beat release: this is already the next try. Do not grant another if it falls too.
         payload: sql`case when ${w.runId} is not null and not (${w.payload} ? 'answerRetryOfRunId')
           then ${w.payload} || jsonb_build_object('answerRetryOfRunId', ${w.runId}) else ${w.payload} end`,
-      }).where(and(eq(w.companyId, next.companyId), inArray(w.id, taken.map(answer => answer.id))));
+      }).where(and(eq(w.companyId, next.companyId), inArray(w.id, ordinary.map(answer => answer.id))));
     },
   };
 }
@@ -633,7 +703,9 @@ function carriedByRunCondition(runId: string) {
   return and(or(
     and(eq(d.status, "delivering"), isNull(d.deliveryMode), boundHere),
     and(eq(d.status, "fallback_queued"), eq(d.deliveryMode, "wake_fallback"), target),
-    and(eq(d.status, "delivered"), eq(d.deliveryMode, "coalesced"), target)),
+    and(eq(d.status, "delivered"), eq(d.deliveryMode, "coalesced"), target),
+    sql`exists (select 1 from issue_question_response_deliveries d join heartbeat_runs h on d.target_run_id = h.id
+      where d.id = ${d.id} and h.id = ${runId} and ${ownReservation})`),
     // Reattachment rebuilds today's continuation but reuses the original native input. A later
     // refusal cannot undo an admitted answer or assert non-delivery after a provider turn began.
     sql`exists (select 1 from ${heartbeatRuns} r where r.id = ${runId} and r.company_id = ${d.companyId}

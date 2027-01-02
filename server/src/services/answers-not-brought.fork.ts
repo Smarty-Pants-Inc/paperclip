@@ -25,6 +25,7 @@ export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId
     eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId), eq(issueThreadInteractions.createdByAgentId, input.agentId),
     isNotNull(issueThreadInteractions.resolvedByUserId), inArray(issueThreadInteractions.status, ["answered", "accepted", "rejected"]),
     sql`exists (select 1 from ${agentWakeupRequests} waiting where waiting.company_id = ${input.companyId} and waiting.agent_id = ${input.agentId}
+      and waiting.payload#>>'{executionWait,reason}' is distinct from 'person_stop_answer'
       and waiting.status in ('deferred_issue_execution', 'queued') and waiting.payload->>'interactionId' = ${issueThreadInteractions.id}::text)`,
   )).orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id).limit(5);
   if (!cards.length) return null;

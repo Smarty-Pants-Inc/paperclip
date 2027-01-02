@@ -95,7 +95,7 @@ import {
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { retryDeadlockVictim } from "../../../services/transient-lock-contention.js";
-import { isRetiredExternalChatQuestionSource, returnUnheardAnswers, takeHeldAnswers } from "../../../services/question-response-delivery.js";
+import { finishCarriedAnswers, isRetiredExternalChatQuestionSource, returnUnheardAnswers, takeHeldAnswers } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
@@ -2337,6 +2337,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
 
         const issueRow =
           (contextIssueId ? candidateIssues.find((candidate) => candidate.id === contextIssueId) : candidateIssues[0]) ?? null;
+
+        // A stopped start also returns its unread reservation, but never starts an answer on its own.
+        if (issueRow && Array.isArray(run.contextSnapshot?.savedInteractionIds) &&
+            ["succeeded", "failed", "timed_out", "interrupted", "cancelled"].includes(run.status) &&
+            await finishCarriedAnswers(tx, input.companyId, run.id)) runSnapshot.automaticRecoveryRefused = true;
 
         // Hand back before looking for work, not after promoting a successor. The regular
         // drain and its ownership, pause and recovery gates decide whether it can start.

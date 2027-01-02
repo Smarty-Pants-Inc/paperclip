@@ -1,19 +1,27 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
-  issueQuestionResponseDeliveries, issueRecoveryActions, issues,
+  issueQuestionResponseDeliveries, issueRecoveryActions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
+import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
+import { answersOnTheWay } from "../services/answers-not-brought.fork.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { issueService } from "../services/issues.js";
+import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // A newer server beside this one, or the one that ran before a way back, saves an answer that a person's Stop holds
-// back in a state of its own. What such a state means only that server knows: here the answer is left as it is.
+// back in a state of its own. Only the sender's next message can take a held answer.
 const notOurs = ["held", "reserved", "a_state_of_tomorrow"];
 
 describe("an answer in a state that this server doesn't know", () => {
@@ -65,6 +73,18 @@ describe("an answer in a state that this server doesn't know", () => {
     } else await db.update(issueQuestionResponseDeliveries).set({ status, updatedAt: anHourAgo })
       .where(eq(issueQuestionResponseDeliveries.interactionId, card.id));
     const heartbeat = heartbeatService(db);
+    const accepted = async (runId: string, batch = false) => {
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), runtimeMode: "native", nativeIssueId: issueId })
+        .where(eq(heartbeatRuns.id, runId));
+      const event = (seq: number, eventType: string) => {
+        const prpEvent = { runId, eventType, turnId: "opening", sourceEventId: randomUUID() };
+        return { companyId, agentId, runId, eventType, payload: { prpEvent }, nativeSource: { sourceInstanceId: "test-runner",
+          sourceEventId: prpEvent.sourceEventId, sourceSeq: seq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } };
+      };
+      if (batch) await appendHeartbeatRunEventBatch(db, [event(1, "turn.submitted"), event(2, "turn.started")]);
+      else await appendHeartbeatRunEvent(db, event(1, "turn.accepted"));
+      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "committed" });
+    };
     const state = async () => ({
       delivery: await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, card.id)),
       wakes: await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)),
@@ -99,7 +119,15 @@ describe("an answer in a state that this server doesn't know", () => {
         payload: { issueId, commentId: comment!.id, mutation: "comment", ...(executionWait ? { executionWait } : {}), _paperclipWakeContext: context } });
       return comment!.id;
     };
-    return { companyId, issueId, agentId, userId, card, sourceRunId, heartbeat, state, saveWake, saveMessage, endAnotherRun };
+    const send = async (sender?: string) => {
+      const message = await saveMessage(undefined, sender);
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+      const after = await state();
+      const run = after.runs.find(row => row.context?.wakeCommentId === message);
+      expect(run, "the message has a turn").toBeDefined();
+      return { ...after, run: run! };
+    };
+    return { companyId, issueId, agentId, userId, card, sourceRunId, heartbeat, state, saveWake, saveMessage, send, endAnotherRun, accepted };
   }
 
   it.each<[string, string]>([
@@ -175,16 +203,119 @@ describe("an answer in a state that this server doesn't know", () => {
     const { runs, ...unchanged } = await f.state();
     expect(unchanged).toEqual({ delivery: before.delivery, wakes: before.wakes });
     expect(runs.map(run => run.status).sort()).toEqual(["cancelled", ...before.runs.map(run => run.status)].sort());
-    // It holds up nobody: a later message on the task is sent, without the answer.
-    await f.saveMessage();
-    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
-    const after = await f.state();
+    const after = await f.send();
     expect(after.runs).toHaveLength(runs.length + 1);
+    if (status === "held") {
+      const answers = await materializeNativeInteractionResponses({ db, companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
+        runId: after.run.id, interactionIds: (after.run.context?.interactionIds ?? []) as string[] });
+      expect(answers.map(answer => answer.interactionId)).toEqual([f.card.id]);
+      expect(JSON.stringify(answers[0]!.response)).toContain("cedar");
+      return;
+    }
+    expect(after.run.context?.interactionIds).toBeUndefined();
     expect(after.delivery).toEqual(before.delivery);
     expect(after.wakes.find(wake => wake.id === before.wakes[0]!.id)).toEqual(before.wakes[0]);
   }, 60_000);
 
-  it("doesn't take the turn of a message whose hold is settled", async () => {
+  it("a person's second Stop returns the unread answer from the queue, not from a turn that heard it", async () => {
+    const f = await seed("held");
+    await f.saveWake();
+    const app = express().use(express.json(), (req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: f.userId, companyIds: [f.companyId], isInstanceAdmin: false,
+        memberships: [{ companyId: f.companyId, status: "active", membershipRole: "owner" }] } as never;
+      next();
+    }).use("/api", issueRoutes(db, {} as never, {}), agentRoutes(db)).use(errorHandler);
+    const post = async () => {
+      const message = await request(app).post(`/api/issues/${f.issueId}/comments`).send({ body: "Continue.", clientRequestId: randomUUID() }).expect(201);
+      const queued = async () => (await f.state()).runs.find(r => r.context?.wakeCommentId === message.body.id);
+      await expect.poll(queued).toMatchObject({ status: "queued" });
+      return (await queued())!;
+    };
+    const first = await post();
+    expect(first.context?.savedInteractionIds).toEqual([f.card.id]);
+    await request(app).post(`/api/heartbeat-runs/${first.id}/cancel`).send({}).expect(200);
+    expect(await f.heartbeat.getRun(first.id)).toMatchObject({ status: "cancelled", startedAt: null });
+    const again = await post();
+    expect(again.context?.savedInteractionIds).toEqual([f.card.id]);
+    await f.accepted(again.id, true);
+    expect((await f.state()).delivery[0]).toMatchObject({ status: "delivered", targetRunId: again.id });
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, again.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    expect((await post()).context?.savedInteractionIds).toBeUndefined();
+  });
+
+  it("a newer server can release an unread reservation after a startup failure", async () => {
+    const f = await seed("held");
+    await f.saveWake();
+    const { run } = await f.send();
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), runtimeMode: "native", nativeIssueId: f.issueId,
+      errorCode: "startup_failed", resultJson: { nativePreDispatchFailure: { version: 1, providerWorkStarted: false } } })
+      .where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: run.id, phase: "committed" });
+    await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, run.id));
+    // The other version's release only takes back reservations for this run, never a delivered answer.
+    expect(await db.execute(sql`update issue_question_response_deliveries set status = 'held', attempt_count = attempt_count + 1,
+      updated_at = now() where company_id = ${f.companyId} and target_run_id = ${run.id} and status = 'reserved'
+      and answering_user_id = ${f.userId} and held_at is not null and authorizing_receipt_id is not null returning id`)).toHaveLength(1);
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    const next = await f.send();
+    expect(next.run.context?.savedInteractionIds).toEqual([f.card.id]);
+  });
+
+  it("settles the delivery and its wake once, including for a newer server", async () => {
+    const f = await seed("held");
+    await f.saveWake();
+    const { run } = await f.send();
+    expect(await answersOnTheWay(db, f)).toBeNull();
+    await f.accepted(run.id);
+    const { delivery, wakes } = await f.state();
+    expect(delivery[0]).toMatchObject({ status: "delivered", deliveryMode: "coalesced", targetRunId: run.id, acknowledgedAt: expect.any(Date) });
+    expect(wakes.find(w => w.idempotencyKey === delivery[0]!.correlationId)).toMatchObject({ status: "coalesced", runId: run.id, finishedAt: expect.any(Date) });
+    // The newer server reserves only a held row, even if it saw the hold before this turn.
+    expect(await db.execute(sql`update issue_question_response_deliveries set status = 'reserved'
+      where interaction_id = ${f.card.id} and status = 'held' and answering_user_id = ${f.userId} returning id`)).toHaveLength(0);
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    const next = await f.send();
+    expect(next.run.context?.interactionIds).toBeUndefined();
+    expect(next.delivery).toEqual(delivery);
+  });
+
+  it("a start cancelled before dispatch leaves the answer for the sender's next message", async () => {
+    const f = await seed("held");
+    await f.saveWake();
+    const { run } = await f.send();
+    await f.heartbeat.cancelRun(run.id, "Startup failed", { suppressImmediateRecovery: true });
+    await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    const waiting = await f.state();
+    expect(waiting.runs).toHaveLength(2);
+    expect(waiting.delivery[0]).toMatchObject({ status: "held", targetRunId: null, acknowledgedAt: null });
+    expect(waiting.wakes.find(w => w.idempotencyKey === waiting.delivery[0]!.correlationId))
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+    const next = await f.send();
+    expect(next.run.context?.savedInteractionIds).toEqual([f.card.id]);
+    expect(next.delivery[0]).toMatchObject({ status: "reserved", targetRunId: next.run.id, acknowledgedAt: null });
+    await f.accepted(next.run.id);
+    expect((await f.state()).delivery[0]).toMatchObject({ status: "delivered", targetRunId: next.run.id });
+  });
+
+  it.each(["another person", "an agent", "after /new", "wake recreated after /new"])("leaves the answer alone: %s", async who => {
+    const f = await seed("held");
+    if (who !== "wake recreated after /new") await f.saveWake();
+    const other = randomUUID();
+    await db.insert(authUsers).values({ id: other, name: "Other", email: `${other}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
+    if (who.endsWith("after /new")) await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+      authorType: "user", authorUserId: f.userId, body: "/new" });
+    if (who === "wake recreated after /new") await f.saveWake();
+    const before = await f.state();
+    const after = await f.send(who === "another person" ? other : who === "an agent" ? f.agentId : f.userId);
+    expect(after.run.context?.interactionIds).toBeUndefined();
+    expect(after.delivery).toEqual(before.delivery);
+    expect(after.wakes.find(w => w.id === before.wakes[0]!.id)).toEqual(before.wakes[0]);
+  });
+
+  it("doesn't take the turn of an earlier message whose hold is settled", async () => {
     const f = await seed("held");
     await f.saveWake();
     const [hold] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",

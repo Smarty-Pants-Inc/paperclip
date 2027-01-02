@@ -165,13 +165,26 @@ function withAttemptOwner(input: AppendHeartbeatRunEventInput): AppendHeartbeatR
   return owner ? { ...input, owner } : input;
 }
 
+// A newer server can release the run immediately after this commit. Never leave an
+// accepted answer reserved across that boundary. Other events keep the fast path.
+async function withCarriedAnswers<T>(db: Db, inputs: readonly AppendHeartbeatRunEventInput[], append: (tx: Db) => Promise<T>) {
+  const accepted = inputs.find(input => input.nativeSource && ["turn.started", "turn.accepted"].includes(input.eventType));
+  if (!accepted) return append(db);
+  const { finishCarriedAnswers } = await import("./question-response-delivery.js");
+  return db.transaction(async tx => {
+    const result = await append(tx as unknown as Db);
+    await finishCarriedAnswers(tx, accepted.companyId, accepted.runId, true);
+    return result;
+  });
+}
+
 export async function appendHeartbeatRunEvent(
   db: Db,
   input: AppendHeartbeatRunEventInput,
 ): Promise<AppendHeartbeatRunEventResult> {
   input = withAttemptOwner(input);
   return trackRunIntake(input.runId, "write", input.eventType,
-    () => retryRunEventAppend(db, () => appendRunEvent(db, input)));
+    () => retryRunEventAppend(db, () => withCarriedAnswers(db, [input], tx => appendRunEvent(tx, input))));
 }
 
 function isRetryableRunEventError(error: unknown): boolean {
@@ -264,7 +277,7 @@ export async function appendHeartbeatRunEventBatch(
   const first = inputs[0];
   if (!first) return [];
   return trackRunIntake(first.runId, "write", `${first.eventType} x${inputs.length}`,
-    () => retryRunEventAppend(db, () => appendRunEventBatch(db, inputs, assertWritable)));
+    () => retryRunEventAppend(db, () => withCarriedAnswers(db, inputs, tx => appendRunEventBatch(tx, inputs, assertWritable))));
 }
 
 async function appendRunEventBatch(
