@@ -47,7 +47,10 @@ const log = (line) => appendFileSync(dir + "/provider.log", process.pid + " " + 
 // A provider started while the file HOLD exists keeps its turn open until the Runner interrupts it.
 const hold = existsSync(dir + "/HOLD");
 if (hold) { rmSync(dir + "/HOLD"); log("holds its turn"); }
+// One started while the file READS exists reports that the model read each steered message.
+const reads = existsSync(dir + "/READS");
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", dir + "/state.json", "--durable-turn-ids", ...(hold ? ["--hold-turn"] : []),
+  ...(reads ? ["--consume-steer"] : []),
   ...process.argv.slice(2)],
   { stdio: ["pipe", "pipe", "inherit"] });
 // While the file GATE exists, a turn's end (and what follows it) waits; the turn stays running until GATE is removed.
@@ -63,6 +66,9 @@ createInterface({ input: child.stdout }).on("line", (line) => {
 createInterface({ input: process.stdin }).on("line", (line) => {
   let frame = null; try { frame = JSON.parse(line); } catch {}
   if (frame && frame.method) log("request " + frame.method);
+  // What the model is given: the input of each turn, and of each steer into one.
+  if (frame && (frame.method === "turn/start" || frame.method === "turn/steer"))
+    appendFileSync(dir + "/given.log", JSON.stringify({ method: frame.method, input: JSON.stringify(frame.params) }) + "\\n");
   child.stdin.write(line + "\\n");
 });
 process.stdin.on("end", () => child.stdin.end());
@@ -202,7 +208,10 @@ export async function startServer() {
     };
     const agents = { warm: await agent("Worker", "warm"), perTurn: await agent("Worker per turn", "per_turn") };
     const providerLog = () => existsSync(path.join(providerDir, "provider.log")) ? readFileSync(path.join(providerDir, "provider.log"), "utf8") : "";
-    return { avery, blake, db, companyId, agents, providerDir, providerLog, stop };
+    /** What the model was given so far, in order: a turn's own input (turn/start) or a steer into a running one (turn/steer). */
+    const given = () => existsSync(path.join(providerDir, "given.log"))
+      ? readFileSync(path.join(providerDir, "given.log"), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as { method: string; input: string }) : [];
+    return { avery, blake, base, db, companyId, agents, hire: agent, providerDir, providerLog, given, stop };
   } catch (error) {
     await stop();
     throw error;

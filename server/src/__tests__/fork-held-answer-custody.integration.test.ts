@@ -1208,6 +1208,33 @@ describe("Stop-held question answers", () => {
   });
 
   it.each([
+    { word: "HICKORY", cut: "an agent's Pause" as const }, { word: "MESQUITE", cut: "a Stop" as const },
+  ])("the answer to a question that the provider asked itself has no request of its own: $cut cancels its turn", async ({ word, cut }) => {
+    const f = await queuedByAnswer(word);
+    // The provider's own question holds its turn: the answer goes straight there, and no request is made for it.
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    await db.delete(runs).where(eq(runs.id, f.run.id));
+    await db.delete(wakes).where(eq(wakes.companyId, f.companyId));
+    const [run] = await db.insert(runs).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, nativeIssueId: f.issueId, runtimeMode: "native",
+      status: "cancelled", finishedAt: new Date(), contextSnapshot: { issueId: f.issueId }, resultJson: { firstTurnDispatchCommitted: true,
+        cancellation: cut === "a Stop"
+          ? { source: "operator", expected: true, initiator: { type: "user", id: f.userId }, reason: "Cancelled by a user", recordedAt: new Date().toISOString() }
+          : { source: "control_plane", expected: true, initiator: { type: "system" }, reason: "Cancelled due to agent pause", recordedAt: new Date().toISOString() } } }).returning();
+    const answer = eq(deliveries.companyId, f.companyId);
+    await db.update(deliveries).set({ status: "reserved", deliveryMode: "steered", targetRunId: run.id, answeringUserId: f.userId }).where(answer);
+    await db.transaction(tx => answerCustody.release(tx, run));
+    const [after] = await db.select().from(deliveries).where(answer);
+    const resume = await resumed(f.companyId, `question-response:${after.interactionId}`);
+    if (cut === "a Stop") {
+      expect(after).toMatchObject({ status: "held", heldAt: expect.any(Date) });
+      expect(resume).toBeNull();
+    } else {
+      expect(after).toMatchObject({ status: "fallback_queued", heldAt: null });
+      expect(resume?.wake).toMatchObject({ requestedByActorType: "user", requestedByActorId: f.userId });
+    }
+  });
+
+  it.each([
     { word: "REDWOOD", kind: "unsteered" as const, resumeActor: "user" as const },
     { word: "SEQUOIA", kind: "direct_steered" as const, resumeActor: "user" as const },
     { word: "DOGWOOD", kind: "carried_steered" as const, resumeActor: "user" as const },

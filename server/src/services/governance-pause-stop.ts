@@ -14,6 +14,9 @@ export const AGENT_TERMINATED_STOP_REASON =
   "Cancelled because the agent was terminated or became invalid-org-chain under a terminated manager";
 export const COMPANY_ARCHIVED_STOP_REASON = "Cancelled because the company was archived";
 
+/** Ours: a person's Pause of a task stops the task's runs with this reason (routes/issue-tree-control.ts). */
+export const TASK_PAUSE_STOP_REASON = "Cancelled by a user's subtree pause";
+
 const GOVERNANCE_PAUSE_STOP_REASONS: ReadonlySet<string> = new Set([
   AGENT_LIFECYCLE_STOP_REASON, BUDGET_PAUSE_STOP_REASON, AGENT_PAUSE_STOP_REASON]);
 
@@ -29,6 +32,17 @@ export function isGovernancePauseStop(run: { status: string; resultJson?: Record
   // pausing path records pauseStop, so require it for that reason.
   return cancellation.reason !== AGENT_LIFECYCLE_STOP_REASON
     || Object.keys(record(run.resultJson?.pauseStop)).length > 0;
+}
+
+/**
+ * Ours: the Pause that cancelled this run: of its task, or of its agent or company. Null for a person's Stop, and for every
+ * other end. A run keeps the first request that stopped it, so a Stop pressed before the Pause stays a Stop.
+ */
+export function pauseThatCancelled(run: { status: string; resultJson?: Record<string, unknown> | null }): "task" | "agent" | null {
+  if (run.status !== "cancelled" || run.resultJson?.personStop) return null;
+  const { reason, source } = record(run.resultJson?.cancellation);
+  if (reason === TASK_PAUSE_STOP_REASON && source === "operator") return "task";
+  return isGovernancePauseStop(run) && reason !== BUDGET_PAUSE_STOP_REASON ? "agent" : null;
 }
 
 /** A person's manual pause, and no other hold: the pause route's own stop, or the lifecycle stop

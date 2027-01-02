@@ -3,14 +3,15 @@ import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm"
 import { pendingFailedNativeRetryCancellationCondition } from "./native-runtime/native-cancellation-request.js";
 import { CANCELLABLE_HEARTBEAT_RUN_STATUSES } from "./heartbeat/recovery.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
-import { agents, companies, environments, heartbeatRuns, issueComments, issues, plugins, pluginCompanySettings, type Db } from "@paperclipai/db";
-import type { IssueCommentPresentation } from "@paperclipai/shared";
+import { agents, agentWakeupRequests, companies, environments, heartbeatRuns, issueComments, issues, plugins, pluginCompanySettings, type Db } from "@paperclipai/db";
+import { isUuidLike, type IssueCommentPresentation } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { logActivitiesBatch, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
+import { issueTreeControlService } from "./issue-tree-control.js";
 import { pluginHasAgentEnvironments, pluginServesAgentEnvironment } from "./plugin-environment-driver.js";
 import { heartbeatService } from "./heartbeat.js";
 import { listInvalidOrgChainDescendantIds } from "./agent-invokability.js";
@@ -243,12 +244,31 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
     return environment;
   }
 
+  /**
+   * Ours: starts what the pause saved on each task (a person's answer or message) now. The signal above can wait for the worker's next look,
+   * up to 30 seconds. Last, so that a cut turn's restart comes first and takes it along. Not on a task that is still paused itself:
+   * looking at its saved work would end it, and its own Resume starts the task.
+   */
+  async function startWorkSavedByPause(agent: { id: string; companyId: string }) {
+    const issueId = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
+    const saved = await db.selectDistinctOn([issueId], { id: agentWakeupRequests.id, issueId }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agent.id),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+        sql`${agentWakeupRequests.payload}#>>'{executionWait,trigger}' = 'pause_lifted'`))
+      .orderBy(issueId, asc(agentWakeupRequests.requestedAt)).limit(25);
+    for (const wake of saved) {
+      if (!isUuidLike(wake.issueId) || await issueTreeControlService(db).getActivePauseHoldGate(agent.companyId, wake.issueId)) continue;
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: agent.companyId, requestId: wake.id });
+    }
+  }
+
   return {
     async onReady(agent) {
       await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: agent.companyId, trigger: "pause_lifted" }));
       await heartbeat.resumeQueuedRunsForAgent(agent.companyId, agent.id);
       // A Pause that stopped a live turn owes that work one restart now (agent-pause-resume.ts).
       await heartbeat.resumeAgentPauseTurnStops(agent.companyId, agent.id);
+      await startWorkSavedByPause(agent);
     },
     async onVerificationPaused(agent) {
       await notifyQueuedIssuesOfPausedVerification(db, agent);

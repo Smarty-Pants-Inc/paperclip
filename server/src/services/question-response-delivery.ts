@@ -34,6 +34,8 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { savedInputFollowsStops } from "./saved-receipt-authority.js";
+import { isOrdinaryCompanyPauseStop, pauseThatCancelled } from "./governance-pause-stop.js";
+import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -696,11 +698,43 @@ async function pausedBeforeProviderStartup(
   return Boolean(member);
 }
 
+/** Ours: on an answer that a Pause took back from the turn it cut, when nothing shows whether the model had read it. The
+ * turn that brings it again says so (answers-not-brought.fork.ts). */
+export const ANSWER_MAY_HAVE_BEEN_READ = "pause_cut_turn_read_unknown";
+
+/** Ours: the answer's own request after a Pause took it back. The agent's Resume starts from that request, so it is saved for
+ * it, also for a question that the provider asked itself and that had none. A task's Resume restarts the cut turn instead,
+ * whose opening brings the answer: there a request that a Stop had left waiting is over. */
+async function requestAfterPause(tx: Store, row: DeliveryRow, run: Parameters<typeof isOrdinaryCompanyPauseStop>[0] & { agentId?: string }, pause: "task" | "agent") {
+  const [wake] = await tx.select().from(agentWakeupRequests).where(projection(row))
+    .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1).for("update");
+  const now = new Date();
+  if (pause === "task") {
+    if (wake?.status === "deferred_issue_execution") await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now })
+      .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, row.companyId)));
+    return;
+  }
+  const wait = isOrdinaryCompanyPauseStop(run)
+    ? deferredWorkIntentWait("company.inactive", "Company is not active. Your message is saved.", { status: "paused", savedAtPauseStop: true })
+    : deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
+      { status: "paused", reason: "paused", savedAtPauseStop: true });
+  const answer = { issueId: row.issueId, interactionId: row.interactionId, interactionKind: "ask_user_questions",
+    interactionStatus: "answered", mutation: "interaction", sourceRunId: row.sourceRunId };
+  const saved = { status: "deferred_issue_execution", runId: null, finishedAt: null, error: null, updatedAt: now };
+  if (wake) await tx.update(agentWakeupRequests).set({ ...saved,
+    payload: { ...wake.payload, queuedSteeringReservations: {}, queuedCommentInterrupt: undefined, executionWait: wait } })
+    .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, row.companyId)));
+  else if (run.agentId && row.answeringUserId) await tx.insert(agentWakeupRequests).values({ ...saved, companyId: row.companyId, agentId: run.agentId,
+    source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: row.answeringUserId,
+    idempotencyKey: `question-response:${row.interactionId}`, payload: { ...answer, executionWait: wait,
+      _paperclipWakeContext: { ...answer, taskId: row.issueId, wakeReason: "issue_commented", source: "issue.interaction.respond" } } });
+}
+
 // A terminal write may precede scheduling a successor. Keep the predecessor
 // and authorization only for a provably unsealed failure; a Stop or ambiguous
 // hand-off always requires a new click. The projection stays held throughout.
 async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id" | "status" | "resultJson" | "contextSnapshot"> &
-    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "usageJson" | "errorCode">>) {
+    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "usageJson" | "errorCode" | "agentId">>) {
   // Legacy adapters have no PRP turn id. Require both their actual prompt
   // record and metered input. Hand-off, process launch and success alone are
   // not evidence. Adapters omitting either fact leave the answer visible.
@@ -723,14 +757,18 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
     }
   }
   const treePause = typeof record(run.resultJson?.treeHoldTurnStop).holdId === "string";
-  if (treePause) {
-    // A task Pause is not a Stop: a direct steered answer (never Stop-held) returns to fallback_queued
-    // so Resume's bootstrap carries it without masking.
-    await tx.update(delivery).set({
-      status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: null, targetTurnId: null,
-      acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date(),
-    }).where(and(eq(delivery.companyId, run.companyId), eq(delivery.targetRunId, run.id),
-      eq(delivery.status, "reserved"), isNull(delivery.heldAt)));
+  // A Pause is not a Stop: a direct steered answer (never Stop-held) returns to fallback_queued
+  // so Resume's bootstrap carries it without masking. Only a live Pi turn ends softly and hands back what it had not read.
+  // For any other provider the Pause cancels the run, and nobody knows whether the model had read the answer: it goes out again,
+  // too. So does one that had been held and went into this turn with its person's message, which doesn't come back from such a run.
+  const pause = pauseThatCancelled(run);
+  if (treePause || pause) {
+    const paused = await tx.update(delivery).set({
+      status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: null, targetTurnId: null, lastErrorCode: ANSWER_MAY_HAVE_BEEN_READ,
+      acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date(), ...(pause ? { heldAt: null, authorizingReceiptId: null } : {}),
+    }).where(and(eq(delivery.companyId, run.companyId), eq(delivery.targetRunId, run.id), eq(delivery.status, "reserved"),
+      or(isNull(delivery.heldAt), pause && !treePause ? eq(delivery.deliveryMode, "steered") : undefined))).returning();
+    if (pause) for (const row of paused) await requestAfterPause(tx, row, run, treePause ? "task" : pause);
   }
   const dispatched = Boolean(run.resultJson?.firstTurnDispatchCommitted || receipt.runId === run.id);
   const pausedBeforeDispatch = run.status === "cancelled" && !run.resultJson?.personStop && !dispatched

@@ -1,9 +1,10 @@
 import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
+import { ANSWER_MAY_HAVE_BEEN_READ } from "./question-response-delivery.js";
 
 /**
  * Ours: the cards whose answer (or yes, or no) a person gave and no turn has brought to the agent yet, because the run that carried it failed
@@ -60,4 +61,21 @@ export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId
   const names = cards.map(card => JSON.stringify((card.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
   return `Paperclip note, not from the person: they have already answered ${cards.length > 1 ? "these cards" : "this card"} of yours: ${names}. `
     + "The answer comes to you by itself in the next turn. Don't write that it is still open, don't ask it again, and leave what depends on it to that turn.";
+}
+
+/**
+ * Ours: said to a turn that brings an answer again. A Pause cut the turn that the person had steered it into, and nothing shows whether the model had
+ * read it by then. Only until a turn has it: from then on the answer is delivered.
+ */
+export async function answersSentAgain(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string }): Promise<string | null> {
+  const cards = await db.select({ title: issueThreadInteractions.title, prompt: sql<string | null>`${issueThreadInteractions.payload}#>>'{questions,0,prompt}'` })
+    .from(issueQuestionResponseDeliveries).innerJoin(issueThreadInteractions, and(eq(issueThreadInteractions.id, issueQuestionResponseDeliveries.interactionId),
+      eq(issueThreadInteractions.companyId, issueQuestionResponseDeliveries.companyId), eq(issueThreadInteractions.createdByAgentId, input.agentId)))
+    .where(and(eq(issueQuestionResponseDeliveries.companyId, input.companyId), eq(issueQuestionResponseDeliveries.issueId, input.issueId),
+      eq(issueQuestionResponseDeliveries.status, "fallback_queued"), eq(issueQuestionResponseDeliveries.lastErrorCode, ANSWER_MAY_HAVE_BEEN_READ)))
+    .orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id).limit(5);
+  if (!cards.length) return null;
+  const names = cards.map(card => JSON.stringify((card.title ?? card.prompt ?? "").trim().slice(0, 200) || "untitled")).join(", ");
+  return `Paperclip note, not from the person: their answer to ${names} had already gone into a turn that a pause cut short, so you may have seen it before; `
+    + "check what is done before you do it again.";
 }
