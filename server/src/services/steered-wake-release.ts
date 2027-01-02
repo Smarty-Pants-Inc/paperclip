@@ -141,6 +141,13 @@ async function releaseOpening(tx: Tx, input: { companyId: string; agentId: strin
   return wake!.id;
 }
 
+/** The mark that this run was being sent a message goes when the run gives it back. Left here, the message would count as on its way for good: nobody could discard it. */
+function withoutSentMarks(payload: unknown, runId: string, commentIds: string[]) {
+  const marks = record(record(payload).queuedSteeringReservations);
+  const kept = Object.entries(marks).filter(([id, mark]) => !commentIds.includes(id) || record(mark).targetRunId !== runId);
+  return kept.length === Object.keys(marks).length ? record(payload) : { ...record(payload), queuedSteeringReservations: Object.fromEntries(kept) };
+}
+
 /** Give a steered message back to its own (ACK-cancelled) wake; null when that wake or the message is gone. */
 export async function releaseSteer(tx: Tx, input: { companyId: string; runId: string; queueId: string; commentId: string; now: Date; extra?: Record<string, unknown>;
   /** Why the message waits, on a wake that a hold's release admits. A chat receipt gets none: its own owner admits it again. */
@@ -156,11 +163,7 @@ export async function releaseSteer(tx: Tx, input: { companyId: string; runId: st
   const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
     inArray(issueComments.id, wanted), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
   if (!live.some(row => row.id === input.commentId)) return null;
-  // The mark that this run was being sent the message goes with it. Left here, the message would count as on its way for good: nobody could discard it.
-  const marks = { ...record(record(wake.payload).queuedSteeringReservations) };
-  const sent = record(marks[input.commentId]).targetRunId === input.runId;
-  if (sent) delete marks[input.commentId];
-  const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), ...(sent ? { queuedSteeringReservations: marks } : {}),
+  const payload = withQueuedCommentIdsInWakePayload({ ...withoutSentMarks(wake.payload, input.runId, [input.commentId]),
     steeredWakeReleasedFromRun: input.runId, ...input.extra,
     ...(input.executionWait && !wake.idempotencyKey?.startsWith("chat-inbound:") ? { executionWait: input.executionWait } : {}) }, live.map(row => row.id));
   await tx.update(agentWakeupRequests).set({
@@ -171,13 +174,13 @@ export async function releaseSteer(tx: Tx, input: { companyId: string; runId: st
 }
 
 /** Put these messages on a request that still waits, beside the ones it has, in the order the person sent them. Null when it waits no longer. */
-async function addToWaitingWake(tx: Tx, input: { companyId: string; issueId: string; wakeId: string; commentIds: string[]; now: Date }) {
+async function addToWaitingWake(tx: Tx, input: { companyId: string; runId: string; issueId: string; wakeId: string; commentIds: string[]; now: Date }) {
   const [into] = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.id, input.wakeId), eq(agentWakeupRequests.companyId, input.companyId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"))).for("update");
   if (!into) return null;
   const ids = await inSavedOrder(tx, input.companyId, input.issueId, [...queuedCommentIdsFromWakePayload(into.payload), ...input.commentIds]);
-  await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(record(into.payload), ids), updatedAt: input.now })
+  await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(withoutSentMarks(into.payload, input.runId, input.commentIds), ids), updatedAt: input.now })
     .where(and(eq(agentWakeupRequests.id, into.id), eq(agentWakeupRequests.companyId, input.companyId)));
   return into.id;
 }
@@ -306,7 +309,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         const [message] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
           eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
         // In the order the person sent them: the run's record of held input is a JSON object, whose keys are not in that order.
-        if (message) wakeId = await addToWaitingWake(tx, { companyId: scope.companyId, issueId: issueId!, wakeId: mergeInto, commentIds: [commentId], now });
+        if (message) wakeId = await addToWaitingWake(tx, { companyId: scope.companyId, runId: run.id, issueId: issueId!, wakeId: mergeInto, commentIds: [commentId], now });
       }
       if (!wakeId && record(hold.opening).userId) {
         const [message] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
@@ -776,7 +779,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         .where(and(eq(agentWakeupRequests.id, queueId), eq(agentWakeupRequests.companyId, input.companyId)));
       // A channel's receipt is admitted again by the channel itself, with only its own message (findExistingDeferredWake).
       const alone = own?.key?.startsWith("chat-inbound:") === true, together = alone ? undefined : wakes.get(userId);
-      const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, issueId, wakeId: together, commentIds: [commentId], now })
+      const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, runId: run.id, issueId, wakeId: together, commentIds: [commentId], now })
         : await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId, commentId, now, executionWait });
       if (!wakeId) continue;
       if (!alone) wakes.set(userId, wakeId);
@@ -787,7 +790,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     if (returned.length) {
       // An outside channel admits its own receipt again, with only its own message.
       const { issueId, userId, inbound } = opening!, together = inbound ? undefined : wakes.get(userId);
-      const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, issueId, wakeId: together, commentIds: returned, now })
+      const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, runId: run.id, issueId, wakeId: together, commentIds: returned, now })
         : await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id, issueId, commentIds: returned, userId, now, ...extra });
       for (const commentId of returned) released[commentId] = { wakeId, at: now.toISOString() };
       done.push(...returned);

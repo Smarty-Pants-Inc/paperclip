@@ -416,20 +416,21 @@ async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id"
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const w = agentWakeupRequests, c = issueComments, created = activeRun.createdAt.getTime();
-  // Messages given back together open the reply with one wake-up: it names the last one and lists all that
-  // are left. Its key is the first one's, which can be gone since: discarded, or answered after all.
-  const inOpening = sql`${w.runId} = ${activeRun.id} and coalesce(${w.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${c.id}::text, false)`;
+  // Messages given back together share one wake-up, whether it has opened this reply or still waits: it names the last one and lists
+  // all that are left. Its key is the first one's, which can be gone since: discarded, or answered after all.
+  const inGroup = sql`(${w.runId} = ${activeRun.id} or (${w.status} = 'deferred_issue_execution' and ${w.payload} ? 'steeredWakeReleasedFromRun'
+    and ${w.idempotencyKey} like 'conversation-comment:%')) and coalesce(${w.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${c.id}::text, false)`;
   const all = await executor.select({ id: c.id, at: c.createdAt, user: c.authorUserId, run: w.runId,
     filed: sql<boolean>`${w.status} = 'deferred_issue_execution' and exists (select 1 from ${issueAttachments}
       where ${issueAttachments.companyId} = ${c.companyId} and ${issueAttachments.issueCommentId} = ${c.id})`,
     changed: sql<boolean>`${c.updatedAt} <> ${c.createdAt} or ${c.chatDeliveryIntent} is not null
       or ${w.payload} ?| array['_paperclipDispatchSlot', 'queuedCommentInterrupt']`,
-    ordinary: sql<boolean>`(${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text or (${inOpening})) and ${c.authorType} = 'user'
+    ordinary: sql<boolean>`(${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text or (${inGroup})) and ${c.authorType} = 'user'
       and ${w.requestedByActorType} = 'user' and ${w.requestedByActorId} = ${c.authorUserId}
-      and (${w.runId} is not null or ${w.payload}#>'{_paperclipWakeContext,wakeCommentIds}' = jsonb_build_array(${c.id}))`,
+      and (${w.runId} is not null or (${inGroup}) or ${w.payload}#>'{_paperclipWakeContext,wakeCommentIds}' = jsonb_build_array(${c.id}))`,
     held: sql<boolean>`${w.status} = 'deferred_issue_execution' and ${c.createdAt} < ${activeRun.createdAt.toISOString()}::timestamptz`,
   }).from(w).leftJoin(c, and(eq(c.companyId, issue.companyId), eq(c.issueId, issue.id), isNull(c.deletedAt),
-    sql`(${c.id}::text = ${w.payload}->>'commentId' or (${inOpening}))`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
+    sql`(${c.id}::text = ${w.payload}->>'commentId' or (${inGroup}))`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
       or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
         and case when ${c.id} is not null then ${currentConversationCommentCondition()}
