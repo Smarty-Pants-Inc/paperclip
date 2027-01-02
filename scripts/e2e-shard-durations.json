@@ -70,7 +70,6 @@
     "tests/e2e/paused-composer.spec.ts": 55850,
     "tests/e2e/plan-task-fixture.spec.ts": 11100,
     "tests/e2e/project-pinning.spec.ts": 7000,
-    "tests/e2e/retry-new-conversation.fork.spec.ts": 95000,
     "tests/e2e/project-repositories.spec.ts": 20950,
     "tests/e2e/railway-catalog.spec.ts": 7400,
     "tests/e2e/runner-e2e-dashboard.spec.ts": 3492,
