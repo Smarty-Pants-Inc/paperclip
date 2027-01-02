@@ -8,17 +8,18 @@
 //                                         tests/e2e/playwright-*.config.ts
 //                                         is listed, every listed one exists
 //   node scripts/native-e2e.mjs           the guard, then every config
-//   node scripts/native-e2e.mjs --part=1/7   the guard, then the first of seven
+//   node scripts/native-e2e.mjs --part=1/9   the guard, then the first of nine
 //                                         parts. "seconds" in the list says how
-//                                         long each config takes on GitHub
+//                                         long each config takes on GitHub; two
+//                                         numbers cut it in two pieces
 //   node scripts/native-e2e.mjs --journeys --part=1/2   only the configs marked
 //                                         "journeys": those Fix-line CI also
 //                                         runs, before a merge
 //     --ended=FILE                        also writes a line there as each
 //                                         config ends
 //   node scripts/native-e2e.mjs --whole=DIR   reads those files of all parts, and
-//                                         is red if a config of the list has no
-//                                         end there, or more than one
+//                                         is red if a config or a piece has no end
+//                                         there, or more than one
 //
 // The job prebuilds server/ui-dist (PAPERCLIP_E2E_SKIP_UI_BUILD=1): the
 // native configs add a NODE_OPTIONS loader that the server's own UI build
@@ -41,11 +42,18 @@ function readList() {
     if (!["strict", "report"].includes(entry.mode)) throw new Error(`${entry.config}: mode must be strict or report`);
     if (entry.mode === "report" && !entry.reason) throw new Error(`${entry.config}: a report config needs its reason`);
     if (entry.journeys && entry.mode !== "strict") throw new Error(`${entry.config}: a config that runs before a merge must be strict`);
+    if (entry.journeys && Array.isArray(entry.seconds)) throw new Error(`${entry.config}: a config that runs before a merge stays in one piece, the count wants its one end`);
     if (entry.server && !["local_trusted", "authenticated"].includes(entry.server)) throw new Error(`${entry.config}: unknown server ${entry.server}`);
     if (entry.server && !Number.isInteger(entry.port)) throw new Error(`${entry.config}: a server config needs its port`);
   }
   return list.configs;
 }
+
+/** What is dealt out: a config, or each piece of one that has more than one number in "seconds". */
+const piecesOf = (configs) => configs.flatMap((entry) => (Array.isArray(entry.seconds)
+  ? entry.seconds.map((seconds, i) => ({ ...entry, seconds, piece: `${i + 1}/${entry.seconds.length}` }))
+  : [entry]));
+const labelOf = ({ config, piece }) => (piece ? `${config} ${piece}` : config);
 
 function check(configs) {
   const listed = configs.map((entry) => entry.config);
@@ -86,7 +94,7 @@ function stopGroup(child) {
 }
 
 async function runConfig(entry) {
-  const name = entry.config.replace(/^playwright-|\.config\.ts$/g, "");
+  const name = entry.config.replace(/^playwright-|\.config\.ts$/g, "") + (entry.piece ? `-${entry.piece.replace("/", "-of-")}` : "");
   if (entry.server === "authenticated") return { name, outcome: "not run", detail: entry.reason };
   const env = { ...process.env, PAPERCLIP_E2E_SKIP_LLM: "true" };
   if (entry.native) {
@@ -104,12 +112,12 @@ async function runConfig(entry) {
       return { name, outcome: "failed", detail: `its ${entry.server} server never answered /api/health on ${entry.port}` };
     }
   }
-  console.log(`::group::${entry.config} (${entry.mode})`);
+  console.log(`::group::${labelOf(entry)} (${entry.mode})`);
   // Each config keeps its own HTML report: the reporter empties its folder at
   // every finish, and the configs share tests/e2e/playwright-report. The
   // environment value wins over a config's outputFolder.
   const reportEnv = { ...env, PLAYWRIGHT_HTML_OUTPUT_DIR: path.join(ROOT, "tests/e2e/playwright-report", `native-${name}`) };
-  const result = await run("npx", ["playwright", "test", "--config", path.join("tests/e2e", entry.config), "--output", path.join("tests/e2e/test-results", `native-${name}`)], reportEnv);
+  const result = await run("npx", ["playwright", "test", "--config", path.join("tests/e2e", entry.config), "--output", path.join("tests/e2e/test-results", `native-${name}`), ...(entry.piece ? [`--shard=${entry.piece}`] : [])], reportEnv);
   console.log("::endgroup::");
   if (server) stopGroup(server);
   return { name, code: result.code, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };
@@ -124,18 +132,22 @@ function summarize(title, text) {
 }
 
 /** A part that was cut off names nothing by itself: hold what all parts wrote down against the list. */
-function whole(configs, dir) {
+function whole(due, dir) {
   const files = existsSync(dir) ? readdirSync(dir, { recursive: true }).filter((name) => name.endsWith(".jsonl")) : [];
-  const ends = files.flatMap((name) => readFileSync(path.join(dir, name), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)));
+  const ends = files.flatMap((name) => readFileSync(path.join(dir, name), "utf8").split("\n").flatMap((line) => {
+    // A line that was cut off while it was written is no end.
+    try { return [JSON.parse(line)]; } catch { return []; }
+  }));
   let complete = true;
-  const rows = configs.map(({ config, mode }) => {
-    const mine = ends.filter((end) => end.config === config);
+  const rows = due.map((entry) => {
+    const label = labelOf(entry);
+    const mine = ends.filter((end) => end.config === label);
     if (mine.length !== 1) {
       complete = false;
-      console.log(`::error title=native e2e whole::${config} ${mine.length ? `ended ${mine.length} times` : "did not end in any part"}`);
+      console.log(`::error title=native e2e whole::${label} ${mine.length ? `ended ${mine.length} times` : "did not end in any part"}`);
     }
     const shown = (key) => mine.map((end) => end[key]).join(", ") || "-";
-    return `| ${config} | ${mode} | ${shown("part")} | ${shown("seconds")} | ${mine.length ? shown("outcome") : "did not end"} |`;
+    return `| ${label} | ${entry.mode} | ${shown("part")} | ${shown("seconds")} | ${mine.length ? shown("outcome") : "did not end"} |`;
   });
   summarize("Native e2e, all parts", ["| config | mode | part | seconds | result |", "| --- | --- | --- | --- | --- |", ...rows].join("\n"));
   return complete;
@@ -143,7 +155,7 @@ function whole(configs, dir) {
 
 const configs = readList();
 if (!check(configs)) process.exit(1);
-if (option("whole")) process.exit(whole(configs, option("whole")) ? 0 : 1);
+if (option("whole")) process.exit(whole(piecesOf(configs), option("whole")) ? 0 : 1);
 if (process.argv.includes("--check")) {
   console.log(`native e2e listing: ${configs.length} configs, none unlisted`);
   process.exit(0);
@@ -160,7 +172,7 @@ function partOf(entries, [part, parts]) {
   return shares[part - 1].entries;
 }
 
-const wanted = process.argv.includes("--journeys") ? configs.filter((entry) => entry.journeys) : configs;
+const wanted = process.argv.includes("--journeys") ? configs.filter((entry) => entry.journeys) : piecesOf(configs);
 const [, part = "1", parts = "1"] = /^--part=([1-9])\/([1-9])$/.exec(process.argv.find((arg) => arg.startsWith("--part")) ?? "--part=1/1") ?? [null, "0"];
 if (!Number(part) || Number(part) > Number(parts)) throw new Error("--part=N/M required, with N up to M");
 const due = partOf(wanted, [Number(part), Number(parts)]);
@@ -176,14 +188,14 @@ for (const entry of ordered) {
   rows.push({ ...result, mode: entry.mode, reason: entry.reason ?? "" });
   if (result.outcome !== "passed" && entry.mode === "strict") {
     strictFailed = true;
-    console.log(`::error title=native e2e strict::${entry.config} ${result.outcome}: ${result.detail}`);
+    console.log(`::error title=native e2e strict::${labelOf(entry)} ${result.outcome}: ${result.detail}`);
   } else if (result.outcome !== "passed") {
     const why = result.detail && result.detail !== entry.reason ? ` (${result.detail})` : "";
-    console.log(`::warning title=native e2e report-only::${entry.config} ${result.outcome}${why}; listed reason: ${entry.reason}`);
+    console.log(`::warning title=native e2e report-only::${labelOf(entry)} ${result.outcome}${why}; listed reason: ${entry.reason}`);
   }
   // Close this config after its diagnostic, including when it could not start.
-  console.log(`ci-count: ${entry.config} ended with ${result.code ?? 1}`);
-  if (endedFile) appendFileSync(endedFile, `${JSON.stringify({ config: entry.config, part: `${part}/${parts}`, seconds: Math.round((Date.now() - started) / 1000), outcome: result.outcome })}\n`);
+  console.log(`ci-count: ${labelOf(entry)} ended with ${result.code ?? 1}`);
+  if (endedFile) appendFileSync(endedFile, `${JSON.stringify({ config: labelOf(entry), part: `${part}/${parts}`, seconds: Math.round((Date.now() - started) / 1000), outcome: result.outcome })}\n`);
 }
 
 summarize("Native e2e", [

@@ -19,7 +19,8 @@ export default defineConfig({
   timeout: 300_000,
   expect: { timeout: 30_000 },
   workers: 1,
-  fullyParallel: false,
+  // One worker, so one case at a time. Each has an organization of its own, so --shard may cut the file between two.
+  fullyParallel: true,
   retries: 0,
   // No trace: it would keep the session cookies, the tokens in addresses and the computer's key.
   use: { baseURL: `http://127.0.0.1:${PORT}`, headless: true, screenshot: "only-on-failure", trace: "off" },
