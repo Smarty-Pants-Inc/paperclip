@@ -419,6 +419,29 @@ for (const viewport of phones) for (const theme of themes) {
       expect(await slider.inputValue()).toBe("2");
       expect(await slider.getAttribute("aria-valuetext")).toBe("Minimal");
       await capture(page, info, "slider-drag-snapped");
+
+      // Vertical swipes scroll the sheet. A horizontal touch still previews and commits the level.
+      const session = await page.context().newCDPSession(page);
+      try {
+        await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: dragTrack.x + 14 + usable * 2 / max, y }] });
+        await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: dragTrack.right - 2, y }] });
+        await expect(slider).toHaveValue(String(max));
+        await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await expect(slider).toHaveValue(String(max));
+        const label = sheet.getByTestId("selected-effort");
+        await expect(label).toHaveText("Extra High");
+        for (const end of ["touchCancel", "touchEnd"] as const) {
+          await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: dragTrack.right - 2, y }] });
+          await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: dragTrack.x + 2, y }] });
+          await expect(slider).toHaveValue("0");
+          await expect(label).toHaveText("Default (High)");
+          await session.send("Input.dispatchTouchEvent", { type: end, touchPoints: [] });
+          await expect(label).toHaveText(end === "touchCancel" ? "Extra High" : "Default (High)");
+        }
+      } finally {
+        await session.detach();
+      }
+      await expect(slider).toHaveValue("0");
       await slider.press("Escape");
       await expect(sheet).toBeHidden();
     });

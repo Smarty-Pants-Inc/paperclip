@@ -102,7 +102,8 @@
   padding: 0;
   background: transparent;
   cursor: pointer;
-  touch-action: none;
+  /* Keep horizontal drags on the slider, but let a vertical swipe scroll the settings sheet. */
+  touch-action: pan-y;
   border-radius: var(--radius-md);
   outline: none;
 }
