@@ -248,7 +248,7 @@ export default [
   { name: 'task: search in the list', covers: COVERS.list, roles: { owner: find, operator: find, viewer: find } },
   { name: 'task: open from the list and go back', covers: ['pages/Issues.tsx', 'pages/CoordinatorTasks.tsx', 'components/TaskList.tsx', ...COVERS.one], roles: { owner: openAndBack, operator: openAndBack, viewer: openAndBack } },
   { name: 'task list: views', covers: [...COVERS.list, 'components/TaskViewsMenu.tsx', 'pages/CoordinatorTaskViews.tsx'], roles: { owner: views, operator: views, viewer: views }, prepare: set('done') },
-  { name: 'task list: a filter', covers: [...COVERS.list, 'components/IssueFiltersPopover.tsx'], roles: { owner: filter, operator: filter, viewer: filter }, prepare: set('backlog') },
+  { name: 'task list: a filter', covers: [...COVERS.list, 'components/IssueFiltersPopover.tsx', 'components/IssueFilterPanel.tsx'], roles: { owner: filter, operator: filter, viewer: filter }, prepare: set('backlog') },
   { name: 'task list: old addresses', covers: ['App.tsx', 'lib/task-views.ts'], roles: { owner: oldAddress, viewer: oldAddress } },
   // on a phone one swipes, and this browser sends no real touches
   { name: 'task list: archive one of mine', covers: ['pages/Issues.tsx', 'pages/Inbox.tsx'], sizes: ['computer'], roles: { owner: archive } },
