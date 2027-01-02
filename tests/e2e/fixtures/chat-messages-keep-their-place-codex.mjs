@@ -122,6 +122,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     });
   } else if (method === "turn/interrupt") {
     send({ id, result: {} });
+    rmSync(file("finish"), { force: true }); // the turn may have ended already: the next one mustn't take it
     if (turn) end(turn, "interrupted");
   } else if (id != null) send({ id, result: {} });
 });

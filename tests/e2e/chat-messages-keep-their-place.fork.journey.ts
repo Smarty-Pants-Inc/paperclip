@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -92,9 +93,14 @@ for (const size of [
       const config = JSON.parse(readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
       const sql = createRequire(resolve("packages/db/package.json"))("postgres")(config.database.connectionString, { max: 1 });
       try {
-        await sql`insert into issue_comments (company_id, issue_id, author_agent_id, author_type, body, created_by_run_id, metadata)
-          values (${f.company.id}, ${id}, ${f.agent.id}, 'agent', ${lines.report}, ${run}, ${sql.json({ version: 1, sections: [],
-            chatMessage: { sourceTaskId: task.id, sourceTaskIdentifier: task.identifier, sourceRunId: run, contentHash: "journey" } })})`;
+        // It is dated just after the message: before the message's own reply begins, which is what the page has to tell apart.
+        // The server drops metadata that doesn't fit its schema, and the page then takes the report for a reply of the chat.
+        await sql`insert into issue_comments (company_id, issue_id, author_agent_id, author_type, body, created_by_run_id, metadata, created_at)
+          select company_id, issue_id, ${f.agent.id}, 'agent', ${lines.report}, ${run}, ${sql.json({ version: 1,
+            sections: [{ rows: [{ type: "issue_link", issueId: task.id, identifier: task.identifier, label: "Source task" }] }],
+            chatMessage: { sourceTaskId: task.id, sourceTaskIdentifier: task.identifier, sourceRunId: run,
+              contentHash: createHash("sha256").update(lines.report).digest("hex") } })}, created_at + interval '20 milliseconds'
+          from issue_comments where issue_id = ${id} and body = ${lines.message}`;
       } finally { await sql.end(); }
       await page.reload(); // no event tells the page of a row written this way
       await expect(chat(page).getByText(lines.report)).toBeVisible({ timeout: 30_000 });
