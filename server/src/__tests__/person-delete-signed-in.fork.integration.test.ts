@@ -28,7 +28,7 @@ describe("who may delete a task with a record, through HTTP", () => {
     return result.body;
   };
   const open = async (cookie: string | null, company: string) => {
-    const task = await post(cookie, `/companies/${company}/issues`, { title: "April figures", status: "backlog" });
+    const task = await post(cookie, `/companies/${company}/issues`, { title: `April figures ${randomUUID()}`, status: "backlog" });
     return `/issues/${task.id}`;
   };
   async function checkDelete(cookie: string | null, allowed: boolean, headers: Record<string, string> = {},
@@ -112,7 +112,7 @@ describe("who may delete a task with a record, through HTTP", () => {
       server = await startServerProcess(database.connectionString, home, port, undefined, {
         PAPERCLIP_DEPLOYMENT_MODE: "local_trusted", PAPERCLIP_ERASING_USER_IDS: ids,
       });
-      const company = await post(null, "/companies", { name: "Local" });
+      const company = await post(null, "/companies", { name: `Local ${randomUUID()}` });
       await checkDelete(null, allowed, {}, company.id, null);
     }, STARTUP_DEADLINE_MS);
 });
