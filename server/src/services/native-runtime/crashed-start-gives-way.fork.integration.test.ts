@@ -411,9 +411,17 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     return { first, second, one: one! };
   }
 
+  /** Pi names the folder of a conversation after it, and the stand-in behind Codex's door has one fixed name. */
+  const HISTORY = /(?:^|\/)pi-sessions\/[^/]+\/session\.jsonl$/, inCurrentSave = (name: string) => name.includes("failover-backups/current/runner/pi-sessions/") && HISTORY.test(name);
+  /** The conversation beside this Runner's state file. */
+  const beside = async (stateFile: string) => {
+    const [path, ...more] = (await readdir(dirname(stateFile), { recursive: true })).filter(name => HISTORY.test(name));
+    expect([path === undefined, more]).toEqual([false, []]);
+    return join(dirname(stateFile), path!);
+  };
   /** The conversation in the save as this server has it on its own disk. */
   const ownCopy = async () => {
-    const [path, ...more] = (await readdir(t.controller, { recursive: true })).filter(name => name.endsWith("failover-backups/current/runner/pi-sessions/model/session.jsonl"));
+    const [path, ...more] = (await readdir(t.controller, { recursive: true })).filter(inCurrentSave);
     expect(more).toEqual([]);
     return join(t.controller, path!);
   };
@@ -425,7 +433,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     let live: string | undefined, file = "", whole = "";
     t.provider.beforeArchive = async path => {
       if (live) return;
-      file = join(dirname(live = path), "pi-sessions", "model", "session.jsonl");
+      file = await beside(live = path);
       whole = await readFile(file, "utf8");
       expect(whole.startsWith(one) && whole.length > one.length, "one more turn than after the first").toBe(true);
       await writeFile(file, one);
@@ -485,7 +493,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     ["it is another conversation", saved => file([{ ...entries(saved)[0], id: "another" }])],
   ])("the conversation's file as it is found when the session closes becomes the save: %s", async (_what, found) => {
     const history = () => {
-      const files = [...t.boxes.values()][0]?.outside("/box"), path = files && readdirSync(files, { recursive: true, encoding: "utf8" }).find(name => name.endsWith("pi-sessions/model/session.jsonl"));
+      const files = [...t.boxes.values()][0]?.outside("/box"), path = files && readdirSync(files, { recursive: true, encoding: "utf8" }).find(name => HISTORY.test(name));
       return path ? join(files, path) : null;
     };
     // The first command after the answer finds the file as this case wants it, before anything is copied.
@@ -500,7 +508,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await writeFile(path, shown);
     expect(await idleClose()).toMatchObject({ closed: 1, failed: 0 });
     expect(await savedRuns()).toEqual([first.id]);
-    const current = (await readdir(t.controller, { recursive: true })).filter(name => name.endsWith("failover-backups/current/runner/pi-sessions/model/session.jsonl"));
+    const current = (await readdir(t.controller, { recursive: true })).filter(inCurrentSave);
     expect(await Promise.all(current.map(name => readFile(join(t.controller, name), "utf8")))).toEqual([shown]);
   }, 400_000);
 
@@ -515,7 +523,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const second = (await t.drain()).at(-1)!;
     expect(second.status, second.error ?? "second turn").toBe("succeeded");
     await saved(second);
-    const file = join(dirname(live!), "pi-sessions", "model", "session.jsonl"), whole = await readFile(file, "utf8");
+    const file = await beside(live!), whole = await readFile(file, "utf8");
     expect(whole.startsWith(one!) && whole.length > one!.length, "one more turn than after the first").toBe(true);
     await writeFile(file, one!);
     expect(await idleClose()).toMatchObject({ closed: 1, failed: 0 });

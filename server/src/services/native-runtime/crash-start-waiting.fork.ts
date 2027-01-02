@@ -1,10 +1,10 @@
 // Fork: what waits for its own turn while the server starts a task again after a crash (crash-start-owed.fork.ts).
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { runOfTaskSql } from "../recovery/task-runs.fork.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import { isUuidLike } from "@paperclipai/shared";
-import { CRASH_START_WAIT, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
+import { COMMENT_AGAIN_KEY, CRASH_START_WAIT, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 
 export const CRASH_START_OWED_TEXT = "Your message is waiting until the last turn is saved. This can take up to 20 minutes. Your agent answers after that. You don't need to do anything.";
 
@@ -30,7 +30,9 @@ export async function historyExclusions(db: Pick<Db, "select">, input: {
       and current_run.responsible_user_id = ${issueComments.authorUserId})`));
   const rows = input.leavesWaitingMessages ? await omitted.unionAll(db.select({ id: sql<string | null>`null::text`, payload: sql<unknown>`${agentWakeupRequests.payload}` })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
-      eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      // An agent's message has a turn of its own only after the turn of a comment that came back (comment-after-crash.fork.ts).
+      or(eq(agentWakeupRequests.requestedByActorType, "user"), sql`exists (select 1 from heartbeat_runs back where back.id = ${runId}
+        and back.company_id = ${companyId} and back.context_snapshot->${COMMENT_AGAIN_KEY}::text is not null)`), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))) : await omitted;
   const own = input.taken as { runId?: unknown; commentIds?: unknown } | null | undefined;
   const taken: unknown[] = own?.runId === runId && Array.isArray(own.commentIds) ? own.commentIds : [];

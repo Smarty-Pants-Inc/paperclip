@@ -24,7 +24,7 @@ export function crashStartWaitShown(task: { status: string }, run: { status: str
  * that place would carry the words of everybody who waits. False as soon as its run is written, somebody else has decided about the task, or
  * the conversation cannot be kept: then a message and a Retry go their own way, as before. */
 export async function crashStartOwed(db: Db, input: { companyId: string; issueId: string; agentId: string }): Promise<boolean> {
-  const [held] = await db.select({ evidence: issueRecoveryActions.evidence, status: issues.status, statusVersion: issues.statusVersion,
+  const [held] = await db.select({ evidence: issueRecoveryActions.evidence, open: sql<boolean>`${issueRecoveryActions.status} = 'active'`, status: issues.status, statusVersion: issues.statusVersion,
     lastStatusDecisionId: issues.lastStatusDecisionId }).from(issueRecoveryActions)
     .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.assigneeAgentId, input.agentId)))
@@ -36,14 +36,25 @@ export async function crashStartOwed(db: Db, input: { companyId: string; issueId
           sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
           sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,session}' = 'kept'`)))).orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
   const runId = held?.evidence.runId;
-  if (!held || typeof runId !== "string" || !held.evidence.crashSession || !crashDecisionCurrent(held, held.evidence)) return false;
+  // On a task in review the server saves the fallen run's comment again (comment-after-crash.fork.ts). Until then others wait here too.
+  const inReview = held?.status === "in_review";
+  if (!held || typeof runId !== "string" || !held.evidence.crashSession || !crashDecisionCurrent(inReview ? { ...held, status: "in_progress" } : held, held.evidence)) return false;
+  // On a task in review the comment can come back until a person is asked, so others wait for that decision itself and not for a time: whoever went
+  // first would end that way, and nobody would hear the comment. The server asks a person after half an hour at the latest, or after a pause.
+  const timed = !(inReview && held.open);
   const [latest] = await db.select({ id: heartbeatRuns.id, late: sql<boolean>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt}) <= now() - ${CRASH_START_LIMIT_MS} * interval '1 millisecond'`,
     resultJson: personStopRecords }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   // A person's Stop while that run fell ends the start as well.
-  if (latest?.id !== runId || latest.late || await stoppedAt(latest) !== null) return false;
+  if (latest?.id !== runId || timed && latest.late || await stoppedAt(latest) !== null) return false;
+  if (inReview) {
+    // The server has looked, and an approval is open: the comment does not come back then.
+    if ((held.evidence.freshContinuationCheck as { reason?: unknown } | undefined)?.reason === "approval_pending") return false;
+    const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId)));
+    if (!run || !await (await import("./comment-after-crash.fork.js")).commentsOfFallenOpening(db, run, input.issueId)) return false;
+  }
   // Loaded when it is asked: this file is read early, and that one reads much of the server.
   const { retrySessionDecision } = await import("./retry-keeps-session.js");
   return await retrySessionDecision(db, { ...input, adapterType: "paperclip_runner", sourceRunId: runId }) !== false;

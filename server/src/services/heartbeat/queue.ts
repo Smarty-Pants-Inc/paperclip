@@ -214,10 +214,12 @@ import {
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
+import { BEHIND_TEXT, commentGoesFirst, takeCrashedConversation } from "../native-runtime/comment-after-crash.fork.js";
 import { answerCameBack, liftBlockForReturnedAnswer, messageAfterStoppedFallKeepsConversation, returnedMessageKeepsConversation, returnedMessageMayStart, mayStartAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
+  commentComesBack,
   CRASH_START_WAIT,
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromWakePayload,
@@ -3138,6 +3140,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   : Promise.resolve(),
               ]);
               if (!claimedRun) throw new StaleClaimRollback();
+              // Fork: the run of a comment that comes back after a crash goes on from the fallen one, no other run does.
+              if (bindIssueExecution && !lockedRun.startedAt && agent.adapterType === "paperclip_runner") await takeCrashedConversation(tx as unknown as Db, claimedRun, issueId);
               if (claimsWakeupInTx) wakeupAlreadyClaimedInTx = true;
               if (bindIssueExecution) issueExecutionBoundInClaimTx = true;
               if (!lockedRun.startedAt) await stampReadTrackedRun(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
@@ -3800,6 +3804,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (inSilence && (stoppedRunStillEnds(action) || Date.now() < hinted.requestedAt.getTime() + PUT_AWAY_MS)) continue;
       const pick = await resolvedHoldPersonPick(hinted, action);
       if (inSilence && (!pick?.followsStop || pick.wake.id !== hinted.id)) continue;
+      // Fork: an agent's comment that comes back after a crash goes first. It has the pass below, which steps back for a person's message.
+      if (await commentGoesFirst(db, { companyId: hinted.companyId, issueId, agentId: hinted.agentId }, (pick?.wake ?? hinted).id)) continue;
       resolvedPersonQueues.add(key);
       if (!pick) continue;
       const { wake, predatesStop, followsStop, runnerRun, messageAt } = pick;
@@ -3834,7 +3840,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // whoever took the task over or closed it since has the last word. An unconfirmed Stop left the task open: if it is blocked or in the backlog
         // now, somebody put it there after that, and the message waits, also when its wait names that hold. This pass comes by for as long as that lasts, so it looks here first, without
         // the lock, and asks the queue only when the message could start. A stopped turn that never ended had worked on the task, so a backlog came after that too.
-        const startsOn = unconfirmedStop ? ["todo", "in_progress", "in_review"] : named && !endlessTurn ? null
+        // Fork: a comment that comes back after a crash starts nothing on a task that somebody has set aside or closed since.
+        const comesBack = commentComesBack(wake.payload);
+        const startsOn = unconfirmedStop || comesBack ? ["todo", "in_progress", "in_review"] : named && !endlessTurn ? null
           : ["todo", "in_progress", "in_review", ...(task?.status === "blocked" ? ["blocked"] : [])];
         if (!predatesStop && startsOn && !startsOn.includes(task?.status ?? "")) continue;
         if (!predatesStop) await enqueueWakeup(wake.agentId, {
@@ -4184,6 +4192,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const [owner] = holdRunId && isUuidLike(holdRunId) && wake.agentId && !released.has(key) && !personQueues.has(key)
           ? await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents)
             .where(and(eq(agents.companyId, wake.companyId), eq(agents.id, wake.agentId))) : [];
+        // Fork: a comment that comes back after a crash starts nothing on a task that somebody has set aside or closed since.
+        if (commentComesBack(wake.payload) && !["todo", "in_progress", "in_review"].includes(issue.status)) continue;
         if (holdRunId && owner && isHeartbeatWakeOnDemandEnabled(owner)) {
           released.add(key);
           // A person's earlier request that a resumer still takes goes first, through ordinary admission; the release waits.
@@ -8255,6 +8265,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 .where(eq(agents.id, agentId));
             }
             return { kind: "skipped" as const };
+          }
+
+          // Fork: a comment that comes back after a crash goes first, and alone. A message or an answer that comes now waits for its run.
+          const goesFirst = (wakeCommentId || opts.requestedByActorType === "user") && !maintenance && !durableRequest && !opts.failedRunId && !opts.queuedCommentInterruptId
+            && opts.contextSnapshot?.forceFreshSession !== true ? await commentGoesFirst(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId }, executionWaitRequestId) : null;
+          if (goesFirst) {
+            continuationWait = { reason: "execution_recovery", message: BEHIND_TEXT };
+            return deferBlockedExecution({ ...continuationHold(), recoveryActionId: goesFirst });
           }
 
           // A just-finished run may have left older person input deferred.

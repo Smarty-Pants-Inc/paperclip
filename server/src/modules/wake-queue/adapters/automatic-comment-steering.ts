@@ -15,6 +15,7 @@ import { QueuedCommentMutationError } from "../application/queued-comment-use-ca
 import { NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
 import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, queueHoldSpent, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
 import { settleLateSteers } from "./late-steering-receipt.fork.js";
+import { staysOutOfCommentsTurn } from "../../../services/native-runtime/comment-after-crash.fork.js";
 import { parseObject } from "../domain/values.js";
 import type { SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
@@ -174,6 +175,11 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
       ? { actorType: "user" as const, actorId: userId, agentId: null, runId: null, agentApiKeyId: null }
       : null;
   if (!actor) return;
+  // Fork: another person's words stay out of the turn that answers a comment which came back after a crash. They get a turn of their own.
+  if (!settleAttemptId && await staysOutOfCommentsTurn(db, row.run, { personId: userId, commentId: head.commentId })) {
+    scope.refused?.add(head.commentId);
+    return scope.refused ? "refused" as const : undefined;
+  }
   const target = { issue: row.issue, actor, queueId: head.queueId, targetRunId: row.run.id, commentId: head.commentId };
   const record = async (accepted: { turnId: string | null; duplicate: boolean }) => {
     await logActivity(db, { companyId: scope.companyId, ...actor, action: "issue.queued_comment_steered",

@@ -1,5 +1,6 @@
 import { readTaskRetryIntent, readTaskRetryBoardMessageOrigin } from "./task-retry.js";
 import { and, asc, desc, eq, getTableColumns, inArray, or, sql } from "drizzle-orm";
+import { COMMENT_AGAIN_KEY } from "../lib/queued-comment-context.js";
 import {
   agentWakeupRequests,
   heartbeatRuns,
@@ -332,7 +333,9 @@ export async function initializeRunIdentity(
       }
     }
     const snapshotRetryRunId = run.contextSnapshot?.retryOfRunId;
-    const retryRunId = run.retryOfRunId ?? (
+    // Fork: the run of a comment that comes back after a crash is its writer's own request. It takes over nobody from the run that fell, which
+    // can have acted for another person (native-runtime/comment-after-crash.fork.ts).
+    const retryRunId = run.contextSnapshot?.[COMMENT_AGAIN_KEY] != null ? null : run.retryOfRunId ?? (
       typeof snapshotRetryRunId === "string" ? snapshotRetryRunId.trim() || null : null
     );
     const isRetry = retryRunId !== null || retryOrigin !== null;
