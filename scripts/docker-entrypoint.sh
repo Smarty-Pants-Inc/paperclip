@@ -9,6 +9,17 @@ log() {
 
 log "starting"
 
+# This script ends in `exec`, so the server keeps its process number. Started
+# directly by an init that ends with its one child (tini), the server takes
+# every process of the container with it when it ends. Its records say so,
+# and the next server need not ask whether an agent's process still runs.
+unset PAPERCLIP_CONTAINER_MAIN_PID
+if [ "$PPID" = 1 ]; then
+    case "$(cat /proc/1/comm 2>/dev/null)" in
+        tini|docker-init) export PAPERCLIP_CONTAINER_MAIN_PID=$$ ;;
+    esac
+fi
+
 # Capture runtime UID/GID from environment variables, defaulting to 1000
 PUID=${USER_UID:-1000}
 PGID=${USER_GID:-1000}
