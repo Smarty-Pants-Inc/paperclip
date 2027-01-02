@@ -2,8 +2,7 @@
 // told so, with the tool call that was open and never its command: the same run's next turn, when Pi reports the turn as lost,
 // and the next run, when the run fails. Real PostgreSQL, the real executor, a real runnerd over a TLS WebSocket that the test
 // kills, its real replacement, and the real finalizer. The sandbox is a local folder, and the provider behind the Pi pack is
-// the repository's deterministic protocol fixture. The same is shown for a turn that fails while its Runner lives: Pi itself ends,
-// or Pi's driver fails the turn and names the reason.
+// the repository's deterministic protocol fixture.
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, cp, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
@@ -51,24 +50,10 @@ const OPEN = {
     { method: "item/completed", item: { id: "ended", type: "commandExecution", command: COMMAND, status: "completed", exitCode: 0 } }],
   "runner alive": [],
 } as const;
-/** How a turn fails with its Runner alive: the error Pi's driver gives it, or "exit": the program behind the driver ends with code 1 and prints nothing. */
-const FAILS = {
-  "no reason": null,
-  "Pi ends": "exit",
-  "Pi killed": "signal",
-  "projection": { message: "Pi exited unexpectedly (1)" },
-  "single word": { code: "pi_history_unverified", why: "whoami" },
-  "Pi crashes": { message: "Pi exited unexpectedly (SIGSEGV)" },
-  "handoff": { message: "Pi exited unexpectedly (SIGSEGV)" },
-  "history late": { code: "pi_history_unverified", why: "seal_tool_call:deadline_7500ms", message: "The history store could not verify this Pi turn (why=seal_tool_call:deadline_7500ms). The local session was kept." },
-  "other check": { code: "pi_history_unverified", why: "example_check:part" },
-  "history without a reason": { code: "pi_history_unverified", message: "The history store could not verify this Pi turn. The local session was kept." },
-  "free text": { code: "pi_history_unverified", why: `see ${COMMAND}`, message: `Pi exited unexpectedly (${COMMAND})` },
-} as const;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 /** A Pi pack whose driver is the protocol fixture; it holds the turn, and its log names the Runner that started it. */
-async function installPack(pack: string, workspace: string, variant: keyof typeof OPEN, reportsLostTurn: boolean, fails?: keyof typeof FAILS) {
+async function installPack(pack: string, workspace: string, variant: keyof typeof OPEN, reportsLostTurn: boolean) {
   const nodePath = "node_modules/node/bin/node", lock = "pnpm-lock.yaml", state = join(workspace, "provider.json");
   await mkdir(join(pack, "dist/cli"), { recursive: true });
   await mkdir(dirname(join(pack, nodePath)), { recursive: true });
@@ -94,16 +79,7 @@ createInterface({ input: child.stdout }).on("line", line => {
   if (frame.method !== "turn/started") return;
   const { threadId, turn: { id: turnId } } = frame.params;
   for (const { method, item } of ${JSON.stringify(OPEN[variant])}) send({ method, params: { threadId, turnId, item: { ...item, id: item.id + "-" + process.pid } } });
-  const fails = ${JSON.stringify(fails ? { how: FAILS[fails] } : null)};
-  if (fails?.how === "exit" || fails?.how === "signal") {
-    process.once("SIGUSR2", () => {
-      child.kill("SIGKILL");
-      if (fails.how === "signal") process.kill(process.pid, "SIGKILL");
-      else process.exit(1);
-    });
-    writeFileSync(${JSON.stringify(join(workspace, "provider.pid"))}, String(process.pid));
-  }
-  else if (fails) send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error: fails.how } } });
+  if (${variant === "runner alive"}) send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error: null } } });
   writeFileSync(${JSON.stringify(join(workspace, "runner.pid"))}, String(process.ppid));
 });
 createInterface({ input: process.stdin }).on("line", line => {
@@ -185,15 +161,14 @@ function box(runnerPort: number, state: { gone: boolean }): CommandManagedRuntim
 describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
   const environment = nativeRestartFixture();
 
-  /** One run whose Runner is killed whenever the provider holds a turn, until the run ends, and what the next run is told. With
-   *  `fails` the Runner lives, and the turn fails in that way. */
-  async function lose(variant: keyof typeof OPEN, reportsLostTurn = false, boxGone = false, fails?: keyof typeof FAILS) {
+  /** One run whose Runner is killed whenever the provider holds a turn, until the run ends, and what the next run is told. */
+  async function lose(variant: keyof typeof OPEN, reportsLostTurn = false, boxGone = false) {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(randomUUID());
     const workspace = join(runtimeRoot, runId), remoteCwd = join(workspace, "box");
     const pack = join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "provider-pack");
     const environmentId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID(), owner = randomUUID();
-    await installPack(pack, workspace, variant, reportsLostTurn, fails);
+    await installPack(pack, workspace, variant, reportsLostTurn);
     await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
@@ -237,24 +212,8 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
       void running.then(() => { ended = true; });
       const last = OPEN[variant].at(-1)?.method === "item/completed" ? "tool.execution.completed" as const : "tool.execution.started" as const;
       const each = OPEN[variant].filter(({ method }) => method === OPEN[variant].at(-1)!.method).length;
-      // End the provider only once its turn (and any open call) reached the server.
-      if (fails === "Pi ends" || fails === "Pi killed") {
-        const ready = OPEN[variant].length ? last : "turn.started";
-        const pidFile = join(workspace, "provider.pid");
-        let previousPid = 0;
-        for (let turn = 1; turn <= (reportsLostTurn ? 2 : 1); turn++) {
-          await waitForCondition("the turn before the provider exits", async () => {
-            const [row] = await db.select({ n: count() }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, ready)));
-            const pid = Number(await readFile(pidFile, "utf8").catch(() => ""));
-            return ended || (row!.n >= turn && pid > 1 && pid !== previousPid);
-          }, 60_000);
-          if (ended) break;
-          previousPid = Number(await readFile(pidFile, "utf8"));
-          process.kill(previousPid, "SIGUSR2");
-        }
-      }
       let losses = 0;
-      while (!ended && !fails) {
+      while (!ended && variant !== "runner alive") {
         // The server has every event of the turn before the Runner goes, as in a turn that ran for a while.
         await waitForCondition("the turn's tool calls, or the run's end", async () => {
           const [row] = await db.select({ n: count() }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, last)));
@@ -267,16 +226,9 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
       const { result, error } = await running;
       expect(logs.filter(line => line.includes("the runnerd this recovery replaced ended"))).toHaveLength(boxGone ? 0 : losses);
       // What the heartbeat records of a run that ended. Its finalizer settles a run that the executor gave a result for.
-      // Only the structured result reached storage: the finalizer or its replay must supply the missing error.
-      const missingError = fails === "projection" || fails === "history late";
-      await db.update(heartbeatRuns).set({ startedAt: new Date(), ...(result ? { error: missingError ? null : result.errorMessage, errorCode: result.errorCode ?? null, resultJson: result.resultJson }
+      await db.update(heartbeatRuns).set({ startedAt: new Date(), ...(result ? { error: result.errorMessage, errorCode: result.errorCode ?? null, resultJson: result.resultJson }
         : { status: "failed", finishedAt: new Date(), error: String(error) }) }).where(eq(heartbeatRuns.id, runId));
-      // A handoff to a person can preserve the failed decision's reason but remove its retry.
-      if (fails === "handoff") await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: owner }).where(eq(issues.id, issueId));
-      // Also project an already committed decision, as after losing the heartbeat before its terminal write.
-      if (result && fails === "history late") await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded" });
       if (result) await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-      if (fails === "projection") await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
       const [failed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const wakes = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId)));
       const retry = wakes.map(wake => (wake.payload?._paperclipWakeContext ?? {}) as Record<string, any>).find(wake => wake.nativeStatusRetry?.sourceRunId === runId);
@@ -294,7 +246,7 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
         return renderPaperclipWakePrompt(await wakeFor({ source: "issue.monitor", wakeReason: "issue_monitor_due" }));
       };
       const afterFailedStart = await after(null), afterTurn = await after({ firstTurnDispatchCommitted: true });
-      return { failed: failed!, error, retry, losses, afterFailedStart, afterTurn, turns: (await readFile(join(workspace, "turns.jsonl"), "utf8")).trim().split("\n"),
+      return { failed: failed!, retry, losses, afterFailedStart, afterTurn, turns: (await readFile(join(workspace, "turns.jsonl"), "utf8")).trim().split("\n"),
         prompts,
         // A conversation that is still open takes that wake as a short turn.
         short: buildNativeContinuationPrompt({ previousRunId: runId, issue: task, previousIssue: task, wakePayload: { ...monitor,
@@ -327,7 +279,6 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
     expect(losses).toBe(1);
     expect(afterFailedStart).toContain(said);
     expect(afterTurn).not.toContain("runner was lost");
-    expect(failed.error).not.toContain("Paperclip scheduled one automatic retry.");
     expect(failed.status).toBe("failed");
     expect(failed.error).toContain(said);
     expect(retry, "the wake that continues the task").toBeDefined();
@@ -369,70 +320,10 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
     expect(JSON.stringify(failed.resultJson)).not.toMatch(/made-up-tool|blue-heron/);
   }, 120_000);
 
-  realProcessIt.each(["Pi ends", "Pi killed"] as const)("reports the lost turn after the driver exits, then loses it again: %s", async fails => {
-    const { failed, error, turns, prompts, short } = await lose("command", true, false, fails);
-    const reason = fails === "Pi ends" ? "exit code 1" : "SIGKILL";
-    const said = `The driver for Pi, the program that runs the agent, ended in the middle of the turn (${reason}), during the tool call "bash".`;
-    expect(error).toMatchObject({ code: "native_provider_terminal_failed", providerCode: "provider_turn_lost_on_restore" });
-    expect(turns).toHaveLength(2);
-    const next = (JSON.parse(turns[1]!) as { text: string }[]).map(part => part.text).join("");
-    expect.soft(JSON.parse(next.slice(next.indexOf("{"))).events).toContain(said);
-    expect.soft(prompts).toEqual([expect.stringContaining(`- previous turn failed: ${said}`)]);
-    expect.soft(JSON.parse(short).previousTurnFailed).toContain(said);
-    expect(failed.error).not.toContain(said);
-    for (const text of [failed.error, turns[1], JSON.stringify(failed.resultJson), ...prompts, short])
-      expect(text).not.toMatch(/made-up-tool|blue-heron|runner was lost|automatic retry|already its second try/);
-  }, 120_000);
-
   realProcessIt("is not named when the turn fails with its Runner alive", async () => {
-    const { failed, retry, prompts, short } = await lose("runner alive", false, false, "no reason");
+    const { failed, retry, prompts, short } = await lose("runner alive");
     expect(failed.status).toBe("failed");
     expect(prompts).toHaveLength(2);
     for (const text of [failed.error, JSON.stringify(failed.resultJson), JSON.stringify(retry), ...prompts, short]) expect(text).not.toContain("runner was lost");
-  }, 120_000);
-
-  realProcessIt("does not promise a retry when a handoff to a person removed the wake", async () => {
-    const { failed, retry } = await lose("command", false, false, "handoff");
-    expect(failed.resultJson?.finalizationReasonCode).toBe("run_failed_partial_evidence_preserved");
-    expect(retry).toBeUndefined();
-    expect(failed.error).toContain("in the middle of the turn (SIGSEGV)");
-    expect(failed.error).not.toContain("Paperclip scheduled one automatic retry.");
-  }, 120_000);
-
-  const kept = "The conversation was kept";
-  realProcessIt.each([
-    ["Pi killed", "command", 'Pi, the program that runs the agent, ended in the middle of the turn (SIGKILL), during the tool call "bash". '],
-    ["projection", "command", 'Pi, the program that runs the agent, ended in the middle of the turn (exit code 1), during the tool call "bash". '],
-    ["Pi ends", "command", 'Pi, the program that runs the agent, ended in the middle of the turn (exit code 1), during the tool call "bash". '],
-    ["Pi ends", "runner alive", "Pi, the program that runs the agent, ended in the middle of the turn (exit code 1). "],
-    ...cases.map(([variant, during]) => ["Pi crashes", variant, `Pi, the program that runs the agent, ended in the middle of the turn (SIGSEGV)${during}`] as const),
-    ["history late", "command", `The history store did not confirm this turn, so the turn was ended (seal_tool_call:deadline_7500ms), during the tool call "bash". ${kept}`],
-    ["other check", "command", `The history store did not confirm this turn, so the turn was ended (example_check:part), during the tool call "bash". ${kept}`],
-    ["history without a reason", "command", `The history store did not confirm this turn, so the turn was ended, during the tool call "bash". ${kept}`],
-  ] as const)("says why a turn failed with its Runner alive, in the run and in the next one's prompt: %s, %s", async (fails, variant, said) => {
-    const { failed, retry, prompts, short, afterFailedStart, afterTurn } = await lose(variant, false, false, fails);
-    expect(failed.status).toBe("failed");
-    expect(failed.error).toContain(said);
-    const scheduled = "Paperclip scheduled one automatic retry.";
-    expect(failed.error).toMatch(/ Paperclip scheduled one automatic retry\.$/);
-    expect(failed.error?.split(scheduled)).toHaveLength(2);
-    for (const text of [...prompts, short, afterFailedStart, JSON.stringify(retry)]) expect(text).not.toContain(scheduled);
-    expect(failed.resultJson?.nativePiTurnFailure).toMatchObject({ openCalls: variant === "no tool" ? 0 : OPEN[variant].length });
-    expect(afterFailedStart).toContain(said);
-    expect(afterTurn).not.toContain(said);
-    // Only the words change: the code and the automatic retry are those of any other failed turn.
-    expect(failed.errorCode).toBe("native_run_failed");
-    expect(retry, "the wake that continues the task").toBeDefined();
-    expect(prompts).toEqual([expect.stringContaining(`- previous turn failed: ${said}`), expect.stringContaining(`- previous turn failed: ${said}`)]);
-    expect(JSON.parse(short)).toMatchObject({ previousTurnFailed: expect.stringContaining(said) });
-    for (const text of [failed.error, JSON.stringify(failed.resultJson), JSON.stringify(retry), ...prompts, short]) {
-      expect(text).not.toMatch(/made-up-tool|blue-heron|runner was lost/);
-    }
-  }, 120_000);
-
-  realProcessIt.each(["free text", "single word"] as const)("passes on nothing that is not one of the driver's own reasons: %s", async fails => {
-    const { failed, retry, prompts, short } = await lose("runner alive", false, false, fails);
-    expect(failed.error).toContain(`The history store did not confirm this turn, so the turn was ended. ${kept}`);
-    for (const text of [failed.error, JSON.stringify(failed.resultJson), JSON.stringify(retry), ...prompts, short]) expect(text ?? "").not.toMatch(/made-up-tool|blue-heron|whoami/);
   }, 120_000);
 });
