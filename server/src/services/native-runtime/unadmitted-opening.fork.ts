@@ -1,6 +1,6 @@
-import { and, desc, eq, exists, inArray, isNull, ne, notExists, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agentTaskSessions, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations,
+import { agentTaskSessions, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations,
   nativeRunResults, toolInvocations, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { inspectDurablePrpCheckpointHeader, NativeProviderProcessCrashedError, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -10,6 +10,7 @@ import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.j
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { openingWriterStamp } from "./native-harness-backup-stamp.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { actsForSamePerson, messageOpeningPolicy, personsPiCrash, readKeptPiCrash } from "./native-terminal-hold.js";
 import type { FallenOpening } from "./runner-authority-collision.fork.js";
@@ -57,128 +58,61 @@ async function noWork(db: Pick<Db, "select">, companyId: string, ids: string[]) 
   return !work;
 }
 
-// The retry must be the scheduler's delivery of the same request. A copied
-// context (or a second allocation that got as far as a lease) isn't enough.
-// Check every hop again at dispatch, including the renewed message receipt.
-// Newest first: this run, then the empty attempts back to the first delivery. That one's own authority is read separately.
-// `withdrawn`: the same for a retry that a comment withdrew before it started.
-export async function allocationRetryChain(db: Db, binding: Binding, withdrawn = false): Promise<string[] | null> {
-  const { companyId, issueId, agentId } = binding;
-  const r = heartbeatRuns, prior = alias(heartbeatRuns, "allocation"), w = agentWakeupRequests;
-  const ctx = r.contextSnapshot, before = prior.contextSnapshot;
-  const auth = sql`${issueRecoveryActions.evidence}->'explicitUserContinuation'`;
-  const chain = [binding.runId];
-  // The existing transient lane has two attempts. Never search past its root.
-  for (let hop = 0; hop < 2; hop++) {
-    const [parent] = await db.select({ id: prior.id, attempt: prior.scheduledRetryAttempt,
-      status: prior.status, resultJson: prior.resultJson }).from(r)
-      .innerJoin(w, and(eq(w.companyId, companyId), eq(w.agentId, agentId), eq(w.runId, r.id), eq(w.id, r.wakeupRequestId),
-        // Only this run's wake is still open. An empty attempt's ended with it; a withdrawn one authorizes nothing.
-        inArray(w.status, hop ? ["failed"] : withdrawn ? ["cancelled"] : ["queued", "claimed"]),
-        eq(w.source, "automation"), eq(w.requestedByActorType, "system"), isNull(w.requestedByActorId),
-        sql`${w.payload}->>'issueId' = ${issueId} and ${w.payload}->>'retryOfRunId' = ${r.retryOfRunId}::text
-          and ${w.payload}->>'retryReason' = ${r.scheduledRetryReason} and ${w.payload}->>'scheduledRetryAttempt' = ${r.scheduledRetryAttempt}::text`))
-      .innerJoin(prior, and(eq(prior.id, r.retryOfRunId), eq(prior.companyId, companyId), eq(prior.agentId, agentId),
-        eq(prior.issueId, issueId), eq(prior.responsibleUserId, r.responsibleUserId),
-        eq(prior.status, "failed"), eq(prior.runtimeMode, "legacy"), eq(prior.errorCode, "environment_provider_unavailable"),
-        isNull(prior.nativeSessionId), isNull(prior.runnerInstanceId), isNull(prior.nativeIssueId),
-        // A run that replaced a withdrawn retry takes over its spent attempts.
-        sql`${prior.finishedAt} <= ${r.createdAt} and (${prior.scheduledRetryAttempt} + 1 = ${r.scheduledRetryAttempt}
-            or ${prior.scheduledRetryAttempt} = 0 and exists (select 1 from heartbeat_runs replaced where replaced.company_id = ${companyId}
-              and replaced.id = ${prior.retryOfRunId} and replaced.status = 'cancelled' and replaced.error_code = 'scheduled_retry_superseded'
-              and replaced.scheduled_retry_attempt + 1 = ${r.scheduledRetryAttempt}))
-          and ${prior.resultJson} @> '{"executionRecovery":{"kind":"bootstrap","providerWorkStarted":false},"providerFailure":{"phase":"startup","retryability":"transient"}}'::jsonb
-          and not (${prior.resultJson} ?| array['personStop','personStopHeld','pauseTurnStop','treeHoldTurnStop','startupCancellation','cancellation'])
-          and not exists (select 1 from ${environmentLeases} where ${environmentLeases.companyId} = ${companyId}
-            and ${environmentLeases.heartbeatRunId} = ${prior.id})
-          and not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.companyId} = ${companyId}
-            and ${nativeRunFinalizations.runId} = ${prior.id})`))
-      .where(and(eq(r.companyId, companyId), eq(r.issueId, issueId), eq(r.agentId, agentId), eq(r.id, chain[hop]!),
-        eq(r.scheduledRetryReason, "transient_failure"), inArray(r.scheduledRetryAttempt, [1, 2]),
-        sql`${ctx}->>'issueId' = ${issueId} and ${before}->>'issueId' = ${issueId}
-          and ${ctx}->'requireSameSession' = 'true'::jsonb and ${before}->'requireSameSession' = 'true'::jsonb
-          and ${ctx}->'forceFreshSession' is distinct from 'true'::jsonb and ${before}->'forceFreshSession' is distinct from 'true'::jsonb
-          and ${ctx}->>'retryOfRunId' = ${prior.id}::text
-          and not exists (select 1 from heartbeat_runs other where other.company_id = ${companyId}
-            and (other.issue_id = ${issueId} or other.native_issue_id = ${issueId} or other.context_snapshot->>'issueId' = ${issueId})
-            and other.id not in (${prior.id}, ${r.id}) and other.created_at between ${prior.createdAt} and ${r.createdAt})`,
-        sql`case when ${before}->'explicitUserContinuation' is null then
-          ${ctx}->'explicitUserContinuation' is null and ${ctx}->'recoveryActionId' is not distinct from ${before}->'recoveryActionId'
-          and ${ctx}->'crashStatusVersion' is not distinct from ${before}->'crashStatusVersion'
-          and ${ctx}->'crashStatusDecisionId' is not distinct from ${before}->'crashStatusDecisionId'
-        else exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${companyId}
-          and ${issueRecoveryActions.sourceIssueId} = ${issueId} and ${issueRecoveryActions.status} = 'resolved'
-          and ${issueRecoveryActions.cause} = 'explicit_user_continuation_retry' and ${issueRecoveryActions.outcome} = 'retry_authorized'
-          and ${auth}->>'runId' = ${r.id}::text and ${auth}->>'actorId' = ${r.responsibleUserId}
-          and ${auth}->>'previousRunId' = ${prior.id}::text and ${ctx}#>>'{explicitUserContinuation,previousRunId}' = ${prior.id}::text
-          and ${auth}->>'commentId' = ${ctx}#>>'{explicitUserContinuation,commentId}'
-          and ${auth}->>'commentId' = ${before}#>>'{explicitUserContinuation,commentId}'
-          and ${auth}#>>'{automaticRetry,sourceRunId}' = ${prior.id}::text
-          and exists (select 1 from issue_recovery_actions original where original.company_id = ${companyId}
-            and original.source_issue_id = ${issueId} and original.id::text = ${auth}#>>'{automaticRetry,sourceAuthorizationId}'
-            and original.evidence#>>'{explicitUserContinuation,runId}' = ${prior.id}::text))
-        end`));
-    if (!parent || agentRunWritesRevoked(parent) || nativeRunHasStopRequest(parent.resultJson) ||
-        !await noWork(db, companyId, [parent.id]) ||
-        !await (await import("./native-session-resume.js")).nativeRunHasNoProviderWork(db, binding, parent.id)) return null;
-    chain.push(parent.id);
-    if (parent.attempt) continue;
-    const [asked] = await db.select({ id: w.id }).from(w).innerJoin(r, and(eq(r.companyId, companyId), eq(r.id, parent.id), eq(r.wakeupRequestId, w.id)))
-      .where(and(eq(w.companyId, companyId), eq(w.agentId, agentId), eq(w.status, "failed")));
-    return asked ? chain : null;
-  }
-  return null;
-}
-
-/** Nothing but these starts since the refused opening, all for its person. A run that worked need not move the saved
- * pointer, and can come after the retry was made: look again up to the first turn. One that never started did nothing. */
-export async function onlyStartsSince(db: Pick<Db, "select">, binding: Binding, refusedId: string, starts: string[]) {
-  const { companyId, issueId, agentId } = binding, refused = alias(heartbeatRuns, "refused"), run = alias(heartbeatRuns, "later");
-  const [source] = await db.select({ person: refused.responsibleUserId }).from(refused)
-    .where(and(eq(refused.companyId, companyId), eq(refused.agentId, agentId), eq(refused.id, refusedId)));
-  if (!source?.person) return false;
-  const own = await db.select({ person: run.responsibleUserId }).from(run).where(and(eq(run.companyId, companyId), inArray(run.id, starts)));
-  if (own.length !== starts.length || own.some(start => start.person !== source.person)) return false;
-  const [other] = await db.select({ id: run.id }).from(run).innerJoin(refused, and(eq(refused.companyId, companyId), eq(refused.id, refusedId)))
-    .where(and(eq(run.companyId, companyId), notInArray(run.id, [refusedId, ...starts]),
-      sql`(${run.issueId} = ${issueId} or ${run.nativeIssueId} = ${issueId} or ${run.contextSnapshot}->>'issueId' = ${issueId})`,
-      sql`greatest(${run.createdAt}, ${run.startedAt}) >= ${refused.createdAt}`,
-      sql`not (${run.startedAt} is null and ${run.status} in ('queued', 'scheduled_retry', 'cancelled'))`)).limit(1);
-  return !other;
-}
-
-/** The scheduled retry this run replaced because a comment withdrew it: never started, for the same person, and bound to the
- * saved conversation. The server's own follow-up links to it. A comment's run doesn't, as when the task has a check saved: then
- * it's the last run on the task before this one. Read from the runs themselves, so a deferred, merged or repeated wake can't
- * lose it. Without `wake` it says what the run owes, not that it may go on. */
-export async function withdrawnRetry(db: Pick<Db, "select">, binding: Binding, wake?: string[]): Promise<string | null> {
-  const { companyId, issueId, agentId } = binding, r = heartbeatRuns, retry = alias(heartbeatRuns, "withdrawn"), w = agentWakeupRequests;
-  const between = alias(heartbeatRuns, "between");
-  const [found] = await db.select({ id: retry.id }).from(r).innerJoin(retry, and(eq(retry.companyId, companyId),
-    eq(retry.agentId, agentId), eq(retry.issueId, issueId), eq(retry.status, "cancelled"), eq(retry.errorCode, "scheduled_retry_superseded"),
-    isNull(retry.startedAt), eq(retry.scheduledRetryReason, "transient_failure"), eq(retry.responsibleUserId, r.responsibleUserId),
-    sql`${retry.contextSnapshot}->'requireSameSession' = 'true'::jsonb and ${retry.createdAt} <= ${r.createdAt}`,
-    or(eq(retry.id, r.retryOfRunId), and(isNull(r.retryOfRunId), notExists(db.select({ id: between.id }).from(between).where(and(
-      eq(between.companyId, companyId), ne(between.id, r.id), ne(between.id, retry.id),
-      sql`(${between.issueId} = ${issueId} or ${between.nativeIssueId} = ${issueId} or ${between.contextSnapshot}->>'issueId' = ${issueId})`,
-      sql`${between.createdAt} between ${retry.createdAt} and ${r.createdAt}`,
-      sql`not (${between.startedAt} is null and ${between.status} in ('queued', 'cancelled'))`)))))))
-    .where(and(eq(r.companyId, companyId), eq(r.agentId, agentId), eq(r.issueId, issueId), eq(r.id, binding.runId), isNull(r.scheduledRetryReason),
-      sql`${r.contextSnapshot}->'forceFreshSession' is distinct from 'true'::jsonb`,
-      wake && and(sql`${r.contextSnapshot}->'requireSameSession' = 'true'::jsonb`, exists(db.select({ id: w.id }).from(w).where(and(
-        eq(w.companyId, companyId), eq(w.agentId, agentId), eq(w.id, r.wakeupRequestId), inArray(w.status, wake)))))))
-    .orderBy(desc(retry.createdAt), desc(retry.id)).limit(1);
-  return found?.id ?? null;
-}
-
-/** That run goes on in the retry's conversation or not at all: a lost proof must not turn into a blank one. Asked when the run
- * starts. A reset, another person's words, a Retry and any other wake keep their own way. */
-export async function replacesExactRetry(db: Db, binding: Binding) {
-  if (!await withdrawnRetry(db, binding)) return false;
+const savedOpening = async (db: Db, binding: Binding) => {
   const [saved] = await db.select({ runId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
     eq(agentTaskSessions.companyId, binding.companyId), eq(agentTaskSessions.agentId, binding.agentId),
     eq(agentTaskSessions.taskKey, binding.issueId), eq(agentTaskSessions.adapterType, "paperclip_runner"))).limit(1);
-  return !!saved?.runId && await messageOpeningPolicy(db, { ...binding, runId: saved.runId }) === "exact" && await actsForSamePerson(db, binding, saved.runId);
+  return saved?.runId && await messageOpeningPolicy(db, { ...binding, runId: saved.runId }) === "exact" ? saved.runId : null;
+};
+
+const since = (binding: Binding, refusedId: string) => {
+  const { companyId, issueId } = binding, refused = alias(heartbeatRuns, "refused"), run = alias(heartbeatRuns, "later");
+  return { refused, run, joined: and(eq(refused.companyId, companyId), eq(refused.id, refusedId)), where: and(eq(run.companyId, companyId), ne(run.id, refusedId),
+    sql`(${run.issueId} = ${issueId} or ${run.nativeIssueId} = ${issueId} or ${run.contextSnapshot}->>'issueId' = ${issueId})`,
+    sql`greatest(${run.createdAt}, ${run.startedAt}) >= ${refused.createdAt}`) };
+};
+
+/** While a stopped opening is the task's saved one, every run for its person goes on there or leaves the task with the board,
+ * whatever woke it and whichever retry came before: a lost proof must not turn into a blank conversation. Asked when a run starts.
+ * It ends with a decision of a person's: the board was told, or they stopped or interrupted a start. */
+export async function owesStoppedOpening(db: Db, binding: Binding) {
+  const opening = await savedOpening(db, binding);
+  if (!opening || !await actsForSamePerson(db, binding, opening)) return false;
+  const { refused, run, joined, where } = since(binding, opening);
+  const [decided] = await db.select({ id: run.id }).from(run).innerJoin(refused, joined).where(and(where, ne(run.id, binding.runId),
+    sql`(${run.errorCode} = ${NATIVE_CHECKPOINT_RESUME_REFUSED} or ${run.status} = 'cancelled' and (${run.errorCode} in ('cancelled', 'operator_interrupted')
+      or coalesce(${run.resultJson} ?| array['personStop','personStopHeld','pauseTurnStop','treeHoldTurnStop','cancelledByUserId'], false)))`)).limit(1);
+  return !decided;
+}
+
+/** The proofs for such a run, read again at selection, launch and first dispatch. Everything that started since the refusal
+ * must be this agent's, for this person, and have ended without a sandbox or any work. */
+export async function stoppedOpeningFor(db: Db, binding: Binding) {
+  const opening = await savedOpening(db, binding), kept = opening && await personsPiCrash(db, binding, opening);
+  const [own] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(agentWakeupRequests, and(
+    eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), inArray(agentWakeupRequests.status, ["queued", "claimed"])))
+    .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
+      sql`${heartbeatRuns.contextSnapshot}->'requireSameSession' = 'true'::jsonb and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${binding.issueId}`));
+  return kept && own && await onlyEmptyStartsSince(db, binding, opening) ? { ...kept, stoppedOpening: true as const } : null;
+}
+
+export async function onlyEmptyStartsSince(db: Db, binding: Binding, refusedId: string) {
+  const { companyId, agentId } = binding, { refused, run, joined, where } = since(binding, refusedId), w = agentWakeupRequests;
+  // One that never started did nothing. A withdrawn wake authorizes nothing: an empty start's ended with it.
+  const others = await db.select({ id: run.id, status: run.status, resultJson: run.resultJson, empty: sql<boolean>`coalesce(${and(
+    eq(run.agentId, agentId), eq(run.responsibleUserId, refused.responsibleUserId), eq(run.status, "failed"), eq(run.runtimeMode, "legacy"),
+    isNull(run.nativeSessionId), isNull(run.runnerInstanceId), isNull(run.nativeIssueId),
+    sql`${run.resultJson} @> '{"executionRecovery":{"kind":"bootstrap","providerWorkStarted":false}}'::jsonb
+      and not (${run.resultJson} ?| array['personStop','personStopHeld','pauseTurnStop','treeHoldTurnStop','startupCancellation','cancellation'])
+      and exists (select 1 from ${w} where ${w.companyId} = ${companyId} and ${w.id} = ${run.wakeupRequestId} and ${w.status} = 'failed')
+      and not exists (select 1 from ${environmentLeases} where ${environmentLeases.companyId} = ${companyId} and ${environmentLeases.heartbeatRunId} = ${run.id})
+      and not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.companyId} = ${companyId} and ${nativeRunFinalizations.runId} = ${run.id})`)}, false)` })
+    .from(run).innerJoin(refused, joined).where(and(where, ne(run.id, binding.runId),
+      sql`not (${run.startedAt} is null and ${run.status} in ('queued', 'scheduled_retry', 'cancelled'))`));
+  if (others.some(other => !other.empty || agentRunWritesRevoked(other) || nativeRunHasStopRequest(other.resultJson))) return false;
+  const { nativeRunHasNoProviderWork } = await import("./native-session-resume.js");
+  for (const { id } of others) if (!await nativeRunHasNoProviderWork(db, binding, id)) return false;
+  return !others.length || await noWork(db, companyId, others.map(other => other.id));
 }
 
 /** A saved turn, a timeout opening it, then this refused attach. Never search past an intervening turn.

@@ -2676,13 +2676,17 @@ export function heartbeatService(
         return;
       }
       const context = parseObject(run.contextSnapshot);
-      // Fork: a comment withdrew the retry that had to go on in the saved conversation. The run in its place still has to.
+      // Fork: a stopped opening is still the task's saved conversation. Without somebody's decision no run may begin a blank one,
+      // also where the server asked for it itself. A Retry, an assignment and the other resets do decide.
+      const { forceFreshSession: _asked, ...wake } = context;
       if (dispatchIssueId && agent.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc" && !run.nativeSessionId &&
-          !run.scheduledRetryReason && !context.requireSameSession && !context.preTurnRetrySession && !shouldResetTaskSessionForWake(context)) {
-        const { replacesExactRetry } = await import("./native-runtime/unadmitted-opening.fork.js");
-        if (await replacesExactRetry(db, { companyId: run.companyId, agentId: run.agentId, issueId: dispatchIssueId, runId: run.id })) {
+          !context.requireSameSession && !context.chatFailedRunRetry && !["task_retry", "retry_failed_run"].includes(String(context.wakeReason)) && !shouldResetTaskSessionForWake(wake)) {
+        const { owesStoppedOpening } = await import("./native-runtime/unadmitted-opening.fork.js");
+        if (await owesStoppedOpening(db, { companyId: run.companyId, agentId: run.agentId, issueId: dispatchIssueId, runId: run.id })) {
+          for (const key of ["forceFreshSession", "freshOnlyAfterUnfinishedRun", "preTurnRetrySession"]) delete context[key];
           context.requireSameSession = true;
-          await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || '{"requireSameSession":true}'::jsonb` })
+          await db.update(heartbeatRuns).set({ contextSnapshot: sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'forceFreshSession'
+            - 'freshOnlyAfterUnfinishedRun' - 'preTurnRetrySession') || '{"requireSameSession":true}'::jsonb` })
             .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
           run = { ...run, contextSnapshot: context };
         }

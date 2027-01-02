@@ -173,27 +173,11 @@ async function explicitOpening(db: Db, binding: RunBinding): Promise<KeptPiCrash
 /** A wake can demand an exact resume, but only a committed delivery or explicit message can authorize one.
  * In particular an unrelated wake naming a resolved hold cannot use its predecessor. */
 export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
-  const { allocationRetryChain, onlyStartsSince, withdrawnRetry } = await import("./unadmitted-opening.fork.js");
+  const { onlyEmptyStartsSince, stoppedOpeningFor } = await import("./unadmitted-opening.fork.js");
   const direct = await deliveredCrash(db, binding);
-  if (direct) return !direct.stoppedOpening || await onlyStartsSince(db, binding, direct.sourceRunId, [binding.runId]) ? direct : null;
-  // A transient failure to get a replacement has no Pi checkpoint. Keep the
-  // scheduler's immediate parent for accounting, not as the source of the save.
-  // A comment can withdraw such a retry, and the run in its place can fail the same way. Walk back over both, attempt by attempt.
-  const starts: string[] = [], replacing: string[] = [];
-  let retry: string | null = null;
-  do {
-    const chain: string[] | null = await allocationRetryChain(db, { ...binding, runId: retry ?? binding.runId }, retry !== null);
-    if (retry && !chain) return null;
-    starts.push(...chain ?? [binding.runId]);
-    const first = { ...binding, runId: starts.at(-1)! }, kept = chain && await deliveredCrash(db, first);
-    if (kept) {
-      for (const runId of replacing) if (!await actsForSamePerson(db, { ...binding, runId }, kept.sourceRunId)) return null;
-      return kept.stoppedOpening && await onlyStartsSince(db, binding, kept.sourceRunId, starts) ? { ...kept, runId: binding.runId } : null;
-    }
-    retry = await withdrawnRetry(db, first, first.runId === binding.runId ? ["queued", "claimed"] : ["failed"]);
-    replacing.push(first.runId);
-  } while (retry && replacing.length < 8); // Each round is one more comment of the person's, and lies before the last.
-  return null;
+  if (direct) return !direct.stoppedOpening || await onlyEmptyStartsSince(db, binding, direct.sourceRunId) ? direct : null;
+  // A retry or a comment's run after a start without a sandbox has no delivery of its own. What counts is what happened since.
+  return stoppedOpeningFor(db, binding);
 }
 
 async function deliveredCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
@@ -230,16 +214,17 @@ async function deliveredCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash 
  * or an agent's comment for that same person. Never with another person's words in it. */
 export async function personsPiCrash(db: Db, binding: RunBinding, failedRunId: unknown): Promise<KeptPiCrash | null> {
   if (typeof failedRunId !== "string" || !await actsForSamePerson(db, binding, failedRunId)) return null;
-  const saved = await unansweredPiStart(db, { ...binding, runId: failedRunId });
+  const [fresh] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.id, binding.runId), sql`${heartbeatRuns.contextSnapshot}->'forceFreshSession' = 'true'::jsonb`));
+  const saved = fresh ? null : await unansweredPiStart(db, { ...binding, runId: failedRunId });
   return saved ? { ...binding, ...saved, sourceRunId: failedRunId } : null;
 }
 
-/** The run acts for the person the failed one acted for, and nobody else wrote in it or asked for a new conversation. */
+/** The run acts for the person the failed one acted for, and nobody else wrote in it. */
 export async function actsForSamePerson(db: Pick<Db, "select">, binding: RunBinding, failedRunId: string) {
   const context = heartbeatRuns.contextSnapshot, person = heartbeatRuns.responsibleUserId;
   const [own] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
     eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.agentId, binding.agentId),
-    sql`${context}->'forceFreshSession' is distinct from 'true'::jsonb`,
     sql`exists (select 1 from heartbeat_runs failed where failed.company_id = ${binding.companyId} and failed.id::text = ${failedRunId}
       and failed.responsible_user_id = ${person})`,
     sql`not exists (select 1 from agent_wakeup_requests asked where asked.company_id = ${binding.companyId} and asked.id = ${heartbeatRuns.wakeupRequestId}
