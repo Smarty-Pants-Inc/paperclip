@@ -807,7 +807,7 @@ export async function prepareRemoteWorkspace(input: {
         createdStandardFolder = await measureRunPhase("workspace.remote.directory_prepare", () => prepareFolder(folderSource).catch(error => {
           leaveOut(".")(error);
           return prepareFolder({ kind: "empty" });
-        })) === true;
+        }), { method: folderSource.kind }) === true;
       } catch (error) {
         if (recovering) return refuseInitialRecovery(input, recovering, initial.epoch, { path: "." }, error);
         if (error instanceof RemoteWorkspaceOperationTimeoutError && error.operation === "prepare"

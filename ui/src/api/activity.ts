@@ -16,7 +16,7 @@ export interface RunForIssue {
   runId: string;
   workPreview?: RunWorkMark[];
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
-  nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
+  nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string; toolTotals?: import("@paperclipai/shared/tool-call-totals").ToolCallTotals }[] | null;
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;

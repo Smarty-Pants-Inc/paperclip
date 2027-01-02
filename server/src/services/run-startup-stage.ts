@@ -95,6 +95,17 @@ function publish(runId: string, entry: RunStartupEntry, stage: RunStartupStage |
   }
 }
 
+/** Fork: every timed step goes to the pages that show this run at the moment it begins. Nothing is stored. */
+function publishStep(runId: string, entry: RunStartupEntry, step: string, method?: string) {
+  try {
+    publishLiveEvent({ companyId: entry.companyId, type: "heartbeat.run.startup_step",
+      payload: { runId, agentId: entry.agentId, issueId: entry.issueId, step, ...(method ? { method } : {}), startedAt: new Date().toISOString() } },
+    undefined, { waitForCommit: false });
+  } catch (err) {
+    logger.warn({ runId, step, err }, "run startup step notification failed");
+  }
+}
+
 /**
  * Starts tracking one execution attempt of a run. A new attempt of the same
  * run starts over, because its startup repeats every step.
@@ -114,9 +125,10 @@ export function beginRunStartupStages(run: { id: string; companyId: string; agen
 }
 
 /** Records that a timed step began. Unknown runs and earlier stages are ignored. */
-export function noteRunStartupStep(runId: string, stepName: string) {
+export function noteRunStartupStep(runId: string, stepName: string, method?: string) {
   const entry = entriesByRunId.get(runId);
   if (!entry || entry.stage === null) return;
+  publishStep(runId, entry, stepName, method);
   const next = runStartupStageForStep(stepName);
   if (next === null) return;
   if (next === "started") {

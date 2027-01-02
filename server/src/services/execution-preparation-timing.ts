@@ -292,7 +292,7 @@ export function drainRunControllerPhases(runId: string): RecordedPreparationPhas
 function measure<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: PhaseDetails = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
   const startedAtMs = Date.now();
   // The board's startup status follows the same timed steps (run-startup-stage).
-  try { noteRunStartupStep(runId, name); } catch { /* Status display never fails the work. */ }
+  try { noteRunStartupStep(runId, name, counts.method); } catch { /* Status display never fails the work. */ }
   const operation = measureTraced(runId, name, work, independent, counts, activeParent, recordRunId);
   // Only pre-dispatch preparation reaches the run log here; execution attempts
   // and runtime timings belong to the turn, not to the next attempt's prepare.

@@ -1190,6 +1190,7 @@ export const LIVE_EVENT_TYPES = [
   "heartbeat.run.status",
   "heartbeat.run.progress",
   "heartbeat.run.startup_stage",
+  "heartbeat.run.startup_step", // Fork: one timed start step at its begin. Like tool_progress: never stored, only to pages that show the run.
   "heartbeat.run.event",
   "heartbeat.run.log",
   "heartbeat.run.activity",

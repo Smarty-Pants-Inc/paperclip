@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { LIVE_EVENT_TYPES, type LiveEventType } from "@paperclipai/shared";
 import {
   ATTENTION_NEUTRAL_LIVE_EVENT_TYPES,
+  FORK_ATTENTION_NEUTRAL_LIVE_EVENT_TYPES,
   shouldInvalidateAttentionSummaryForLiveEvent,
 } from "./attention-live-invalidation.js";
 
@@ -44,7 +45,11 @@ describe("shouldInvalidateAttentionSummaryForLiveEvent (fork live event types)",
     for (const type of stateChanging) {
       expect(shouldInvalidateAttentionSummaryForLiveEvent({ type })).toBe(true);
     }
-    expect(new Set([...stateChanging, ...ATTENTION_NEUTRAL_LIVE_EVENT_TYPES])).toEqual(new Set(LIVE_EVENT_TYPES));
-    expect(stateChanging.length + ATTENTION_NEUTRAL_LIVE_EVENT_TYPES.size).toBe(LIVE_EVENT_TYPES.length);
+    const neutral = [...ATTENTION_NEUTRAL_LIVE_EVENT_TYPES, ...FORK_ATTENTION_NEUTRAL_LIVE_EVENT_TYPES];
+    for (const type of neutral) {
+      expect(shouldInvalidateAttentionSummaryForLiveEvent({ type })).toBe(false);
+    }
+    expect(new Set([...stateChanging, ...neutral])).toEqual(new Set(LIVE_EVENT_TYPES));
+    expect(stateChanging.length + neutral.length).toBe(LIVE_EVENT_TYPES.length);
   });
 });

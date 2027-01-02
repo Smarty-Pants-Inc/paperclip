@@ -13,6 +13,7 @@ export const STREAMING_ONLY_LIVE_EVENTS: ReadonlySet<LiveEventType> = new Set<Li
   "heartbeat.run.event", // Transcript rows, native frames, plugin activations and run receipts.
   "heartbeat.run.log", // Output chunks.
   "heartbeat.run.tool_progress", // Latest progress snapshot for a running tool call.
+  "heartbeat.run.startup_step", // Fork: a start step at its begin; the stage event carries the state.
   "heartbeat.run.activity", // Last output time for a run without a transcript subscription.
 ]);
 type CompanyPublicationListener = (event: LiveEvent, source?: LiveEventSource) => void;

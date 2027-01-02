@@ -161,6 +161,7 @@ function summarizedResultBundle(viewerUserId: string | null) {
               and r.cancellation->>'source' = 'operator' and r.cancellation#>>'{initiator,type}' = 'user'
               then '{"source":"operator","initiator":{"type":"user"}}'::jsonb end,
             'continuousReplies', r."continuousReplies",
+            'toolTotals', r."toolTotals",
             'effectiveTimeoutSec', r."effectiveTimeoutSec",
             'effectiveTimeoutMs', r."effectiveTimeoutMs",
             'timeoutConfigured', r."timeoutConfigured",
@@ -207,6 +208,7 @@ function summarizedResultBundle(viewerUserId: string | null) {
           "presentationDecision" jsonb,
           "presentationHeldFinal" jsonb,
           "continuousReplies" jsonb,
+          "toolTotals" jsonb,
           "effectiveTimeoutSec" jsonb,
           "effectiveTimeoutMs" jsonb,
           "timeoutConfigured" jsonb,

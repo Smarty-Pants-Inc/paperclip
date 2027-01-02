@@ -46,6 +46,7 @@ import { scheduledActivityVisibility } from "./scheduled-activity-visibility.js"
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
 import { decodeNativeAnswerCompletions } from "./heartbeat/run-answer-completions.js";
+import { withToolTotals } from "./heartbeat/run-tool-totals.fork.js";
 
 export interface ActivityFilters {
   companyId: string;
@@ -522,7 +523,7 @@ export function activityService(db: Db) {
         contextIssueId: _ctxBundle?.contextIssueId ?? null,
         taskRetryRequestId: _ctxBundle?.taskRetryRequestId ?? null,
         workPreview: run.runtimeMode === "native" ? (workPreviewsByRunId.get(run.runId) ?? []) : [],
-        nativeAnswerCompletions: decodeNativeAnswerCompletions(_resultBundle?.nativeAnswerCompletions),
+        nativeAnswerCompletions: withToolTotals(decodeNativeAnswerCompletions(_resultBundle?.nativeAnswerCompletions), rawResultJson?.toolTotals),
         failureCause: normalizeRunFailureCause(rawFailureCause),
         resultJson: rawResultJson ? {
           ...rawResultJson,

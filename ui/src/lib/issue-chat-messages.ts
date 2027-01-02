@@ -63,7 +63,7 @@ export interface IssueChatLinkedRun {
   retryOfRunId?: string | null;
   workPreview?: import("@/api/activity").RunWorkMark[];
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
-  nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
+  nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string; toolTotals?: import("@paperclipai/shared/tool-call-totals").ToolCallTotals }[] | null;
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";

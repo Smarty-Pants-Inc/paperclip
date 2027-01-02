@@ -22,7 +22,7 @@ export function sharedDeliveryRead<T>(reads: LiveDeliveryReads | undefined, key:
 // Per-run streams: sent only to clients that asked for the run. Tool progress
 // follows its run's transcript, since only an open transcript shows it.
 const transcript = (event: LiveEvent) => event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log"
-  || event.type === "heartbeat.run.tool_progress";
+  || event.type === "heartbeat.run.tool_progress" || event.type === "heartbeat.run.startup_step";
 const runId = (event: LiveEvent) => typeof event.payload.runId === "string" ? event.payload.runId : null;
 interface Socket {
   readyState: number;
