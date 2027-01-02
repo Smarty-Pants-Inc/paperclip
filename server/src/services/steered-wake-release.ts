@@ -30,13 +30,10 @@ const ANSWERED_CARD = sql`(card.kind = 'ask_user_questions' and card.status = 'a
 // what it held: the answer's run carries it, and the end of every delivery settles it (settleHeldOnAnswer). Released now, it would start before the answer.
 // A request that was refused or has failed is none: the delivery makes another. One that a person's Stop keeps is one (question-response-delivery.ts, heldByStop).
 const standingRequest = (request: SQL) => sql`(${request}.status not in ('skipped', 'failed', 'cancelled') or (${request}.status = 'cancelled' and ${request}.payload ? 'heldByPersonStop'))`;
-const noRequestYet = (delivery: SQL) => sql`(${ANSWERED_CARD} and exists (select 1 from issue_question_response_deliveries delivery where delivery.company_id = card.company_id
-    and delivery.interaction_id = card.id and ${delivery})
+const ANSWER_ON_ITS_WAY = sql`(${ANSWERED_CARD} and exists (select 1 from issue_question_response_deliveries delivery where delivery.company_id = card.company_id
+    and delivery.interaction_id = card.id and delivery.status in ('pending', 'delivering'))
   and not exists (select 1 from agent_wakeup_requests answer where answer.company_id = card.company_id and answer.idempotency_key = 'question-response:' || card.id::text
     and ${standingRequest(sql`answer`)}))`;
-const ANSWER_ON_ITS_WAY = noRequestYet(sql`delivery.status in ('pending', 'delivering')`);
-// The delivery has given up. No turn hears that answer, so the question takes nothing up: what it was about comes back, too.
-const ANSWER_NEVER_SENT = noRequestYet(sql`delivery.status = 'failed'`);
 
 /**
  * `from ... where ...` for the run's own cards that took a person's input up. A card takes the input up only by the run's
@@ -84,7 +81,7 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
  * the close, which gives the input back (restoreHeldOnClosedCards).
  */
 async function ownCardTakingUp(tx: Tx, companyId: string, runId: string, commentId: string, state: "pending" | "either" = "either") {
-  const read = () => tx.execute(sql`select card.id::text as id, (card.status = 'pending' or ${ANSWER_ON_ITS_WAY}) as pending, ${ANSWER_NEVER_SENT} as "neverSent",
+  const read = () => tx.execute(sql`select card.id::text as id, (card.status = 'pending' or ${ANSWER_ON_ITS_WAY}) as pending,
       coalesce(card.source_comment_id::text = ${commentId}::text, false) as covers,
       card.payload, card.idempotency_key as "idempotencyKey", card.continuation_policy as "continuationPolicy"
     ${ownCardTakingUpSql({ companyId: sql`${companyId}::uuid`, runId: sql`${runId}::uuid`, commentId: sql`${commentId}::text`, state, untilSent: true })}
@@ -93,8 +90,8 @@ async function ownCardTakingUp(tx: Tx, companyId: string, runId: string, comment
   let rows = await read();
   if (!rows.length) rows = await read();
   // Ours: an answered card whose answer starts no run brings nobody back to the input, so it takes nothing up.
-  const row = (rows as unknown as Array<{ id: string; pending: boolean; neverSent: boolean; covers: boolean } & Parameters<typeof answerStartsNoRun>[0]>)
-    .find(card => card.pending || (!card.neverSent && !answerStartsNoRun(card)));
+  const row = (rows as unknown as Array<{ id: string; pending: boolean; covers: boolean } & Parameters<typeof answerStartsNoRun>[0]>)
+    .find(card => card.pending || !answerStartsNoRun(card));
   return row ? { id: row.id, pending: row.pending === true, covers: row.covers === true } : null;
 }
 
