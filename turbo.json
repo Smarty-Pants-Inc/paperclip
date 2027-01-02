@@ -104,6 +104,7 @@
         "packages/adapters/**",
         "packages/paperclip-runner/**",
         "packages/plugins/**",
+        "packages/tailscale-https-broker/**",
         "packages/trace-search/**",
         "server/src/services/agent-conversations.ts",
         "announcements/examples/animated/**"

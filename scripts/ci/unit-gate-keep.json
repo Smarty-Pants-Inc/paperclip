@@ -735,7 +735,16 @@
   "server/src/services/github-connection-events-drains.test.ts",
   "server/src/services/github-connection-events-managed-drains.test.ts",
   "server/src/services/github-connection-events-recovery.test.ts",
-  "server/src/services/mcp-broker-plugin.test.ts"
+  "server/src/services/mcp-broker-plugin.test.ts",
+  "packages/tailscale-https-broker/src/peercred.test.ts",
+  "packages/tailscale-https-broker/src/argv.test.ts",
+  "packages/tailscale-https-broker/src/broker-core.test.ts",
+  "packages/tailscale-https-broker/src/protected-ports.test.ts",
+  "packages/tailscale-https-broker/src/proc-listener.test.ts",
+  "packages/paperclip-runner/scripts/runner-protocol-eval-campaign.test.mjs",
+  "packages/paperclip-runner/scripts/publish-runner-protocol-eval-history.test.mjs",
+  "packages/paperclip-runner/scripts/materialize-cursor-distribution.test.mjs",
+  "packages/paperclip-runner/scripts/public-eval-chat.test.mjs"
  ],
  "pendingReview": [
   ".github/scripts/tests/check-pr-lockfile.test.mjs",
