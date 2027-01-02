@@ -14,8 +14,8 @@ const enabled = "PAPERCLIP_CODING_PROVIDER_CHOICE";
 describe("coding provider choice at slot admission", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, db: Db;
   let companyId: string, age: number;
-  const numbers = (values: { gpt?: number; claude?: number; claudeHelpers?: number }) => instanceSettingsService(db).updateGeneral({
-    runSlotsByModel: { gpt: null, claude: null, claudeHelpers: null, ...values },
+  const numbers = (values: { gpt?: number; gptHelpers?: number; claude?: number; claudeHelpers?: number }) => instanceSettingsService(db).updateGeneral({
+    runSlotsByModel: { gpt: null, gptHelpers: null, claude: null, claudeHelpers: null, ...values },
   });
   const limits = (gpt: number, claude: number, claudeHelpers: number) => numbers({ gpt, claude, claudeHelpers });
   beforeAll(async () => {
@@ -134,7 +134,7 @@ describe("coding provider choice at slot admission", () => {
 
   it.each(["started", "role", "person", "creator", "chat", "own", "project", "private", "ungrouped", "different group",
     "other company", "target paused", "target full", "target own", "assignment disabled", "private project", "outside boundary"])("does not move: %s", async why => {
-    const owner = await agent(claude, why === "role" ? { role: "designer" } : why === "ungrouped" ? { metadata: null } : {});
+    const owner = await agent(claude, why === "role" ? { role: "designer", metadata: null } : why === "ungrouped" ? { metadata: null } : {});
     const peer = await agent(gpt, why === "different group" ? { metadata: { codingGroup: "review" } } :
       why === "target paused" ? { status: "paused" } :
       why === "assignment disabled" ? { permissions: { interactions: { canReceiveAssignmentsFromAgents: false } } } :
@@ -274,6 +274,29 @@ describe("coding provider choice at slot admission", () => {
     const spare = await agent(claude);
     await s.drain();
     expect(await run(held.id)).toMatchObject({ agentId: spare.id, status: "running" });
+  });
+
+  it("chooses for a grouped agent of any role, and goes to Claude while GPT has room but no place for coders", async () => {
+    await numbers({ gpt: 9, gptHelpers: 1 });
+    const owner = await agent(claude, { role: "qa" }), peer = await agent(gpt, { role: "qa" }), s = server();
+    const first = await queue(owner);
+    await s.drain();
+    expect(await run(first.id)).toMatchObject({ agentId: peer.id, status: "running" });
+    const second = await queue(owner), held = await queue(await agent(gpt)), spare = await agent(claude);
+    await s.drain();
+    expect(await run(second.id)).toMatchObject({ agentId: owner.id, status: "running" });
+    expect(await run(held.id)).toMatchObject({ agentId: spare.id, status: "running" });
+  });
+
+  it("counts an engineer without a group as a coder, but never moves the turn", async () => {
+    await numbers({ gpt: 9, gptHelpers: 1 });
+    const alone = { metadata: null }, s = server();
+    const first = await queue(await agent(gpt, alone)), held = await queue(await agent(gpt, alone)), grouped = await queue(await agent(gpt));
+    const spare = await agent(claude);
+    await s.drain();
+    expect(await run(first.id)).toMatchObject({ agentId: first.agentId, status: "running" });
+    expect(await run(held.id)).toMatchObject({ agentId: held.agentId, status: "queued" });
+    expect(await run(grouped.id)).toMatchObject({ agentId: spare.id, status: "running" });
   });
 
   it("lets two controllers compete for one place without losing or duplicating a turn", async () => {

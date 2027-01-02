@@ -234,7 +234,7 @@ export async function resolveWorktreeRunExecutionActivationState(options: {
 
 function mergeModelSlots(current: InstanceGeneralSettings["runSlotsByModel"], patch: NonNullable<PatchInstanceGeneralSettings["runSlotsByModel"]>) {
   const result = { ...current };
-  for (const key of ["claude", "gpt", "claudeHelpers"] as const) {
+  for (const key of ["claude", "gpt", "claudeHelpers", "gptHelpers"] as const) {
     const value = patch[key];
     if (value === null) delete result[key];
     else if (value !== undefined) result[key] = value;

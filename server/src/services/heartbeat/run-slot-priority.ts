@@ -6,7 +6,7 @@ import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-sessio
 import { codingProviderChoice, movableCodingRunSql, type CodingRefusals } from "./coding-provider-choice.js";
 import { askedByPersonSql } from "./queued-run-line.js";
 import { runModelMakerSql } from "./run-model.js";
-import { engineerRoleSql, modelRoomSql, personStartSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { coderSql, modelRoomSql, personStartSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
@@ -85,7 +85,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     ...(codingProviderChoice() ? { codingGroup: movableCodingRunSql() } : {}),
     ...(runSlotShare() === null ? {} : {
       maker: sql<ModelMaker | null>`case when ${modelLimitsSql()} is not null then ${runModelMakerSql()} end`,
-      engineer: engineerRoleSql,
+      coder: coderSql,
       room: modelRoomSql(),
     }),
     id: r.id, companyId: r.companyId, agentId: r.agentId, issueId: i.id, projectId: i.projectId, priority: i.priority,
@@ -104,7 +104,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
       limit === null ? undefined : or(serverRunHasRoomSql(limit), reserved ? reservedRunSql() : undefined)))
     .orderBy(r.createdAt, r.id);
   // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.
-  return rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.engineer)
+  return rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.coder)
     || (run.codingGroup && hasModelRoom(run.room, run.maker === "gpt" ? "claude" : "gpt", true)));
 }
 type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[number];
@@ -132,21 +132,21 @@ export function takeNextForSlot(line: SlotLine, memory: RunSlotMemory, share: nu
 /** Keep the snapshot current within this look. Another server can also take the last place between read and claim. */
 export function usedModelSlot(line: SlotLine, started: ModelSlots, run: RunWaitingForSlot, full: boolean) {
   if (!run.maker || run.person) return;
+  const coders = `${run.maker}Helpers` as const;
   if (full) {
+    // A coder who lost a race may only have lost the last place for coders: still try the others of this maker.
     // A different maker may still have room for a grouped waiter.
-    started[run.maker === "claude" && run.engineer ? "claudeHelpers" : run.maker] = Infinity;
+    started[run.coder && run.room?.[coders] != null ? coders : run.maker] = Infinity;
   } else {
     started[run.maker] = (started[run.maker] ?? 0) + 1;
-    if (run.maker === "claude" && run.engineer) started.claudeHelpers = (started.claudeHelpers ?? 0) + 1;
+    if (run.coder) started[coders] = (started[coders] ?? 0) + 1;
     if (hasModelRoom(run.room, run.maker, true, started)) return;
   }
   for (let i = line.length - 1; i >= 0; i--) {
     const other = line[i]!;
     if (other.maker !== run.maker || other.person) continue;
     if (other.codingGroup && hasModelRoom(other.room, run.maker === "gpt" ? "claude" : "gpt", true, started)) continue;
-    // An engineer losing a race may only have lost the last helper place. Still try other roles.
-    if (full && run.maker === "claude" && run.engineer && !other.engineer) continue;
-    if (full || !hasModelRoom(run.room, run.maker, other.engineer, started)) line.splice(i, 1);
+    if (!hasModelRoom(run.room, run.maker, other.coder, started)) line.splice(i, 1);
   }
 }
 

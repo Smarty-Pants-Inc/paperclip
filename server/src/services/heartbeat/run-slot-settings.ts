@@ -29,10 +29,10 @@ export function runSlotShare(): number | null {
 export type ModelSlots = NonNullable<InstanceGeneralSettings["runSlotsByModel"]>;
 export type ModelMaker = "claude" | "gpt";
 
-/** Turns of agents with the engineer role need both a place on Claude and, if set, a helper place. */
-export function hasModelRoom(room: ModelSlots | null | undefined, maker: ModelMaker, engineer = false, used?: ModelSlots) {
+/** A coder's turn needs a place of its maker and, if that number is set, one of the maker's places for coders, too. */
+export function hasModelRoom(room: ModelSlots | null | undefined, maker: ModelMaker, coder = false, used?: ModelSlots) {
   const free = (key: keyof ModelSlots) => (room?.[key] ?? Infinity) > (used?.[key] ?? 0);
-  return free(maker) && (maker !== "claude" || !engineer || free("claudeHelpers"));
+  return free(maker) && (!coder || free(`${maker}Helpers`));
 }
 
 /** Read the singleton in the existing statement. No extra round trip (even with a cold settings cache),
@@ -40,7 +40,7 @@ export function hasModelRoom(room: ModelSlots | null | undefined, maker: ModelMa
 const stored = sql`${instanceSettings.general}->'runSlotsByModel'`;
 // As the settings read them: a damaged limit drops them all, and one of a newer version counts for nothing. A cast of it would stop the line.
 const limits = sql`case when jsonb_typeof(${stored}) = 'object' and not jsonb_path_exists(${stored}, 'strict $.keyvalue()
-  ? (@.key == "claude" || @.key == "claudeHelpers" || @.key == "gpt").value
+  ? (@.key == "claude" || @.key == "claudeHelpers" || @.key == "gpt" || @.key == "gptHelpers").value
   ? (@.type() != "number" || @ < 0 || @ > 9007199254740991 || @ != @.floor())') then nullif(${stored}, '{}'::jsonb) end`;
 export function modelLimitsSql() {
   return sql<ModelSlots | null>`(select ${limits} from ${instanceSettings} where ${instanceSettings.singletonKey} = 'default')`;

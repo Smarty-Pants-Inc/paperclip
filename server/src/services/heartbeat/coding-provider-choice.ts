@@ -13,15 +13,13 @@ import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js";
 import { askedByPersonSql } from "./queued-run-line.js";
 import { modelMakerSql, runModelMakerSql } from "./run-model.js";
-import { memberOwnAgentSql, runTaskSql } from "./run-slot-admission.js";
+import { codingGroupSql, memberOwnAgentSql, runTaskSql } from "./run-slot-admission.js";
 import { hasModelRoom, modelLimitsSql, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 export const codingProviderChoice = () => process.env.PAPERCLIP_CODING_PROVIDER_CHOICE === "true";
 
 const a = agents, r = heartbeatRuns, i = issues, w = agentWakeupRequests;
-const group = sql<string | null>`case when ${a.role} = 'engineer' and jsonb_typeof(${a.metadata}->'codingGroup') = 'string'
-  then nullif(btrim(${a.metadata}->>'codingGroup'), '') end`;
 const maker = modelMakerSql(sql`${a.adapterConfig}->>'model'`);
 const ready = sql`${a.lifecycleState} = 'ready' and ${a.status} not in ('paused','terminated','pending_approval')
   and not ${memberOwnAgentSql(sql`${a.companyId}`, sql`${a.id}`)}`;
@@ -41,7 +39,7 @@ function movableTask() {
 
 // The history probe matches the company/bound-issue index, including older context-only runs.
 export function movableCodingRunSql() {
-  return sql<string | null>`case when ${group} is not null and ${r.startedAt} is null and ${r.retryOfRunId} is null
+  return sql<string | null>`case when ${codingGroupSql} is not null and ${r.startedAt} is null and ${r.retryOfRunId} is null
     and ${r.runtimeModeResolvedAt} is null and ${r.nativeIssueId} is null and ${r.issueId} = ${i.id}
     and coalesce(${r.contextSnapshot}->>'issueId', ${i.id}::text) = ${i.id}::text
     and coalesce(${r.contextSnapshot}->>'taskId', ${i.id}::text) = ${i.id}::text
@@ -50,7 +48,7 @@ export function movableCodingRunSql() {
     and (${i.executionRunId} is null or ${i.executionRunId} = ${r.id}) and ${movableTask()}
     and not exists (select 1 from ${r} where ${r.companyId} = ${i.companyId}
       and ${boundRunIssueIdSql()} = ${i.id}::text and ${r.startedAt} is not null)
-    then ${group} end`;
+    then ${codingGroupSql} end`;
 }
 
 type Coder = { id: string; companyId: string; group: string; maker: ModelMaker; room: number; load: number };
@@ -68,7 +66,7 @@ export async function readCoders(db: Db, companyIds: string[]) {
     running: sql<number>`count(*) filter (where ${r.status} = 'running')::int`.as("running") })
     .from(r).where(sql`${r.status} in ('running','queued')`).groupBy(r.agentId).as("work");
   const rows = await db.select({ id: a.id, companyId: a.companyId, name: a.name, reportsTo: a.reportsTo, status: a.status,
-    group, maker, load: work.load, room: sql<number>`case when ${group} is not null and ${ready}
+    group: codingGroupSql, maker, load: work.load, room: sql<number>`case when ${codingGroupSql} is not null and ${ready}
       then ${maxConcurrentRunsSql()} - coalesce(${work.running}, 0) else -1 end` })
     .from(a).leftJoin(work, eq(work.id, a.id)).where(inArray(a.companyId, companyIds));
   const managers = new Set(rows.filter(row => row.status !== "terminated").map(row => row.reportsTo));
@@ -131,7 +129,7 @@ async function moveWaitingRun(db: Db, run: Waiting, target: Coder) {
     if (wakes.length < await tx.$count(w, receipts)) return "held";
     if (wakes.some(row => row.agentId !== agentId || row.runId && row.runId !== run.id)
         || current.wakeupRequestId && !wakes.some(row => row.id === current.wakeupRequestId && row.status === "queued")) return "fixed";
-    const pair = and(eq(a.companyId, companyId), inArray(a.id, [agentId, target.id]), eq(group, target.group), ready);
+    const pair = and(eq(a.companyId, companyId), inArray(a.id, [agentId, target.id]), eq(codingGroupSql, target.group), ready);
     const peers = await tx.select({ id: a.id, name: a.name, config: a.adapterConfig, maker,
       room: sql<number>`${maxConcurrentRunsSql()} - (select count(*) from heartbeat_runs busy
         where busy.agent_id = ${a.id} and busy.status = 'running')` }).from(a)
@@ -184,7 +182,7 @@ export async function codingRefusalHandoff(tx: Db, runId: string, issue: typeof 
     .sort((a, b) => a.load - b.load || a.id.localeCompare(b.id));
   for (const coder of candidates) {
     const [target] = await tx.select({ config: a.adapterConfig, runtimeConfig: a.runtimeConfig }).from(a)
-      .where(and(eq(a.id, coder.id), eq(a.companyId, companyId), eq(group, source.group), eq(maker, "claude"), ready,
+      .where(and(eq(a.id, coder.id), eq(a.companyId, companyId), eq(codingGroupSql, source.group), eq(maker, "claude"), ready,
         sql`${maxConcurrentRunsSql()} > (select count(*) from heartbeat_runs busy
           where busy.agent_id = ${a.id} and busy.status = 'running')`)).for("share", { skipLocked: true });
     if (!target || !isHeartbeatWakeOnDemandEnabled(target) || !await canTakeTask(tx, coder, issue) || await agentInteractionDeliveryDenial(tx, {

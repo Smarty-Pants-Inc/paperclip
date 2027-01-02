@@ -23,8 +23,8 @@ const claude = "paperclip/claude-opus-5-5", gpt = "paperclip/gpt-6.3-astra", use
 describe("free run slots by model maker", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, db: Db;
   let companyId: string, minutes: number;
-  const limits = (values: { claude?: number; gpt?: number; claudeHelpers?: number }) => instanceSettingsService(db).updateGeneral({
-    runSlotsByModel: { claude: null, gpt: null, claudeHelpers: null, ...values },
+  const limits = (values: { claude?: number; gpt?: number; claudeHelpers?: number; gptHelpers?: number }) => instanceSettingsService(db).updateGeneral({
+    runSlotsByModel: { claude: null, gpt: null, claudeHelpers: null, gptHelpers: null, ...values },
   });
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paperclip-slots-by-model", { trackPlanning: true });
@@ -265,6 +265,7 @@ describe("free run slots by model maker", () => {
     await patch({ other: 1 }).expect(400);
     await patch({ claudeHelpers: -1 }).expect(400);
     await patch({ claudeHelpers: 1.5 }).expect(400);
+    await patch({ gptHelpers: -1 }).expect(400);
     const pool = createDb(database.connectionString), s = server(pool);
     try {
       await turn(claude, { running: true });
@@ -285,6 +286,7 @@ describe("free run slots by model maker", () => {
   it.each([
     ["a limit of a newer version", { claude: 1, claudeHelpers: 1, gpt: 1, later: 1 }, { claude: 1, claudeHelpers: 1, gpt: 1 }],
     ["a limit that is a word", { claude: 1, claudeHelpers: 1, gpt: "many" }, undefined],
+    ["a word as the limit for coders", { claude: 1, gpt: 1, gptHelpers: "many" }, undefined],
     ["a limit below zero", { claude: -1 }, undefined],
     ["a limit with a fraction", { claude: 0.5 }, undefined],
     ["a list as a limit", { claude: [1] }, undefined],
@@ -303,10 +305,15 @@ describe("free run slots by model maker", () => {
     expect((await read()).runSlotsByModel).toEqual(kept);
   });
 
-  it("counts only turns of agents with the engineer role, even if they have reports, except for personal work", async () => {
-    await limits({ claude: 3, claudeHelpers: 1 });
-    const design = await turn(claude, { agent: { role: "designer" } }), mine = await turn(claude, { person: true });
-    const first = await turn(claude), held = await turn(claude), review = await turn(claude, { agent: { role: "qa" } }), next = await turn(gpt);
+  const group = { metadata: { codingGroup: "build" } };
+  it.each([
+    [claude, gpt, { claude: 3, claudeHelpers: 1 }],
+    [gpt, claude, { gpt: 3, gptHelpers: 1 }],
+  ])("counts only turns of coders on %s, even if they have reports, except for personal work", async (maker, other, values) => {
+    await limits(values);
+    const design = await turn(maker, { agent: { role: "designer" } }), mine = await turn(maker, { person: true });
+    const first = await turn(maker), held = await turn(maker, { agent: { role: "qa", ...group } });
+    const review = await turn(maker, { agent: { role: "qa", metadata: { codingGroup: " " } } }), next = await turn(other);
     await db.update(agents).set({ reportsTo: first.agentId }).where(eq(agents.id, held.agentId));
     const s = server();
     await s.drain();
@@ -319,11 +326,14 @@ describe("free run slots by model maker", () => {
     expect(s.started.at(-1)).toBe(held.id);
   });
 
-  it("starts other roles through a full helper limit, but not through the maker limit", async () => {
-    await limits({ claude: 2, claudeHelpers: 1 });
-    const busy = await turn(claude, { running: true }), blocked = await turn(claude, { priority: "critical" });
-    const first = await turn(claude, { agent: { role: "designer" } }), second = await turn(claude, { agent: { role: "qa" } });
-    const other = await turn(gpt), s = server();
+  it.each([
+    [claude, gpt, { claude: 2, claudeHelpers: 1 }],
+    [gpt, claude, { gpt: 2, gptHelpers: 1 }],
+  ])("starts other roles through a full helper limit on %s, but not through the maker limit", async (maker, free, values) => {
+    await limits(values);
+    const busy = await turn(maker, { running: true }), blocked = await turn(maker, { priority: "critical" });
+    const first = await turn(maker, { agent: { role: "designer" } }), second = await turn(maker, { agent: { role: "qa" } });
+    const other = await turn(free), s = server();
     await s.drain();
     expect(s.started).toEqual([first.id, other.id]);
     expect(s.deps.getAgent.mock.calls.flat()).not.toContain(second.agentId);
@@ -335,25 +345,60 @@ describe("free run slots by model maker", () => {
     expect(s.started.at(-1)).toBe(second.id);
   });
 
-  it("checks a helpers-only zero at claim, on the card and in the watch, then clears it", async () => {
-    await limits({ claudeHelpers: 0 });
-    const held = await turn(claude), other = await turn(claude, { agent: { role: "designer" } }), next = await turn(gpt), s = server();
+  it.each([
+    [claude, gpt, "Claude", { claudeHelpers: 0 }, { claude: 1, claudeHelpers: 2 }, { claude: 2 }],
+    [gpt, claude, "GPT", { gptHelpers: 0 }, { gpt: 1, gptHelpers: 2 }, { gpt: 2 }],
+  ])("checks a helpers-only zero on %s at claim, on the card and in the watch, then clears it", async (maker, free, name, zero, full, more) => {
+    await limits(zero);
+    const held = await turn(maker), other = await turn(maker, { agent: { role: "designer" } }), next = await turn(free), s = server();
     await db.update(agents).set({ reportsTo: held.agentId }).where(eq(agents.id, other.agentId));
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, held.id));
     expect(await s.queue.claimQueuedRun(run!)).toBeNull();
     const card = (await executionProjectionsForRuns(db, companyId, [held.id])).get(held.id);
     expect(card?.cause).toBe("model_at_capacity");
+    expect(card?.nextAction).toContain(`waits for a free place on ${name}`);
     const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), kinds: [], record: false,
       now: new Date(Date.now() + 90_000) });
     expect(report.violations.filter(v => v.kind === "queued_run").map(v => v.runId).sort()).toEqual([other.id, next.id].sort());
     await s.drain();
     expect(s.started).toEqual([other.id, next.id]);
-    await limits({ claude: 1, claudeHelpers: 2 });
+    await limits(full);
     await s.drain();
-    expect(s.started).not.toContain(held.id); // room for helpers, no room on Claude
-    await limits({ claude: 2 });
+    expect(s.started).not.toContain(held.id); // room for helpers, no room on this maker
+    await limits(more);
     await s.drain();
     expect(s.started.at(-1)).toBe(held.id);
+  });
+
+  it.each([
+    [gpt, { gpt: 14, gptHelpers: 8 }],
+    [claude, { claude: 14, claudeHelpers: 8 }],
+  ])("keeps the other places on %s free for turns behind a longer line of coders", async (maker, values) => {
+    vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "60");
+    await limits(values);
+    const coders = new Set<string>(), readers: string[] = [], s = server();
+    for (let n = 0; n < 12; n++) coders.add((await turn(maker)).id);
+    for (let n = 0; n < 12; n++) coders.add((await turn(maker, { agent: { role: "qa", ...group } })).id);
+    for (let n = 0; n < 6; n++) readers.push((await turn(maker, { agent: { role: "qa" } })).id);
+    await s.drain();
+    expect(s.started.filter(id => coders.has(id))).toHaveLength(8);
+    expect(s.started.filter(id => !coders.has(id)).sort()).toEqual(readers.sort());
+  });
+
+  it("stops no coder when the number for coders falls below those at work, and starts none until it is below", async () => {
+    await limits({ gpt: 5, gptHelpers: 2 });
+    const a = await turn(gpt), b = await turn(gpt), s = server();
+    await s.drain();
+    const next = await turn(gpt);
+    await limits({ gpt: 5, gptHelpers: 1 });
+    await s.drain();
+    expect(await running()).toBe(2);
+    await finish(a.id);
+    await s.drain();
+    expect(s.started).toEqual([a.id, b.id]);
+    await finish(b.id);
+    await s.drain();
+    expect(s.started).toEqual([a.id, b.id, next.id]);
   });
 
   it("starts GPT but no ordinary Claude turn when leads alone exceed the Claude number", async () => {
@@ -387,9 +432,15 @@ describe("free run slots by model maker", () => {
     expect(s.started.at(-1)).toBe(helper.id);
   });
 
-  it("serializes two different claims for the last place; the loser stays first and can give GPT a place", async () => {
+  it.each([
+    ["the last place", gpt, {}, { claude: 1, gpt: 1 }],
+    ["the last place for coders on Claude", claude, { role: "qa" }, { claude: 3, claudeHelpers: 1 }],
+    ["the last place for coders on GPT", gpt, { role: "qa" }, { gpt: 3, gptHelpers: 1 }],
+  ])("serializes two different claims for %s; the loser stays first and another turn still begins", async (_what, model, agent, values) => {
     vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
-    const oldest = await turn(claude, { priority: "low" }), critical = await turn(claude, { priority: "critical" }), other = await turn(gpt);
+    await limits(values);
+    const coder = "role" in agent ? model : claude;
+    const oldest = await turn(coder, { priority: "low" }), critical = await turn(coder, { priority: "critical" }), other = await turn(model, { agent });
     const pool = createDb(database.connectionString, { maxConnections: 6 }), a = server(), b = server(pool);
     runSlotMemory(pool).given.add(randomUUID()); // one line will pick the oldest and the other the critical one
     let drains: Promise<void[]> | undefined;
@@ -414,6 +465,29 @@ describe("free run slots by model maker", () => {
       expect(a.started.at(-1)).toBe(lost.id);
     } finally { await drains; await pool.$client.end(); }
   });
+
+  it.each([[claude, { claude: 3, claudeHelpers: 1 }], [gpt, { gpt: 3, gptHelpers: 1 }]])(
+    "still starts another turn on %s in the very look that lost the last place for coders", async (maker, values) => {
+      await limits(values);
+      const lost = await turn(maker, { priority: "critical" }), other = await turn(maker, { agent: { role: "qa" } });
+      const winner = await turn(maker, { priority: "low" }), s = server();
+      let drain: Promise<void> | undefined;
+      await db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
+        drain = s.drain();
+        await vi.waitFor(async () => {
+          const [row] = await tx.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks
+            where locktype = 'advisory' and not granted`);
+          expect(row!.waiting).toBe(1);
+        }, { timeout: 1_800, interval: 10 });
+        await tx.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, winner.id));
+      });
+      await drain;
+      expect(s.started).toEqual([other.id]);
+      await finish(winner.id);
+      await s.drain();
+      expect(s.started).toEqual([other.id, lost.id]);
+    });
 
   it("gives dispatch one interval after clearing both limits, except for reserved and user-requested runs", async () => {
     await limits({ claude: 0, gpt: 0 });
