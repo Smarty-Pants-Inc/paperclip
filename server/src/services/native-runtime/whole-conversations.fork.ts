@@ -75,16 +75,17 @@ export async function clearWholeConversation(db: Db, { storage, computers }: { s
  * Clears what this server keeps of ONE conversation, all its turns, whatever the switch says: its saves, folder and journal, the copies of its interrupted
  * turns, and its folder in the agent's computer. Nothing in the product calls it: it is for a removal that the owner has allowed in writing for exactly this
  * conversation. Every other conversation stays, also a later one that was given this one to read (`paperclipConversationSource` in its run's context):
- * that needs a word of its own. NOT touched: what the database has of its runs, and the history store. The same checks as above keep it off a conversation
- * in use. It may be called again.
+ * that needs a word of its own. NOT touched: what the database has of its runs, and, unless `historyStore` is true, the history store. With it, it throws
+ * as long as that store doesn't say that nothing of these turns is left there. The same checks as above keep it off a conversation in use. It may be called
+ * again. It finds everything through the runs' rows and the input in them: call it BEFORE those are emptied, or it finds nothing and says nothing.
  */
 export async function clearOneConversation(db: Db, deps: { storage: () => StorageService; computers?: AgentComputers },
-  { companyId, sessionId }: { companyId: string; sessionId: string }, signal: AbortSignal): Promise<void> {
+  { companyId, sessionId, historyStore = false }: { companyId: string; sessionId: string; historyStore?: boolean }, signal: AbortSignal): Promise<void> {
   const runs = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId, sessionId: heartbeatRuns.nativeSessionId,
     settled: sql<boolean>`${settledRunSql(sql`${heartbeatRuns.id}`)}` }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, sessionId)));
   if (runs.length === 0) throw new Error("conversation_unknown");
   await noStartOnItsWay(db, companyId, runs[0]!);
-  const ids = await clearTurns(db, deps, companyId, runs, signal, false);
+  const ids = await clearTurns(db, deps, companyId, runs, signal, historyStore);
   await removeConversationCopies(db, deps.storage(), companyId, ids, signal);
 }
 

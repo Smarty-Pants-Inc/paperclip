@@ -1,6 +1,7 @@
 // Fork: one conversation, named by the person who may say so, goes from everything that this server keeps of it, with content deletion switched off.
 // Real queue, worker, PostgreSQL, object storage, executor and Runner. Only the sandbox's provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:https";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { environments, heartbeatRuns, issues } from "@paperclipai/db";
@@ -60,5 +61,34 @@ describeEmbeddedPostgres("clearing one named conversation while content deletion
     expect(first, "the run's record stays").toMatchObject({ status: "succeeded", nativeSessionId: session });
     await t.db.update(issues).set({ assigneeAgentId: t.agentId }).where(eq(issues.id, t.issueId));
     await deletion.expectNewConversation(first!);
+  }, 280_000);
+
+  boxIt("takes every agent's conversation on a task, and the history store's part with each", async () => {
+    vi.stubEnv("PAPERCLIP_CONNECTION_CONTENT_DELETION", "");
+    await t.db.update(environments).set({ config: sql`${environments.config} || '{"piHistoryConfig":"a-secret"}'::jsonb` }).where(eq(environments.id, t.environmentId));
+    const clear = (sessionId: string) => clearOneConversation(t.db, { storage: getStorageService,
+      computers: environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }) }, { companyId: t.companyId, sessionId, historyStore: true }, new AbortController().signal);
+    await t.say(`Read the ${WORDS} notes.`);
+    const [own] = await t.drain();
+    await deletion.closeSession();
+    const theirs = await (await deletion.colleague())("Count the chairs.");
+    await deletion.closeSession();
+    const left = async () => [await deletion.left(WORDS, [own!.id]), await deletion.left("Count the chairs.", [theirs.id])];
+    for (const place of await left()) expect(place.saves.length).toBeGreaterThan(0);
+    await expect(clear(own!.nativeSessionId!), "no key for that store").rejects.toThrow("history_store_deletion_not_set_up");
+
+    let answer = 404; // What a writer says that can't delete yet.
+    const asked: string[] = [];
+    const store = createServer(t.tls, (request, response) => { asked.push(`${request.method} ${request.url} ${request.headers.authorization}`); response.writeHead(answer).end(); });
+    await new Promise<void>(resolve => store.listen(0, "127.0.0.1", resolve));
+    try {
+      vi.stubEnv("PAPERCLIP_PI_HISTORY_WRITER_URL", `https://127.0.0.1:${(store.address() as { port: number }).port}`);
+      vi.stubEnv("PAPERCLIP_PI_HISTORY_DELETER_TOKEN", "deleter");
+      await expect(clear(own!.nativeSessionId!)).rejects.toThrow("history_store_deletion_refused_404");
+      answer = 204;
+      for (const run of [own!, theirs]) await clear(run.nativeSessionId!);
+      expect(new Set(asked)).toEqual(new Set([own!, theirs].map(run => `DELETE /v1/run/${run.id} Bearer deleter`)));
+    } finally { store.closeAllConnections(); await new Promise(resolve => store.close(resolve)); }
+    expect(await left()).toEqual([nothing, nothing]);
   }, 280_000);
 });
