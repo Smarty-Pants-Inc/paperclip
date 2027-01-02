@@ -40,11 +40,15 @@ async function play(cur) {
   say(cur, "note", "Working on it.", "commentary");
   if (!cur.report) {
     if (cur.names.includes("ONE")) await tool(cur, "create_task", { idempotencyKey: `ledgers-${cur.id}`, title: "Count the ledgers", status: "backlog" });
+    if (cur.names.includes("ONE") && (await ask("/second")).wanted) {
+      await tool(cur, "create_task", { idempotencyKey: `crates-${cur.id}`, title: "Count the crates", status: "backlog" });
+      await ask("/created"); // both are done before this turn ends, so that one turn reports both
+    }
     const steers = take();
     final(1, [...cur.names, ...steers.map((steer) => steer.name)], steers);
     return end(cur);
   }
-  const { mode, fail } = await ask("/go");
+  const { mode, fail } = await ask("/go", { opening: cur.names.join(",") });
   if (fail) { take(); return end(cur, "failed"); }
   if (mode === "two" || mode === "reopen-two") { // the report first, then a text of its own for what joined
     final(1, ["REPORT", ...cur.names], []);
@@ -55,6 +59,13 @@ async function play(cur) {
     return end(cur);
   }
   const steers = take(), joined = steers.map((steer) => steer.name);
+  if (mode === "pair") { // the message's answer, then each task in a text of its own; the second task is opened again before
+    const { tasks } = await ask("/reopen");
+    final(1, joined, steers);
+    say(cur, "final-2", `The ledgers are counted: ${tasks[0]}.`, "final_answer", { answers: [] });
+    say(cur, "final-3", `The crates are counted: ${tasks[1]}.`, "final_answer", { answers: [] });
+    return end(cur);
+  }
   if (mode === "note" && joined.length) { // one text answers the opening and what joined but names the joined one only; a note follows
     final(1, [...cur.names, ...joined], steers);
     say(cur, "final-2", "Those are today's figures.", "final_answer", { answers: [] });
@@ -72,6 +83,8 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   if (method === "initialize") send({ id, result: { user: { sessionId: threadId } } });
   else if (method === "thread/start" || method === "thread/resume") {
     if (method === "thread/resume" && params?.threadId) threadId = params.threadId;
+    // A message that should open the report's turn is sent now: the server takes it in after the session is open.
+    if (method === "thread/resume") await ask("/resume");
     send({ id, result: { model: params?.model ?? "gpt-test", modelProvider: "openai", thread: { id: threadId, sessionId: threadId } } });
   } else if (method === "thread/read") send({ id, result: { thread: { id: threadId, turns: [], status: { type: "idle" } } } });
   else if (method === "thread/turns/list" || method === "thread/items/list") send({ id, result: { data: [], nextCursor: null } });

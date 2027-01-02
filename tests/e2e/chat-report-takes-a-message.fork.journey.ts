@@ -22,7 +22,9 @@ type Case = { mode: string; three?: boolean; alone?: boolean };
 /** The case being played: what the scripted model asks the journey. */
 let current: {
   mode: string; reportTurns: number; working: () => void; go: Promise<void>; heard: Set<string>;
-  comments: () => Promise<Person[]>; reopen: () => Promise<void>;
+  comments: () => Promise<Person[]>; reopen: () => Promise<object | void>; created: () => Promise<void>;
+  /** Settles when the message that should open the report's turn is saved. */
+  opening: Promise<void>; openedWith?: string;
 };
 let server: { origin: string; api: APIRequestContext; session: Awaited<ReturnType<import("@playwright/test").BrowserContext["storageState"]>> };
 let stopServer: (() => Promise<void>) | undefined;
@@ -44,6 +46,7 @@ const journey = createHttpServer(async (request, response) => {
     answer = { report, unanswered };
   } else if (url.pathname === "/go") {
     const first = current.reportTurns++ === 0;
+    if (first) current.openedWith = url.searchParams.get("opening") ?? "";
     // A report that fails on its own does so before anybody writes.
     if (!(first && current.mode.startsWith("fail-"))) { current.working(); await current.go; }
     answer = { mode: current.mode === "fail-two" ? "two" : current.mode, fail: first && (current.mode === "fail" || current.mode.startsWith("fail-")) };
@@ -52,7 +55,10 @@ const journey = createHttpServer(async (request, response) => {
     const comment = (await current.comments()).filter(c => !c.authorAgentId && text.includes(c.body)).at(-1);
     answer = { id: comment?.id, name: nameOf(comment?.body ?? "") };
   } else if (url.pathname === "/heard") current.heard.add(url.searchParams.get("name") ?? "");
-  else if (url.pathname === "/reopen") await current.reopen();
+  else if (url.pathname === "/reopen") answer = await current.reopen() ?? {};
+  else if (url.pathname === "/second") answer = { wanted: current.mode === "pair" };
+  else if (url.pathname === "/created") await current.created();
+  else if (url.pathname === "/resume") await current.opening;
   response.setHeader("content-type", "application/json");
   response.end(JSON.stringify(answer));
 });
@@ -158,6 +164,7 @@ const CASES: Record<string, Case> = {
   "the report's turn fails": { mode: "fail" },
   "the task is opened again": { mode: "reopen" },
   "the task is opened again after the report's text": { mode: "reopen-two" },
+  "two tasks in texts of their own, the second opened again": { mode: "pair" },
   "a message in the opening, one text": { mode: "one", three: true },
   "a message in the opening, two texts": { mode: "two", three: true },
   "a message in the opening, the model forgets the report": { mode: "only", three: true },
@@ -175,7 +182,8 @@ for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one t
       const company = await send(api, "post", "companies", { name: `Chat report ${randomUUID().slice(0, 8)}` });
       const agent = await send(api, "post", `companies/${company.id}/agents`, {
         name: "Planner", role: "engineer", adapterType: "paperclip_runner",
-        adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
+        // A session of its own for each turn: the report's turn opens one, and only then can a message be sent into its opening.
+        adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini", ...(three ? { lifecycleMode: "per_turn" } : {}) },
         runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
       });
       const chat = await send(api, "post", `companies/${company.id}/chats/${agent.id}`, {});
@@ -187,10 +195,20 @@ for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one t
         const all = await send<Person[]>(api, "get", `issues/${chat.id}/comments?limit=200&order=asc`);
         return all.filter(comment => comment.authorType !== "system");
       };
-      const working = Promise.withResolvers<void>(), go = Promise.withResolvers<void>();
+      const working = Promise.withResolvers<void>(), go = Promise.withResolvers<void>(), opening = Promise.withResolvers<void>();
+      if (!three) opening.resolve();
       let taskId = "";
-      current = { mode, reportTurns: 0, working: () => working.resolve(), go: go.promise, heard: new Set(), comments,
-        reopen: async () => { await send(api, "patch", `issues/${taskId}`, { status: "todo", assigneeAgentId: null }); } };
+      const pair = async () => {
+        const all = await send<Array<{ id: string; identifier: string; title: string }>>(api, "get", `companies/${company.id}/issues`);
+        return ["Count the ledgers", "Count the crates"].map(title => all.find(issue => issue.title === title)!);
+      };
+      current = { mode, reportTurns: 0, working: () => working.resolve(), go: go.promise, heard: new Set(), comments, opening: opening.promise,
+        reopen: async () => {
+          const tasks = mode === "pair" ? await pair() : [];
+          await send(api, "patch", `issues/${tasks[1]?.id ?? taskId}`, { status: "todo", assigneeAgentId: null });
+          return { tasks: tasks.map(task => task.identifier) };
+        },
+        created: async () => { for (const task of await pair()) await send(api, "patch", `issues/${task.id}`, { status: "done" }); } };
       const replies = async () => (await comments()).filter(comment => comment.authorAgentId);
       const answered = async () => (await replies()).map(reply => reply.body).join(" ");
       const write = async (text: string) => {
@@ -209,8 +227,9 @@ for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one t
           const issues = await send<Array<{ id: string; title: string }>>(api, "get", `companies/${company.id}/issues`);
           return taskId = issues.find(issue => issue.title === "Count the ledgers")?.id ?? "";
         }).not.toBe("");
-        await send(api, "patch", `issues/${taskId}`, { status: "done" });
+        if (mode !== "pair") await send(api, "patch", `issues/${taskId}`, { status: "done" });
         if (three) await write("THREE: and the leeks?");
+        opening.resolve();
         if (!alone) {
           await working.promise;
           const two = await write("TWO: and the peas?");
@@ -222,11 +241,13 @@ for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one t
             const waiting = (queue.entries ?? []).some((entry: { comment: { id: string } }) => entry.comment.id === two);
             return waiting && queue.steeringDisposition === "unsupported" ? "held" : "waiting";
           }).not.toBe("waiting");
+          // THREE opened the report's turn, and only TWO came into it later.
+          if (three) expect([current.openedWith, [...current.heard]]).toEqual(["THREE", ["TWO"]]);
           await picture("during-the-report");
         }
         go.resolve();
 
-        const expected = ["The ledgers are counted", ...(alone ? [] : ["Answer for TWO."]), ...(three ? ["Answer for THREE."] : [])];
+        const expected = ["The ledgers are counted", ...(mode === "pair" ? ["The crates are counted", "has been opened again since."] : []), ...(alone ? [] : ["Answer for TWO."]), ...(three ? ["Answer for THREE."] : [])];
         const history = page.getByTestId("task-chat-history-content");
         // A report whose task was opened again isn't saved, but its turn's text stays on the page beside the message's own
         // answer. There the saved replies are counted instead.
@@ -257,8 +278,12 @@ for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one t
           const report = all.find(reply => reply.body.includes("The ledgers are counted"))!;
           expect(all.find(reply => reply.body.includes("Answer for TWO."))!.createdByRunId).toBe(report.createdByRunId);
         }
+        if (mode === "note") {
+          const all = await replies(), notes = all.filter(reply => reply.body === "Those are today's figures.");
+          expect(notes.map(note => note.createdByRunId)).toEqual([all.find(reply => reply.body.includes("Answer for TWO."))!.createdByRunId]);
+        }
       } finally {
-        go.resolve();
+        go.resolve(); opening.resolve();
         await context.close();
       }
     });
