@@ -5,7 +5,7 @@ import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, stopProofRearmPending, type SystemRecoveryState } from "./system-recovery-state.js";
 import { saveWaitsOnEmergencyStop } from "./own-sandbox-stop.fork.js";
-import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
+import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceRecoverySources, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
 
@@ -137,7 +137,7 @@ export async function nextWorkspaceRecoveryAt(db: Db): Promise<number | null> {
     when ${capturePolicyRearmPendingCondition()} then ${capturePolicyRearmDueAt()}
     when jsonb_typeof(${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}') = 'number'
     then (${issueRecoveryActions.evidence}#>>'{systemRecovery,nextAttemptAt}')::bigint else 0 end` })
-    .from(issueRecoveryActions).innerJoin(heartbeatRuns, and(
+    .from(workspaceRecoverySources(db)).innerJoin(heartbeatRuns, and(
       eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
       eq(heartbeatRuns.id, sql`case when ${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
         then (${issueRecoveryActions.evidence}->>'runId')::uuid end`),
