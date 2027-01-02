@@ -59,6 +59,7 @@ export const patchRunSlotsByModelSchema = z.object({
   claude: modelSlotCount.nullable().optional(),
   claudeHelpers: modelSlotCount.nullable().optional(),
   gpt: modelSlotCount.nullable().optional(),
+  gptHelpers: modelSlotCount.nullable().optional(),
 }).strict();
 
 export const instanceGeneralSettingsSchema = z.object({
@@ -78,6 +79,7 @@ export const instanceGeneralSettingsSchema = z.object({
     claude: modelSlotCount.optional(),
     claudeHelpers: modelSlotCount.optional(),
     gpt: modelSlotCount.optional(),
+    gptHelpers: modelSlotCount.optional(),
   }).optional().catch(undefined),
   // Kill switch for links between a person's primary agents in two companies. On: every link on this server
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.

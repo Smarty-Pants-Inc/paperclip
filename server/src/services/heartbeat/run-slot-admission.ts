@@ -220,10 +220,14 @@ const modelJoins = () => sql`join ${agents} on ${agents.id} = ${heartbeatRuns.ag
   left join ${issues} on ${runTaskSql()}`;
 const ordinaryRunSql = () => sql`${reservedWorkSql()} is not true and not (${askedByPersonSql(sql`${heartbeatRuns.companyId}`, sql`${heartbeatRuns.id}`)})`;
 
-export const engineerRoleSql = sql<boolean>`${agents.role} = 'engineer'`;
+/** The agents that may take each other's coding tasks (coding-provider-choice.ts). Null without a group. */
+export const codingGroupSql = sql<string | null>`case when jsonb_typeof(${agents.metadata}->'codingGroup') = 'string'
+  then nullif(btrim(${agents.metadata}->>'codingGroup'), '') end`;
+/** Whose turns count toward a maker's places for coders: whoever writes code, and whoever is in a coding group in any other role. */
+export const coderSql = sql<boolean>`(${agents.role} = 'engineer' or ${codingGroupSql} is not null)`;
 
-const limitedMakerSql = (limits: SQL, maker: SQL, engineer?: SQL) => sql`(${limits} ? ${maker}
-  or (${limits} ? 'claudeHelpers' and ${maker} = 'claude' ${engineer ? sql`and ${engineer}` : sql.empty()}))`;
+const limitedMakerSql = (limits: SQL, maker: SQL, coder?: SQL) => sql`(${limits} ? ${maker}
+  or (${limits} ? (${maker} || 'Helpers') ${coder ? sql`and ${coder}` : sql.empty()}))`;
 
 /** One uncorrelated count per statement, never per waiter. Null room means no limit for that maker.
  * The watchdog also needs the least room over the re-drive interval, using the same spans as the server limit. */
@@ -234,15 +238,15 @@ export function modelRoomSql(since?: Date, onlyMaker?: SQL) {
   // of this one start matters. CASE also keeps PostgreSQL from evaluating the expensive test first.
   const times = since ? sql`, began, ended` : sql.empty();
   const work = sql`with candidates as materialized (
-      select ${r.id} as run_id, ${r.companyId} as company_id, ${engineerRoleSql} as engineer, ${runModelMakerSql()} as maker
+      select ${r.id} as run_id, ${r.companyId} as company_id, ${coderSql} as coder, ${runModelMakerSql()} as maker
         ${since ? sql`, spans.began, spans.ended` : sql.empty()}
       from ${source} ${modelJoins()}
       where ${since ? sql.empty() : sql`${r.status} = 'running' and`} ${reservedWorkSql()} is not true),
-    ordinary as materialized (select * from candidates where case when ${limitedMakerSql(sql`limits`, sql`maker`, sql`engineer`)}
+    ordinary as materialized (select * from candidates where case when ${limitedMakerSql(sql`limits`, sql`maker`, sql`coder`)}
       ${onlyMaker ? sql`and maker = ${onlyMaker}` : sql.empty()}
       then not (${askedByPersonSql(sql`candidates.company_id`, sql`candidates.run_id`)}) else false end),
     work as (select maker ${times} from ordinary
-      union all select 'claudeHelpers' ${times} from ordinary where limits ? 'claudeHelpers' and maker = 'claude' and engineer)`;
+      union all select maker || 'Helpers' ${times} from ordinary where coder)`;
   const counts = since ? sql`select maker, sum(delta) over (partition by maker order by moment, delta) as busy from (
       select maker, greatest(began, ${since.toISOString()}::timestamptz) as moment, 1 as delta from work
       union all select maker, ended, -1 from work where ended is not null) edges`
@@ -252,7 +256,8 @@ export function modelRoomSql(since?: Date, onlyMaker?: SQL) {
   return sql<ModelSlots | null>`(select case when ${needed} then (select jsonb_build_object(
       'claude', (limits->>'claude')::bigint - coalesce(max(busy) filter (where maker = 'claude'), 0),
       'claudeHelpers', (limits->>'claudeHelpers')::bigint - coalesce(max(busy) filter (where maker = 'claudeHelpers'), 0),
-      'gpt', (limits->>'gpt')::bigint - coalesce(max(busy) filter (where maker = 'gpt'), 0))
+      'gpt', (limits->>'gpt')::bigint - coalesce(max(busy) filter (where maker = 'gpt'), 0),
+      'gptHelpers', (limits->>'gptHelpers')::bigint - coalesce(max(busy) filter (where maker = 'gptHelpers'), 0))
     from (${work} ${counts}) usage_by_maker) end from (select ${modelLimitsSql()} as limits offset 0) settings)`;
 }
 
@@ -260,13 +265,13 @@ export function modelRoomSql(since?: Date, onlyMaker?: SQL) {
 export function modelLimitedRunsSql() {
   const r = heartbeatRuns;
   return sql`select ${r.id} from ${r} ${modelJoins()} where ${r.status} = 'queued' and ${modelLimitsSql()} is not null
-    and ${limitedMakerSql(modelLimitsSql(), runModelMakerSql(), engineerRoleSql)} and ${ordinaryRunSql()}`;
+    and ${limitedMakerSql(modelLimitsSql(), runModelMakerSql(), coderSql)} and ${ordinaryRunSql()}`;
 }
 
 /** All the cards or one page of the watchdog in one read. Only the latter needs recent contention. */
 export async function readModelWaits(db: Db, runIds: string[], since?: Date) {
   const waiting = new Map<string, ModelMaker>(), r = heartbeatRuns;
-  const rows = await db.select({ id: r.id, maker: runModelMakerSql(), engineer: engineerRoleSql, room: modelRoomSql(),
+  const rows = await db.select({ id: r.id, maker: runModelMakerSql(), coder: coderSql, room: modelRoomSql(),
     ...(since ? { watch: modelSlotWatchSql() } : {}),
     recent: since ? modelRoomSql(since) : sql<null>`null` }).from(r)
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
@@ -279,10 +284,10 @@ export async function readModelWaits(db: Db, runIds: string[], since?: Date) {
     return { waiting, settling: false, change: { at: changedAt, ordinary: new Set(rows.map(row => row.id)) } };
   }
   let settling = false;
-  for (const { id, maker, engineer, room, recent } of rows) {
+  for (const { id, maker, coder, room, recent } of rows) {
     if (!maker) continue;
-    if (!hasModelRoom(room, maker, engineer)) waiting.set(id, maker);
-    else if (!hasModelRoom(recent, maker, engineer)) { waiting.set(id, maker); settling = true; }
+    if (!hasModelRoom(room, maker, coder)) waiting.set(id, maker);
+    else if (!hasModelRoom(recent, maker, coder)) { waiting.set(id, maker); settling = true; }
   }
   return { waiting, settling };
 }
@@ -420,11 +425,11 @@ export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">
   if (!limited || !checkModels) return place;
   const r = heartbeatRuns;
   const [held] = await tx.execute(sql`select 1 from (
-      select ${runModelMakerSql()} as maker, ${engineerRoleSql} as engineer from ${r} ${modelJoins()} where ${r.id} = ${run.id}
+      select ${runModelMakerSql()} as maker, ${coderSql} as coder from ${r} ${modelJoins()} where ${r.id} = ${run.id}
         and not (${askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`)}) offset 0
     ) wanted cross join lateral (select ${modelRoomSql(undefined, sql`wanted.maker`)} as room offset 0) slots
     where (room ->> wanted.maker)::bigint <= 0
-      or (wanted.maker = 'claude' and wanted.engineer and (room ->> 'claudeHelpers')::bigint <= 0)`);
+      or (wanted.coder and (room ->> (wanted.maker || 'Helpers'))::bigint <= 0)`);
   if (held) throw new ModelRunSlotsFull("This model has no free run slots.");
   return place;
 }
