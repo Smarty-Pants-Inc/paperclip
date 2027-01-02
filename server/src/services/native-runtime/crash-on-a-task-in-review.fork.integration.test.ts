@@ -5,7 +5,7 @@
 import { and, eq } from "drizzle-orm";
 import { expect } from "vitest";
 import { activityLog } from "@paperclipai/db";
-import { ANSWER, askedPersons, CRASHED, crashScene, crashStage, eachInARunOfTheirOwn, heardOnce, inReviewBothHeard, inReviewHeardOnce, inReviewRefused, inReviewSecondCrash, inReviewSecondPersonAfterwards, OTHER_WORDS, stayedInReview, times, WORDS, type Scene } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
+import { ANSWER, askedPersons, CRASHED, crashScene, crashStage, eachInARunOfTheirOwn, heardOnce, inReviewBothHeard, inReviewHeardOnce, inReviewRefused, inReviewSecondCrash, inReviewSecondPersonAfterwards, OTHER_WORDS, stayedInReview, THIRD_WORDS, times, WORDS, type Person, type Scene } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
 import { commentComesBack } from "../../lib/queued-comment-context.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -14,6 +14,7 @@ import { FRESH_CONTINUATIONS_PER_HOUR } from "../fresh-continuation-fallback.js"
 const LIMIT = 900_000, minutes = (count: number) => new Date(Date.now() + count * 60_000);
 const monitor = (at: Date) => ({ executionPolicy: { monitor: { nextCheckAt: at.toISOString(), notes: "Look at the March file again", scheduledBy: "assignee" } } });
 const again = Array.from({ length: Number(process.env.CASE_RUNS ?? 1) }, (_, n) => n + 1);
+const SECOND_WORDS = "The coral ledger is ready";
 
 describeEmbeddedPostgres("a comment on a task in review whose run fell at the opening", () => {
   const { boxIt, open } = crashStage("a sandbox");
@@ -236,6 +237,96 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     const s = await review();
     if (limit) await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR);
     await inReviewBothHeard(s, first, person === "a second" ? s.second : s.first);
+  }, LIMIT);
+
+  type Writer = "a person" | "a second person" | "an agent" | "another agent";
+  /** The limit an hour is reached, and one run carries these writers' comments, in this order, and falls. */
+  async function fallsAtTheLimit(s: Scene, writers: readonly Writer[]) {
+    await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR);
+    const said: { writer: Writer; id: string; words: string }[] = [];
+    await s.crashes(async () => {
+      s.holdsStarts();
+      for (const writer of writers) {
+        const words = writer === "an agent" ? WORDS : writer === "another agent" ? THIRD_WORDS : writer === "a person" ? OTHER_WORDS : SECOND_WORDS;
+        const comment = writer === "an agent" ? await s.colleagueSays(words) : writer === "another agent" ? await s.colleagueSays(words, s.first, " too")
+          : await s.says(words, writer === "a person" ? s.first : s.second);
+        said.push({ writer, id: comment.id, words });
+      }
+      s.startsGo();
+      return said[0]!;
+    });
+    expect((await s.fallen()).contextSnapshot?.wakeCommentIds, "the fallen run carried them all").toEqual(said.map(one => one.id));
+    return said;
+  }
+  /** One run for each person answers, and between them each comment wakes one of them, once. An hour later nothing has come after them. */
+  async function heardInThePersonsRuns(s: Scene, said: Awaited<ReturnType<typeof fallsAtTheLimit>>, persons: Person[]) {
+    await s.goesOn(12);
+    const runs = await s.nextRuns(), turns = await s.newTurns(), story = await s.story();
+    expect(runs.map(run => [run.status, run.responsibleUserId]), story).toEqual(persons.map(person => ["succeeded", person.id]));
+    for (const [place, run] of runs.entries()) await s.answersFor(run, persons[place]!);
+    for (const one of said) {
+      const woken = runs.flatMap((run, place) => (run.contextSnapshot?.wakeCommentIds as string[]).includes(one.id) ? [place] : []);
+      expect(woken, `${one.writer}: ${story}`).toHaveLength(1);
+      expect(turns[woken[0]!]!.text, `${one.writer}: ${story}`).toContain(one.words);
+      // With one turn for all of them, each is also marked in it as a request to answer.
+      if (runs.length === 1) expect(await s.heard(one, one.words), `${one.writer}: ${story}`).toBe(1);
+    }
+    await s.goesOn(75);
+    expect((await s.nextRuns()).length, `nothing an hour later: ${await s.story()}`).toBe(runs.length);
+    expect(await askedPersons(s), await s.story()).toEqual([]);
+    await stayedInReview(s);
+  }
+
+  // A person does not wait for the limit an hour, and an agent's comment does not pass it because a person's came back with it.
+  boxIt.each([["a person, an agent", ["a person", "an agent"]], ["a person, two agents", ["a person", "an agent", "another agent"]],
+    ["two agents, a person", ["an agent", "another agent", "a person"]]] as const)("at the limit an hour one run hears the person and the agents: %s", async (_, writers) => {
+    const s = await review();
+    await heardInThePersonsRuns(s, await fallsAtTheLimit(s, writers), [s.first]);
+  }, LIMIT);
+
+  boxIt("at the limit an hour each person gets a run, and no agent gets one of its own", async () => {
+    const s = await review();
+    const said = await fallsAtTheLimit(s, ["an agent", "a person", "a second person"]);
+    await heardInThePersonsRuns(s, said, [s.first, s.second]);
+    // The agent's goes with the person for whom the fallen run acted: the second one, who wrote last.
+    expect((await s.nextRuns())[1]!.contextSnapshot?.wakeCommentIds, await s.story()).toEqual([said[0]!.id, said[2]!.id]);
+  }, LIMIT);
+
+  // The pause stops what waits for the agent, and after it only what is still owed is sent again.
+  boxIt.each([["before its run is there", false], ["when its run waits", true]] as const)("at the limit an hour the agent is paused while both wait again, and each is heard once after that: %s", async (_, runWaits) => {
+    const s = await review();
+    const said = await fallsAtTheLimit(s, ["an agent", "a person"]);
+    expect(await s.waitsAgain(said[1]!), await s.story()).toBe(true);
+    if (runWaits) await itsRunWaits(s);
+    await s.pauses();
+    await s.goesOn(40);
+    expect((await s.newTurns()).length, `nothing while the agent is paused: ${await s.story()}`).toBe(0);
+    await s.resumes();
+    await heardInThePersonsRuns(s, said, [s.first]);
+  }, LIMIT);
+
+  boxIt("at the limit an hour a second crash asks a person, and no further run starts for either comment", async () => {
+    const s = await review();
+    const said = await fallsAtTheLimit(s, ["a person", "an agent"]);
+    await s.stage.crashNextOpening();
+    await s.goesOn(12, async () => (await s.nextRuns()).some(run => run.status === "failed"));
+    await s.pass();
+    expect(await askedPersons(s), `at once: ${await s.story()}`).toHaveLength(1);
+    await s.goesOn(75);
+    expect((await s.nextRuns()).map(run => run.errorCode), await s.story()).toEqual([CRASHED]);
+    expect(await askedPersons(s), "the card stays").toHaveLength(1);
+    for (const one of said) expect(await s.heard(one, one.words), one.writer).toBe(0);
+  }, LIMIT);
+
+  boxIt.each([["right after the crash", false], ["when both wait again", true]] as const)("at the limit an hour a person's Stop %s starts nothing, for their comment or the agent's", async (_, late) => {
+    const s = await review();
+    const said = await fallsAtTheLimit(s, ["an agent", "a person"]);
+    if (late) expect(await s.waitsAgain(said[1]!), await s.story()).toBe(true);
+    expect((await s.stops((await s.fallen()).id)).status).toBeLessThan(300);
+    await s.goesOn(75);
+    expect([(await s.nextRuns()).filter(run => run.startedAt).length, (await s.newTurns()).length], await s.story()).toEqual([0, 0]);
+    expect((await s.task()).status).toBe("in_review");
+    expect((await s.wakes()).filter(wake => wake.status === "deferred_issue_execution"), "and nothing of it is left waiting").toEqual([]);
   }, LIMIT);
 
   boxIt("an agent's comment that came back behind its own person's is heard once, also when it is put into that person's running turn", async () => {
