@@ -16,6 +16,7 @@ Operator guide for Paperclip's MCP tool access surface. Audience: board users an
 - [Scoped tool grants](#scoped-tool-grants)
 - [Policies](#policies)
 - [Approval flow and trust rules](#approval-flow-and-trust-rules)
+- [A write with no clear answer](#a-write-with-no-clear-answer)
 - [Runtime slots](#runtime-slots)
 - [Audit and the call event log](#audit-and-the-call-event-log)
 - [Local trusted deployment](#local-trusted-deployment)
@@ -374,6 +375,15 @@ curl -fsS -X POST -H "Authorization: Bearer $BOARD_API_KEY" -H "Content-Type: ap
 Trust rules carry the catalog and schema hashes captured at approval time. If the upstream tool changes its schema or the canonical argument hash drifts, the trust rule stops applying — the next matching call falls back to `require_approval`. For non-file calls, the retry-with-`approvedActionRequestId` flow enforces the same invariant for a single approval: change the arguments between approval and retry and the call fails with `reasonCode: "signed_arguments_mismatch"`. This is intentional: an approval is for a specific argument shape, not for "future versions of this tool, sight unseen".
 
 In v1, trust-rule promotion is deliberately narrow: the server derives the reviewed actor/tool scope from the approved invocation and stores the exact reviewed argument hash. Promotion requests that try to widen the scope or replace exact-hash matching with broader argument predicates are rejected. Broader trust authoring needs a separately governed mechanism.
+
+## A write with no clear answer
+
+A connected app can carry out a write and then give no clear answer: the connection breaks, the call times out, or the app returns an HTTP error or an unreadable reply. The gateway saves `unknown` on the call right before it sends the write. If the same agent makes the same call on the same task in a later run, the gateway does not send it. It answers `409` with `reasonCode: "earlier_write_unconfirmed"`.
+
+- If the agent has an action that reads in that app, it calls one and looks. If the write is not there, the agent makes the same call again in the same run, and the gateway sends it.
+- If it has none, a person looks. The refusal names an `idempotencyKey`. The agent asks a person on the task with a question that has this key. After a person answers that question, the gateway sends the call. Comments do not count.
+
+The gateway cannot judge what the agent saw. It makes sure that there was a look. After a success, a refusal from the app itself, or a call that never left, later runs can send the same call as before. Calls with files have [their own rule](connections/MCP-FILE-UPLOADS.md).
 
 ## Runtime slots
 
