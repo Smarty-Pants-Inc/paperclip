@@ -47,7 +47,7 @@ import {
   resumeFailureTimedOut,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
-import { clonePredecessors, onlyPreparationsRan, retireFailedCloneSandboxes, sandboxWasUsed, type ClonePredecessor } from "./unused-sandbox.js";
+import { clonePredecessors, onlyPreparationsRan, retireFailedCloneSandboxes, retireRefusedCloneSandbox, sandboxWasUsed, type ClonePredecessor } from "./unused-sandbox.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import {
   isRetryablePluginTaskCleanupReason,
@@ -5968,6 +5968,7 @@ export function environmentRuntimeService(
                   providerResourceDisposition === "destroy" ? "expired" : status,
                 );
           if (!lease) continue;
+          await retireRefusedCloneSandbox(db, lease);
 
           released.push({
             environment,

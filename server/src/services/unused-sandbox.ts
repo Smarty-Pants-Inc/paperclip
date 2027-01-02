@@ -21,8 +21,7 @@ export async function sandboxWasUsed(db: Db, lease: Pick<EnvironmentLease, "comp
 }
 
 /** Whether every run that held this sandbox ended before it published a workspace or started anything there. Only a folder that
- * the next start makes again is in it, so the next run of the task gives it to the clean-up. Otherwise each try would leave one
- * more sandbox. */
+ * the next start makes again is in it, so it can go to the clean-up without a successor save. */
 export async function onlyPreparationsRan(db: Db, { companyId, provider, providerLeaseId }: Sandbox): Promise<boolean> {
   if (!provider || !providerLeaseId) return false;
   const rows = await db.select({ runId: heartbeatRuns.id, status: heartbeatRuns.status,
@@ -39,9 +38,22 @@ export async function onlyPreparationsRan(db: Db, { companyId, provider, provide
   return true;
 }
 
+/** A permanent refusal has no automatic retry to retire the empty sandbox. Hand only that attempt to the
+ * usual cleanup on release, never the saved sandbox it was going to replace. */
+export async function retireRefusedCloneSandbox(db: Db, lease: EnvironmentLease) {
+  if (lease.status !== "failed" || lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId
+    || !Array.isArray(lease.metadata?.lowTrustClonePredecessors)) return;
+  const [refused] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId),
+    eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, "low_trust_clone_login_refused")));
+  if (!refused || !await onlyPreparationsRan(db, lease)) return;
+  const { retireReplacedReusableSandboxLease } = await import("./reusable-sandbox-resume-replacement.js");
+  await retireReplacedReusableSandboxLease({ db, lease, companyId: lease.companyId, heartbeatRunId: refused.id, turnsSaved: true });
+}
+
 /** Gives the sandboxes of earlier tries that failed in their clone to the clean-up. Their runs left them stopped as `failed`: no run
- * takes such a sandbox, and the search for orphans leaves it alone while the task has an open recovery action. The failed run can't
- * do this itself, because the next run of a task does not start while a sandbox of the run before it is due for the clean-up. */
+ * takes such a sandbox, and the search for orphans leaves it alone while the task has an open recovery action. For retryable faults
+ * wait until the next try, since a pending clean-up of the previous run would hold up that try. */
 export async function retireFailedCloneSandboxes(db: Db, scope: { companyId: string; environmentId: string; executionWorkspaceId: string | null;
   agentId: string | null; runId: string | null }) {
   const { companyId, environmentId, executionWorkspaceId, agentId, runId } = scope;

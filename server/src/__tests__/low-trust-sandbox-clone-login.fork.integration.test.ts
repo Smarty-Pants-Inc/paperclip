@@ -34,6 +34,7 @@ import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { PROCESS_IDENTITY_RECORDED } from "../services/native-process-start-events.js";
 import { LAST_SAVED_TURN_KEY } from "../services/native-runtime/last-saved-turn-pin.fork.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
+import { HttpError } from "../errors.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { logger } from "../middleware/logger.js";
 import { instanceSettingsRoutes } from "../routes/instance-settings.js";
@@ -596,7 +597,8 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
         // As the heartbeat leaves it: a run counts as legacy until its preparation is through, and the sandbox of a failed one is
         // released as failed, that of a stopped one as released.
         failed = !input.stoppedWhenItFails;
-        await db.update(heartbeatRuns).set({ runtimeMode: "legacy" }).where(eq(heartbeatRuns.id, runId));
+        const code = error instanceof HttpError ? (error.details as { code?: string } | undefined)?.code : undefined;
+        await db.update(heartbeatRuns).set({ runtimeMode: "legacy", errorCode: code ?? "setup_failed" }).where(eq(heartbeatRuns.id, runId));
         await end("failed");
         throw error;
       } finally {
@@ -966,6 +968,18 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     expect(github.live.size).toBe(0);
   }, 120_000);
 
+  it("keeps only the saved sandbox when no App serves a listed private addition and no retry follows", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addOnlyApp({})(seeded);
+    const { turn, clones, kept, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true });
+    await turn({ agent: "echo work > work.txt", leavesSession: "saved whole" });
+    const [work] = await clones();
+    await addToProject(SECOND);
+    await expect(turn({ further: [SECOND] })).rejects.toMatchObject(REFUSED);
+    expect(await clones()).toEqual([work]);
+    expect(await kept()).toEqual([work]);
+  }, 120_000);
+
   it("keeps the sandbox with the task's session and only one more while the clone of a further repository fails, and goes on from that session", async () => {
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);
@@ -1029,13 +1043,12 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
   it("logs no provider error in full when the folder of the side-by-side clones can't be removed", async () => {
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);
-    const { turn, addToProject, reject } = await taskTurns(seeded), setting = `made-up-setting-${randomUUID()}`;
-    await db.update(environments).set({ config: sql`${environments.config} || ${JSON.stringify({ note: setting })}::jsonb` });
+    const { turn, addToProject, reject } = await taskTurns(seeded);
     await addToProject(SECOND);
     await reject("remote_workspace_repository_staging_cleanup_failed");
     await turn({ agent: "cat README.md .paperclip-repositories/further-0/README.md", further: [SECOND] });
     expect(logged.filter(line => line.includes("Repository staging folder could not be removed"))).toHaveLength(1);
-    expect(await recordsWith([setting])).not.toContain("log");
+    expect(await recordsWith(["made-up-provider-marker"])).not.toContain("log");
   }, 120_000);
 
   it("makes a workspace again in a new sandbox when its first turn stopped before the first save", async () => {
@@ -1091,10 +1104,11 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
 
   it.each([
     ["stops at a refused clone, under a code of its own, and starts no further run", "refused"],
+    ["releases the empty reusable sandbox at a refused first clone without a retry", "refused", true],
     ["tries again when GitHub did not answer for the App that serves the repository, instead of refusing", "no answer"],
     ["tries again when the App's key cannot be read, and records nothing of the key store's own error", "unreadable key"],
     ["tries again when the key of an App that GitHub knows already cannot be read", "unreadable key later"],
-  ] as const)("%s", async (_label, cause) => {
+  ] as const)("%s", async (_label, cause, reuseLease = false) => {
     const seeded = await seedRun({ trust: "low" }), { companyId } = seeded;
     if (cause !== "refused") await addTwoSharedApps(seeded);
     if (cause === "no answer") {
@@ -1107,7 +1121,7 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
       await db.update(companySecretVersions).set({ material: { ...material, ciphertext: Buffer.from("not the key").toString("base64") } })
         .where(eq(companySecretVersions.id, id));
     github.asked.length = 0;
-    const { heartbeat, taskId, run, commands } = await sandboxedWorker(seeded);
+    const { heartbeat, taskId, run, commands, directory } = await sandboxedWorker(seeded, { reuseLease });
     const failed = await run();
     expect(failed).toMatchObject({ status: "failed", errorCode: cause === "refused" ? "low_trust_clone_login_refused" : "setup_failed",
       error: expect.stringContaining(cause === "refused" ? "Paperclip did not start the clone." : "The GitHub login for this clone is temporarily unavailable."),
@@ -1130,6 +1144,8 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     }
     const runs = await db.select({ code: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.issueId, taskId));
     if (cause === "refused") {
+      await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      expect(await readdir(path.join(directory, "boxes"))).toEqual([]);
       expect(runs).toEqual([{ code: "low_trust_clone_login_refused" }]);
       expect(outcomes).toEqual(["left_to_hold_owner", "left_to_hold_owner", "left_to_hold_owner"]);
     } else {
