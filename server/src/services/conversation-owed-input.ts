@@ -97,7 +97,10 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
   // alone doesn't mean the answering run ever saw this question.
   const retry = typeof only === "object" ? only : null;
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
-  const openedRun = sql`(answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+  // Every message that opened the run, not only the last of them: one that joined later can be all that its reply answers.
+  const openedTurn = sql`(answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+    or coalesce(jsonb_typeof(answer_run.context_snapshot->'wakeCommentIds') = 'array' and answer_run.context_snapshot->'wakeCommentIds' ? person.id::text, false))`;
+  const openedRun = sql`(${openedTurn}
     or coalesce(jsonb_typeof(answer_run.context_snapshot->'carriedQuestionCommentIds') = 'array'
       and answer_run.context_snapshot->'carriedQuestionCommentIds' ? person.id::text, false))`;
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
@@ -160,7 +163,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
               when ${openedRun}
                 and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id
                 -- What an answer carried into the run is credited only with the reply it presents, not with a note it posted on the way.
-                and ((answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+                and ((${openedTurn}
                     and reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
                   from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
                     then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack

@@ -19,7 +19,9 @@ import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-rece
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { ensureSteeredWakeRelease } from "../services/pending-steered-wake-release.js";
 import { settleNativeTerminalWake } from "../services/native-runtime/native-run-projection.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -617,6 +619,99 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     await turn.close({ id: "", kind: question }, "he writes on", turn.runId);
     await turn.end(turn.runId);
     expect(await turn.rest()).toEqual(["mint", "roses", "peas <answered>", "beans", "garlic"]);
+  }, 60_000);
+
+  // His answer is saved, but its request isn't made yet when the turn ends without a word. Nothing he wrote starts before it.
+  const north = { answers: [{ questionId: "bed", optionIds: ["north"] }] };
+  const delivers = (wakeup?: (...args: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>) => Promise<unknown>) => {
+    const heartbeat = heartbeatService(other);
+    return questionResponseDeliveryService(other, { heartbeat: { ...heartbeat, ...(wakeup && { wakeup: wakeup as typeof heartbeat.wakeup }) } });
+  };
+  for (const shape of ["both opened it", "one joined it"] as const) {
+    it(`he answers, and the turn ends before the answer is on its way (${shape}): the answer takes them along`, async () => {
+      const turn = await oneTurn(shape), { companyId, issueId, runId } = turn, card = await turn.ask(runId, question);
+      // The real route, stopped between the saved answer and its delivery.
+      await db.execute(sql.raw(`create or replace function hold_answer_log() returns trigger language plpgsql as $$ begin
+        if new.company_id = '${companyId}' and new.action = 'issue.thread_interaction_answered' then perform pg_advisory_xact_lock(41811); end if; return new; end $$;
+        create or replace trigger hold_answer_log before insert on activity_log for each row execute function hold_answer_log()`));
+      let pressed!: Promise<number>;
+      await other.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(41811)`);
+        pressed = turn.person().post(`${turn.path}/interactions/${card.id}/respond`).send(north).then(response => response.status);
+        await expect.poll(async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id)))[0]!.status, { timeout: 10_000 }).toBe("answered");
+        await turn.end(runId);
+        expect(await turn.holds(runId), "the question goes on holding both").toEqual(["beans", "peas"]);
+      });
+      expect(await pressed).toBe(200);
+      await db.execute(sql.raw("drop trigger hold_answer_log on activity_log"));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+      await turn.pass();
+      expect(await turn.rest()).toEqual(["mint", "roses", "<answered> with beans"]);
+    }, 60_000);
+
+    it(`the turn ends while the answer's request is being made (${shape}): what that can't carry any more comes right behind it`, async () => {
+      const turn = await oneTurn(shape), { companyId, issueId, runId } = turn, card = await turn.ask(runId, question), heartbeat = heartbeatService(other);
+      await issueThreadInteractionService(other).answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id, north, { userId: "person" });
+      await delivers(async (...args) => { await turn.end(runId); return heartbeat.wakeup(...args); }).deliver(card.id);
+      await turn.pass();
+      expect(await turn.rest(), "PEAS is what the question was about").toEqual(["mint", "roses", "<answered>", "beans"]);
+    }, 60_000);
+
+    it(`the answer can't be delivered (${shape}): they come back at their place`, async () => {
+      const turn = await oneTurn(shape), { companyId, issueId, runId } = turn, card = await turn.ask(runId, question);
+      await issueThreadInteractionService(other).answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id, north, { userId: "person" });
+      await turn.end(runId);
+      const delivery = delivers(async () => { throw new Error("no wake"); });
+      await expect.poll(async () => (await delivery.deliver(card.id))?.status, { timeout: 10_000 }).toBe("failed");
+      await turn.answered(await turn.next("mint"));
+      expect(await turn.rest()).toEqual(["beans+peas", "roses"]);
+    }, 60_000);
+
+    it(`the system closes the card at the very moment the turn ends, and the agent takes back the next (${shape}): one return`, async () => {
+      const turn = await oneTurn(shape), { companyId, runId } = turn, [neighbour] = await db.insert(agents).values({ companyId, name: "Neighbour", status: "idle", adapterType: "process" }).returning();
+      const card = await turn.ask(runId, yesOrNo, { addresseeAgentId: neighbour!.id });
+      await db.execute(sql.raw(`create or replace function hold_close() returns trigger language plpgsql as $$ begin
+        if new.id = '${card.id}' then perform pg_advisory_xact_lock(41812); end if; return new; end $$;
+        create or replace trigger hold_close after update on issue_thread_interactions for each row execute function hold_close()`));
+      const waits = async () => (await db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).length;
+      // The turn is recorded as ended. Its release then waits for the card that is just being closed.
+      await db.transaction(async tx => {
+        const [ended] = await tx.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId)).returning();
+        await settleNativeTerminalWake(tx as unknown as typeof db, ended!);
+      });
+      let closes!: Promise<unknown>, ends!: Promise<unknown>;
+      await db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(41812)`);
+        closes = issueThreadInteractionService(other).cancelPendingForDeletedAddressee(companyId, neighbour!.id);
+        await expect.poll(waits, { timeout: 10_000 }).toBe(1);
+        ends = turn.release(db, runId);
+        await expect.poll(waits, { timeout: 10_000 }).toBeGreaterThan(1);
+      });
+      await Promise.all([closes, ends]);
+      await db.execute(sql.raw("drop trigger hold_close on issue_thread_interactions"));
+      await turn.pass(); await turn.pass();
+      await asksInVain(turn, await turn.next("beans", "peas"), "withdraw", undefined, yesOrNo);
+      expect(await turn.rest()).toEqual(["mint", "roses"]);
+    }, 60_000);
+  }
+
+  for (const when of ["before the turn's end", "after it", "while the card still held them"]) it(`two opened the turn, and its reply answers only a third that joined, saved ${when}: both come back`, async () => {
+    const turn = await oneTurn(), { companyId, runId } = turn, held = when.startsWith("while");
+    await turn.joins(runId, { garlic: await turn.say("garlic", 50, "cancelled") });
+    const card = await turn.ask(runId, yesOrNo);
+    if (!held) await turn.close(card, "withdraw", runId);
+    if (when === "after it") {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await releaseUncoveredSteeredWakes(db, { companyId, runId });
+    }
+    await turn.saves(["garlic"]);
+    await turn.end(runId);
+    if (held) {
+      const mint = await turn.next("mint");
+      await turn.close(card, "withdraw", mint);
+      await turn.answered(mint);
+    }
+    expect(await turn.rest()).toEqual(held ? during : before);
   }, 60_000);
 
   type Turn = Awaited<ReturnType<typeof oneTurn>>;
