@@ -15,6 +15,9 @@
 //   node scripts/native-e2e.mjs --journeys --part=1/2   only the configs marked
 //                                         "journeys": those Fix-line CI also
 //                                         runs, before a merge
+//   node scripts/native-e2e.mjs --part=1/2 --flows=JSON   the configs and pieces that
+//                                         scripts/ci/edited-flows.mjs put into this
+//                                         part, because a pull request edits them
 //     --ended=FILE                        also writes a line there as each
 //                                         config ends
 //   node scripts/native-e2e.mjs --whole=DIR   reads those files of all parts, and
@@ -26,9 +29,11 @@
 // child inherits and cannot run under. Native configs need
 // PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY (doc/composer-stop.md).
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { deal, labelOf, piecesOf } from "./ci/flow-parts.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const E2E = path.join(ROOT, "tests/e2e");
@@ -48,12 +53,6 @@ function readList() {
   }
   return list.configs;
 }
-
-/** What is dealt out: a config, or each piece of one that has more than one number in "seconds". */
-const piecesOf = (configs) => configs.flatMap((entry) => (Array.isArray(entry.seconds)
-  ? entry.seconds.map((seconds, i) => ({ ...entry, seconds, piece: `${i + 1}/${entry.seconds.length}` }))
-  : [entry]));
-const labelOf = ({ config, piece }) => (piece ? `${config} ${piece}` : config);
 
 function check(configs) {
   const listed = configs.map((entry) => entry.config);
@@ -95,8 +94,15 @@ function stopGroup(child) {
 
 async function runConfig(entry) {
   const name = entry.config.replace(/^playwright-|\.config\.ts$/g, "") + (entry.piece ? `-${entry.piece.replace("/", "-of-")}` : "");
-  if (entry.server === "authenticated") return { name, outcome: "not run", detail: entry.reason };
+  if (entry.server === "authenticated" && !option("flows")) return { name, outcome: "not run", detail: entry.reason };
   const env = { ...process.env, PAPERCLIP_E2E_SKIP_LLM: "true" };
+  // Whoever edits this one needs its result: its server asks people to sign in, and the test reads that server's config.
+  if (entry.server === "authenticated") {
+    env.PAPERCLIP_HOME = mkdtempSync(path.join(tmpdir(), "native-e2e-"));
+    env.PAPERCLIP_CONFIG = env.PAPERCLIP_E2E_CONFIG_PATH = path.join(env.PAPERCLIP_HOME, "config.json");
+    env.PAPERCLIP_DEPLOYMENT_MODE = "authenticated";
+    env.BETTER_AUTH_SECRET ??= "playwright-e2e-native-auth-secret";
+  }
   if (entry.native) {
     for (const key of ["PAPERCLIP_STOP_FAKE_CODEX", "PAPERCLIP_RUNNER_BINARY"]) {
       if (!env[key] || !existsSync(env[key])) return { name, outcome: "failed", detail: `${key} must name a built binary` };
@@ -161,21 +167,20 @@ if (process.argv.includes("--check")) {
   process.exit(0);
 }
 
-/** The longest config first, each to the part that has the least so far. Every part gets the same answer. */
-function partOf(entries, [part, parts]) {
-  const shares = Array.from({ length: parts }, () => ({ seconds: 0, entries: [] }));
-  for (const entry of [...entries].sort((a, b) => (b.seconds ?? 60) - (a.seconds ?? 60))) {
-    const share = shares.reduce((least, next) => (next.seconds < least.seconds ? next : least));
-    share.seconds += entry.seconds ?? 60;
-    share.entries.push(entry);
-  }
-  return shares[part - 1].entries;
+/** The flows that the first job of Fix-line CI names, and whether their failure counts, as it says. */
+function named(flows) {
+  const pieces = piecesOf(configs);
+  return flows.map(({ flow, mode }) => {
+    const entry = pieces.find((piece) => labelOf(piece) === flow);
+    if (!entry) throw new Error(`${flow} is not in tests/e2e/native-configs.json`);
+    return { ...entry, mode };
+  });
 }
 
 const wanted = process.argv.includes("--journeys") ? configs.filter((entry) => entry.journeys) : piecesOf(configs);
 const [, part = "1", parts = "1"] = /^--part=([1-9])\/([1-9])$/.exec(process.argv.find((arg) => arg.startsWith("--part")) ?? "--part=1/1") ?? [null, "0"];
 if (!Number(part) || Number(part) > Number(parts)) throw new Error("--part=N/M required, with N up to M");
-const due = partOf(wanted, [Number(part), Number(parts)]);
+const due = option("flows") ? named(JSON.parse(option("flows"))) : deal(wanted, Number(parts))[Number(part) - 1].entries;
 if (!due.length) throw new Error(`part ${part}/${parts} has no config: fewer parts are enough`);
 const ordered = [...due.filter((entry) => entry.mode === "strict"), ...due.filter((entry) => entry.mode === "report")];
 const rows = [];

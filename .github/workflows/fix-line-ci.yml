@@ -54,6 +54,8 @@ jobs:
       # suite runs: on a push, by hand, with the label full-ci, and when the files of a change can't be told.
       near_general: ${{ steps.near.outputs.near_general }}
       near_runner: ${{ steps.near.outputs.near_runner }}
+      # Empty without an added or edited flow: then no machine starts for one.
+      edited_flows: ${{ steps.flows.outputs.edited_flows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: github.event_name == 'pull_request'
@@ -69,7 +71,7 @@ jobs:
           # A sparse checkout asks for its files in one go; "git archive" asked for each by itself and took 20 seconds.
           git init -q "$RUNNER_TEMP/base" && cd "$RUNNER_TEMP/base"
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          git sparse-checkout set scripts/ci
+          git sparse-checkout set scripts/ci tests/e2e
           git fetch -q --no-tags --filter=blob:none --depth=2 origin "$GITHUB_SHA"
           git checkout -q "$GITHUB_SHA^1"
       - name: Choose the tests near the change
@@ -79,6 +81,15 @@ jobs:
         env:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: node "$RUNNER_TEMP/base/scripts/ci/near-suites.mjs" --matrix
+      - name: Choose the flows with a server of their own that the change adds or edits
+        id: flows
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          chooser="$RUNNER_TEMP/base/scripts/ci/edited-flows.mjs"
+          # Only a base from before this program has none.
+          [[ -f "$chooser" ]] || chooser=scripts/ci/edited-flows.mjs
+          node "$chooser" --base="$RUNNER_TEMP/base"
 
   test_selection:
     name: Select Vitest files
@@ -435,6 +446,9 @@ jobs:
 
       - name: Test the count of own reds
         run: node "$CI_NODE_TEST" ./scripts/ci/ci-count.integration.test.mjs
+
+      - name: Test the choice of edited flows
+        run: node "$CI_NODE_TEST" ./scripts/ci/edited-flows.integration.test.mjs
 
       - name: Test the search for the landing behind a red
         run: node "$CI_NODE_TEST" ./scripts/ci/line-reds.integration.test.mjs
@@ -2585,13 +2599,22 @@ jobs:
     with:
       journeys: true
 
+  # Any other flow with a server of its own, if the pull request adds or edits it. Fork-only.
+  edited_flows:
+    name: edited flows (own server)
+    needs: [gate]
+    if: ${{ needs.gate.outputs.full_ci == 'true' && needs.gate.outputs.edited_flows != '' }}
+    uses: ./.github/workflows/e2e-native.yml
+    with:
+      edited: ${{ needs.gate.outputs.edited_flows }}
+
   # Which reds of this run belong to the change? Fork-only. It reads the finished jobs, takes out what
   # scripts/ci/known-reds.json names, and says what is left in the run's summary. In the shadow for now: it sets no
   # status, and nothing waits for it.
   count_own_reds:
     name: Count of own reds
     if: ${{ always() && !cancelled() && needs.gate.result == 'success' && github.event_name != 'pull_request' }}
-    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, docker_context_integrity, sandbox_provider_tests, verify_runner_e2e_support, verify, verify_paperclip_runner, build, verify_serialized_server, canary_dry_run, e2e_shards, e2e, own_server_journeys]
+    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, docker_context_integrity, sandbox_provider_tests, verify_runner_e2e_support, verify, verify_paperclip_runner, build, verify_serialized_server, canary_dry_run, e2e_shards, e2e, own_server_journeys, edited_flows]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

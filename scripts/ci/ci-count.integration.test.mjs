@@ -24,8 +24,9 @@ const red = `  1) ${title}
 
 // Only GitHub stands in. The count reads a real checkout, fetches the jobs and their logs, and writes its verdict.
 const base = 'a'.repeat(40), head = 'b'.repeat(40);
+const noFlows = 'ci-count: edited flows {"flows":[],"report":[]}\n';
 const gate = (files = [], server = 'The whole suite runs: package.json.') => ({ name: 'Full-suite plan', conclusion: 'success',
-  log: server + '\nci-count: browser plan ' + JSON.stringify({ base, head, shards: 'skip', journeys: files.length ? 'changed' : 'skip', files }) + '\n' });
+  log: server + '\n' + noFlows + 'ci-count: browser plan ' + JSON.stringify({ base, head, shards: 'skip', journeys: files.length ? 'changed' : 'skip', files }) + '\n' });
 
 // Job names from a hosted run, independent of the reader's source of expected lanes.
 const numbered = (n, name) => Array.from({ length: n }, (_, i) => name(`${i + 1}/${n}`));
@@ -206,7 +207,7 @@ const list = files => 'ci-count: server plan ' + JSON.stringify({ chosen: files.
 const lane = log => ({ name: 'suite / General tests (server (1/1))', conclusion: 'success', log });
 const own = { name: native, conclusion: 'success', log: green };
 const shard = { name: 'suite / e2e shard (1/1)', conclusion: 'success', log: '' };
-const planned = log => ({ name: 'suite / Full-suite plan', conclusion: 'success', log });
+const planned = log => ({ name: 'suite / Full-suite plan', conclusion: 'success', log: log + '\n' + noFlows });
 test('every counted workflow selects the whole suite in both the gate and the reader', () => {
   const selector = fileURLToPath(new URL('./near-suites.mjs', import.meta.url));
   for (const workflow of ['count-start', 'e2e-native', 'fix-line-ci']) {
@@ -316,6 +317,16 @@ test('the fork config needs journeys on every shard and serial journeys on any o
   assert.equal(result().state, 'success');
   shards[15].log = ended('specs');
   incomplete();
+});
+
+test('a change to a browser test needs the gate to say which flows it edits', () => {
+  const file = 'tests/e2e/fork-journeys.playwright.config.ts';
+  const jobs = [planned('The whole suite runs: label full-ci.'), own, { ...shard, log: ended('specs') + ended('journeys') + ended('serial-journeys') }];
+  assert.equal(runFull(jobs, { FULL: '1' }, [file]).state, 'success');
+  for (const line of ['', 'ci-count: edited flows {"flows":[', 'ci-count: edited flows {"flows":[]}\n', noFlows + noFlows]) {
+    const gate = { ...jobs[0], log: jobs[0].log.replace(noFlows, line) };
+    assert.equal(runFull([gate, ...jobs.slice(1)], { FULL: '1' }, [file]).state, 'pending');
+  }
 });
 
 test('a failed suite load with zero tests does not prove a changed file ran', () => {
