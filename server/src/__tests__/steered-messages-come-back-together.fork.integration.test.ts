@@ -275,7 +275,7 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
       away = Promise.resolve(c.putAway(card));
       await waits("update%issue_thread_interactions%");
       ended = both.ends("succeeded", 1);
-      await waits("select card.id::text as id, card.status%");
+      await waits("select card.id::text as id,%");
     });
     await Promise.all([away, ended]);
     await db.execute(sql`drop trigger hold_dismissal on issue_thread_interactions`);
