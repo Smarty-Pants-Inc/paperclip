@@ -1,6 +1,6 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { INBOX_READ_DROPPED_WARNING, retireInboxReadWhenRestrictionLifted, stripInboxReadFromDefaults } from "./inbox-read-grant-scope.js";
-import { currentPluginActingUser, currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { currentPluginActingUser, currentPluginInteractionOrigin, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { PluginHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
@@ -53,6 +53,7 @@ import { isModelPolicyConfigured, type ModelPolicyPoint } from "./model-policy.j
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { goalService } from "./goals.js";
 import { documentService } from "./documents.js";
+import { decideIssueReviewPathRecovery, ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "./recovery/review-path-recovery.js";
 import { heartbeatService } from "./heartbeat.js";
 import { budgetService } from "./budgets.js";
 import { issueApprovalService } from "./issue-approvals.js";
@@ -3161,6 +3162,21 @@ export function buildHostServices(
           { id: removed.id, key: removed.key, latestRevisionId: null, latestRevisionNumber: null }, {}) : [];
         for (const card of expired) await logPluginActivity({ companyId, action: "issue.thread_interaction_expired", entityType: "issue", entityId: issue.id,
           details: { identifier: issue.identifier, interactionId: card.id, interactionKind: card.kind, interactionStatus: card.status, source: "issue.document_deleted", result: card.result ?? null } });
+        // As after a person's delete: a review that has just lost its only path wakes its agent once.
+        if (expired.length === 0 || issue.status !== "in_review" || !issue.assigneeAgentId) return;
+        const reviewAttention = (await issues.listReviewAttention(companyId, [issue])).get(issue.id);
+        const consumed = expired.map((card) => card.id).sort().join(",");
+        const wake = reviewAttention && decideIssueReviewPathRecovery({ issueId: issue.id, sourceRunId: null, assigneeAgentId: issue.assigneeAgentId,
+          contextSnapshot: { source: "issue.document_deleted", reviewPathConsumedRef: consumed }, reviewAttention, existingWake: false });
+        if (wake?.kind !== "enqueue") return;
+        // Outside the calling tool's origin, or the server's own later comments on the woken run are refused.
+        const run = await withPluginInteractionOrigin(undefined, () => heartbeat.wakeup(issue.assigneeAgentId!, { source: "automation", triggerDetail: "system",
+          reason: ISSUE_REVIEW_PATH_LOST_WAKE_REASON, idempotencyKey: wake.idempotencyKey, payload: wake.payload, contextSnapshot: wake.contextSnapshot,
+          requestedByActorType: "system", requestedByActorId: pluginId }))
+          // The document and its cards are already gone, so a refused wake (a paused agent) must not fail the delete.
+          .catch((err: unknown) => { logger.warn({ err, issueId: issue.id }, "review wake refused after a plugin document delete"); return null; });
+        if (run) await logPluginActivity({ companyId, action: "issue.review_path_recovery_queued", entityType: "issue", entityId: issue.id,
+          details: { source: "issue.document_deleted", recoveryRunId: run.id, consumedPathRef: consumed, recoveryAttempt: 1, maxRecoveryAttempts: 1 } });
       },
     },
 
