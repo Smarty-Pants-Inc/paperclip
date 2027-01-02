@@ -15,7 +15,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect } from "vitest";
-import { agents, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, authUsers, boardApiKeys, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { sha256DirectoryTree } from "../services/native-runtime/native-session-executor.js";
 import { canonicalProviderPackJson } from "../services/native-runtime/remote-provider-pack-verification.js";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
@@ -186,7 +186,17 @@ describe("a run started again before its provider conversation opened", () => {
     // While the file "silent" is there, the provider gives no answer to the question for a Runner's address.
     const worker = join(root, "plugin", "worker.js"), asked = "onEnvironmentRunnerIngressEndpoint({ lease, path }) {", program = await readFile(worker, "utf8");
     expect(program).toContain(asked);
-    await writeFile(worker, program.replace(asked, `${asked} if (existsSync(${JSON.stringify(join(root, "silent"))})) throw new Error("The command's result is unconfirmed (possibly ran).");`));
+    const upload = "onEnvironmentSyncIn: sync,";
+    expect(program).toContain(upload);
+    await writeFile(worker, program.replace(asked, `${asked}
+      const waiting = ${JSON.stringify(join(root, "address"))};
+      if (existsSync(waiting)) await (await import("node:fs/promises")).readFile(waiting);
+      if (existsSync(${JSON.stringify(join(root, "silent"))})) throw new Error("The command's result is unconfirmed (possibly ran).");`)
+      .replace(upload, `async onEnvironmentSyncIn(input) {
+        if (existsSync(${JSON.stringify(join(root, "refuse-upload"))}) && input.operations.some(op => op.files.some(file => file.targetPath.includes("/sessions/"))))
+          throw new Error("Boat signed upload failed: the transfer was refused");
+        return sync(input);
+      },`));
     // The Runner of the sandbox, on a port that is free here. Its next start fails when the file "port-taken" is there: it gets the
     // port that the server already holds. Each start is counted.
     execFileSync("cc", ["-x", "c", "-o", join(root, "runnerd"), "-"], { input: `#include <stdio.h>\n#include <string.h>\n#include <unistd.h>
@@ -243,7 +253,8 @@ describe("a run started again before its provider conversation opened", () => {
   afterEach(async () => {
     // A case that stopped half way must not leave a gate or a failing Runner to the next one.
     await rm(join(root, "silent"), { force: true });
-    for (const name of ["open", "turn"]) {
+    await rm(join(root, "refuse-upload"), { force: true });
+    for (const name of ["open", "turn", "address"]) {
       const path = join(root, name);
       if (!existsSync(path)) continue;
       const waiting = await open(path, constants.O_RDWR | constants.O_NONBLOCK);
@@ -265,8 +276,8 @@ describe("a run started again before its provider conversation opened", () => {
     if (root) { execFileSync("chmod", ["-R", "u+w", root]); await rm(root, { recursive: true, force: true }); }
   }, 120_000);
 
-  async function api<T = { id: string }>(method: string, path: string, body?: unknown): Promise<T> {
-    const response = await fetch(`${origin}/api${path}`, { method, headers: { "content-type": "application/json" },
+  async function api<T = { id: string }>(method: string, path: string, body?: unknown, token?: string): Promise<T> {
+    const response = await fetch(`${origin}/api${path}`, { method, headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body) });
     const text = await response.text();
     expect(response.ok, `${method} ${path}: ${response.status} ${text.slice(0, 400)}${response.status < 500 ? "" : `\n${server?.output.slice(-60).join("\n")}`}`).toBe(true);
@@ -275,7 +286,7 @@ describe("a run started again before its provider conversation opened", () => {
   const seen = async () => (await readFile(join(root, "provider.jsonl"), "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line) as Seen);
 
   /** The provider waits where this gate is, until the case opens it or the provider dies. */
-  async function gate(name: "open" | "turn") {
+  async function gate(name: "open" | "turn" | "address") {
     const path = join(root, name);
     execFileSync("mkfifo", [path]);
     // The write end opens when the provider waits there.
@@ -338,7 +349,7 @@ describe("a run started again before its provider conversation opened", () => {
       await api("POST", `/agents/${agentId}/runtime-state/reset-session`, { taskKey: turn.issueId });
       return turn;
     }
-    return { agent, agentId, events, ended, disposition, issue, comment, runs, finishedTurn, beforeNewConversation };
+    return { companyId, agent, agentId, events, ended, disposition, issue, comment, runs, finishedTurn, beforeNewConversation };
   }
   type Company = Awaited<ReturnType<typeof company>>;
 
@@ -421,6 +432,98 @@ describe("a run started again before its provider conversation opened", () => {
     expect(new Set(folders).size, "in the same folder").toBe(1);
     expect(await db.execute(sql`select 1 from issue_attachments where issue_id = ${issueId}::uuid`), "no files of a run that never worked").toHaveLength(0);
   }, 400_000);
+
+  async function savedConversation(c: Company, where: "task" | "chat") {
+    const from = (await seen()).length;
+    const issueId = where === "chat" ? (await api("POST", `/companies/${c.companyId}/chats/${c.agentId}`, {})).id
+      : await c.issue({ assigneeAgentId: c.agentId });
+    const say = (body: string, token?: string) => api("POST", `/issues/${issueId}/comments`,
+      { body, clientRequestId: randomUUID(), reopen: true }, token);
+    if (where === "chat") await say("Check the first span.");
+    const first = await c.ended(issueId, 1);
+    // A kept but idle Runner would take the next message without a start.
+    await waitForCondition("the first sandbox is released", async () => (await db.execute(sql`select 1 from environment_leases
+      where heartbeat_run_id = ${first.id}::uuid and released_at is not null and status not in ('active', 'pending_cleanup')`)).length > 0, STEP_MS);
+    const thread = inputs((await seen()).slice(from))[0]!.threadId;
+    return { issueId, say, first, thread };
+  }
+
+  async function otherMember(companyId: string) {
+    const id = randomUUID(), token = randomUUID();
+    await db.insert(authUsers).values({ id, name: "Colleague", email: `${id}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, membershipRole: "member", status: "active" });
+    await db.insert(boardApiKeys).values({ userId: id, name: "Test board", keyHash: createHash("sha256").update(token).digest("hex") });
+    return { id, token };
+  }
+
+  const folder = (run: typeof heartbeatRuns.$inferSelect) => run.runnerProfileJson?.remoteWorkspace as { remoteCwd: string; providerLeaseId: string };
+
+  realProcessIt.each([
+    ["task", "kept", "same"], ["task", "per turn", "same"], ["chat", "kept", "same"], ["chat", "per turn", "same"],
+    ["task", "kept", "other"],
+  ] as const)("Stop while the sandbox is silent before launch: %s, %s sandbox, %s person writes next", async (where, mode, who) => {
+    const c = await company("pi_rpc", mode === "kept"), { issueId, say, first, thread } = await savedConversation(c, where);
+    const member = who === "other" ? await otherMember(c.companyId) : null;
+    const from = (await seen()).length, waiting = await gate("address"), next = `new-${randomUUID()}`;
+    await writeFile(join(root, "silent"), "");
+    const original = await say(`stopped-${randomUUID()}`);
+    await reaches(c, issueId, waiting);
+    const cut = (await c.runs(issueId))[1]!;
+    expect(cut).toMatchObject({ status: "running", nativeSessionId: first.nativeSessionId });
+    // The provider's first refusal comes only after the server has recorded Stop. All its further calls fail too.
+    const stopping = api("POST", `/heartbeat-runs/${cut.id}/cancel`, {});
+    await Promise.race([stopping, waitForCondition("Stop reaches the starting run", async () =>
+      Boolean((await c.runs(issueId))[1]?.resultJson?.nativeCancellation), STEP_MS)]);
+    await waiting.remove();
+    await stopping;
+    await rm(join(root, "silent"));
+    await waitForCondition("the stopped start releases the folder and the task", async () => (await db.execute(sql`
+      select 1 from execution_workspaces w join issues i on i.id = w.source_issue_id
+      where i.id = ${issueId}::uuid and i.execution_run_id is null and w.metadata#>>'{remoteWorkspace,writerRunId}' is null
+        and not exists (select 1 from issue_recovery_actions where source_issue_id = i.id and status in ('active', 'escalated'))`)).length > 0, STEP_MS);
+    const runs = await c.runs(issueId), stopped = runs[1]!;
+    const [end] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, cut.id));
+    expect({ status: stopped.status, phase: end?.phase, next: end?.nextAttemptAt, before: end?.failureDetail?.beforeFirstTurn,
+      events: end?.failureDetail?.providerEventsExist }).toEqual({ status: "cancelled", phase: "terminal_failure", next: null, before: true, events: false });
+    expect(stopped.resultJson?.cancelledByActorType).toBe("user");
+    expect(stopped.resultJson?.personStop).toMatchObject({ returned: expect.arrayContaining([original.id]) });
+    expect(stopped.resultJson?.nativeCancellation).toMatchObject({ dispatched: false, dispatchState: "acknowledged" });
+    expect(await c.events(cut.id, "native.runner_launch_sent")).toEqual([]);
+    expect(runs, "Stop did not restart the task").toHaveLength(2);
+    expect(inputs((await seen()).slice(from)), "nothing delivered before another message").toHaveLength(0);
+    const recovery = await api<{ actions: { nextAction: string }[] }>("GET", `/issues/${issueId}/recovery-actions?inspectSourceRunId=${cut.id}`);
+    expect.soft(recovery.actions.map(action => action.nextAction).join(" ")).not.toMatch(/could not verify .*unsaved files|unsaved file changes could not be verified/i);
+    await say(next, member?.token);
+    const last = await c.ended(issueId, 3), entries = (await seen()).slice(from);
+    expect(await c.runs(issueId)).toHaveLength(3);
+    expect(inputs(entries).map(entry => copies(entry.text!, next))).toEqual([1]);
+    expect(last.responsibleUserId).toBe(member?.id ?? first.responsibleUserId);
+    expect.soft(opens(entries)).toEqual([member ? "thread/start" : "thread/resume"]);
+    expect.soft(inputs(entries)[0]!.threadId === thread, "same provider conversation").toBe(!member);
+    expect.soft(last.nativeSessionId === first.nativeSessionId, "same session").toBe(!member);
+    if (!member) {
+      expect.soft(folder(first).remoteCwd).toContain("/work/");
+      expect.soft([folder(stopped).remoteCwd, folder(last).remoteCwd]).toEqual([folder(first).remoteCwd, folder(first).remoteCwd]);
+      expect.soft(folder(last).providerLeaseId === folder(first).providerLeaseId, "same sandbox").toBe(mode === "kept");
+    }
+    expect(await db.execute(sql`select 1 from issue_attachments where issue_id = ${issueId}::uuid`)).toHaveLength(0);
+  }, CASE_MS);
+
+  realProcessIt("a refused upload without Stop still gets its automatic recovery", async () => {
+    const c = await company("pi_rpc", true), { issueId, say, thread } = await savedConversation(c, "task");
+    const from = (await seen()).length, message = `upload-${randomUUID()}`;
+    await writeFile(join(root, "refuse-upload"), "");
+    await say(message);
+    await waitForCondition("the upload fails", async () => (await c.runs(issueId))[1]?.status === "failed", STEP_MS);
+    await rm(join(root, "refuse-upload"));
+    const failed = (await c.runs(issueId))[1]!;
+    expect(failed.error).toContain("the transfer was refused");
+    const [end] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed.id));
+    expect(end?.failureDetail?.beforeFirstTurn).toBe(true);
+    expect(await c.events(failed.id, "native.runner_launch_sent")).toEqual([]);
+    await c.ended(issueId, 3);
+    expect(inputs((await seen()).slice(from)).map(entry => [entry.threadId, copies(entry.text!, message)])).toEqual([[thread, 1]]);
+  }, CASE_MS);
 
   // A set-up command has written in the folder, so nobody can say that it is unchanged, and it is set aside. Then the
   // conversation can't go on, but the message is answered all the same.

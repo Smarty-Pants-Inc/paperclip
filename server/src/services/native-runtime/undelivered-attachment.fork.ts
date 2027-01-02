@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { recordedUserStopRequestSql } from "../acknowledged-native-stop.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, RUNNER_LAUNCH_SENT } from "../native-process-start-events.js";
 import { nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
@@ -16,7 +17,9 @@ export async function recordRunnerLaunch(db: Db, { companyId, agentId, runId }: 
  * So neither the conversation nor the task's files were touched. Every server that asked for this start must have been one
  * that writes a receipt before it launches; without that word, a Runner may have run and only its identity wasn't recorded.
  * A start that failed by itself at its first try, for example at a refused upload, has said so (`beforeFirstTurn`): it has
- * checks of its own, which ask for more and hand its stopped sandbox on (pre-turn-session.ts). */
+ * checks of its own, which ask for more and hand its stopped sandbox on (pre-turn-session.ts). A person's Stop during
+ * startup can leave the same mark when the provider never answers. It cancels the retry, not the saved conversation.
+ * The launch receipts and the unopened attachment must still prove that no Runner could have worked. */
 export async function attachmentNeverLeft(db: Pick<Db, "select">, { companyId, runId }: { companyId: string; runId: string }): Promise<boolean> {
   const [run] = await db.select({ issueId: heartbeatRuns.nativeIssueId, normalizedSessionId: heartbeatRuns.nativeSessionId,
     runnerInstanceId: heartbeatRuns.runnerInstanceId, mayHaveLaunched: sql<boolean>`exists (select 1 from ${heartbeatRunEvents} launch
@@ -29,7 +32,11 @@ export async function attachmentNeverLeft(db: Pick<Db, "select">, { companyId, r
       inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]), isNotNull(heartbeatRuns.finishedAt),
       eq(nativeRunFinalizations.phase, "terminal_failure"),
       sql`${nativeRunFinalizations.leaseOwner} is null and ${nativeRunFinalizations.resultId} is null
-        and coalesce(${nativeRunFinalizations.failureDetail}->'beforeFirstTurn', 'false'::jsonb) <> 'true'::jsonb`));
+        and (coalesce(${nativeRunFinalizations.failureDetail}->'beforeFirstTurn', 'false'::jsonb) <> 'true'::jsonb
+          or (${heartbeatRuns.status} = 'cancelled' and ${recordedUserStopRequestSql()}
+            and ${heartbeatRuns.resultJson}#>>'{startupCancellation,requestedAt}' is not null
+            and ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' is null
+            and ${nativeRunFinalizations.failureDetail}->'providerEventsExist' = 'false'::jsonb))`));
   const { issueId, normalizedSessionId, runnerInstanceId } = run ?? {};
   return run?.mayHaveLaunched === false && Boolean(issueId && normalizedSessionId && runnerInstanceId)
     && nativeRunnerNeverAuthenticated(db, { companyId, issueId: issueId!, runId },
