@@ -1,9 +1,11 @@
 // test-budget:allow-standalone-db: one chat-channel task per case; a person's Stop and Pi's hand-back read real rows.
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals,
-  companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, toolApplications, toolConnections } from "@paperclipai/db";
+  companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations, toolApplications, toolConnections } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { returnQueuedStopInput, settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
@@ -11,6 +13,8 @@ import { createInboundWakeups } from "../services/chat-channels/inbound/wakeups.
 import { createDurableChatWakeupRequest } from "../services/durable-chat-wakeup.js";
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 
 // A GitHub review task: the GitHub channel posts each "GitHub review request" as a user comment authored
@@ -401,6 +405,32 @@ describe.skipIf(!support.supported)("a person's Stop on a chat-channel task with
       }
       expect([...order].sort(), "each request is delivered once").toEqual([...pushes].sort());
       expect(order.indexOf(f.a.comment.id), "push A before push B").toBeLessThan(order.indexOf(f.b.comment.id));
+    } finally { f.owner.unregisterDeferredWakeOwner(); }
+  }, 120_000);
+
+  // The reviewer's machine is still starting and no turn has begun. The next push waits behind the one that opened the start.
+  it("gives a push that waits behind the opening its own run after a Stop before the first turn", async () => {
+    const f = await steeredGitHubReview();
+    try {
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+      const opening = f.run.contextSnapshot!.wakeCommentId as string;
+      await db.update(heartbeatRuns).set({ resultJson: null, nextEventSeq: 100, contextSnapshot: f.run.contextSnapshot }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(nativeRunFinalizations).values({ runId: f.run.id, companyId: f.companyId, issueId: f.task.id, phase: "observed" });
+      const next = await f.push("C", new Date(Date.now() - 20_000), "waiting");
+      const app = express().use(express.json(), (req, _res, go) => { req.actor = { type: "board", source: "local_implicit", userId: f.channelUser }; go(); });
+      app.use("/api", agentRoutes(db));
+      app.use(errorHandler);
+      await request(app).post(`/api/heartbeat-runs/${f.run.id}/cancel`).send({}).expect(200);
+
+      const stopped = await reviewRun(f);
+      expect(stopped).toMatchObject({ status: "cancelled", resultJson: { startupCancellation: { requestedAt: expect.any(String) }, personStop: { userId: f.channelUser } } });
+      expect((stopped.resultJson!.personStop as { returned: string[] }).returned, "it was never typed in the person's input box").not.toContain(next.comment.id);
+      expect(await copiesOf(f, next.comment.id)).toHaveLength(1);
+      await promoteAll(f);
+      const runs = await successorRuns(f);
+      expect(runs.map(wakeCommentIdsOf), "the waiting push gets one run of its own").toEqual([[next.comment.id]]);
+      expect(runs[0]!.contextSnapshot).toMatchObject({ source: "chat:github", chatConversationId: f.conversation.id });
+      expect(wakeCommentIdsOf(runs[0]!)).not.toContain(opening);
     } finally { f.owner.unregisterDeferredWakeOwner(); }
   }, 120_000);
 });
