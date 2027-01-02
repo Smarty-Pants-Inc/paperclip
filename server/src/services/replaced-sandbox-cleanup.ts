@@ -120,6 +120,17 @@ export async function lastRunnerStartInSandbox(db: Db, lease: Parameters<typeof 
   return null;
 }
 
+/** Whether a run can have been sent a turn in this sandbox: the lease's own run, and with earlierRuns every run that held it. */
+export async function sandboxMayHoldTurn(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1] & { heartbeatRunId: string | null },
+  earlierRuns: boolean): Promise<boolean> {
+  const { nativeRunSentNoTurn } = await import("./native-runtime/turn-never-sent.fork.js");
+  for (const run of await runsThatHeldSandbox(db, lease)) {
+    if (run.runtimeMode !== "native" || (!earlierRuns && run.id !== lease.heartbeatRunId)) continue;
+    if (!await runLeftNoTurnInSandbox(db, run.id, lease.companyId) && !await nativeRunSentNoTurn(db, lease.companyId, run.id)) return true;
+  }
+  return false;
+}
+
 /**
  * Whether a replaced sandbox can hold the only copy of a run's last turn. Its session counts as saved only when the
  * verified save of this very sandbox was made after the end of every run that worked in it, and after the last turn
@@ -134,8 +145,9 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   if ((lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return false;
   // A save that is written down here can be damaged or gone: the start that gave the sandbox up had tried to open it.
   if ((lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { onlyCopy?: unknown }).onlyCopy === true) return true;
+  // Only a save out of this very sandbox counts. A new one gets the note of the save that its conversation was opened from.
   const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId);
-  const savedAt = stamp ? await backupSavedThrough(db, lease.companyId, stamp) : Number.NaN;
+  const savedAt = stamp?.sourceProviderLeaseId === lease.providerLeaseId ? await backupSavedThrough(db, lease.companyId, stamp) : Number.NaN;
   const runs = await runsThatHeldSandbox(db, lease);
   for (const run of runs) {
     if (Number.isFinite(savedAt) && run.finishedAt && savedAt >= run.finishedAt.getTime()) continue;

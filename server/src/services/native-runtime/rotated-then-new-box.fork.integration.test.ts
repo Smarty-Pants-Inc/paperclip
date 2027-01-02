@@ -5,10 +5,12 @@ import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { environments, executionWorkspaces, executionWorkspaceSnapshots, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { getStorageService } from "../../storage/index.js";
+import { configureWorkspaceSnapshotArchiveCacheForTests } from "../remote-workspace-snapshot-storage.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 
@@ -16,7 +18,7 @@ const WORDS = "Check April too.";
 
 describeEmbeddedPostgres("a start after one that put the authority away and never got a Runner", () => {
   const fixture = nativeRestartFixture();
-  objectStorage(fixture);
+  const store = objectStorage(fixture);
   const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 2);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   beforeEach(async () => {
@@ -25,14 +27,19 @@ describeEmbeddedPostgres("a start after one that put the authority away and neve
     // The cases share a database and move the clock on; the server's bound on continuations a minute is not theirs.
     resetBacklogContinuationPacingForTests(t.db);
   });
-  afterEach(async () => { await t?.close(); });
+  afterEach(async () => { store.refuse = undefined; await t?.close(); });
 
-  /** One finished turn, saved; then the person's message, whose start puts the authority away and never gets a Runner. */
-  async function failedStart(how: "upload" | "sign-in" = "upload") {
-    const [first] = await t.wake();
+  /** One finished turn, or two, saved; then the person's message, whose start puts the authority away and never gets a Runner. */
+  async function failedStart(how: "upload" | "sign-in" = "upload", two = false) {
+    let first = (await t.wake()).at(0);
+    if (two) {
+      // Only a changed folder gets a save of its own.
+      await writeFile(join([...t.boxes.values()][0]!.outside((await folder()).providerRef!), "draft.txt"), "never committed\n");
+      await t.say("Check May."); first = (await t.drain()).at(-1);
+    }
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
-      .map(row => row.status), { timeout: 15_000 }).toContain("current");
+      .some(row => row.status === "current" && row.runId === first!.id), { timeout: 15_000 }).toBe(true);
     if (how === "sign-in") t.provider.answers = () => false;
     // Each try of this start: a single refused upload is repeated.
     else t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/");
@@ -49,6 +56,17 @@ describeEmbeddedPostgres("a start after one that put the authority away and neve
   /** Another image in the settings of the environment: the sandboxes made before no longer fit, a conversation goes on. */
   const newBox = () => t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` })
     .where(eq(environments.id, t.environmentId));
+
+  const folder = async () => (await t.db.select({ providerRef: executionWorkspaces.providerRef, metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
+    .innerJoin(issues, eq(issues.executionWorkspaceId, executionWorkspaces.id)).where(eq(issues.id, t.issueId)))[0]!;
+  /** The store no longer has the newest save of the task's folder, and the server has no copy of its own. */
+  async function loseNewestSave() {
+    const { snapshotId } = (await folder()).metadata!.remoteWorkspace as { snapshotId: string };
+    const [saved] = await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, snapshotId));
+    const path = saved!.objectKey!.split("/").map(encodeURIComponent).join("/");
+    expect((await fetch(`${process.env.PAPERCLIP_STORAGE_S3_ENDPOINT}/maintenance-test/${path}`, { method: "DELETE" })).status).toBe(204);
+    await configureWorkspaceSnapshotArchiveCacheForTests(getStorageService(), { clear: true });
+  }
 
   /** The server's own periodic work, with every wait it recorded already over, until the person's message has its answer. */
   async function untilAnswered(ms: number) {
@@ -78,19 +96,44 @@ describeEmbeddedPostgres("a start after one that put the authority away and neve
     return { runs, opens, seen: `${seen}\n${details}` };
   }
 
-  boxIt.each([["in a new sandbox", "sign-in", true], ["in the old sandbox", "sign-in", false], ["in a new sandbox", "upload", true]] as const)(
-    "goes on with the same conversation %s after a failed %s", async (_where, how, replaced) => {
-    const { first } = await failedStart(how);
+  boxIt.each([
+    ["in a new sandbox", "sign-in", true, false],
+    ["in the old sandbox", "sign-in", false, false],
+    ["in a new sandbox", "upload", true, false],
+    ["in a new sandbox after one 503", "sign-in", true, true],
+    ["in a new sandbox, with the folder's newest save lost,", "sign-in", true, false, "lost"],
+    ["in a new sandbox, with no answer about the folder's save,", "sign-in", true, false, "unanswered"],
+    ["in a new sandbox, with the hour's requests about saves used up,", "sign-in", true, false, "limited"],
+  ] as const)("goes on with the same conversation %s after a failed %s", async (_where, how, replaced, fault, save?: "lost" | "unanswered" | "limited") => {
+    const lost = save === "lost";
+    // An older save shows the server that it asks the right store.
+    const { first } = await failedStart(how, lost), [old] = t.boxes.keys();
+    if (lost) await loseNewestSave();
     if (replaced) await newBox();
+    let unanswered = 0;
+    if (save === "unanswered") {
+      store.refuse = (method, path) => method === "HEAD" && path.includes("/workspace-snapshots/") && ++unanswered > 0;
+      // The start has decided about the old sandbox.
+      t.provider.create = () => { store.refuse = undefined; return false; };
+    }
+    if (fault) store.failNextHead();
+    if (save === "limited") await t.db.execute(sql`insert into tool_gateway_rate_limit_counters (company_id, counter_key, window_start_at, window_ms, "limit", count, reset_at)
+      select ${t.companyId}, 'workspace_save:requests', hour, 3600000, 12000, 12000, hour + interval '1 hour'
+      from (select date_trunc('hour', now(), 'UTC') + n * interval '1 hour' as hour from generate_series(0, 1) n) hours
+      on conflict (company_id, counter_key, window_start_at) do update set count = 12000`);
     const { runs, opens, seen } = await untilAnswered(60_000);
+    if (save === "limited") await t.db.execute(sql`delete from tool_gateway_rate_limit_counters where company_id = ${t.companyId}`);
+    if (fault) store.assertFaultDelivered();
     expect.soft(runs.at(-1), seen).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
     expect.soft(opens, seen).toEqual([opens[0], { event: "resume", thread: opens[0]!.thread }]);
-    expect.soft((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect.soft((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual(lost ? [0, 1, 2] : [0, 1]);
     expect.soft(await t.heard(WORDS), "the message reaches the model once").toBe(1);
     const histories = (await t.histories()).filter(history => history !== null);
     expect.soft(histories, "sandboxes that held the conversation").toHaveLength(replaced ? 2 : 1);
     expect.soft(histories.at(-1)!.startsWith(histories[0]!), "the whole history is in the last sandbox").toBe(true);
     expect([...t.boxes.values()].reduce((sum, box) => sum + box.runners(), 0), "Runners alive in all").toBe(1);
+    if (save) expect(t.boxes.has(old!), "the old sandbox may hold the only copy of the newest files").toBe(true);
+    if (save === "unanswered") expect(unanswered, "the store was asked").toBeGreaterThan(0);
   }, 300_000);
 
   boxIt.each(["is older than the authority put away", "is not there"])("never opens the old conversation in a new sandbox when its save %s", async how => {

@@ -147,6 +147,7 @@ export function createStorageService(provider: StorageProvider): StorageService 
     async getObject(companyId: string, objectKey: string, options) {
       ensureCompanyPrefix(companyId, objectKey);
       return provider.getObject({ objectKey, range: options?.range, signal: options?.signal,
+        ...(options?.singleAttempt && { singleAttempt: true }),
         ...(options?.versionId !== undefined ? { versionId: options.versionId } : {}) });
     },
 

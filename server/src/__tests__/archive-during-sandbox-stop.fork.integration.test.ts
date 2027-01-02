@@ -1,24 +1,38 @@
 // Fork: a person archives a finished task's workspace while the server still stops its sandbox after the turn.
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import express from "express";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots,
-  heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
+import { committedWorkspaceSave } from "./helpers/committed-workspace-save.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("archiving a workspace while its sandbox is still stopping", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
-  let db: ReturnType<typeof createDb>;
+  let db: ReturnType<typeof createDb>, home: string;
   beforeAll(async () => {
+    // The server's own store. The save is really there, for closing a workspace asks for it.
+    home = await mkdtemp(join(tmpdir(), "archive-during-stop-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(home, "objects"));
     database = await startEmbeddedPostgresTestDatabase("archive-during-sandbox-stop");
     db = createDb(database.connectionString);
   }, 120_000);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => {
+    await db?.$client.end();
+    await database?.cleanup();
+    vi.unstubAllEnvs();
+    if (home) await rm(home, { recursive: true, force: true });
+  });
 
   /** A finished task with a committed save. The lease of its sandbox and the lease's run are as the case says. */
   async function finishedTask(input: { run: "succeeded" | "running"; claimEndsInMs?: number }) {
@@ -29,15 +43,13 @@ describe.skipIf(!support.supported)("archiving a workspace while its sandbox is 
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company!.id, agentId: agent!.id, issueId: issue!.id, nativeIssueId: issue!.id,
       runtimeMode: "native", status: input.run, finishedAt: input.run === "succeeded" ? new Date() : null }).returning();
     const [environment] = await db.insert(environments).values({ name: `Boxes ${randomUUID()}`, driver: "sandbox", config: { provider: "boat" } }).returning();
-    const workspaceId = randomUUID(), leaseId = randomUUID(), snapshotId = randomUUID(), providerLeaseId = `box-${randomUUID()}`, cwd = "/home/user/work";
+    const workspaceId = randomUUID(), leaseId = randomUUID(), providerLeaseId = `box-${randomUUID()}`, cwd = "/home/user/work";
+    const snapshotId = await committedWorkspaceSave(db, { companyId: company!.id, workspaceId, runId: run!.id });
     await db.insert(executionWorkspaces).values({ id: workspaceId, companyId: company!.id, sourceIssueId: issue!.id, name: "Files", cwd,
       providerRef: cwd, providerType: "cloud_sandbox", mode: "isolated_workspace", strategyType: "git_worktree", status: "active",
       metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId, source: { kind: "empty" }, writerRunId: null,
         dirty: false, location: { environmentId: environment!.id, leaseId, providerLeaseId, remoteCwd: cwd } } } });
     await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, issue!.id));
-    await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId: company!.id, executionWorkspaceId: workspaceId,
-      sourceOperationId: randomUUID(), sourceRunId: run!.id, generation: 1, epoch: 1, status: "committed", objectKey: `save-${snapshotId}`,
-      sha256: "a".repeat(64), byteSize: 1 });
     const stopping = input.claimEndsInMs !== undefined;
     await db.insert(environmentLeases).values({ id: leaseId, companyId: company!.id, environmentId: environment!.id, heartbeatRunId: run!.id,
       issueId: issue!.id, executionWorkspaceId: workspaceId, provider: "boat", providerLeaseId, leasePolicy: "ephemeral",

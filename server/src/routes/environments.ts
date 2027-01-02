@@ -1518,14 +1518,16 @@ export function environmentRoutes(
     // Consent covers the environment's restore-source sandboxes too: release
     // their restore protection first, so neither the pending-cleanup retry nor
     // the teardown below refuses them (including ones an earlier attempt left
-    // claimed for cleanup).
+    // claimed for cleanup). So it does the sandboxes whose cleanup waits because
+    // their workspace's save can't be read back, not those already stopped.
     if (
       req.query.destroyReusableSandboxLeases === "true"
       && impact.deleteBlockedReasons.every((reason) =>
         reason === "pending_sandbox_cleanup" || reason === "reusable_sandbox_lease")
     ) {
-      await environmentRuntime.releaseRestoreSourcesForEnvironmentDelete({ environmentId: existing.id,
+      const released = await environmentRuntime.releaseRestoreSourcesForEnvironmentDelete({ environmentId: existing.id,
         consentedBy: actor.actorId });
+      if (released > 0) impact = await svc.getDeleteBlastRadius(existing.id) ?? impact;
     }
     if (
       req.query.destroyReusableSandboxLeases === "true"

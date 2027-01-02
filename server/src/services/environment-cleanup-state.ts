@@ -86,6 +86,8 @@ export function recoveredCleanupFirstAttemptSql() {
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'recoveredOrphanedRunLease' = 'true'
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'
     or ${environmentLeases.metadata}->${STOPPED_FOR_HOLDER_KEY}->>'leaseId' = ${environmentLeases.id}::text
+    or ${environmentLeases.failureReason} = 'sandbox_destroy_pending'
+    or (${environmentLeases.metadata} ? 'savedCopyHold' and ${environmentLeases.metadata} ? 'sandboxStopAndRetain')
     or ${environmentLeases.metadata}->'workspaceRecoveryCleanup'->>'runId' = ${environmentLeases.heartbeatRunId}::text)
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupRetryAttempts', '0') = '0'
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`;

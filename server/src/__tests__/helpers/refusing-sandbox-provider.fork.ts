@@ -485,10 +485,18 @@ export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new J
 /** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
 export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
-  const storage = createMaintenanceS3Boundary();
+  let failsNextHead = false;
+  const storage = createMaintenanceS3Boundary({ beforeHead: async () => {
+    if (!failsNextHead) return;
+    failsNextHead = false;
+    return 503;
+  } });
   /** True: this request to the storage gets no answer of use. A number is the answer: 404 for a file that is gone. */
   // Called, it says what the storage was asked for.
-  const control = Object.assign(() => storage.snapshot(), {} as { refuse?: (method: string, path: string) => boolean | number });
+  const control = Object.assign(() => storage.snapshot(), {
+    failNextHead() { failsNextHead = true; },
+    assertFaultDelivered() { expect(failsNextHead, "the store answered one HEAD with 503").toBe(false); },
+  } as { refuse?: (method: string, path: string) => boolean | number; failNextHead(): void; assertFaultDelivered(): void });
   const [answer] = storage.server.listeners("request") as ((req: IncomingMessage, res: ServerResponse) => void)[];
   storage.server.removeAllListeners("request").on("request", (req: IncomingMessage, res: ServerResponse) => {
     const refused = control.refuse?.(req.method!, req.url!);

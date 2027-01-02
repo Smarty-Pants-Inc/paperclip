@@ -1,6 +1,7 @@
 import { homeLeftOutHeld, homeLeftOutHeldSql } from "./home-left-out.fork.js";
 import { and, eq, inArray, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { warmSessionBackupOwed } from "./environment-runtime.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { leaseBackupSavedThroughSql } from "./native-runtime/native-backup-saved-through.fork.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
@@ -8,6 +9,11 @@ import { abandonedWorkspaceFilesHeldOnLeaseRowSql } from "./remote-workspace-aba
 import type { OwnerProof } from "./owner-proof.js";
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { savedCopyBehindBoxInTransaction, savedCopyTransaction } from "./remote-workspace-saved-copy.js";
+import { logSavedCopyHold, logSavedCopyHoldEnd, readSavedCopyHold, recordedStopAt, SAVED_COPY_HOLD_KEY, SAVED_COPY_UNAVAILABLE, savedCopyHold,
+  savedCopyHoldDueSql, STOPPED_BEFORE_CLEANUP_KEY } from "./remote-workspace-saved-copy-hold.js";
+import { sandboxStopCapability } from "./sandbox-stop-capability.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY, prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
 import { hasDurableNativeHarnessStorage } from "./native-runtime/native-harness-backup-storage.js";
 import { brokenOffWithoutRecordSql } from "./native-runtime/broken-off-turn.fork.js";
@@ -25,13 +31,36 @@ type LeaseRow = typeof environmentLeases.$inferSelect;
 
 /** A retained orphan: the ownership settle stopped and kept its sandbox, and
  * the stop is confirmed. Or an abandoned warm sandbox (see below). */
-export function retainedOrphanSandboxCondition() {
-  return or(orphanedRunSandboxCondition(), abandonedWarmSandboxCondition(), supersededRunningWarmSandboxCondition());
+export function retainedOrphanSandboxCondition(metadata: SQL = sql`${environmentLeases.metadata}`) {
+  return or(orphanedRunSandboxCondition(metadata), abandonedWarmSandboxCondition(metadata), supersededRunningWarmSandboxCondition(),
+    heldReusableSandboxCondition(metadata));
+}
+
+/** The provider confirmed that it stopped and kept this lease's sandbox after this lease's run. */
+function confirmedStop(metadata: SQL) {
+  return and(sql`${metadata}#>>'{remoteExecutionTermination,state}' = 'stopped'`,
+    sql`${metadata}#>>'{remoteExecutionTermination,leaseId}' = ${environmentLeases.id}::text`,
+    sql`${metadata}#>>'{remoteExecutionTermination,runId}' = ${environmentLeases.heartbeatRunId}::text`);
+}
+
+/** Test the hold before looking for a newer owner: most stopped boxes have none. */
+function heldReusableSandboxCondition(metadata: SQL) {
+  return and(sql`${metadata} ? ${SAVED_COPY_HOLD_KEY}`, sql`${environmentLeases.leasePolicy} = 'reuse_by_environment'`,
+    sql`${environmentLeases.status} = 'released'`, sql`${environmentLeases.cleanupStatus} = 'success'`,
+    confirmedStop(metadata), newestRowForSandbox(true));
+}
+
+/** Every sandbox that is still there because a save can't be read back or checked, for the operator's report. */
+export function savedCopyHeldSandboxCondition(metadata: SQL = sql`${environmentLeases.metadata}`) {
+  return and(or(retainedOrphanCandidateCondition(metadata), sql`${environmentLeases.status} = 'pending_cleanup'`),
+    // Each of them has a reason in this plain column. A sandbox that is kept for nothing but reuse has none, and isn't opened.
+    sql`${environmentLeases.failureReason} is not null`, sql`${metadata} ? ${SAVED_COPY_HOLD_KEY}`, newestRowForSandbox(true));
 }
 
 /** The newest lease row for its sandbox: an older row was handed on. */
-function newestRowForSandbox() {
+function newestRowForSandbox(inCompany = false) {
   return sql`not exists (select 1 from environment_leases newer where newer.id <> ${environmentLeases.id}
+      ${inCompany ? sql`and newer.company_id = ${environmentLeases.companyId}` : sql``}
       and newer.provider = ${environmentLeases.provider} and newer.provider_lease_id = ${environmentLeases.providerLeaseId}
       and (newer.created_at > ${environmentLeases.createdAt}
         or (newer.created_at = ${environmentLeases.createdAt} and newer.id > ${environmentLeases.id})))`;
@@ -82,16 +111,14 @@ export function supersededRunningWarmSandboxCondition() {
  * Releases before this change wrote exactly these rows, so the condition reads
  * existing columns only. A row without a confirmed stop is never listed.
  */
-export function abandonedWarmSandboxCondition() {
+export function abandonedWarmSandboxCondition(metadata: SQL = sql`${environmentLeases.metadata}`) {
   return and(
     sql`${environmentLeases.leasePolicy} = 'reuse_by_environment'`,
     sql`${environmentLeases.cleanupStatus} = 'success'`,
     sql`${environmentLeases.heartbeatRunId} is not null`,
     sql`${environmentLeases.provider} is not null`,
     sql`${environmentLeases.providerLeaseId} is not null`,
-    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'stopped'`,
-    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,leaseId}' = ${environmentLeases.id}::text`,
-    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,runId}' = ${environmentLeases.heartbeatRunId}::text`,
+    confirmedStop(metadata),
     or(
       sql`${environmentLeases.status} = 'failed'`,
       and(sql`${environmentLeases.status} = 'released'`, taskMovedToAnotherWorkspace()),
@@ -102,7 +129,7 @@ export function abandonedWarmSandboxCondition() {
   );
 }
 
-function orphanedRunSandboxCondition() {
+function orphanedRunSandboxCondition(metadata: SQL) {
   return and(
     sql`${environmentLeases.status} = 'released'`,
     sql`${environmentLeases.cleanupStatus} = 'success'`,
@@ -112,8 +139,8 @@ function orphanedRunSandboxCondition() {
     sql`${environmentLeases.heartbeatRunId} is not null`,
     sql`${environmentLeases.provider} is not null`,
     sql`${environmentLeases.providerLeaseId} is not null`,
-    sql`${environmentLeases.metadata} ? ${ORPHANED_SANDBOX_RECOVERY_KEY}`,
-    sql`${environmentLeases.metadata} ? 'sandboxStopAndRetainReceipt'`,
+    sql`${metadata} ? ${ORPHANED_SANDBOX_RECOVERY_KEY}`,
+    sql`${metadata} ? 'sandboxStopAndRetainReceipt'`,
   );
 }
 
@@ -189,7 +216,9 @@ function alwaysHeldSql() {
     -- here, each destroy would only become the next stop.
     or (${reusableSandboxRetiredSql()} and coalesce(${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'onlyCopy', '') = 'true')
     or (${reusableSandboxRetiredSql()} and coalesce((select run.finished_at is null
-        or not coalesce(${leaseBackupSavedThroughSql()} >= date_trunc('milliseconds', run.finished_at), false)
+        -- Only a save out of this very sandbox: a new one gets the note of the save that its conversation was opened from.
+        or not coalesce(${environmentLeases.metadata}#>>'{nativeHarnessBackup,sourceProviderLeaseId}' = ${environmentLeases.providerLeaseId}
+          and ${leaseBackupSavedThroughSql()} >= date_trunc('milliseconds', run.finished_at), false)
           -- A start that a person's Stop ended left no turn: the runs before it are asked when the sandbox is destroyed.
           and coalesce(run.result_json->>'providerStartEndedByStop', '') <> 'true'
       from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}), false))
@@ -202,28 +231,27 @@ function alwaysHeldSql() {
 /** Retained orphans that nothing appears to reference now. */
 // The listing is built once, so it reads the database clock.
 export function releasableRetainedOrphanCondition(now?: Date) {
-  return onlyForRetainedOrphans(sql`not ${alwaysHeldSql()} and not (${softlyHeldSql(now)})`);
+  const at = now ? sql`${now.toISOString()}::timestamptz` : sql`now()`;
+  return onlyForRetainedOrphans(metadata => sql`${savedCopyHoldDueSql(metadata, at)}
+    and not ${alwaysHeldSql()} and not (${softlyHeldSql(now)})`);
 }
 
-function retainedOrphanCandidateCondition() {
+function retainedOrphanCandidateCondition(metadata: SQL = sql`${environmentLeases.metadata}`) {
   return sql`${environmentLeases.cleanupStatus} = 'success'
     and ${environmentLeases.heartbeatRunId} is not null
     and ${environmentLeases.provider} is not null
     and ${environmentLeases.providerLeaseId} is not null
     and ((${environmentLeases.status} = 'released' and ${environmentLeases.leasePolicy} = 'ephemeral'
-      and ${environmentLeases.metadata} ? 'orphanedRunLeaseRecovery'
-      and ${environmentLeases.metadata} ? 'sandboxStopAndRetainReceipt')
+      and ${metadata} ? 'orphanedRunLeaseRecovery'
+      and ${metadata} ? 'sandboxStopAndRetainReceipt')
     or (${environmentLeases.leasePolicy} = 'reuse_by_environment' and ${environmentLeases.status} in ('released', 'failed')
-      and ${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'stopped')
+      and ${metadata}#>>'{remoteExecutionTermination,state}' = 'stopped')
     or (${environmentLeases.status} = 'retained' and ${environmentLeases.leasePolicy} = 'reuse_by_environment'
       and ${environmentLeases.executionWorkspaceId} is not null))`;
 }
 
-function onlyForRetainedOrphans(
-  condition: SQL,
-  candidate: SQL | undefined = retainedOrphanSandboxCondition(),
-  preFilter?: SQL,
-) {
+function onlyForRetainedOrphans(condition: (metadata: SQL) => SQL, preFilter?: SQL) {
+  const metadata = sql`${environmentLeases.metadata}`;
   return and(
     retainedOrphanCandidateCondition(),
     preFilter,
@@ -231,26 +259,31 @@ function onlyForRetainedOrphans(
     // and no remaining binding. Reject bound workspaces before opening lease metadata.
     // Keep the exact move, newest-row and hold checks (and the locked recheck) intact.
     // Fork: ask for the binding through its index. A list of all bound workspaces that outgrows work_mem is read again
-    // for each lease. A sandbox stopped for its agent's home goes while its task is still bound to the workspace.
+    // for each lease. A sandbox stopped for its agent's home, or kept for its workspace's save, goes while its task is
+    // still bound to the workspace. Both marks are looked for in one reading of the metadata; the candidate check below is exact.
     sql`case when ${environmentLeases.status} = 'failed' or ${environmentLeases.leasePolicy} = 'ephemeral'
       or (${environmentLeases.executionWorkspaceId} is not null and not exists (select 1 from issues still_bound
         where still_bound.company_id = ${environmentLeases.companyId}
           and still_bound.execution_workspace_id = ${environmentLeases.executionWorkspaceId}))
-      or ${environmentLeases.metadata}->${ORPHANED_SANDBOX_RECOVERY_KEY}->>'homeLeftOut' = 'true'
-      then not ${localAlwaysHeldSql()} and (case when ${candidate} then ${condition} else false end)
+      or ${environmentLeases.metadata} ?| array[${ORPHANED_SANDBOX_RECOVERY_KEY}, ${SAVED_COPY_HOLD_KEY}]::text[]
+      then not ${localAlwaysHeldSql()} and (case when ${retainedOrphanSandboxCondition(metadata)} then ${condition(metadata)} else false end)
       else false end`,
   );
 }
 
-/** When the next retained orphan's retention window ends while only soft
- * references hold it; the reconciler wakes then to release it. */
+/** When the next retained orphan's retention window ends while only soft references hold it, or its workspace's save is asked for
+ * again: the reconciler wakes then, also on an idle server. A soft hold that lasts longer still blocks the release.
+ * Both are told by a plain column: an end date, or the reason that a hold leaves on its lease. No other lease's metadata is opened. */
 export async function nextRetainedOrphanDueAt(db: Db, now: Date): Promise<Date | null> {
-  const [row] = await db.select({ due: sql<string | null>`min(${environmentLeases.expiresAt})` }).from(environmentLeases)
-    .where(onlyForRetainedOrphans(
-      sql`not ${alwaysHeldSql()} and ${softlyHeldSql(now)}`,
-      retainedOrphanSandboxCondition(),
-      sql`${environmentLeases.expiresAt} is not null`,
-    ));
+  const at = sql`${now.toISOString()}::timestamptz`;
+  const nextCheck = sql`(${environmentLeases.metadata}#>>'{savedCopyHold,nextCheckAt}')::timestamptz`;
+  const [row] = await db.select({
+    // The next question to the store if that is still to come, else the end date.
+    due: sql<string | null>`min(coalesce(nullif(greatest(${nextCheck}, ${at}), ${at}), ${environmentLeases.expiresAt}))`,
+  }).from(environmentLeases).where(onlyForRetainedOrphans(
+    () => sql`not ${alwaysHeldSql()} and (${nextCheck} > ${at} or ${softlyHeldSql(now)})`,
+    sql`(${environmentLeases.expiresAt} is not null or ${environmentLeases.failureReason} = ${SAVED_COPY_UNAVAILABLE})`,
+  ));
   return row?.due ? new Date(row.due) : null;
 }
 
@@ -262,8 +295,7 @@ export async function nextRetainedOrphanDueAt(db: Db, now: Date): Promise<Date |
  * retained orphan once no obligation references it, so it is never kept
  * longer than the environment's own retention allows.
  *
- * It decides from database facts only, inside one transaction that locks the
- * lease row:
+ * It rechecks database facts under the lease lock after any store read:
  * - the run is terminal;
  * - always held: an active operation on the sandbox (a native export resume,
  *   a stop-and-retain intent, an in-flight cleanup claim, a workspace restore
@@ -274,7 +306,10 @@ export async function nextRetainedOrphanDueAt(db: Db, now: Date): Promise<Date |
  *   lease's provider-attested `expiresAt` has not passed): an open recovery
  *   action on the issue, or a queued, scheduled or running run on the issue. Past that
  *   retention window no recovery path accepts the stopped sandbox as a source
- *   (`hasConfirmedSandboxStopAndRetain`), so these no longer hold it.
+ *   (`hasConfirmedSandboxStopAndRetain`), so these no longer hold it;
+ * - held, stopped, while a workspace prepared in it has a save that can't be
+ *   read back. The store is asked outside the transaction, and again only when the
+ *   recorded hold says so.
  *
  * Then it hands the sandbox to the pending-cleanup sweep for destruction,
  * with a compare-and-swap on the exact row it judged. It never calls a
@@ -284,7 +319,9 @@ export async function settleRetainedOrphanSandbox(db: Db, record: InProgressReco
   context: { now: Date; proof: OwnerProof }): Promise<SettleOutcome> {
   if (!record.runId) return { settled: false, reason: "lease_has_no_run" };
   const runId = record.runId;
-  return db.transaction(async transaction => {
+  let changedHold: (() => void) | null = null;
+  const outcome = await savedCopyTransaction<SettleOutcome>(db, async (transaction, savedCopies) => {
+    changedHold = null;
     const tx = transaction as unknown as Db;
     // Re-judge the row under its lock with the same listing predicate.
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, record.recordId),
@@ -302,7 +339,22 @@ export async function settleRetainedOrphanSandbox(db: Db, record: InProgressReco
       || (lease.leasePolicy === "ephemeral" ? !lease.metadata?.[ORPHANED_SANDBOX_RECOVERY_KEY] : lease.leasePolicy !== "reuse_by_environment")) {
       return { settled: false, reason: "no_longer_a_retained_orphan" };
     }
-    const status = lease.status;
+    // If discovery is pending, leave the decision to the guarded teardown
+    // retry. It will resolve the installation that actually owns the call.
+    const support = sandboxStopCapability(lease, getRegisteredPluginWorkerManager(db));
+    // Don't drop the hold just to have the sweep stop the same unbacked session again.
+    const unbacked = readSavedCopyHold(lease.metadata) && await warmSessionBackupOwed(tx, lease, { earlierRuns: true });
+    const checked = unbacked || support === "supported" ? await savedCopyBehindBoxInTransaction(tx, lease, savedCopies) : "there";
+    const savedCopy = unbacked && checked === "there" ? "unknown" : checked;
+    if (savedCopy !== "there") {
+      const hold = savedCopyHold(savedCopy, context.now, lease.metadata);
+      await tx.update(environmentLeases).set({ failureReason: SAVED_COPY_UNAVAILABLE,
+        metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ [SAVED_COPY_HOLD_KEY]: hold })}::jsonb` })
+        .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId)));
+      changedHold = () => logSavedCopyHold(lease, hold, readSavedCopyHold(lease.metadata));
+      return { settled: false, reason: SAVED_COPY_UNAVAILABLE, watch: false };
+    }
+    const status = lease.status, stoppedAt = recordedStopAt(lease.metadata);
     const now = context.now;
     // The destroy is queued through the recognized stopped-cleanup contract
     // (`workspaceRecoveryCleanup` with the verified stop receipt), so admission
@@ -310,17 +362,23 @@ export async function settleRetainedOrphanSandbox(db: Db, record: InProgressReco
     const released = await writeEnvironmentCleanup(tx, write => write.update(environmentLeases).set({
       status: "pending_cleanup", cleanupStatus: "failed",
       failureReason: RETAINED_ORPHAN_RELEASED_REASON, updatedAt: now,
-      metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination') || ${JSON.stringify({
+      metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination' - ${support === "unknown" ? "" : SAVED_COPY_HOLD_KEY}::text) || ${JSON.stringify({
         workspaceRecoveryCleanup: { runId, stopReceipt: lease.metadata?.remoteExecutionTermination,
-          reason: RETAINED_ORPHAN_RELEASED_REASON, releasedAt: now.toISOString(), ownerProof: context.proof.reason },
+          reason: RETAINED_ORPHAN_RELEASED_REASON, releasedAt: now.toISOString(), ownerProof: context.proof.reason,
+          ...(readSavedCopyHold(lease.metadata) ? { heldForItsSave: true } : {}) },
+        ...(stoppedAt ? { [STOPPED_BEFORE_CLEANUP_KEY]: stoppedAt } : {}),
         pendingCleanupInFlight: false, pendingCleanupRetryAfterMs: 0, pendingCleanupRetryAttempts: 0,
         pendingCleanupLeaseExpiresAtMs: 0 })}::jsonb`,
     }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.heartbeatRunId, runId),
       eq(environmentLeases.status, status), eq(environmentLeases.cleanupStatus, "success"),
       sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`))
       .returning({ id: environmentLeases.id }), { companyId: lease.companyId, runId, leaseId: lease.id });
+    if (released.length && support !== "unknown") changedHold = () => logSavedCopyHoldEnd(lease, support === "supported" ? "save_readable" : "stop_unsupported");
     return released.length ? { settled: true, reason: context.proof.reason } : { settled: false, reason: "lease_changed_since_proof" };
   });
+  // Only once it is written: this transaction can roll back and run again.
+  (changedHold as (() => void) | null)?.();
+  return outcome;
 }
 
 async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promise<string | null> {

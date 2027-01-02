@@ -24,6 +24,7 @@ import { observeStorageProgress } from "../../storage/request-stats.js";
 import { encryptFileOffThread } from "../../storage/file-crypto-pool.js";
 import { bookReading, readBeforeRemoval, storeCheckOf, uploadWithStoreSum } from "./native-harness-backup-store-check.fork.js";
 import { readNativeHarnessBackupStamp, verifyNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { conversationOpenedElsewhere } from "./conversation-opened-elsewhere.fork.js";
 import { captureNativeHarnessArchive, restoreNativeHarnessArchive, MAX_NATIVE_HARNESS_OBJECT_BYTES } from "./native-harness-backup-archive.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
@@ -249,7 +250,9 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
   const source = input.inactiveSource ? await readNativeHarnessBackupSource(input.root) : undefined;
   if (source === null) fail("prestage_source_changed");
   const manifestBytes = source?.manifestBytes ?? await readFile(join(input.root, "manifest.json"));
-  const providerArtifacts = JSON.parse(manifestBytes.toString("utf8")).providerArtifacts as NativeProviderArtifactReceipt | undefined;
+  const manifest = JSON.parse(manifestBytes.toString("utf8")) as { providerArtifacts?: NativeProviderArtifactReceipt;
+    normalizedSessionId?: string; sourceProviderLeaseId?: string };
+  const { providerArtifacts, normalizedSessionId, sourceProviderLeaseId } = manifest;
   const manifestSha256 = `sha256:${createHash("sha256").update(manifestBytes).digest("hex")}`;
   if ("kind" in input.owner && input.owner.kind === "settled_native_harness_backup"
     && manifestSha256 !== input.owner.manifestSha256) fail("preservation_source_changed");
@@ -320,6 +323,9 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
               // Keep both timestamps in Postgres: a JS Date truncates the pending upload's microseconds.
               gt(nativeHarnessBackups.createdAt, sql`(select created_at from native_harness_backups where id = ${ref.id}::uuid)`))))).limit(1);
       if (successor) fail("owner_superseded");
+      // Fork: the later run may not have saved it yet. What still comes out of the old sandbox must not become the current save.
+      if (!("kind" in input.owner) && normalizedSessionId && sourceProviderLeaseId && await conversationOpenedElsewhere(tx,
+        { companyId: ref.companyId, runId: input.owner.runId, normalizedSessionId, providerLeaseId: sourceProviderLeaseId })) fail("owner_superseded");
       await fence(tx, input.owner, inactiveSource, input.signal);
       if ("kind" in input.owner && input.owner.kind === "settled_controller_archive" && input.owner.filesystemIndependence) {
         const [existing] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(scope(ref),

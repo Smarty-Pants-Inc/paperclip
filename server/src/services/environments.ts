@@ -9,6 +9,7 @@ import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { withoutCleanupVerification } from "./cleanup-verification-proof.js";
 import { withEnvironmentLeaseController } from "./environment-lease-controller.js";
+import { keepStopTimeSql, logSavedCopyHoldEnd, readSavedCopyHold, sandboxEnded, savedCopyHoldReasonSql, type SavedCopyHoldEnd } from "./remote-workspace-saved-copy-hold.js";
 import { takeLeaseReadState, type LeaseReadState } from "./lease-metadata-read-state.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { randomUUID } from "node:crypto";
@@ -1676,6 +1677,7 @@ export function environmentService(db: Db) {
         }
         await lockAllocation(tx);
       };
+      let taken: EnvironmentLeaseRow | undefined;
       const row = await withLeaseAllocation(db, values, lockAllocation =>
         input.replacesReusableLeaseId || input.reusesReusableLeaseId
           ? db.transaction(async (tx) => {
@@ -1728,6 +1730,7 @@ export function environmentService(db: Db) {
                     "Reusable sandbox lease ownership changed during acquisition.",
                   );
                 }
+                taken = retired[0];
                 const handoff = createReusableLeaseHandoff(retired[0]!, { ...values, id: replacementLeaseId! });
                 values.metadata = { ...values.metadata, reusableLeasePredecessor: handoff };
                 const [, insertedRows] = await Promise.all([
@@ -1790,6 +1793,7 @@ export function environmentService(db: Db) {
                     "Reusable sandbox lease ownership changed during reacquisition.",
                   );
                 }
+                taken = { ...reacquired, metadata: previous?.metadata ?? null };
                 return reacquired;
               }
               return tx
@@ -1809,6 +1813,8 @@ export function environmentService(db: Db) {
       if (!row) {
         throw new Error("Failed to acquire environment lease");
       }
+      // Fork: a provider can hand the old lease's metadata back. Then the hold goes along to the new one.
+      if (taken && !readSavedCopyHold(row.metadata)) logSavedCopyHoldEnd(taken, "sandbox_reused");
       return toEnvironmentLease(row);
     },
 
@@ -1822,12 +1828,17 @@ export function environmentService(db: Db) {
         failureReason?: string;
         cleanupStatus?: EnvironmentLeaseCleanupStatus;
         remoteExecutionTermination?: Record<string, unknown>;
+        /** Fork: why a hold for the workspace's save is over, if this release ends the sandbox. Null: it was over before, and logged. */
+        savedCopyHoldEnd?: SavedCopyHoldEnd | null;
       },
     ) => {
+      let endedBefore = false;
       const now = new Date();
       const releaseMetadata = options?.remoteExecutionTermination
         ? sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ remoteExecutionTermination: options.remoteExecutionTermination })}::jsonb`
-        : sql`${environmentLeases.metadata} - 'remoteExecutionTermination'`;
+        : status === "pending_cleanup"
+          ? sql`(${environmentLeases.metadata} - 'remoteExecutionTermination') || ${keepStopTimeSql(environmentLeases.metadata)}`
+          : sql`${environmentLeases.metadata} - 'remoteExecutionTermination'`;
       const cleanupSettled = options?.expectedPendingCleanupAttemptId && options.cleanupStatus === "success"
         && status !== "pending_cleanup";
       const row = await db.transaction(async tx => {
@@ -1853,8 +1864,10 @@ export function environmentService(db: Db) {
           heartbeatRunId: environmentLeases.heartbeatRunId, status: environmentLeases.status,
           cleanupStatus: environmentLeases.cleanupStatus, releasedAt: environmentLeases.releasedAt,
           creationOperationId: sql<string | null>`${environmentLeases.metadata}->>'creationOperationId'`,
+          termination: sql<unknown>`${environmentLeases.metadata}->'remoteExecutionTermination'`,
         }).from(environmentLeases).where(condition).for("update");
         if (!previous) return null;
+        endedBefore = sandboxEnded({ status: previous.status, metadata: { remoteExecutionTermination: previous.termination } });
         await notifyEnvironmentCleanup(tx, { companyId: previous.companyId, runId: previous.heartbeatRunId ?? undefined, leaseId: id });
         if (previous.workspaceId && ["active", "pending_cleanup", "retained"].includes(previous.status) &&
             ["released", "expired", "failed"].includes(status)) {
@@ -1889,7 +1902,9 @@ export function environmentService(db: Db) {
           releasedAt: status === "retained" ? null : now,
           lastUsedAt: cleanupLastUsedAt(now),
           updatedAt: now,
-          ...(options?.failureReason !== undefined ? { failureReason: options.failureReason } : {}),
+          ...(options?.failureReason !== undefined ? { failureReason: options.failureReason }
+            : ["released", "retained", "failed"].includes(status)
+              ? { failureReason: sql`coalesce(${environmentLeases.failureReason}, ${savedCopyHoldReasonSql(environmentLeases.metadata)})` } : {}),
           ...(options?.cleanupStatus !== undefined ? { cleanupStatus: options.cleanupStatus } : {}),
           // A later release without a receipt cannot reuse an earlier stop's
           // authority (for example after a same-run lease resume).
@@ -1903,6 +1918,7 @@ export function environmentService(db: Db) {
         if (released) await clearRemoteWorkspaceLocationForReleasedLease({ db: tx, lease: toEnvironmentLease(released) });
         return released;
       });
+      if (row && !endedBefore && sandboxEnded(row) && options?.savedCopyHoldEnd !== null) logSavedCopyHoldEnd(row, options?.savedCopyHoldEnd ?? "sandbox_gone");
       return row ? toEnvironmentLease(row) : null;
     },
 

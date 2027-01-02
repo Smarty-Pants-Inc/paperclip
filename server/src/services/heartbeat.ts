@@ -10,6 +10,7 @@ import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueC
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { hasRecordedUserStopRequest, recordedStopRequest } from "./acknowledged-native-stop.js";
 import { readRunCancellation } from "./run-cancellation.js";
+import { findRemoteWorkspaceRestoreError, NEWER_FILES_IN_SANDBOX } from "./remote-workspace-transport.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
 import { freshAfterUnfinishedRun, freshAskedFor } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
@@ -4036,7 +4037,11 @@ export function heartbeatService(
           resolveReusedGitWorkspaceAnchor,
           appendRunEvent,
         },
-      }));
+      })).catch((error: unknown) => {
+        const restore = findRemoteWorkspaceRestoreError(error);
+        if (restore?.message.endsWith(NEWER_FILES_IN_SANDBOX)) restore.beginsAnew = preparedSession.resetTaskSession;
+        throw error;
+      });
       let preparedWorkspace;
       try {
         executionControl.controller.signal.throwIfAborted();

@@ -274,13 +274,20 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   retryS3RequestTimeouts(fileClient);
   refreshS3CredentialsOnRejection(fileClient);
 
-  // Neither the SDK nor the two helpers above repeat a request of this client. It shares the first client's credentials,
-  // and so their refresh after a rotation. Each request gets a connection of its own: the store can give up an idle one
-  // just as the next request goes out on it, and nothing here would send that request again.
+  // Neither the SDK nor the two helpers above repeat a request of this client: a caller with a per-request allowance reserves
+  // again for each try, and an interrupted body isn't reopened. It shares the first client's credentials, and so their refresh
+  // after a rotation. After a refused key it asks for the key again itself, and the caller's next request has the new one. Each
+  // request gets a connection of its own: the store can give up an idle one just as the next request goes out on it, and nothing
+  // here would send that request again.
   let singleAttemptClient: S3Client | undefined;
-  const singleAttempt = () => singleAttemptClient ??= new S3Client({ region, endpoint: config.endpoint,
-    forcePathStyle: Boolean(config.forcePathStyle), maxAttempts: 1, credentials: client.config.credentials,
-    requestHandler: { httpAgent: { keepAlive: false }, httpsAgent: { keepAlive: false } } });
+  const singleAttempt = () => {
+    if (singleAttemptClient) return singleAttemptClient;
+    singleAttemptClient = new S3Client({ region, endpoint: config.endpoint,
+      forcePathStyle: Boolean(config.forcePathStyle), maxAttempts: 1, credentials: client.config.credentials,
+      requestHandler: { httpAgent: { keepAlive: false }, httpsAgent: { keepAlive: false } } });
+    refreshS3CredentialsOnRejection(singleAttemptClient, { unnamed: true });
+    return singleAttemptClient;
+  };
 
   async function listExactVersions(key: string, signal?: AbortSignal) {
     const versions = new Set<string>(), cursors = new Set<string>();
@@ -416,7 +423,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     async getObject(input): Promise<GetObjectResult> {
       const key = buildKey(prefix, input.objectKey);
       try {
-        const output = await sendThroughStorageOutage(() => withS3FailureDiagnostics("get_object", () => client.send(
+        const read = () => withS3FailureDiagnostics("get_object", () => (input.singleAttempt ? singleAttempt() : client).send(
           new GetObjectCommand({
             Bucket: bucket,
             Key: key,
@@ -424,7 +431,8 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             ...(input.versionId !== undefined ? { VersionId: input.versionId } : {}),
           }),
           { abortSignal: input.signal },
-        ), input.signal), input.signal);
+        ), input.signal);
+        const output = await (input.singleAttempt ? read() : sendThroughStorageOutage(read, input.signal));
 
         // A pinned read must be served from that version, never from the latest.
         if (input.versionId !== undefined && output.VersionId !== input.versionId) {
@@ -447,12 +455,14 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           }
           return observeBodyFailures(await toReadableStream(resumed.Body), resumed, resumeSignal);
         };
-        const stream = etag && end !== undefined
+        const stream = !input.singleAttempt && etag && end !== undefined
           ? observeBodyFailures(resumableBody(first, reopen, end - start + 1, input.signal), output, input.signal)
           : first;
         if (input.signal) addAbortSignal(input.signal, stream);
         return {
           stream,
+          ...(input.singleAttempt && { objectSize: output.ContentRange
+            ? Number(output.ContentRange.split("/")[1]) : output.ContentLength }),
           contentType: output.ContentType,
           contentLength: output.ContentLength,
           etag: output.ETag,

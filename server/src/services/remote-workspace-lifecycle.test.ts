@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { eq, sql } from "drizzle-orm";
 import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, workspaceOperations, workspaceRuntimeServices, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { committedWorkspaceSave } from "../__tests__/helpers/committed-workspace-save.js";
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { environmentService } from "./environments.js";
@@ -22,15 +23,27 @@ import { hasPendingNestedCloneMigration, isNestedCloneMigrationCandidate, listNe
 
 const url = resolveExternalTestDatabaseUrl("PAPERCLIP_REMOTE_WORKSPACE_LIFECYCLE_TEST_DATABASE_URL");
 describe.skipIf(!url)("remote workspace close and allocation cleanup", () => {
-  let db: Db;
+  let db: Db, home: string;
   const directories: string[] = [];
-  beforeAll(async () => { await applyPendingMigrations(url!); db = createDb(url!); }, 120_000);
+  beforeAll(async () => {
+    // The server's own store. A save is really there, for closing a workspace asks for it.
+    home = await mkdtemp(join(tmpdir(), "paperclip-remote-close-home-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(home, "objects"));
+    await applyPendingMigrations(url!); db = createDb(url!);
+  }, 120_000);
   beforeEach(async () => {
     await db.execute(sql`set client_min_messages = warning`);
     await db.execute(sql`truncate table companies, execution_workspace_snapshots, environments restart identity cascade`);
   });
   afterEach(async () => { vi.restoreAllMocks(); await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
-  afterAll(async () => { await closeRegisteredClients(url!, { scope: "database" }); });
+  afterAll(async () => {
+    await closeRegisteredClients(url!, { scope: "database" });
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  });
 
   async function fixture(receiptState: "destroyed" | "stopped" | "invalid" = "destroyed") {
     const [company] = await db.insert(companies).values({ name: "Remote close", issuePrefix: "RC" }).returning();
@@ -42,7 +55,8 @@ describe.skipIf(!url)("remote workspace close and allocation cleanup", () => {
     const [environment] = await db.insert(environments).values({ name: `Remote close ${randomUUID()}`, driver: "sandbox", config: { provider: "daytona" } }).returning();
     const cwd = await mkdtemp(join(tmpdir(), "paperclip-remote-close-")); directories.push(cwd);
     await writeFile(join(cwd, "host-sentinel.txt"), "Host files must never be cleaned as remote files.");
-    const workspaceId = randomUUID(), leaseId = randomUUID(), snapshotId = randomUUID(), providerLeaseId = `allocation-${randomUUID()}`;
+    const workspaceId = randomUUID(), leaseId = randomUUID(), providerLeaseId = `allocation-${randomUUID()}`;
+    const snapshotId = await committedWorkspaceSave(db, { companyId: company.id, workspaceId, runId: run.id });
     const authority: RemoteWorkspaceAuthority = { schema: "paperclip.remote-workspace.v1", epoch: 1,
       snapshotId, source: { kind: "empty" }, writerRunId: null, dirty: false,
       location: { environmentId: environment.id, leaseId, providerLeaseId, remoteCwd: cwd } };
@@ -50,9 +64,6 @@ describe.skipIf(!url)("remote workspace close and allocation cleanup", () => {
       name: "Remote files", cwd, providerRef: cwd, providerType: "cloud_sandbox", mode: "isolated_workspace",
       strategyType: "git_worktree", status: "active", metadata: { remoteWorkspace: authority } }).returning();
     await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, issue.id));
-    await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId: company.id,
-      executionWorkspaceId: workspace.id, sourceOperationId: randomUUID(), sourceRunId: run.id,
-      generation: 1, epoch: 1, status: "committed", objectKey: "saved-workspace-object", sha256: "a".repeat(64), byteSize: 1 });
     await db.insert(environmentLeases).values({ id: leaseId, companyId: company.id, environmentId: environment.id,
       heartbeatRunId: run.id, issueId: issue.id, executionWorkspaceId: workspace.id, provider: "daytona", providerLeaseId,
       leasePolicy: "ephemeral", status: "active", metadata: { driver: "sandbox", remoteCwd: cwd } });

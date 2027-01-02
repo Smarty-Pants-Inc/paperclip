@@ -35,6 +35,9 @@ export interface PutObjectReceipt {
 
 export interface GetObjectInput {
   objectKey: string;
+  /** Send one request and never repeat it, whatever comes back: for a caller that reserves each try, or can do without the answer.
+   * An interrupted body isn't resumed either. */
+  singleAttempt?: boolean;
   // S3 reads cancel pending requests and their response streams.
   signal?: AbortSignal;
   range?: {
@@ -52,8 +55,6 @@ export interface GetObjectInput {
 export interface HeadObjectInput extends GetObjectInput {
   /** Also report the version, and the SHA-256 that the store holds for it. */
   storeSum?: true;
-  /** Send one request and never repeat it, whatever comes back. For a check that the caller can do without. */
-  singleAttempt?: boolean;
 }
 
 export interface DeleteObjectInput {
@@ -65,6 +66,8 @@ export interface DeleteObjectInput {
 
 export interface GetObjectResult {
   stream: Readable;
+  /** Entire object size for a bounded single-attempt read, not just the returned range. */
+  objectSize?: number;
   contentType?: string;
   contentLength?: number;
   etag?: string;
@@ -151,7 +154,7 @@ export interface StorageService {
   provider: StorageProviderId;
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
-  getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
+  getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId" | "singleAttempt">): Promise<GetObjectResult>;
   headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "versionId" | "storeSum" | "singleAttempt">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;

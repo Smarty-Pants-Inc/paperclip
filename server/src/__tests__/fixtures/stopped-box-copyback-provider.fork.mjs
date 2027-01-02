@@ -107,6 +107,17 @@ async function runSyncOperations(operations) {
 runWorker(definePlugin({
   async setup() {},
   async onEnvironmentResumeLease(params) {
+    const boxPath = path.join(stateDir, `${params.providerLeaseId}.json`);
+    if (existsSync(boxPath)) {
+      const box = JSON.parse(readFileSync(boxPath, "utf8"));
+      if (box.state === "destroyed") return { providerLeaseId: null, metadata: { expired: true } };
+      if (box.markerPath) {
+        const result = !existsSync(box.markerPath) ? "missing"
+          : readFileSync(box.markerPath, "utf8") === params.providerLeaseId ? "matched" : "mismatch";
+        if (result !== "matched") return { providerLeaseId: null, metadata: { expired: true,
+          workspaceSentinel: { path: box.markerPath, token: params.providerLeaseId, result } } };
+      }
+    }
     updateState(state => { state.resumeCalls += 1; state.state = "active"; });
     if (params.providerLeaseId) updateBox(params.providerLeaseId, "active");
     return { providerLeaseId: params.providerLeaseId, metadata: params.leaseMetadata ?? {} };
@@ -142,7 +153,9 @@ runWorker(definePlugin({
   async onEnvironmentAcquireLease(params) {
     updateState(state => { state.acquireCalls += 1; state.state = "active"; });
     const providerLeaseId = randomUUID();
-    updateBox(providerLeaseId, "active");
+    const markerPath = path.join(stateDir, `${providerLeaseId}.marker`);
+    writeFileSync(markerPath, providerLeaseId);
+    writeFileSync(path.join(stateDir, `${providerLeaseId}.json`), JSON.stringify({ state: "active", markerPath, destroyCalls: 0 }));
     return { providerLeaseId, metadata: { ...params.config, remoteCwd: "/workspace" } };
   },
   async onEnvironmentExecute(params) {

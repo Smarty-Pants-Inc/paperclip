@@ -36,6 +36,8 @@ export type MissingSave = {
   objectKey: string;
   /** The older save of the same folder that the task went on from. Without one it went on in a new folder. */
   older?: { snapshotId: string; savedAt: string };
+  /** The older saves that this start asked for before that one and couldn't open either, the newest first. */
+  passedOver?: PassedOver[];
   /** The folder's name. A saved conversation opens only in the folder it was saved in. */
   directory: string;
   /** The branch each repository was on when the task's first folder was made, by its path. */
@@ -48,6 +50,9 @@ export type MissingSave = {
    * repositories that were named as refused. */
   told: Record<string, { runId: string | null; refused: string[] }>;
 };
+
+/** A save that isn't in the store, or that is damaged there. */
+type PassedOver = { snapshotId: string; savedAt: string; objectKey: string | null };
 
 export function readMissingSaves(metadata: Record<string, unknown> | null | undefined): MissingSave[] {
   const value = metadata?.[MISSING_SAVES];
@@ -83,27 +88,31 @@ const NOT_WHOLE = /^remote_workspace_snapshot_(?!download_stalled)[a-z_]+$/u;
 /**
  * The newest older save of the same folder that is in the store and whole. The store's own bytes are read to their end before
  * anything is given up for it: a copy in the server's cache can be whole when the store's is damaged, and a later start would find
- * only that one. A save that is to be deleted, or that its owner gave up, isn't taken.
+ * only that one. A save that is to be deleted, or that its owner gave up, isn't taken. Also returns the saves that it couldn't open.
  */
-export async function findOlderSave(db: Db, storage: StorageService, missing: SavedFolder): Promise<OlderSave | null> {
-  const older = await db.select({ id: executionWorkspaceSnapshots.id, savedAt: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots)
+export async function findOlderSave(db: Db, storage: StorageService, missing: SavedFolder): Promise<{ older: OlderSave | null; passedOver: PassedOver[] }> {
+  const passedOver: PassedOver[] = [];
+  const older = await db.select({ id: executionWorkspaceSnapshots.id, savedAt: executionWorkspaceSnapshots.createdAt,
+    objectKey: executionWorkspaceSnapshots.objectKey }).from(executionWorkspaceSnapshots)
     .where(and(eq(executionWorkspaceSnapshots.companyId, missing.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, missing.workspaceId),
       lt(executionWorkspaceSnapshots.generation, missing.generation), canBeTaken))
     .orderBy(desc(executionWorkspaceSnapshots.generation)).limit(OLDER_ASKED);
-  for (const save of older) {
+  for (const { objectKey, ...save } of older) {
+    const passOver = () => passedOver.push({ snapshotId: save.id, savedAt: save.savedAt.toISOString(), objectKey });
     const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-older-"));
     try {
       const reference = await getWorkspaceSnapshot(db, { companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id });
-      if (!reference || !(await storage.headObject(missing.companyId, reference.objectKey)).exists) continue;
+      if (!reference || !(await storage.headObject(missing.companyId, reference.objectKey)).exists) { passOver(); continue; }
       const archivePath = path.join(scratch, "workspace.pcws");
       await loadWorkspaceSnapshotArchive({ storage, reference, targetPath: archivePath, temporaryParent: scratch, bypassCache: true });
-      return { ...save, directories: await readRemoteWorkspaceArchiveDirectories(archivePath, reference.manifestDigest) };
+      return { older: { ...save, directories: await readRemoteWorkspaceArchiveDirectories(archivePath, reference.manifestDigest) }, passedOver };
     } catch (error) {
       if (!(error instanceof HttpError && error.status === 404) && !(error instanceof Error && NOT_WHOLE.test(error.message))) throw error;
+      passOver();
       logger.warn({ err: error, companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id }, "An older saved workspace can't be opened whole either");
     } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
   }
-  return null;
+  return { older: null, passedOver };
 }
 
 /**
@@ -183,7 +192,7 @@ async function manyFoldersLostTheirs(tx: Transaction, missing: { companyId: stri
 
 /** The task's own record of a save that isn't there, with the key by which the store's keeper finds it. */
 export async function recordMissingSave(db: Db, input: { companyId: string; workspaceId: string; runId: string; snapshotId: string; epoch: number;
-  objectKey: string; setAside: boolean; olderSnapshotId?: string; manyAtOnce?: true }) {
+  objectKey: string; setAside: boolean; olderSnapshotId?: string; passedOver?: PassedOver[]; manyAtOnce?: true }) {
   const { companyId, workspaceId, runId, ...details } = input;
   await persistActivity(db, { companyId, actorType: "system", actorId: "remote-workspaces", action: RECORDED,
     entityType: "execution_workspace", entityId: workspaceId, runId, details });
@@ -209,13 +218,14 @@ export async function lookedBefore(db: Db, input: { companyId: string; workspace
  * `many_at_once`: a person decides, and only the record is written.
  */
 export async function setMissingSaveAside(tx: Transaction, input: { workspace: Workspace; authority: RemoteWorkspaceAuthority; runId: string; directory: string; objectKey: string;
-  older: OlderSave | null; lease: Lease; askedByPerson: boolean }) {
+  older: OlderSave | null; passedOver: PassedOver[]; lease: Lease; askedByPerson: boolean }) {
   const scope = and(eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, input.workspace.id));
   const [workspace] = await tx.select().from(executionWorkspaces).where(scope).for("update");
   const current = readRemoteWorkspaceAuthority(workspace?.metadata), { snapshotId, epoch } = input.authority;
   if (!workspace || !current || !snapshotId || current.snapshotId !== snapshotId || current.epoch !== epoch
     || current.writerRunId !== input.runId || current.dirty) throw new Error("remote_workspace_authority_changed");
   if (!await stillHolds(tx, { companyId: workspace.companyId, runId: input.runId, lease: input.lease })) return "as_before" as const;
+  const passedOver = input.passedOver.length ? { passedOver: input.passedOver } : {};
   const { older } = input, record = { companyId: workspace.companyId, workspaceId: workspace.id, runId: input.runId, snapshotId, epoch, objectKey: input.objectKey };
   const own = older ? and(eq(executionWorkspaceSnapshots.id, older.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
     eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id)) : null;
@@ -238,14 +248,15 @@ export async function setMissingSaveAside(tx: Transaction, input: { workspace: W
     .where(and(eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.id, snapshotId)));
   const missing: MissingSave = { schema: SCHEMA, snapshotId, epoch, runId: input.runId, foundAt: new Date().toISOString(), objectKey: input.objectKey,
     ...(gone ? { savedAt: gone.savedAt.toISOString() } : {}),
-    ...(older ? { older: { snapshotId: older.id, savedAt: older.savedAt.toISOString() } } : {}), directory: input.directory, branches, refused: [], told: {} };
+    ...(older ? { older: { snapshotId: older.id, savedAt: older.savedAt.toISOString() } } : {}), ...passedOver,
+    directory: input.directory, branches, refused: [], told: {} };
   const next: RemoteWorkspaceAuthority = older ? { ...current, snapshotId: older.id } : { ...current, snapshotId: null, location: null };
   const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...metadata, remoteWorkspace: next,
     // Of the missing save's repositories only those that the older one holds. The start fetches the others, and saves the folder with them.
     ...(older ? { ...(recipe === undefined ? {} : { [INITIAL_RECIPE]: recipe }), remoteWorkspaceSnapshotRepositories: {
       ...ofMissing, snapshotId: older.id, repositories: ofMissing.repositories.filter(repository => older.directories.has(repository.relativePath)) } } : {}),
     [MISSING_SAVES]: [...readMissingSaves(workspace.metadata), missing] }, updatedAt: new Date() }).where(scope).returning();
-  await recordMissingSave(tx as unknown as Db, { ...record, setAside: true, ...(older ? { olderSnapshotId: older.id } : {}) });
+  await recordMissingSave(tx as unknown as Db, { ...record, setAside: true, ...(older ? { olderSnapshotId: older.id } : {}), ...passedOver });
   return saved!;
 }
 

@@ -678,6 +678,229 @@ pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
 and winning object within the company/workspace prefix.
 
+A committed row does not prove that its object is still there. Before anything
+that could be the last other copy is given up, the server checks that the
+workspace's current save can be read back: its key opens, and the stored object
+has the recorded size and the store's own tag from the upload (`storedEtag`). An
+object with another tag is read in full once, and then its new tag is recorded.
+Saves from before the tag was recorded, and stores that report no tag, are
+compared by size: a damaged object of the same size is not noticed there.
+`remote-workspace-saved-copy.ts` owns the check.
+
+**A sandbox holds the only copy of a workspace's files when the save that was
+last restored into it or made from it (`workspace_operations`) can't be read
+back, and the workspace's current save doesn't descend from that one
+(`parent_snapshot_id`) or can't be read back either.** A restore counts once its
+start has recorded the prepared workspace, because the start writes the row then.
+If it ends before that, the server doesn't know that the sandbox has those files.
+
+Every place that takes a sandbox over, writes over its files or destroys it asks
+by that sentence (`savesBehindBox`), except where files are destroyed without
+asking: a person deletes the environment with its sandboxes, the provider reports
+the sandbox destroyed, a destroy on a provider that can't stop a sandbox, and the
+release after its run of a sandbox that is not kept for reuse. A start on an SSH
+host isn't asked either. The others ask like this:
+
+- **Taking it over:** no start takes a sandbox whose save the current one doesn't
+  descend from, unless the workspace still points at that sandbox. Then it
+  is taken with its files, and nothing is restored there.
+- **Writing over its files:** a start asks once more in the sandbox it got,
+  before it restores a save or makes a new folder there. It may have found only
+  now that a save is lost. It then leaves the sandbox as it is, and the retry
+  stops it and goes on in another one. On a provider that can't stop a sandbox
+  the stop stays owed, and the task waits.
+- **Destroying it:** the server asks before it destroys a sandbox, retries that
+  destroy, settles a stopped sandbox or closes a workspace with an allocation.
+  It asks for each workspace prepared there, even if the task moved on, the
+  workspace now uses another sandbox, or recovery set its files aside.
+
+The check keeps more than the sentence asks for: a sandbox also stays while the
+current save can't be read back and its own can. A run that restored nothing there
+and saved nothing changes nothing. The second half of the question costs two more
+queries, and is asked only for a workspace that has gone on without a save once.
+If the server has no record of a save for that sandbox, it goes by age: was the
+workspace prepared there on a lease acquired by the time of a missing save (or its
+discovery if undated)? A reservation alone does not count. The existing export,
+repair, retained-file and replacement protections still apply.
+
+- If the save reads back, a requested destroy need not wait for an ordinary
+  stop. The claim matches that stop and its provider binding, not unrelated
+  changes to retry counters or a warm session's backup stamp. A new stop,
+  export, restore recovery, save hold or in-flight claim still wins. The
+  store's answer can take minutes. So right before the call the server checks
+  again that the claim holds and that no other lease has the sandbox. If the
+  provider does not carry the destroy out, the next try sends that stop, so
+  a refused destroy alone does not leave the sandbox running.
+- If the object is gone or invalid, stop the sandbox and keep it. Ask again
+  in one day. If the store or server key file cannot answer, the result is
+  unknown. Stop and keep the sandbox and ask again in 15 minutes.
+- Preserve an existing stop request if the check fails. The provider must
+  confirm the stop. The lease records the reason and next check in
+  `metadata.savedCopyHold`. Once it is settled, its `failure_reason` names the
+  hold, too (`remote_workspace_saved_copy_unavailable`). The search for held
+  sandboxes goes by that column and does not open the metadata of every other
+  kept one. A second task finish does not bypass this wait.
+  After a confirmed stop the ownership pass schedules the next check and
+  the destroy checks again after settlement. Without confirmation the
+  cleanup sweep retries the stop. On its first eligible retry when the hold
+  is due it checks the save instead: a readable save allows destruction;
+  otherwise the same stop remains owed and the hold gets a new deadline.
+  Rechecking the save does not reset the stop's retry count or its warning.
+
+If the worker is away, the destroy waits. A retry checks the worker and
+the save afresh. A provider known not to support stop keeps its previous
+teardown without the check. While the save remains unavailable, a provider
+that refuses every stop can leave the allocation running. The server does
+not count that as a confirmed stop.
+
+Where the server asks, a sandbox is destroyed only if its workspace's save, its own as
+above, and the last turns of its conversations can all be read back. The questions about the conversations are
+older than this check and stay as they were. The release of a sandbox that is
+not kept for reuse, right after its run, asks only those.
+
+A start that finds a sandbox that no longer fits asks them first
+(`turnsInSandbox`, `lastTurnsOpen`). If a last turn is in no save, or in one
+that does not open, the sandbox is marked for the cleanup, which stops and
+keeps it. If they all open, the start checks the workspace's save itself. If
+that reads back too, it performs the ordinary destroy before the new run tries
+to restore the conversation. A hold that is not due stays put.
+
+Every other destroy asks both as well: whether a last turn is in no save, then
+for the workspace's save. Last it opens each save of a conversation that
+nobody has opened yet (`sandbox-removal-saves.fork.ts`). If that refuses a
+destroy that had put off an ordinary stop, the sandbox goes back to that stop.
+A sandbox that its provider sees destroyed skips the check.
+
+If the save is gone, or the check has no answer in the start's ten seconds,
+the start records the hold and claims a stop instead of queuing a destroy.
+The stops of one start share a separate 60-second deadline for the provider's
+confirmation. Then the start goes on, with or without it, because a provider
+may never answer. Once the task has a new sandbox, no later start waits for
+that stop. An unconfirmed stop stays owed to the cleanup, and a late answer to
+the start's own attempt cannot settle it. If another owner claimed the sandbox
+first, that owner decides.
+Once the provider has said that a sandbox no longer exists, the next start
+closes its lease without asking the store or the provider again.
+
+So the old sandbox can still be running when the conversation opens in a
+new one. Nothing that comes out of it counts from then on:
+
+- Each start takes the next workspace epoch and becomes its only writer. No
+  earlier run can commit a workspace save after that.
+- Once a later run has opened the conversation in another sandbox, the backup
+  store refuses a save of it from the old one, also while the new sandbox has
+  not saved it yet (`conversation-opened-elsewhere.fork.ts`). Later is the run
+  that worked later (`native-run-order.fork.ts`), not the one made later. A run
+  whose provider only reported ready has opened nothing.
+- On the same evidence, a server that still holds the old session lets go of
+  it: when its close fails, or when the next message reaches that server.
+
+A check without an answer does not cost the task its conversation. It is opened
+in a new sandbox while the old one's stop is confirmed or owed, and also after
+the cleanup has read the save and ended the old sandbox, whether the provider
+then reports it destroyed or only stopped (`native-retired-backup-source.ts`).
+Only a destroy that the provider has not confirmed holds it back, as before.
+So a start without an answer owes a stop, never a destroy. The same holds for a
+sandbox that the workspace went on without: a start only stops it, also when its
+save is back. The hold then says `unknown`, and the cleanup reads the save after
+15 minutes and ends the sandbox.
+
+When the check of a hold is due, a lost save still triggers the error. A
+readable workspace alone does not release the hold while the session backup
+is owed.
+If the object of a needed save is missing, the start goes on from the folder's
+next older usable save or in a new folder, or it waits for a person. The workspace
+records the missing save, and in the same entry each older one that the start asked
+for and could not open, also a damaged one (`passedOver`). If the object of the
+newest save is damaged, the start still fails at restore. Normal starts without
+teardown, saves, confirmations, file handoffs, replacement selection and
+dead-run retries add no saved-copy reads. Reuse of an unchanged save and
+retention cleanup keep their existing checks.
+
+Once the workspace has gone on without a save, in another sandbox or in a new
+folder, no start takes a sandbox with that save's files again, also when the
+settings fit it again or the save is back (`leasesLeftBehind`). The restore would
+put other files in their place. The records of the saves decide that, not the hold.
+While the workspace still points at that sandbox, it is taken as before, with its
+files. The start that finds the loss can already be in such a sandbox. The hold ends
+then, and begins again when the retry has stopped it, so the alarm can ring twice.
+If a person has to decide first, there is no retry. Until then the sandbox has no hold
+and there is no hold alarm. Beside the decision that waits on the task, the log has only the
+start's own warning.
+
+The decision is due six days after the earliest recorded stop, or after
+the hold began if no stop is recorded. Rechecks do not restart that clock.
+This leaves a day to report the hold within seven days.
+The first ownership pass after the deadline reports an unresolved hold as
+a `recovery.invariant_violation` activity of the kind `environment_saved_copy_hold`.
+Scheduling or downtime can delay that report. The operator then decides: continue the
+task so that it saves again, restore the object, or delete the environment with its
+sandboxes. Every save that the check asks for has to read back: the current one and, where
+it wasn't made from this sandbox's save, that one too. If the cleanup of old saves has
+deleted that one, the hold doesn't end, even when a newer save is back. If the task has already gone on without that save, continuing it
+doesn't release the earlier sandbox. Deleting the environment doesn't end a
+stopped sandbox that isn't reusable either; only its save or its provider does. The hold itself never deletes anything.
+The provider can: Boat promises to
+keep the disk of a stopped sandbox for 14 days
+(https://docs.boat.dev/snapshots/stop#keep-a-stopped-sandbox-longer-than-14-days).
+Each hold that begins or changes logs one line with the code
+`remote_workspace_saved_copy_unavailable` and its `state`; an alarm belongs on
+`state: gone`.
+Each hold that ends logs one line as well, once that is written: the code
+`remote_workspace_saved_copy_hold_ended`, `priorState`, and the `reason`
+(`SavedCopyHoldEnd` lists them). It is no error and has no `state`, so it does
+not ring that alarm.
+
+Each company has a fixed allowance per UTC hour across servers: 12,000
+requests and 64 GiB of body reads. The server reserves one request for a
+HEAD and another plus the whole size (rounded up to KiB) for a changed-tag
+GET. These single-attempt requests do not resume or retry under one charge.
+The shared PostgreSQL rate counters use separate `workspace_save:` keys.
+Each process runs four background checks and queues at most 200. A teardown
+that waited reads the workspace list and current save IDs again in its slot.
+Interactive close checks use four separate slots without a queue. After about
+ten seconds without an answer, the close reports that it cannot check the save.
+Replacement starts use four other slots. They wait in order within one
+ten-second budget per acquisition, including slot waits and all checks.
+If the first HEAD for a save has no answer after three seconds, the start asks
+a second time beside it and takes the first definite answer. If both fail,
+or the first fails before then, it can ask up to three more times, after 0.5,
+1 and 2 seconds. Each request uses the hourly allowance. A lost save or a limit
+ends retries. A refused key is asked for again, without repeating the request.
+Only the HEADs overlap: a changed tag needs one full read per
+check, within the remaining ten-second budget.
+Starts keep their slots between tries. Many failing checks can make a
+healthy start run out of time while it waits for a slot.
+The budget does not cover provider calls between checks or the restore itself.
+At a limit the server logs `remote_workspace_saved_copy_limit` and treats the
+result as unknown. The allowance covers verification, not normal run or save I/O.
+
+Settlement asks the store outside its database transaction. It checks all
+saves one at a time, then rechecks ownership and the save identities under
+lock. The four-round bound limits changes to the set, not how many saves
+can share a sandbox.
+
+Deleting an environment with its sandboxes is an explicit choice to discard
+those that the dialog names, and that path does not run the check. It also
+asks for the destroy of a sandbox whose stop is not confirmed yet. The board
+offers no delete while a cleanup is pending, so only an API call gets there.
+The hold stays, and the delete is refused, in each of these cases:
+
+- An attempt on the sandbox is in flight. It is not taken over.
+- The provider does not carry out the destroy. An owed stop stays owed, and the
+  hold keeps its state. A lease that owes no stop, or that has a record of a server
+  shutdown, loses its hold before the destroy is tried.
+- The lease's own run is still queued, waiting for a retry or running. At
+  most the owed stop is sent. Only if that is confirmed and the lease is not
+  reusable does the delete go through; the sandbox then stays, stopped.
+- Another active, retained or pending lease is on the same sandbox, also one
+  of another environment. Nothing is sent.
+- A workspace export from the sandbox is not finished. At most the stop is
+  sent.
+
+A stopped sandbox that is kept for its save and is not reusable is not named
+in the dialog. It stays, and the check goes on without the environment.
+
 Configure retention at startup on every controller (or the combined server),
 not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accepts
 `on`, `dry-run` (log due, unpinned candidates without verifying their format
