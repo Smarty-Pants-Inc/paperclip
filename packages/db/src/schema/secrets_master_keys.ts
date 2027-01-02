@@ -1,0 +1,21 @@
+import { pgTable, text, timestamp } from "drizzle-orm/pg-core";
+
+/**
+ * Fork: the secrets master keys whose encrypted values this instance holds, once a change of the key has begun. It never
+ * holds a key, only its short name. Instance-wide, because one master key serves every company of the instance.
+ */
+export const secretsMasterKeys = pgTable("secrets_master_keys", {
+  /** The key's short name: the first 12 hex characters of its SHA-256. */
+  keyId: text("key_id").primaryKey(),
+  /** Since when servers encrypt with this key. The newest one is the current key. */
+  writingSince: timestamp("writing_since", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** Fork: which key each server process encrypts with. One row for each start; a running server keeps `seenAt` fresh. */
+export const secretsMasterKeyServers = pgTable("secrets_master_key_servers", {
+  bootId: text("boot_id").primaryKey(),
+  keyId: text("key_id").notNull(),
+  startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+  seenAt: timestamp("seen_at", { withTimezone: true }).notNull().defaultNow(),
+  stoppedAt: timestamp("stopped_at", { withTimezone: true }),
+});

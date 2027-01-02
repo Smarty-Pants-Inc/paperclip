@@ -9,7 +9,7 @@ import { deflateRaw, inflateRaw, inflateRawSync } from "node:zlib";
 import { and, eq, exists, gt, isNotNull, isNull, lte, inArray, notExists, or, sql, type SQL } from "drizzle-orm";
 import { checkpointDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, primeDatabaseWorkTransactionId, type Db } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheckpoint, inspectUnauthenticatedContinuationCheckpoint, inspectUnclaimedBootstrapCheckpoint, decodeDurablePrpCheckpoint, nativeRunnerCheckpointError, type DurablePrpCheckpoint, type DurablePrpControlPlane, type DurableRecoveryIdentity, type NativeRunnerCheckpointErrorCode } from "../../vendor/paperclip-runner/index.js";
-import { copyLocalEncryptedCipherKey, createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
+import { copyLocalEncryptedCipherKey, copyLocalEncryptedCipherReadOnlyKeys, createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
 import {
   CHECKPOINT_CRYPTO_WORKER_LIMIT,
   decryptCheckpointPartsOffThread,
@@ -199,16 +199,18 @@ export async function decryptNativeRunnerCheckpointPart(
 ): Promise<string> {
   const key = copyLocalEncryptedCipherKey(cipher);
   if (key) {
+    const readOnlyKeys = copyLocalEncryptedCipherReadOnlyKeys(cipher);
     let job: ReturnType<typeof decryptCheckpointPartsOffThread>;
     try {
       job = decryptCheckpointPartsOffThread({
         key,
+        readOnlyKeys,
         binding,
         parts: [{ part, material }],
         maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
       });
     } finally {
-      key.fill(0);
+      for (const value of [key, ...readOnlyKeys]) value.fill(0);
     }
     const [entry] = await job;
     return entry![1];
@@ -225,6 +227,7 @@ export async function decryptNativeRunnerCheckpointParts(
   if (rows.length === 0) return new Map();
   const key = copyLocalEncryptedCipherKey(cipher);
   if (key) {
+    const readOnlyKeys = copyLocalEncryptedCipherReadOnlyKeys(cipher);
     const batches = partitionCheckpointWork(
       rows,
       row => (typeof row.material?.ciphertext === "string" ? row.material.ciphertext.length : 0),
@@ -235,6 +238,7 @@ export async function decryptNativeRunnerCheckpointParts(
         CHECKPOINT_CRYPTO_WORKER_LIMIT,
         parts => decryptCheckpointPartsOffThread({
           key,
+          readOnlyKeys,
           binding,
           parts,
           maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
@@ -242,7 +246,7 @@ export async function decryptNativeRunnerCheckpointParts(
       );
       return new Map(results.flat());
     } finally {
-      key.fill(0);
+      for (const value of [key, ...readOnlyKeys]) value.fill(0);
     }
   }
   const entries = await mapWithConcurrency(rows, CHECKPOINT_DECOMPRESS_CONCURRENCY, async row => [

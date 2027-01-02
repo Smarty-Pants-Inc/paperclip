@@ -2,7 +2,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { boardApiKeys, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { HarnessRuntimeRequestResolutionError, type HarnessRuntimeRequestResolution } from "../../vendor/paperclip-runner/index.js";
-import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../../secrets/local-encrypted-provider.js";
+import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecretsForReading } from "../../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../../secrets/types.js";
 import { accessService } from "../access.js";
 import { isCurrentCloudOwnerInstanceAdmin, loadCurrentCloudOwnerAuthority } from "../cloud-tenant-authority.js";
@@ -41,8 +41,9 @@ function commands(result: Record<string, unknown> | null): Record<string, Respon
 }
 const requestKey = (id: string) => createHash("sha256").update(id).digest("hex");
 // Run readers see the command; a keyed digest keeps replays comparable without revealing the answer.
-const sealedFingerprint = (value: string) =>
-  createHmac("sha256", deriveLocalEncryptedInstanceSecret("native-runtime-response-fingerprint")).update(value).digest("hex");
+// Fork: the first is stored. An answer stored before a change of the master key is recognised by one of the others.
+const sealedFingerprints = (value: string) => deriveLocalEncryptedInstanceSecretsForReading("native-runtime-response-fingerprint")
+  .map(secret => createHmac("sha256", secret).update(value).digest("hex"));
 /** The provider checks an answer against its own question before sending it. */
 const providerRejected = (error: unknown) => error instanceof HarnessRuntimeRequestResolutionError
   || (error instanceof Error && (error as { code?: unknown }).code === "invalid_resolution");
@@ -59,7 +60,8 @@ export async function enqueueNativeRuntimeResponse(db: Db, input: {
   assertNativeRuntimeRequestResolverAuthorized(input.request, input.actor);
   const key = requestKey(input.request.requestId);
   const submitted = JSON.stringify({ request: input.request, userId: input.actor.userId, resolution: input.resolution });
-  const fingerprint = crossProcess ? sealedFingerprint(submitted) : submitted;
+  const fingerprints = crossProcess ? sealedFingerprints(submitted) : [submitted];
+  const fingerprint = fingerprints[0]!;
   const sealedResolution = crossProcess ? createLocalEncryptedCipher("write").encrypt(JSON.stringify(input.resolution)) : undefined;
   return db.transaction(async tx => {
     await notifyNativeCommand(tx, DELIVERY_QUEUES.nativeRuntimeResponses, input.request.runId);
@@ -71,7 +73,7 @@ export async function enqueueNativeRuntimeResponse(db: Db, input: {
     const prior = existing[key];
     // The owner refused or the provider rejected it before sending: a new admission may answer again.
     if (prior && !(crossProcess && (prior.state === "denied" || prior.state === "rejected"))) {
-      if (prior.fingerprint !== fingerprint) throw conflict("A different response was already submitted for this runtime request.");
+      if (!fingerprints.includes(prior.fingerprint)) throw conflict("A different response was already submitted for this runtime request.");
       if (prior.state === "denied" || prior.state === "obsolete") throw conflict("This runtime request is no longer actionable.");
       return { commandId: prior.commandId };
     }
