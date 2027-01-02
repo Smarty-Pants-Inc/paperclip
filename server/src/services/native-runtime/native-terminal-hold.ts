@@ -175,7 +175,8 @@ async function explicitOpening(db: Db, binding: RunBinding): Promise<KeptPiCrash
 export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
   const { onlyEmptyStartsSince, stoppedOpeningFor } = await import("./unadmitted-opening.fork.js");
   const direct = await deliveredCrash(db, binding);
-  if (direct) return !direct.stoppedOpening || await onlyEmptyStartsSince(db, binding, direct.sourceRunId) ? direct : null;
+  if (direct) return !direct.stoppedOpening || await actsForSamePerson(db, binding, direct.sourceRunId)
+    && await onlyEmptyStartsSince(db, binding, direct.sourceRunId) ? direct : null;
   // A retry or a comment's run after a start without a sandbox has no delivery of its own. What counts is what happened since.
   return stoppedOpeningFor(db, binding);
 }

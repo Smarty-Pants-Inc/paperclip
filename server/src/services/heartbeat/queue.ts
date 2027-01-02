@@ -1,6 +1,6 @@
 import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
-import { nobodyAsksForNew, somebodyAsksForNew } from "../native-runtime/last-saved-turn-pin.fork.js";
+import { FRESH_BY_SERVER, nobodyAsksForNew, somebodyAsksForNew } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { pendingSteeredWakeReleases, steeredReleaseHoldsChat } from "../pending-steered-wake-release.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
@@ -6220,6 +6220,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
           delete enrichedContextSnapshot.requireSameSession;
+          // Fork: only the server's own wake, or one it saved, can say that nobody asked for the new conversation.
+          if (opts.requestedByActorType !== "system" && !executionWaitRequestId) delete enrichedContextSnapshot[FRESH_BY_SERVER];
           delete enrichedContextSnapshot.preTurnRetrySession;
           delete enrichedContextSnapshot.settledDependencyDecision;
           delete enrichedContextSnapshot.savedPersonDecision;

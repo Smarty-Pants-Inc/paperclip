@@ -3,7 +3,7 @@
 import { dirname, join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
@@ -41,7 +41,9 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
     { where: "task", next: "comment by other person, save lost" },
     { where: "task", next: "comment with edit" }, { where: "task", next: "comment with edit, save lost" },
     { where: "task", next: "comment in long wait" }, { where: "task", next: "comment in long wait, save lost" },
-    { where: "task", next: "comment, worker away" }, { where: "task", next: "comment, worker away, save lost" }, { where: "task", next: "long wait, no comment" });
+    { where: "task", next: "comment, worker away" }, { where: "task", next: "comment, worker away, save lost" }, { where: "task", next: "long wait, no comment" },
+    { where: "task", next: "started by hand" }, { where: "task", next: "started by hand, save lost" }, { where: "task", next: "started by hand, asked for new" },
+    { where: "task", next: "person changed at allocation" });
   cases.push({ where: "task", next: "comment, check saved" }, { where: "task", next: "comment, check saved, save lost" },
     { where: "task", next: "comment, check saved, two comments" });
   // None of these moves the saved pointer or the task's checkout. Each must still end at the board.
@@ -146,12 +148,18 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         expect(t.boxes.size).toBe(1);
         return;
       }
-      const lateFailure = next === "save lost before message" || next === "save lost at allocation" || next === "work at allocation";
+      const lateFailure = next === "save lost before message" || next === "save lost at allocation" || next === "work at allocation" || next === "person changed at allocation";
       let changed = false;
       const invalidate = async () => {
         if (next === "work at allocation") await db.update(heartbeatRuns).set({
           resultJson: sql`${heartbeatRuns.resultJson} || '{"firstTurnDispatchCommitted":true}'::jsonb`,
         }).where(eq(heartbeatRuns.id, fallen.id));
+        else if (next === "person changed at allocation") {
+          const other = `other-${randomUUID()}`;
+          await db.insert(authUsers).values({ id: other, name: "Other", email: `${other}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+          await db.insert(companyMemberships).values({ companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
+          await db.update(heartbeatRuns).set({ responsibleUserId: other }).where(inArray(heartbeatRuns.id, [first!.id, fallen.id, refused.id]));
+        }
         else await db.update(nativeHarnessBackups).set({ status: "superseded" }).where(eq(nativeHarnessBackups.runId, first!.id));
         changed = true;
       };
@@ -163,7 +171,7 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
           if (method === "environmentAcquireLease" && !changed) await invalidate();
         };
       }
-      const comment = next.startsWith("comment") || next === "retry stopped, comment" || next === "long wait, no comment", timeout = comment || next.startsWith("allocation timeout");
+      const comment = next.startsWith("comment") || next === "retry stopped, comment" || next === "long wait, no comment", byHand = next.startsWith("started by hand"), timeout = comment || byHand || next.startsWith("allocation timeout");
       const failures = next.startsWith("allocation timeout twice") ? 2 : timeout ? 1 : 0;
       const withdrawn = next.startsWith("allocation timeout then") || next.endsWith("wake cancelled")
         || comment && /save lost|work recorded|attempt/.test(next);
@@ -210,7 +218,7 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
           }
         };
       }
-      if (next === "message" || lateFailure || next.endsWith("with message") || next.endsWith("wake cancelled")) await say("And May.");
+      if (next === "message" || lateFailure && next !== "person changed at allocation" || next.endsWith("with message") || next.endsWith("wake cancelled")) await say("And May.");
 
       await expect.poll(async () => {
         await files();
@@ -244,6 +252,26 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         if (next.endsWith("wake cancelled") && attempt === 2) await db.update(agentWakeupRequests)
           .set({ status: "cancelled", error: "scheduled_retry_superseded" }).where(eq(agentWakeupRequests.id, empty.wakeupRequestId!));
         if (next === "allocation timeout, late message") await say("And May.");
+        if (byHand) {
+          // The retry is gone and nothing took its place. Somebody starts the agent on the task.
+          await request(api).patch(`/api/issues/${issueId}`).send({ executionPolicy: {
+            monitor: { nextCheckAt: new Date(Date.now() + 86_400_000).toISOString(), notes: "Look again", scheduledBy: "board" } } });
+          await heartbeat.cancelRun(rows[3 + attempt]!.id, "Withdrawn", { expectedStatus: "scheduled_retry", errorCode: "scheduled_retry_superseded" });
+          if (next.endsWith("save lost")) await loseSave();
+          const fresh = next.endsWith("asked for new") ? { forceFreshSession: true } : {};
+          await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", requestedByActorType: "user", requestedByActorId: owner,
+            payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, ...fresh } });
+          const last = (await t.drain()).at(-1)!, turns = await t.turns();
+          if (next.endsWith("save lost")) {
+            expect(last.errorCode).toBe("native_checkpoint_resume_refused");
+            expect(turns).toHaveLength(1);
+          } else {
+            expect(last.status, last.error ?? "by hand").toBe("succeeded");
+            expect(turns.map(turn => turn.before)).toEqual([0, next.endsWith("asked for new") ? 0 : 1]);
+            expect(turns[1]!.thread === turns[0]!.thread).toBe(!next.endsWith("asked for new"));
+          }
+          return;
+        }
         if (comment) {
           if (next.includes("check saved")) expect((await request(api).patch(`/api/issues/${issueId}`).send({ executionPolicy: {
             monitor: { nextCheckAt: new Date(Date.now() + 86_400_000).toISOString(), notes: "Look again", scheduledBy: "board" } } })).status).toBe(200);
