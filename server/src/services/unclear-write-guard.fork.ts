@@ -6,7 +6,8 @@
  * whether it goes out, whichever way the call came in. The call's row says how far it got (`policyExplanation.connectedWrite`):
  *
  * - `not_run`: saved with the call. It has not been sent.
- * - `unknown`: saved right before it is sent. From here on no failure makes it `not_run` again.
+ * - `unknown`: saved right before it is sent. From here on no failure makes it `not_run` again, but for one: the server itself says
+ *   that the session had ended. MCP forbids it to run such a request.
  * - `answered`: the app itself said no, or asked for something first. Only its own readable answer gets here.
  * - `looked`: a later run has looked in the app and has sent the call again.
  *
@@ -146,8 +147,20 @@ export function appAnsweredNo(reasonCode: string, rpcCode?: unknown): boolean {
   return ANSWERED_CODES.includes(reasonCode) || (reasonCode === "remote_mcp_error" && REFUSED_BY_PROTOCOL.includes(Number(rpcCode)));
 }
 
+/** Does a 404 name the ended session? An app may also pass on a "not found" of its own, after it did part of the work. */
+export function saysSessionEnded(body: string): boolean {
+  let error: unknown;
+  try { error = (JSON.parse(body) as { error?: unknown } | null)?.error; } catch { return false; }
+  const text = typeof error === "object" ? (error as { message?: unknown } | null)?.message : error;
+  return typeof text === "string" && /^(?:not found: )?(?:mcp )?session(?: id)? (?:(?:is |was )?(?:not found|unknown|invalid|expired|terminated)|has expired|has been terminated|does not exist)\.?$/i.test(text.trim());
+}
+
 /** Saves that answer. If that fails the call stays `unknown`, and the next run looks first. */
-export async function saveAppAnsweredNo(db: Db, companyId: string, invocationId: string): Promise<void> {
-  await db.update(calls).set({ policyExplanation: setMark("answered") })
+export const saveAppAnsweredNo = (db: Db, companyId: string, invocationId: string) => settle(db, companyId, invocationId, "answered");
+/** The server said that the session had ended. */
+export const saveNotRun = (db: Db, companyId: string, invocationId: string) => settle(db, companyId, invocationId, "not_run");
+
+async function settle(db: Db, companyId: string, invocationId: string, as: "answered" | "not_run"): Promise<void> {
+  await db.update(calls).set({ policyExplanation: setMark(as) })
     .where(and(eq(calls.companyId, companyId), eq(calls.id, invocationId), sql`${mark()} = 'unknown'`)).catch(() => undefined);
 }

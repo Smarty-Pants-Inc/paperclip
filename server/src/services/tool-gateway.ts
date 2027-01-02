@@ -244,7 +244,7 @@ import { RAILWAY_SSH_SECRET_PATH, runRailwaySshCommand } from "./railway-ssh.js"
 import { saveMcpNegotiation } from "./tool-access/mcp-protocol-config.js";
 import { hasMcpUploadTargets, mcpFileCallNeverRan, mcpFileCallNotRepeatedMessage, mcpFileHandles, McpFileUploadError, mcpPublicPaths, mcpUploadSecrets, prepareMcpFileCall, readMcpUploadRequest, sendMcpFiles, unopenedMcpFiles, withoutMcpUploadSecrets, type McpFileTransferRecord, type McpPreparedFileCall } from "./mcp-file-uploads.js";
 import { heldMcpFileCall, mcpFileCallConflict, releaseUnsentFileKey, transitionMcpFileAction } from "./mcp-file-call-guard.js";
-import { appAnsweredNo, beforeWrite, isGuardedWrite, saveAppAnsweredNo, UNCLEAR_WRITE_HELD, unclearWriteHeld, UNSENT_WRITE } from "./unclear-write-guard.fork.js";
+import { appAnsweredNo, beforeWrite, isGuardedWrite, saveAppAnsweredNo, saveNotRun, saysSessionEnded, UNCLEAR_WRITE_HELD, unclearWriteHeld, UNSENT_WRITE } from "./unclear-write-guard.fork.js";
 import { changedMcpFile, watchMcpFileRun, mcpTaskFileOpener, type RunWorkspaceFileOpener } from "./mcp-task-files.js";
 import {
   initializeMcpHttpSession,
@@ -10401,7 +10401,7 @@ export function createToolGatewayService(
     )).limit(1);
     if (!entry) return null;
     return (await executeRemoteHttpTool(session, { ...tool, catalogEntryId: entry.id }, parameters, ms, invocationId, callerHeaders, false,
-      { run: signals.run, caller: signals.caller })).result;
+      { run: signals.run, caller: signals.caller, readsFirst: true })).result;
   }
 
   /** Fork: the actions with which this agent can look in an app, by name. */
@@ -10420,8 +10420,8 @@ export function createToolGatewayService(
    * Fork: what a call passes before its first request that can carry a write out. A read passes freely. `stopped` keeps the refusal,
    * because an app's own client may wrap it in an error of its own, and the agent has to read why its call was held.
    */
-  function writeBoundary(session: ToolGatewaySession, tool: ToolGatewayDescriptor, invocationId: string, goesOn = false) {
-    let passed = tool.risk === "read" || !tool.connectionId;
+  function writeBoundary(session: ToolGatewaySession, tool: ToolGatewayDescriptor, invocationId: string, { goesOn = false, readsFirst = false } = {}) {
+    let passed = readsFirst || tool.risk === "read" || !tool.connectionId;
     const pass: { (): Promise<void>; stopped?: ToolGatewayHttpError } = async () => {
       if (passed) return;
       const stopped = await beforeWrite(db, session.companyId, invocationId, { goesOn, readActions: () => readActionsFor(session, tool.connectionId!) });
@@ -10441,10 +10441,11 @@ export function createToolGatewayService(
     useDefaultTimeout = false,
     /** `run` aborts when the run is stopped (the task is cancelled); `caller` when the caller leaves (it is kept). */
     taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null; files?: OpenedMcpFiles; approval?: { fingerprint: unknown };
-      /** Fork: the app had asked something, and this call carries the answer. */ goesOn?: boolean } = {},
+      /** Fork: the app had asked something, and this call carries the answer. */ goesOn?: boolean;
+      /** Fork: a read that Paperclip makes before the write itself, under the write's own row. */ readsFirst?: boolean } = {},
   ): Promise<RemoteHttpExecutionResult> {
     // Fork: passed once, right before the first request that can carry a write out (unclear-write-guard.fork.ts).
-    const beforeSend = writeBoundary(session, tool, invocationId, taskSignals.goesOn);
+    const beforeSend = writeBoundary(session, tool, invocationId, taskSignals);
     /** For an app with an HTTP interface of its own: a request that only reads carries nothing out. */
     const sendRest = async (url: string, init: RequestInit, fetchOptions = remoteHttpFetchOptions()) => {
       const guard = ["GET", "HEAD"].includes((init.method ?? "GET").toUpperCase()) ? undefined : beforeSend;
@@ -11284,6 +11285,7 @@ export function createToolGatewayService(
         if (response.status === 401 || response.status === 403) {
           await markCallHealth("error", "Remote MCP server returned an HTTP error.");
         }
+        if (sessionExpired && saysSessionEnded(body)) await saveNotRun(db, session.companyId, invocationId);
         throw new ToolGatewayHttpError(
           502,
           sessionExpired ? "Remote MCP session expired. Retry the action explicitly to start a new session." : "Remote MCP server returned an HTTP error",

@@ -29,9 +29,9 @@ import { toolAccessService } from "../services/tool-access.js";
 import { commitToolActionReview } from "../services/tool-action-review.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 
-/** What the app does with a post. All but `refused`, `no session`, `says no` and `bad arguments` carry it out first. */
+/** What the app does with a post. All but `refused`, `no session`, `session ended`, `says no` and `bad arguments` carry it out first. */
 type Answer = "ok" | "cut" | "silence" | "http 401" | "http 404" | "http 500" | "broken json" | "internal error" | "withheld"
-  | "says no" | "bad arguments" | "no session";
+  | "says no" | "bad arguments" | "no session" | "session ended";
 
 /** An app on loopback with one action that posts and one that lists the posts. */
 async function startApp() {
@@ -61,6 +61,7 @@ async function startApp() {
       if (rpc.params!.name === "list_posts") return result(JSON.stringify(posts));
       if (answer === "says no") return result("The text is too long.", true);
       if (answer === "bad arguments") return json(res, 200, { jsonrpc: "2.0", id: rpc.id, error: { code: -32602, message: "Unknown channel" } });
+      if (answer === "session ended") return json(res, 404, { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Session not found" } });
       posts.push(rpc.params!.arguments.text);
       await state.onPost?.();
       if (answer === "silence") return;
@@ -196,7 +197,7 @@ suite("a write without a clear answer, and the agent's later runs", () => {
   const HELD = /NOT sent.*may have gone through/s;
   const unclear = ["cut", "http 401", "http 404", "http 500", "broken json", "internal error", "withheld"] as const;
   const clear = ["ok", "says no", "bad arguments"] as const;
-  const neverRan = ["refused", "no session"] as const;
+  const neverRan = ["refused", "no session", "session ended"] as const;
   type First = Answer | "refused";
   /** The first run posts, and the app does `answer`. After that the app works again. */
   async function first(t: Awaited<ReturnType<typeof task>>, answer: First, send: (run: Awaited<ReturnType<typeof t.run>>) => Promise<string>) {

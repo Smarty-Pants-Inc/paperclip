@@ -597,6 +597,10 @@ const support = await getEmbeddedPostgresTestSupport();
     // Not spent and not held: the next call sends it again.
     expect((await ctx.rounds())[0]).toMatchObject({ status: "waiting", claimedUntil: null });
     await ctx.nextRun();
+    // Fork: an HTTP 500 to the answer does not say whether the app went on with it, so a later run looks first. This app has
+    // no action that reads: a person's word on the task is the look (unclear-write-guard.fork.ts).
+    expect(await ctx.call("create_ticket").catch((error) => error)).toMatchObject({ reasonCode: "earlier_write_unconfirmed" });
+    await db.insert(activityLog).values({ companyId: ctx.org.id, actorType: "user", actorId: "a-person", action: "issue.comment_added", entityType: "issue", entityId: ctx.issue.id });
     expect(await ctx.call("create_ticket")).toMatchObject({ status: "completed", result: { content: 'answer: {"action":"accept","content":{"team":"ops"}}' } });
     expect((await ctx.rounds())[0]).toMatchObject({ status: "sent" });
   });
@@ -647,7 +651,10 @@ const support = await getEmbeddedPostgresTestSupport();
       first("create_ticket", { ref: "race" }).catch((error) => error),
       second("create_ticket", { ref: "race" }).catch((error) => error),
     ]);
-    for (const result of results) expect(result).toMatchObject({ reasonCode: "elicitation_required" });
+    // Fork: only one of two runs may have the same write under way. The other is told to wait, and then finds the same card.
+    expect(results.map((result) => result.reasonCode).sort()).toEqual(["earlier_write_unconfirmed", "elicitation_required"]);
+    const waiting = results[0].reasonCode === "earlier_write_unconfirmed" ? first : second;
+    expect(await waiting("create_ticket", { ref: "race" }).catch((error) => error)).toMatchObject({ reasonCode: "elicitation_required" });
     expect(await ctx.cards()).toHaveLength(1);
     expect((await ctx.rounds()).filter((round) => round.status === "waiting")).toHaveLength(1);
   });
