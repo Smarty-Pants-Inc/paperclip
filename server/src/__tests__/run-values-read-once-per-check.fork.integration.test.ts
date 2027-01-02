@@ -1,6 +1,6 @@
 // test-budget:allow-standalone-db: counts a tool call's statements, and registers a value between two of them with a trigger.
 import { randomUUID } from "node:crypto";
-import { connectionGrants, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, toolInvocations } from "@paperclipai/db";
+import { connectionGrants, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, toolActionRequests, toolInvocations, toolPolicies } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -75,12 +75,17 @@ describe.skipIf(!support.supported)("the run's secret values in one tool call", 
   async function registerRightAfterTheInvocation(target: { companyId: string; agentId: string; runId: string }, kind: typeof kinds[number], value: string) {
     const [other] = await db.insert(heartbeatRuns).values({ companyId: target.companyId, agentId: target.agentId, status: "succeeded", contextSnapshot: {} }).returning();
     await registers[kind](target.companyId, other!.id, value);
+    await rightAfterTheInvocation(target.runId, `(select jsonb_build_object('${keys[kind]}', context_snapshot -> '${keys[kind]}') from heartbeat_runs where id = '${other!.id}')`);
+  }
+
+  /** Adds `context` (SQL) to the run's saved context as the call's invocation is inserted. */
+  async function rightAfterTheInvocation(runId: string, context: string) {
     await db.execute(sql.raw(`create or replace function register_late() returns trigger language plpgsql as $$ begin
-      update heartbeat_runs set context_snapshot = context_snapshot || (select jsonb_build_object('${keys[kind]}', context_snapshot -> '${keys[kind]}')
-        from heartbeat_runs where id = '${other!.id}') where id = '${target.runId}';
+      update heartbeat_runs set context_snapshot = context_snapshot || ${context} where id = '${runId}';
       return new; end $$`));
     await db.execute(sql`create trigger register_late after insert on tool_invocations for each row execute function register_late()`);
   }
+  const unreadable = JSON.stringify({ paperclipOutputSecretRedactions: [{ fingerprintSha256: "0".repeat(64), material: { scheme: "unreadable" } }] });
 
   it("reads the run's values once for each text it writes, within 50 statements", async () => {
     const { recorder, call } = await setup();
@@ -94,6 +99,8 @@ describe.skipIf(!support.supported)("the run's secret values in one tool call", 
     expect(reads[1]).toBe(audited! - 1);
     expect(reads[2]).toBeGreaterThan(audited!);
     expect(reads[2]).toBeLessThan(finished!);
+    // The tool answered at once: there is no provider task to mark as delivered.
+    expect(at(/"tool_mcp_tasks"/)).toEqual([]);
     expect(recorder.statements.length).toBeLessThanOrEqual(50);
   });
 
@@ -116,6 +123,21 @@ describe.skipIf(!support.supported)("the run's secret values in one tool call", 
     for (const [table, rows] of Object.entries(await target.records())) expect(rows.filter(row => row.includes(value)), table).toEqual([]);
   });
 
+  it.each(kinds)("masks %s registered between two reads on the approval card", async (kind) => {
+    const target = await setup();
+    await db.insert(toolPolicies).values({ companyId: target.companyId, name: "Ask first", policyType: "require_approval", selectors: {}, priority: 1 });
+    const value = `made-up-card-${randomUUID()}`;
+    await registerRightAfterTheInvocation(target, kind, value);
+    await expect(target.call(`use ${value} now`)).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, target.companyId));
+    expect((await target.invocation(request!.invocationId)).argumentsSummary?.summary).toContain(value);
+    expect(request!.canonicalArgumentsSummary?.summary).toContain("use ");
+    expect(JSON.stringify(request)).not.toContain(value);
+    const cards = await db.execute<{ row: string }>(sql`select to_jsonb(t)::text as row from issue_thread_interactions t where company_id = ${target.companyId}`);
+    expect(cards.length).toBeGreaterThan(0);
+    expect(JSON.stringify([...cards])).not.toContain(value);
+  });
+
   it.each(kinds)("masks %s registered while the tool runs in the stored result", async (kind) => {
     const { companyId, runId, call, records, invocation } = await setup();
     const value = `made-up-during-${randomUUID()}`;
@@ -130,8 +152,7 @@ describe.skipIf(!support.supported)("the run's secret values in one tool call", 
 
   it("withholds every text when the run's values cannot be read", async () => {
     const { runId, call, records, invocation } = await setup();
-    await db.execute(sql`update heartbeat_runs set context_snapshot = context_snapshot || ${JSON.stringify({
-      paperclipOutputSecretRedactions: [{ fingerprintSha256: "0".repeat(64), material: { scheme: "unreadable" } }] })}::jsonb where id = ${runId}`);
+    await db.execute(sql`update heartbeat_runs set context_snapshot = context_snapshot || ${unreadable}::jsonb where id = ${runId}`);
     answer = async () => "made-up answer text";
     const { invocationId } = await call("made-up argument text");
     const stored = await invocation(invocationId);
@@ -140,5 +161,13 @@ describe.skipIf(!support.supported)("the run's secret values in one tool call", 
       expect(JSON.stringify(stored)).not.toContain(text);
       expect(JSON.stringify(await records())).not.toContain(text);
     }
+  });
+
+  it("withholds what is written after the values stop being readable between two reads", async () => {
+    const { runId, call, records, invocation } = await setup();
+    await rightAfterTheInvocation(runId, `'${unreadable}'::jsonb`);
+    const { invocationId } = await call("made-up argument text");
+    expect((await invocation(invocationId)).argumentsSummary?.summary).toContain("made-up argument text");
+    expect(JSON.stringify(await records())).not.toContain("made-up argument text");
   });
 });

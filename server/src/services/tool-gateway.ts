@@ -16522,6 +16522,8 @@ export function createToolGatewayService(
       let retryingMcpTaskRecordId: string | null = null;
       let effectiveParameters: unknown = requestedParameters;
       let effectiveArgumentsSummary: ReturnType<typeof summarizeToolValue>;
+      /** This call recorded its own invocation, so no earlier attempt can have left a provider task under it. */
+      let firstAttempt = false;
 
       if (session.runId && session.issueId && tool.connectionId && tool.risk !== "read") {
         const unresolved = await unresolvedRecoveryToolInvocation(db, {
@@ -17028,6 +17030,7 @@ export function createToolGatewayService(
         await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context, (mask) => { runMask = mask; });
         const argumentValidation = argumentCheck.masked(runMask ?? await runValuesSummaryMask(session));
         invocationId = recorded.invocation.id;
+        firstAttempt = !recorded.replayed;
         effectiveArgumentsSummary = argumentValidation.forEvents(recorded.invocation);
         if (recorded.replayed && input.runTarget) {
           if (!accessDecision.allowed) {
@@ -17339,7 +17342,8 @@ export function createToolGatewayService(
           })
           .where(eq(toolInvocations.id, invocationId));
         // A provider task's result is now recorded; only now is it delivered.
-        await markMcpTaskDelivered(session.companyId, invocationId);
+        // waitForMcpTask notes the task on the execution: a first attempt without one has none to mark.
+        if (!firstAttempt || connectedMcpExecution?.execution?.task) await markMcpTaskDelivered(session.companyId, invocationId);
         if (input.approvedActionRequestId) {
           const actionRequestId = input.approvedActionRequestId;
           const [executedRequest] = await writeToolReviewChange(db, session.companyId, tx => tx
