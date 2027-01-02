@@ -4,7 +4,7 @@
 import { existsSync } from "node:fs";
 import { eq, ne } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { environmentRunnerIngressErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginEnvironmentRunnerIngressError } from "@paperclipai/plugin-sdk";
 import { agents, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/cut-line-refusing-sandbox-provider.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -27,7 +27,7 @@ describeEmbeddedPostgres("a start whose way to the Runner is refused", () => {
   afterEach(async () => { await t?.close(); });
 
   /** One good turn, closed and saved; the sandbox sleeps. Once the next start has put the Runner's state aside, the first `times` askings are refused. */
-  async function asleep(times: number) {
+  async function asleep(times: number, refusal: { takesMs?: number; httpStatus?: number } = {}) {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id))).some(b => b.status === "current"), { timeout: 30_000 }).toBe(true);
@@ -39,7 +39,9 @@ describeEmbeddedPostgres("a start whose way to the Runner is refused", () => {
       if (method !== "environmentRunnerIngressEndpoint" || !state) return;
       if (asked.push(Date.now()) > times) return;
       expect(existsSync(state), "the good state lies aside").toBe(false);
-      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat Pi history staging requires private Boat file PUT to preserve the pre-created 0600 file" });
+      if (refusal.takesMs) await new Promise(resolve => setTimeout(resolve, refusal.takesMs));
+      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat Pi history staging requires private Boat file PUT to preserve the pre-created 0600 file",
+        ...(refusal.httpStatus ? { data: environmentRunnerIngressErrorData(new PluginEnvironmentRunnerIngressError({ phase: "private_preview", httpStatus: refusal.httpStatus })) } : {}) });
     };
     return first!;
   }
@@ -74,6 +76,19 @@ describeEmbeddedPostgres("a start whose way to the Runner is refused", () => {
     expect(tries, "seconds from each try's first asking").toEqual([[0, 2, 7], [0, 2, 7], [0, 2, 7]]);
     expect(asked).toHaveLength(9);
     expect(t.launches.length - launched, "Runners started").toBe(0);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 180_000);
+
+  // One try of the run each. What the later tries do stands in the case before.
+  boxIt.each([
+    ["a provider that takes 20 seconds to refuse is asked twice: no asking begins after 30 seconds", { takesMs: 20_000 }, [0, 22]],
+    ["a refused sign-in is not asked again", { httpStatus: 403 }, [0]],
+    ["an HTTP 502 is asked again", { httpStatus: 502 }, [0, 2, 7]],
+  ] as const)("%s", async (_name, refusal, seconds) => {
+    await asleep(Infinity, refusal);
+    await t.say(WORDS);
+    await t.drain();
+    expect(asked.map(at => Math.round((at - asked[0]!) / 1_000))).toEqual(seconds);
     expect(await t.heard(WORDS)).toBe(0);
   }, 180_000);
 });
