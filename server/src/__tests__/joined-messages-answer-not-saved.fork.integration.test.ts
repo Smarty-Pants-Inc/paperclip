@@ -404,6 +404,32 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     expect(await turn.done(), "each once, and none before one he wrote earlier").toEqual(expected);
   }, 60_000);
 
+  // He writes on just as the turn ends: PEAS and LEEKS are acknowledged, but never go in. So its reply is about what opened it, and that isn't asked again.
+  it.each([["his message", "the result's summary"], ["his message", "a final"], ["the answer to a question", "the result's summary"], ["the answer to a question", "a final"]])(
+    "a turn that %s opened replies with %s, and what joined it never went in: only that comes back", async (opened, reply) => {
+      const turn = await turnEnded("succeeded", { openingUnanswered: true, justNow: true, unread: "all" }), { companyId, agentId, issueId, runId, names } = turn;
+      if (opened !== "his message") await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", interactionId: randomUUID(),
+        interactionStatus: "answered", carriedQuestionCommentIds: [names.get("beans")!], conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, runId));
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started", sourceEventId: runId + ":1", payload: { prpEvent: { turnId: "turn-1" } } });
+      if (reply === "a final") await turn.saves([]);
+      else {
+        const [saved] = await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId, createdByRunId: runId, body: "Beans go north." }).returning();
+        await recordRunPresentationDecision(db, { companyId, runId, issueId, decision: { chosenSource: "semantic_result_summary", commentAction: "create", commentId: saved!.id, sourceEventId: null } as never });
+      }
+      await turn.ownEnd(); await turn.pass();
+      expect(await turn.done()).toEqual(["peas", "leeks", "roses"]);
+    }, 60_000);
+
+  it("the recovery of a broken turn names its message as carried, too, but no card's answer did: the chat doesn't wait for it, and it isn't asked again", async () => {
+    const turn = await turnEnded("succeeded", { openingUnanswered: true, justNow: true }), { companyId, agentId, issueId, runId, names } = turn, beans = names.get("beans")!;
+    await db.delete(issueComments).where(and(eq(issueComments.issueId, issueId), sql`${issueComments.body} in ('peas', 'leeks')`));
+    await db.update(heartbeatRuns).set({ resultJson: {}, contextSnapshot: { issueId, taskId: issueId, wakeCommentId: beans, wakeCommentIds: [beans], carriedQuestionCommentIds: [beans],
+      conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started", sourceEventId: runId + ":1", payload: { prpEvent: { turnId: "turn-1" } } });
+    await turn.otherServerPasses(); await turn.pass();
+    expect(await turn.done()).toEqual(["roses"]);
+  }, 60_000);
+
   // BEANS and PEAS opened the turn together, nothing joined it, and it asked about PEAS. The person puts the question away.
   it.each([
     ["while it works; one answer for both", "before the end", "saves", ["roses"]],

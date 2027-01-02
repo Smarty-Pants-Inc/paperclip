@@ -157,12 +157,14 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and (case
               -- The run's later presentation or receipts can be for the steer alone. Keep the opening's
               -- own reply from before the first ACK, unless that reply has its own exact attribution.
-              when answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+              when ${openedRun}
                 and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id
-                and (reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
+                -- What an answer carried into the run is credited only with the reply it presents, not with a note it posted on the way.
+                and ((answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+                    and reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
                   from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
                     then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
-                  where ack.value->>'status' = 'acknowledged')
+                  where ack.value->>'status' = 'acknowledged'))
                   -- A presented final is saved when the run ends, after any ACK. By the run's own events, the final
                   -- it presents was written before any steered message entered the turn: the opening's own reply.
                   or (answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'final_agent_message'
@@ -180,7 +182,18 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                             and entered.seq < final_event.seq and entered.event_type = 'item.started'
                             and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
                             and steered.value->>'status' = 'acknowledged'
-                            and entered.payload#>>'{prpEvent,itemId}' like '%:input:' || steered.key))))
+                            and entered.payload#>>'{prpEvent,itemId}' like '%:input:' || steered.key)))
+                  -- Without a final, a turn that ended well presents its result's summary. If nothing that joined ever
+                  -- went into the turn, that, too, is the opening's own reply.
+                  or (answer_run.status = 'succeeded'
+                    and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
+                    and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
+                    and not exists (select 1 from heartbeat_run_events entered
+                      cross join lateral jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                        then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) steered
+                      where entered.company_id = answer_run.company_id and entered.run_id = answer_run.id and entered.event_type = 'item.started'
+                        and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage' and steered.value->>'status' = 'acknowledged'
+                        and entered.payload#>>'{prpEvent,itemId}' like '%:input:' || steered.key)))
                 and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
                     then answer_run.result_json->'continuousReplies' else '{}'::jsonb end) receipt
                   where receipt.value->>'commentId' = reply.id::text) then true
@@ -286,6 +299,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
     inbound: sql<boolean>`exists (select 1 from agent_wakeup_requests w where w.id = ${heartbeatRuns.wakeupRequestId}
       and w.company_id = ${heartbeatRuns.companyId} and w.idempotency_key like 'chat-inbound:%')`,
     carried: sql<unknown>`${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'`,
+    byAnswer: sql<boolean>`${heartbeatRuns.contextSnapshot}->>'interactionId' is not null`,
     closedCardId: closedOpeningCard,
     joined: sql<boolean>`coalesce(jsonb_path_exists(${heartbeatRuns.resultJson}, '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")'), false)` })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
@@ -315,7 +329,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
   // All of them, also what a card's answer carried into this turn beside its own message: nothing else owns those.
   // Nothing joined the turn: what a card's answer had carried into it still comes back, once, as the next turn carries nothing. A turn that broke has its
   // own retry. A card holds the whole opening while it waits. Once it's closed, whatever closed it, the opening comes back (closedAgainSql is the brake).
-  const comesBack = row.joined || (!row.broke && (row.closedCardId !== null || (Array.isArray(row.carried) && row.carried.length > 0)));
+  const comesBack = row.joined || (!row.broke && (row.closedCardId !== null || (row.byAnswer && Array.isArray(row.carried) && row.carried.length > 0)));
   return commentId ? { issueId: row.issueId, userId: row.userId, inbound: row.inbound, commentId, commentIds, comesBack, closedCardId: row.closedCardId, broke: row.broke } : null;
 }
 
