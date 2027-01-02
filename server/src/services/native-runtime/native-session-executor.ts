@@ -665,6 +665,14 @@ class NativeResultPendingFinalizationError extends Error {
   }
 }
 
+async function nativeRunFailedForGood(db: Db, binding: { companyId: string; runId: string }): Promise<boolean> {
+  const [failed] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+    eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId))).where(and(
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.status, "failed"),
+    eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.resultId))).limit(1);
+  return failed !== undefined;
+}
+
 export class NativeCancellationPendingRecoveryError extends Error {
   /** Fork: the coordinator claim under which this executor ended (stopped-before-runner.fork.ts). */
   claim?: { leaseOwner: string; attempt: number; waitedForSave?: true };
@@ -16763,7 +16771,11 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       await deferNativeControllerRecovery(input.db, { ...input.execution.binding,
         leaseOwner: input.leaseOwner, retryAt: error.retryAt, waitingForOwner: error.owner });
     }
-    if (!(error instanceof NativeRunnerOwnershipUnverifiedError) && !(error instanceof NativeStartupCleanupPendingError) && startup.stopRequested && (startup.startStop?.signal.aborted ||
+    // Fork: the run had failed for good, and was saved so, before this Stop reached it. Reported as stopped, nobody would carry its end
+    // through: a cancellation ends only a run that still goes on. As the failure it is, it gives back the messages that it carried.
+    const fellFirst = startup.stopRequested && !(error instanceof NativeCancellationPendingRecoveryError)
+      && await nativeRunFailedForGood(input.db, input.execution.binding).catch(() => false);
+    if (!fellFirst && !(error instanceof NativeRunnerOwnershipUnverifiedError) && !(error instanceof NativeStartupCleanupPendingError) && startup.stopRequested && (startup.startStop?.signal.aborted ||
         startup.executionContext?.signal.reason instanceof Error && startup.executionContext.signal.reason.message === "native_session_cancelled")) {
       // Fork: the Stop ended Pi's start before there was a session, so no turn of this run was ever sent. Without the driver's word
       // that the Runner left its state in order, the next message must not open the conversation from it.
