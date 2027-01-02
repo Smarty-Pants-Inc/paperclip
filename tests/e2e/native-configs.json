@@ -58,7 +58,7 @@
     {
       "config": "playwright-pinned-navigation.config.ts",
       "mode": "strict",
-      "journeys": true, "seconds": 85
+      "seconds": 85
     },
     {
       "config": "playwright-sidebar-chat-filter.config.ts",
@@ -68,24 +68,25 @@
       "config": "playwright-steer-placement.config.ts",
       "mode": "strict",
       "native": true,
-      "journeys": true, "seconds": 290
+      "seconds": 290
     },
     {
       "config": "playwright-chat-messages-in-a-row.config.ts",
       "mode": "strict",
       "native": true,
-      "journeys": true, "seconds": 40
+      "seconds": 40
     },
     {
       "config": "playwright-reasoning-display.config.ts",
       "mode": "strict",
-      "journeys": true, "seconds": 140
+      "seconds": 140
     },
     {
       "config": "playwright-chat-report-takes-a-message.config.ts",
-      "mode": "report",
+      "mode": "strict",
       "native": true,
-      "reason": "new: it passes on its head and fails on its base in a local run, and has not run in the native CI job yet"
+      "reason": "new: it passes on its head and fails on its base in a local run, and has not run in the native CI job yet",
+      "journeys": true
     },
     {
       "config": "playwright-composer-stop.config.ts",
