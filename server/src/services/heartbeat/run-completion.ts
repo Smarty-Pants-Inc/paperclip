@@ -126,8 +126,8 @@ import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagno
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, waitingTurnPresentsAnswer } from "../native-runtime/native-governance.js";
-import { hasYieldedSemanticResult, readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
+import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, waitIsOver, waitingTurnPresentsAnswer } from "../native-runtime/native-governance.js";
+import { CLOSING_MESSAGE_ALREADY_POSTED, hasYieldedSemanticResult, readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
 import { nativeRunTurnStopRequested } from "../native-runtime/status-decision-committer.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
@@ -1273,6 +1273,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             finalizationPhase: persistedResultJson?.finalizationPhase,
             finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
           }));
+        const boardResponseTurnFinished = Boolean(issueId) && !isConversation(issueContext) && !externalChatPresentationContext && livenessRun.status === "succeeded"
+          && await measureRunPhase("response.resolve", () => boardResponseWaitPresentsAnswer({
+            db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
+            agentId: livenessRun.agentId,
+            finalizationPhase: persistedResultJson?.finalizationPhase,
+            finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
+          }));
+        const waited = waitingTurnFinished || boardResponseTurnFinished;
         const resolved = resolveHeartbeatRunResponse({
           resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
@@ -1283,22 +1291,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               finalizationPhase: persistedResultJson?.finalizationPhase,
               finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
             })),
-          boardResponseTurnFinished: Boolean(issueId) && !isConversation(issueContext) && !externalChatPresentationContext && livenessRun.status === "succeeded"
-            && await measureRunPhase("response.resolve", () => boardResponseWaitPresentsAnswer({
-              db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
-              agentId: livenessRun.agentId,
-              finalizationPhase: persistedResultJson?.finalizationPhase,
-              finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
-            })),
+          boardResponseTurnFinished,
           waitingTurnFinished,
-          finalTextAsSaved: waitingTurnFinished && finalAgentMessage && mayContainInventedHostLink(finalAgentMessage.text)
+          waitIsOver: waited && await measureRunPhase("response.resolve", () => waitIsOver({ db, companyId: livenessRun.companyId, issueId: issueId!,
+            finalizationReasonCode: persistedResultJson?.finalizationReasonCode, result: responseResultJson?.nativeResult })),
+          finalTextAsSaved: waited && finalAgentMessage && mayContainInventedHostLink(finalAgentMessage.text)
             ? relativizeInventedHostLinks(finalAgentMessage.text, { companyPrefix: issueRef?.identifier?.split("-")[0] ?? null, ownOrigin: instancePublicOrigin() }) : null,
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
             && (chatProseBesideCardEnabled() || (Boolean(finalAgentMessage) && Boolean(issueId)
               && await finalFollowsOwnCard(db, { companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id, finalSeq: finalAgentMessage!.seq }))),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
-          runComments: issueId && (existingRunComment || waitingTurnFinished) && finalAgentMessage && livenessRun.runtimeMode === "native"
+          runComments: issueId && (existingRunComment || waited) && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
               clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
               eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
@@ -1318,7 +1322,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             externalChatPresentationAuthorization ===
               CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         });
-        waitingAnswerChosen = waitingTurnFinished && resolved.decision.chosenSource === "final_agent_message";
+        waitingAnswerChosen = (waitingTurnFinished && resolved.decision.chosenSource === "final_agent_message")
+          || resolved.decision.reasonCodes.includes(CLOSING_MESSAGE_ALREADY_POSTED);
         let presentationDecision = resolved.decision;
         // Prose written before the card is shown beside it and is no reply: no completion report, no decision comment.
         const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;

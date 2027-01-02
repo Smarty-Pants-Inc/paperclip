@@ -4,7 +4,7 @@ import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { activeIssueInteractionCondition, governedActionPayloadSql, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import { columnPlaceholder, preparedStatement } from "../prepared-statements.js";
-import { directBoardWake, readNativeBoardResponseWaitOrigin } from "./native-board-response-wait.js";
+import { directBoardWake, readNativeBoardResponseWaitOrigin, serverWaitCardId } from "./native-board-response-wait.js";
 import type { NativeGovernanceGate } from "./status-arbiter.js";
 
 /** Cards that hold a task for access but leave the turn's written reply as its answer. */
@@ -259,6 +259,9 @@ export async function conversationTurnPresentsAnswer(input: {
   return input.finalizationPhase === "committed" && await conversationTurnAnswered(input);
 }
 
+/** Fork: a turn whose own card was answered before the turn had ended. That answer starts the next turn. */
+const CARD_ANSWERED_EARLY = "governance_response_continuation_queued";
+
 /**
  * Fork: whether a task's turn that ended waiting shows what its agent wrote at the end. A card that this turn didn't put up,
  * a blocker or an awaited message holds the task, but none of them presents that answer. Turns that a person's comment
@@ -267,9 +270,24 @@ export async function conversationTurnPresentsAnswer(input: {
 export async function waitingTurnPresentsAnswer(input: Parameters<typeof boardResponseWaitPresentsAnswer>[0]): Promise<boolean> {
   if (input.finalizationPhase !== "committed") return false;
   if (["governed_gate_pending", "response_wake_waiting_for_input", "durable_dependency_blocker_bound"].includes(String(input.finalizationReasonCode))) return true;
-  // The second one is a turn whose own card was answered before the turn had ended.
-  return ["governed_response_waiting", "governance_response_continuation_queued"].includes(String(input.finalizationReasonCode))
-    && !(await personAsked(input));
+  if (!["governed_response_waiting", CARD_ANSWERED_EARLY].includes(String(input.finalizationReasonCode))) return false;
+  // Once its card is answered, a person's turn shows its closing message like any other: the next turn has the answer, not this text.
+  return !(await personAsked(input)) || (input.finalizationReasonCode === CARD_ANSWERED_EARLY && await boardResponseWaitPresentsAnswer(input));
+}
+
+/**
+ * Fork: whether the summary of a waiting turn is out of date, because nobody has to answer any more. That's every summary of a turn whose
+ * card was answered early, and the server's own "Waiting for ..." once the card it names is no longer open. What the agent wrote at the
+ * end of its turn is never out of date.
+ */
+export async function waitIsOver(input: { db: Db; companyId: string; issueId: string; finalizationReasonCode: unknown; result: unknown }): Promise<boolean> {
+  if (input.finalizationReasonCode === CARD_ANSWERED_EARLY) return true;
+  const cardId = serverWaitCardId(input.result);
+  if (!cardId) return false;
+  const [open] = await input.db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId),
+    sql`${issueThreadInteractions.id}::text = ${cardId}`, eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
+  return !open;
 }
 
 /** Fork: whether a person's comment on the task started this very run. */
@@ -299,12 +317,13 @@ export async function boardResponseWaitPresentsAnswer(input: {
   if (
     input.finalizationReasonCode !== "board_response_waiting" &&
     input.finalizationReasonCode !== "board_response_wait_superseded" &&
-    input.finalizationReasonCode !== "governed_response_waiting"
+    input.finalizationReasonCode !== "governed_response_waiting" &&
+    input.finalizationReasonCode !== CARD_ANSWERED_EARLY
   ) {
     return false;
   }
   if (!(await conversationTurnAnswered(input))) return false;
-  if (input.finalizationReasonCode === "governed_response_waiting") {
+  if (["governed_response_waiting", CARD_ANSWERED_EARLY].includes(input.finalizationReasonCode)) {
     return Boolean(
       await readNativeBoardResponseWaitOrigin(input.db, {
         companyId: input.companyId,

@@ -519,6 +519,9 @@ function decision(
   };
 }
 
+/** Fork: the run's closing message already stands in one of its comments. The agent is never started again to write another. */
+export const CLOSING_MESSAGE_ALREADY_POSTED = "waiting_turn_comment_holds_closing_message";
+
 /** The text holds every line of `part`, as whole lines in order (spacing ignored). A short answer such as
  * "42" is not held by "Checking ticket 142": a part inside another word or line does not count. */
 function holdsWholeLines(text: string, part: string): boolean {
@@ -568,6 +571,8 @@ function chooseHeartbeatRunResponse(input: {
   runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null }> | null;
   /** A task's turn that itself ended waiting (`waitingTurnPresentsAnswer`), whose closing message is still its answer. */
   waitingTurnFinished?: boolean;
+  /** Nobody has to answer any more what this waiting turn's report waits for (`waitIsOver`): its summary is never posted. */
+  waitIsOver?: boolean;
   /** The closing message as `addComment` saves it, if that differs: it shortens a link on a made-up Paperclip host. */
   finalTextAsSaved?: string | null;
   externalChatResponseWakeSummaryAuthorized?: boolean;
@@ -697,7 +702,7 @@ function chooseHeartbeatRunResponse(input: {
       readCommentText(resultJson.summary) ??
       readCommentText(resultJson.result) ??
       readCommentText(resultJson.message);
-    if (allowCompatibility && legacyText && !NARRATION_OPENERS.test(legacyText.trimStart())) {
+    if (allowCompatibility && !input.waitIsOver && legacyText && !NARRATION_OPENERS.test(legacyText.trimStart())) {
       return {
         text: legacyText,
         decision: decision("adapter_final_response", {
@@ -794,13 +799,14 @@ function chooseHeartbeatRunResponse(input: {
     };
   }
   // Fork: a task's turn that ended waiting posts its agent's closing message, whole. Never the finish's summary, which can be the server's
-  // own line. If a comment of this run already holds the message, a progress report too, all stays as without this rule.
-  if (input.waitingTurnFinished && explicitProviderFinal && finalAgentText &&
-    !isStructuredSemanticResultText(finalAgentText) &&
-    !input.runComments?.some(comment => [finalAgentText, input.finalTextAsSaved ?? finalAgentText].some(text =>
-      holdsWholeLines(readCommentText(comment.body) ?? "", text)))) {
-    return resolveCompletedUpstreamResponse()!;
-  }
+  // own line. If a comment of this run already holds the message, a progress report too, it isn't posted again.
+  // In a person's turn a message whose channel the provider didn't name counts, too, as in the rule for it below.
+  const closingMessage = (input.waitingTurnFinished || input.boardResponseTurnFinished) &&
+    (explicitProviderFinal || (input.boardResponseTurnFinished && compatibleTerminalAssistant)) &&
+    finalAgentText && !isStructuredSemanticResultText(finalAgentText) ? finalAgentText : null;
+  const closingComment = closingMessage ? input.runComments?.find(comment => [closingMessage, input.finalTextAsSaved ?? closingMessage]
+    .some(text => holdsWholeLines(readCommentText(comment.body) ?? "", text))) : undefined;
+  if (input.waitingTurnFinished && closingMessage && !closingComment) return resolveCompletedUpstreamResponse()!;
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
   // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
@@ -838,6 +844,19 @@ function chooseHeartbeatRunResponse(input: {
     };
   }
 
+  // Fork: the closing message of a person's waiting turn stands in a progress report, so that one is its answer.
+  if (input.boardResponseTurnFinished && closingComment) {
+    return {
+      text: closingComment.body!,
+      decision: decision("existing_issue_comment", {
+        commentAction: "reuse",
+        commentId: closingComment.id,
+        sourceEventId: input.finalAgentMessage?.sourceEventId,
+        reasonCodes: [CLOSING_MESSAGE_ALREADY_POSTED],
+      }),
+    };
+  }
+
   // A governed wait is not a completed assistant turn. Provider adapters may
   // still emit terminal-looking prose while the control plane is yielding for
   // an interaction; keep that prose in activity and let the durable
@@ -858,7 +877,7 @@ function chooseHeartbeatRunResponse(input: {
 
   const upstream = resolveCompletedUpstreamResponse(
     true,
-    input.boardResponseTurnFinished === true,
+    input.boardResponseTurnFinished === true && !input.waitIsOver,
   );
   if (upstream) return upstream;
 
