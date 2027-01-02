@@ -4,6 +4,7 @@ import { expect } from 'e2e';
 import { ACTIONS, Elsewhere, button, connectApp, dialog, visible, type Make, type PaperclipFlow, type Steps, type X } from '../product.ts';
 
 const NAME = {
+  read: /^Read-only/, everyday: /^Everyday work/, auto: /^Allowed automatically/,
   profile: 'Leaflet readers', name: 'Name', next: 'Continue', allTools: /^All Leaflet press tools/, choose: 'Select agents', done: 'Done', save: 'Save profile', saved: 'Profile saved', mayNot: 'Access profiles require editing access',
   edit: 'Edit', update: 'Save', updated: 'Profile updated', remove: 'Remove', removed: 'Assignment removed', nobody: 'Not assigned yet', delete: 'Delete', deleted: 'Profile deleted',
   gateway: 'Toggle gateway', off: 'Gateway off', on: 'Gateway on', issue: 'Issue token', tokenName: /^Token name/, copyNow: /^New token/, dismiss: 'Dismiss new token', noGateway: "Couldn't load the gateway", why: /^Connection management requires an active, eligible company membership/,
@@ -23,15 +24,40 @@ const expectAccess = async (x: X, assigned: boolean, actions: string[]) => {
 const every = Object.values(ACTIONS).sort(), withTheApp = [ACTIONS.read];
 
 // ---- profiles
-const make: Steps = async (x) => {
+const makeProfile = (template?: 'read' | 'everyday'): Steps => async (x) => {
+  const allowed = template === 'read' ? [ACTIONS.list, ACTIONS.read].sort()
+    : template === 'everyday' ? every.filter(action => action !== ACTIONS.remove) : every;
   await expectAccess(x, false, withTheApp);
   await x.go('/apps/advanced/profiles/new');
-  await x.step('a name', async () => { await x.main.getByRole('textbox', { name: NAME.name, exact: true }).fill(NAME.profile); await expect(button(x.main, NAME.next)).toBeEnabled(); });
-  await x.step('its tools', async () => { await button(x.main, NAME.next).click(); await x.main.getByRole('checkbox', { name: NAME.allTools }).click(); await x.see('Allows 4 of 4 tools'); });
+  await x.step('a name', async () => {
+    if (template) await button(x.main, NAME[template]).click();
+    await x.main.getByRole('textbox', { name: NAME.name, exact: true }).fill(NAME.profile);
+    await expect(button(x.main, NAME.next)).toBeEnabled();
+  });
+  await x.step('its tools', async () => {
+    await button(x.main, NAME.next).click();
+    if (!template) await x.main.getByRole('checkbox', { name: NAME.allTools }).click();
+    // Allow future tools, not the destructive tool already in the catalog.
+    if (template === 'everyday') await x.main.getByRole('radio', { name: NAME.auto }).click();
+    await x.see(`Allows ${allowed.length} of 4 tools`);
+  });
   await x.step('who gets it', async () => { await button(x.main, NAME.next).click(); await button(x.main, NAME.choose).click(); await dialog(x).getByRole('checkbox', { name: `Allow ${x.agent.name}` }).click(); await button(dialog(x), NAME.done).click(); await x.see(x.agent.name); });
-  await x.step('saved', async () => { await button(x.main, NAME.save).click(); await note(x, NAME.saved); await x.see(ACTIONS.print); });
-  expect((await mine(x, NAME.profile)).status).toBe('active'); await expectAccess(x, true, every);
+  await x.step('saved', async () => {
+    await button(x.main, NAME.save).click();
+    await note(x, NAME.saved);
+    await x.see(template === 'read' ? ACTIONS.list : ACTIONS.print);
+  });
+  const saved = await mine(x, NAME.profile);
+  expect(saved.status).toBe('active');
+  if (template) {
+    const automatic = template === 'everyday';
+    expect(saved.defaultAction).toBe(automatic ? 'allow' : 'deny');
+    expect(saved.entries.map((e: any) => [e.selectorType, e.effect])).toEqual(
+      automatic ? [['catalog_entry', 'exclude']] : [['catalog_entry', 'include'], ['catalog_entry', 'include']]);
+  }
+  await expectAccess(x, true, allowed);
 };
+const make = makeProfile();
 const makeRefused: Steps = async (x) => {
   await x.go('/apps/advanced/profiles/new');
   await x.step('says who may', async () => { await expect(x.main.getByRole('heading', { name: NAME.mayNot })).toBeVisible(); await expect(x.main.getByRole('textbox')).toHaveCount(0); });
@@ -113,7 +139,9 @@ const gateway = async (m: Make) => {
 const sizes = ['computer'], ONE = ['pages/tools/profiles/ProfileDetailRoute.tsx', 'pages/tools/profiles/ProfileDetail.tsx'], NEW = ['pages/tools/profiles/ProfileWizardRoute.tsx', 'pages/tools/profiles/ProfileWizard.tsx'], GATEWAY = ['pages/apps/gateways/GatewayDetail.tsx'];
 export default [
   { name: 'profile: make one', covers: NEW, sizes, roles: { owner: make, operator: make }, prepare: appGiven },
-  { name: 'profile: who may not make one', covers: NEW.slice(0, 1), sizes, roles: { viewer: makeRefused } },
+  { name: 'profile: read only', covers: [...NEW, 'pages/tools/profiles/profile-model.ts'], roles: { owner: makeProfile('read') }, prepare: appGiven },
+  { name: 'profile: everyday work', covers: [...NEW, 'pages/tools/profiles/profile-model.ts'], roles: { owner: makeProfile('everyday') }, prepare: appGiven },
+  { name: 'profile: who may not make one', covers: NEW.slice(0, 1), roles: { viewer: makeRefused } },
   { name: 'profile: rename it', covers: ONE, sizes, roles: { owner: rename, operator: rename }, prepare: profile },
   { name: 'profile: take it from an agent', covers: ONE, sizes, roles: { owner: takeAway, operator: takeAway }, prepare: profileGiven },
   { name: 'profile: delete it', covers: ONE, sizes, roles: { owner: remove, operator: remove }, prepare: profile },
