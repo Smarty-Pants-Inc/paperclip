@@ -136,8 +136,13 @@ export function nearSuites(changed, { always, unitTests } = list()) {
     }
     return false;
   };
+  // A playPart wrapper adds an import hop but runs cases from the same suite.
+  // Select the whole family if the original or any of its parts is near.
+  const family = file => file.replace(/\.part-\d+(?=\.fork\.integration\.test\.ts$)/, '');
+  const suites = [...files].filter(isSuite);
+  const selected = new Set(suites.filter(near).map(family));
   const run = [], held = [];
-  for (const file of files) if (isSuite(file)) (near(file) ? run : held).push(file);
+  for (const file of suites) (selected.has(family(file)) ? run : held).push(file);
   return { whole: null, run: run.sort(), held: held.sort() };
 }
 
