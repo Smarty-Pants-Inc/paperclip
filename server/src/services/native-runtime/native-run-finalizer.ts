@@ -43,7 +43,7 @@ import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.j
 import { hasRetiredCaseHandoffContinuation, RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
-import { leavesOldReopenedAnswer } from "../chat-completion-delivery.js";
+import { acknowledgeChatCompletionReply, leavesOldReopenedAnswer, reopenedReportNotice, reportingReply } from "../chat-completion-delivery.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
@@ -70,7 +70,6 @@ import { findSupersededExternalReviewRequests } from "./superseded-external-revi
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { conversationNativeDecision, isConversation, settleConversationTurnForRun } from "../agent-conversations.js";
-import { acknowledgeChatCompletionReply, reportingReply } from "../chat-completion-delivery.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { randomUUID } from "node:crypto";
@@ -1624,8 +1623,13 @@ async function recoverCommittedNativeChatResponseInScope(
               continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds, sourceEventId: reply.sourceEventId };
             }
             // Each finished task is settled by the saved text that links it: with several tasks, not by one text alone.
-            for (const reply of replies) if (reply !== reporting)
-              await acknowledgeChatCompletionReply(tx, run.id, (continuousReplies[reply.key] as { commentId: string }).commentId);
+            for (const reply of replies) if (reply !== reporting) {
+              const linked = (continuousReplies[reply.key] as { commentId: string }).commentId;
+              const reopened = await acknowledgeChatCompletionReply(tx, run.id, linked);
+              if (!reopened.length) continue;
+              const notice = reopenedReportNotice(`${run.id}:${linked}`, reopened, new Date());
+              await issueService(db).addComment(issue.id, notice.body, {}, notice.options, tx);
+            }
             await tx.update(heartbeatRuns).set({
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
                 continuousReplies,
