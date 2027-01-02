@@ -26,14 +26,16 @@ export type DirectSealed = {
 export type DirectSent = { ok: true; sent: number };
 export type DirectStopped = {
   ok: false;
-  /** `unreachable`: no connection to the store. `interrupted`: it broke. `refused`: the store said no. */
-  reason: "archive_changed" | "unreachable" | "interrupted" | "refused" | "failed";
+  /** `input_not_private`: the provider put the input where others can read it. `unreachable`: no connection to the store. `interrupted`: it broke. `refused`: the store said no. */
+  reason: "input_not_private" | "archive_changed" | "unreachable" | "interrupted" | "refused" | "failed";
   status?: number; code?: string; part?: number; sent?: number;
 };
 
 const PROGRAM = String.raw`const fs=require('node:fs'),fsp=require('node:fs/promises'),crypto=require('node:crypto');
-// A transport can hand the input over in a named private file. Its name goes before anything else happens.
-try{const s=fs.fstatSync(0);if(s.isFile()&&s.nlink>0){const p=fs.readlinkSync('/proc/self/fd/0'),q=fs.lstatSync(p);if(q.ino===s.ino&&q.dev===s.dev)fs.unlinkSync(p);}}catch{}
+// The input has to come privately: through a pipe, or in a file without a name. Otherwise nothing is sealed or sent, so its
+// key never opens anything. The name goes at once.
+const named=(()=>{const s=fs.fstatSync(0);if(!s.isFile()||s.nlink===0)return false;
+ try{const p=fs.readlinkSync('/proc/self/fd/0'),q=fs.lstatSync(p);if(q.ino===s.ino&&q.dev===s.dev)fs.unlinkSync(p);}catch{}return true;})();
 const CHUNK=1048576,CONNECT_MS=10000,IDLE_MS=120000;
 const stop=(reason,more)=>{throw Object.assign(Error(reason),{stopped:{ok:false,reason,...more}})};
 const readInput=async()=>{const parts=[];for await(const part of process.stdin)parts.push(part);return JSON.parse(Buffer.concat(parts).toString('utf8'));};
@@ -85,13 +87,13 @@ const send=async(input,key)=>{const {file}=await openArchive(input);let sent=0;t
   for(const part of input.parts){try{await put(part,sealedBytes(file,input,key,part.start,part.end));}
    catch(error){if(error.stopped)Object.assign(error.stopped,{part:part.number,sent});throw error;}sent++;}
   return {ok:true,sent};}finally{await file.close();}};
-(async()=>{const input=await readInput(),key=Buffer.from(input.key,'base64');input.key=undefined;
+(async()=>{if(named)stop('input_not_private');const input=await readInput(),key=Buffer.from(input.key,'base64');input.key=undefined;
  try{return await (input.step==='seal'?seal:send)(input,key);}finally{key.fill(0);}
 })().catch(error=>error?.stopped??{ok:false,reason:'failed',code:word(error?.code)}).then(answer=>process.stdout.write(JSON.stringify(answer)));`;
 
 export function directSaveProgram(): string { return PROGRAM; }
 
-const stopReasons = ["archive_changed", "unreachable", "interrupted", "refused", "failed"] as const;
+const stopReasons = ["input_not_private", "archive_changed", "unreachable", "interrupted", "refused", "failed"] as const;
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 /** Keeps only the fields and forms above: the line comes from the agent's computer, and parts of it reach the server's log. */

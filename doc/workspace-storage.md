@@ -668,12 +668,23 @@ and uploads it. With the direct way, the sandbox encrypts the archive itself and
 server signs. The stored object has exactly the format that the server writes, so every reader, cleanup included, works
 as before, and **switching it off is the whole way back**.
 
-It is off unless the server environment names both of these, on every controller:
+**Its switch is the instance setting `directWorkspaceSavesEnabled`,** off by default (`PATCH /api/instance/settings/experimental`).
+Every server reads it from the database for each save and again before each permission, so turning it off needs no restart.
+An upload that is already whole in the store is still entered.
+
+It also stays off unless the server environment names all of these, on every controller:
 
 - `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_COMPANIES`: comma-separated company UUIDs.
 - `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_STORES`: comma-separated stores, each as `<host>/<bucket>`, for example
   `s3.us-east-1.amazonaws.com/my-bucket` or `store.example:9000/my-bucket`. A store that isn't named gets nothing directly, so a move
   to another store closes the direct way until an operator names that one.
+- `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_AGENTS`: comma-separated agent UUIDs, or `all`.
+- `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_ACCESS_KEY_ID` and `..._SECRET_ACCESS_KEY`: the key that signs the permissions. It must be another key than
+  the server's own, and should have one right only: `s3:PutObject` on `<bucket>/<prefix>*/workspace-snapshots/*`.
+
+Chats with a person, private tasks and tasks of private projects keep the ordinary way unless
+`PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_PERSONAL` is `on`. Tasks of the projects in
+`PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_EXCLUDE_PROJECTS` (UUIDs) keep it in any case.
 
 Two more have defaults. `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_MIN_BYTES` (100000000) is the size that an archive must
 exceed. `PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_PART_BYTES` (5000000000, the most that stores take in one request) is the
@@ -682,8 +693,8 @@ size above which a file goes in parts. An invalid value stops startup.
 **These saves always keep the ordinary way:**
 
 - a run whose network access is off (a low-trust preset, or `PAPERCLIP_RUNNER_NETWORK_ACCESS=disabled`);
-- an SSH environment, and a sandbox provider whose private way for a command's standard input hasn't been checked
-  (`PRIVATE_INPUT` in `server/src/services/remote-workspace-direct-save.ts`);
+- an SSH environment, and a sandbox environment that doesn't hand over a command's standard input privately
+  (`privateCommandInput` on its target). The program in the sandbox checks that once more, and then does nothing;
 - a recovery's save, the save after a stopped writer, seeds and imports.
 
 **How one save goes:**
@@ -723,6 +734,16 @@ if nothing changed. Saves that wait longer than 12 hours for their check log `di
 
 **Cleanup counts a direct save that nobody opened as no save.** So the last opened one stays until a newer one has been opened.
 If cleanup needs the newer one as the replacement, it has it opened in the same way first.
+
+This counts a company's day. Saves that never tried the direct way, such as small ones, aren't in it:
+
+```sql
+-- Direct saves of the last 24 hours
+SELECT count(*) FILTER (WHERE d->>'fallback' IS NULL)::int AS sent, count(*) FILTER (WHERE d->>'fallback' = 'refused')::int AS refused_by_the_store,
+  count(*) FILTER (WHERE d->>'fallback' IS NOT NULL)::int AS ordinary_way_after_all
+FROM workspace_operations, LATERAL (SELECT metadata->'saveTiming'->'direct' AS d) timing
+WHERE company_id = :'company' AND phase = 'remote_workspace_snapshot' AND created_at > now() - interval '24 hours' AND d ? 'sealMs';
+```
 
 One in twenty reports of an unchanged folder is proved by capturing it in full. If the report missed a change, this save has it, and
 the server logs `workspace_unchanged_claim_false` with `page: true` and the number of entries.

@@ -1355,7 +1355,7 @@ export async function saveRemoteWorkspace(input: {
     const reusable = readSaveWork(operation.metadata)?.unknown === false;
     // A stopped writer's save and a recovery's keep the ordinary way.
     const direct = existingUpload || seed || input.stoppedWriter || input.recoveryCapture ? null : await directSaveFor({ db: input.db, storage, ...scope,
-      runId: input.runId, target, computerId: expected.location.providerLeaseId, assertOwned: input.assertOwned, assertWriter: async tx => {
+      runId: input.runId, issueId: operation.issueId, target, computerId: expected.location.providerLeaseId, assertOwned: input.assertOwned, assertWriter: async tx => {
         await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, operation.issueId);
         const current = readRemoteWorkspaceAuthority((await currentWorkspace(tx, input.workspace.companyId, input.workspace.id)).metadata);
         if (!current || current.epoch !== expected.epoch || current.writerRunId !== input.runId) throw new Error("remote_workspace_publication_fenced");

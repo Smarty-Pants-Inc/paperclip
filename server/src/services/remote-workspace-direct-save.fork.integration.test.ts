@@ -17,9 +17,11 @@ import type { EnvironmentLease } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { startRealObjectStore, type OnTheWay, type StoreRequest } from "../__tests__/helpers/real-object-store.js";
 import { logger } from "../middleware/logger.js";
+import { presignS3Url } from "../storage/s3-presign.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
+import { instanceSettingsService } from "./instance-settings.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { forgetDirectSaves, missedChanges } from "./remote-workspace-direct-save.js";
 import { directSaveCheckService } from "./remote-workspace-save-check.js";
@@ -64,17 +66,23 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
   /** What the agent's computer was told on standard input, step by step, and everything else it was given. */
   let told: Step[] = [], commandLines: string[] = [], logged: string[] = [];
   /** How the agent's computer is at the moment. */
-  let provider = "boat";
-  let computer: { asleep: boolean; offline?: "refused" | "silent"; beforeSend?: (step: Step) => Promise<void>; afterSend?: () => Promise<void> };
+  let privateInput = true;
+  let computer: { asleep: boolean; inputInFile?: boolean; offline?: "refused" | "silent"; beforeSend?: (step: Step) => Promise<void>; afterSend?: () => Promise<void>; afterSeal?: () => Promise<void> };
 
   const newStorage = () => createStorageService(createS3StorageProvider({ bucket: BUCKET, region: "us-east-1", endpoint: store.endpoint, forcePathStyle: true }));
   const directWay = (on: boolean, more: Record<string, string> = {}) => {
     vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_COMPANIES", on ? ids.company : undefined);
+    vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_AGENTS", on ? ids.agent : undefined);
+    vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_PERSONAL", undefined); vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_EXCLUDE_PROJECTS", undefined);
+    vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_ACCESS_KEY_ID", on ? store.putOnly.accessKeyId : undefined);
+    vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_SECRET_ACCESS_KEY", on ? store.putOnly.secretAccessKey : undefined);
     vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_STORES", on ? store.name : undefined);
     vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_MIN_BYTES", on ? String(MB) : undefined);
     vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_PART_BYTES", undefined);
     for (const [name, value] of Object.entries(more)) vi.stubEnv(`PAPERCLIP_REMOTE_WORKSPACE_DIRECT_SAVE_${name}`, value);
   };
+  /** The instance setting that an operator turns without a restart. */
+  const theSwitch = async (on: boolean) => { await instanceSettingsService(db).updateExperimental({ directWorkspaceSavesEnabled: on }); };
   beforeAll(async () => {
     store = await startRealObjectStore(BUCKET);
     vi.stubEnv("AWS_ACCESS_KEY_ID", store.credentials.accessKeyId);
@@ -99,7 +107,8 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
   });
   beforeEach(async () => {
     ids = { company: randomUUID(), agent: randomUUID(), issue: randomUUID(), environment: randomUUID() };
-    provider = "boat"; told = []; commandLines = []; logged = []; computer = { asleep: false }; store.requests.length = 0; store.onUpload(() => "pass");
+    await theSwitch(true);
+    privateInput = true; told = []; commandLines = []; logged = []; computer = { asleep: false }; store.requests.length = 0; store.onUpload(() => "pass");
     forgetDirectSaves(db); storage = newStorage(); directWay(true);
     // The checker serves the whole server. What earlier tests left for it isn't this test's business.
     await db.execute(sql`update execution_workspace_snapshots set metadata = jsonb_set(metadata, '{directSave,check}', '{"state":"none"}') where metadata->'directSave'->'check'->>'state' = 'due'`);
@@ -133,13 +142,17 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
       const step = input.stdin ? JSON.parse(input.stdin) as Step : null, args = input.args ?? [];
       commandLines.push(JSON.stringify([input.command, args, input.env]));
       if (step) { told.push(step); if (step.step === "send") await computer.beforeSend?.(step); }
-      const line = !step ? [input.command, ...args] : ["prlimit", "--fsize=0", ...(computer.offline ? ["unshare", "-rn"] : []), ...(computer.offline === "silent" ? SILENT : []), input.command, ...args];
+      // Some providers hand over the input in a file that stays readable while the command runs.
+      const inputFile = step && computer.inputInFile ? path.join(directory, `${randomUUID()}.stdin`) : null;
+      if (inputFile) await fs.writeFile(inputFile, input.stdin!, { mode: 0o600 });
+      const line = inputFile ? ["sh", "-c", 'input=$1; shift; exec "$@" < "$input"', "sh", inputFile, input.command, ...args] : !step ? [input.command, ...args] : ["prlimit", "--fsize=0", ...(computer.offline ? ["unshare", "-rn"] : []), ...(computer.offline === "silent" ? SILENT : []), input.command, ...args];
       try {
         const running = exec(line[0]!, line.slice(1), { cwd: input.cwd ?? remoteCwd, timeout: input.timeoutMs,
           env: { PATH: process.env.PATH, HOME: remoteCwd, TMPDIR: os.tmpdir(), ...input.env }, maxBuffer: 4 * 1024 * 1024 });
         running.child.stdin?.on("error", () => undefined).end(input.stdin ?? "");
         const { stdout, stderr } = await running;
         if (step?.step === "send") await computer.afterSend?.();
+        if (step?.step === "seal") await computer.afterSeal?.();
         return { ...receipt, stdout, stderr, exitCode: 0 };
       } catch (error) {
         const { code, stdout, stderr } = error as { code?: number; stdout?: string; stderr?: string };
@@ -156,7 +169,7 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
     const [row] = await db.insert(environmentLeases).values({ companyId: ids.company, environmentId: ids.environment, heartbeatRunId: runId,
       issueId: ids.issue, provider: "boat", providerLeaseId: `test-${runId}`, status: "active" }).returning();
     const remoteCwd = await fs.mkdtemp(path.join(directory, "sandbox-")), lease = row as EnvironmentLease;
-    const target = { kind: "remote", transport: "sandbox", remoteCwd, runner: commands(remoteCwd), providerKey: provider, leaseId: lease.id,
+    const target = { kind: "remote", transport: "sandbox", remoteCwd, runner: commands(remoteCwd), providerKey: "boat", privateCommandInput: privateInput, leaseId: lease.id,
       timeoutMs: 120_000 } as Extract<AdapterExecutionTarget, { transport: "sandbox" }>;
     const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId, agentId: ids.agent,
       environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId, source: { kind: "empty" } });
@@ -260,20 +273,22 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
       expect(carried("computer")).toBe(0); expect(carried("server")).toBeGreaterThan(next.byteSize! - 1);
     }, 180_000);
 
-  it("keeps the ordinary way unless company, store, size and the computer's provider are all right", async () => {
+  it("keeps the ordinary way unless everything is named, private and switched on", async () => {
     const other = `${randomUUID()}`;
-    const cases: Array<{ off?: true; settings?: Record<string, string>; provider?: string }> = [{ off: true }, { settings: { COMPANIES: other } },
-      { settings: { STORES: "another.example/direct-test" } }, { settings: { MIN_BYTES: String(100 * MB) } }, { provider: "novita" }];
+    const cases: Array<{ off?: true; settings?: Record<string, string>; input?: "readable"; switch?: "off"; task?: Partial<typeof issues.$inferInsert> }> = [
+      { off: true }, { settings: { COMPANIES: other } }, { settings: { STORES: "another.example/direct-test" } }, { settings: { MIN_BYTES: String(100 * MB) } },
+      { settings: { AGENTS: other } }, { settings: { AGENTS: "" } }, { settings: { ACCESS_KEY_ID: "", SECRET_ACCESS_KEY: "" } }, { input: "readable" }, { switch: "off" },
+      { task: { visibility: "private" } }, { task: { conversationAgentId: ids.agent, conversationUserId: "a person", conversationState: "active" } }];
     for (const one of cases) {
-      directWay(!one.off, one.settings);
-      provider = one.provider ?? "boat";
+      directWay(!one.off, one.settings); await theSwitch(one.switch !== "off");
+      privateInput = one.input !== "readable";
+      if (one.task) await db.update(issues).set(one.task).where(eq(issues.id, ids.issue));
       const run = await nextRun();
       await largeFolder(run.root);
       const saved = await run.save();
       expect(saved.status).toBe("committed"); expect(isDirect(saved)).toBe(false);
-      expect(told).toEqual([]); expect(carried("computer")).toBe(0);
+      expect(told, JSON.stringify(one)).toEqual([]); expect(carried("computer")).toBe(0);
       await run.end();
-      await db.update(issues).set({ status: "done" }).where(eq(issues.id, ids.issue));
       ids.issue = randomUUID();
       await db.insert(issues).values({ id: ids.issue, companyId: ids.company, title: "Large work", status: "in_progress", assigneeAgentId: ids.agent });
     }
@@ -331,6 +346,63 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
     // After all that, the one thing it is for.
     expect(await put(permission.url, permission.headers, content)).toBe(200);
     expect(await storage.headObject(ids.company, name)).toMatchObject({ exists: true, contentLength: content.length });
+  }, 120_000);
+
+  it("signs with a key that could do nothing else, even if the store let a permission slip", async () => {
+    const run = await nextRun();
+    await largeFolder(run.root);
+    const saved = await run.save(), send = told.find(step => step.step === "send")!;
+    expect(isDirect(saved)).toBe(true);
+    expect(new URL(send.parts![0]!.url).searchParams.get("X-Amz-Credential")!.split("/")[0]).toBe(store.putOnly.accessKeyId);
+    // Permissions that the server would never make, signed with that key: each is refused for want of the right.
+    const own = createS3StorageProvider({ bucket: BUCKET, region: "us-east-1", endpoint: store.endpoint, forcePathStyle: true });
+    const content = Buffer.from("made-up content\n"), shape = { expiresInSeconds: 300, contentType: "application/octet-stream", contentLength: content.length,
+      contentMd5: createHash("md5").update(content).digest("base64") };
+    const at = (objectKey: string) => own.presignPutObject!({ ...shape, objectKey, signWith: store.putOnly });
+    const inside = await at(`${ids.company}/workspace-snapshots/trial.pcws`), outside = await at(`${ids.company}/assets/trial.pcws`);
+    expect(await put(inside.url, inside.headers, content)).toBe(200);
+    expect([0, 403]).toContain(await put(outside.url, outside.headers, content));
+    expect((await own.headObject({ objectKey: `${ids.company}/assets/trial.pcws` })).exists).toBe(false);
+    for (const method of ["GET", "DELETE"] as const) {
+      const url = presignS3Url({ method: method as "GET", bucket: BUCKET, region: "us-east-1", key: saved.objectKey!, endpoint: store.endpoint, forcePathStyle: true,
+        credentials: store.putOnly, expiresInSeconds: 300 }).url;
+      expect(await put(url, {}, Buffer.alloc(0), method)).toBe(403);
+    }
+    // The server's own key doesn't count as one.
+    await expect(own.presignPutObject!({ ...shape, objectKey: `${ids.company}/workspace-snapshots/trial.pcws`, signWith: store.credentials })).rejects.toThrow("s3_presign_key_not_separate");
+  }, 120_000);
+
+  it("seals and sends nothing when the input turns out to lie in a readable file", async () => {
+    const run = await nextRun();
+    await largeFolder(run.root);
+    computer.inputInFile = true;
+    const saved = await run.save();
+    expect(saved.status).toBe("committed"); expect(isDirect(saved)).toBe(false); expect(carried("computer")).toBe(0);
+    expect(told.map(step => step.step)).toEqual(["seal"]);
+    expect((await fs.readdir(directory)).filter(name => name.endsWith(".stdin"))).toEqual([]);
+    expect(logged.filter(line => line.includes("direct_save_input_not_private") && line.includes('"page":true'))).toHaveLength(1);
+  }, 120_000);
+
+  it("brings back the ordinary way with one switch, also in the middle of a save, and counts both ways", async () => {
+    const run = await nextRun();
+    await largeFolder(run.root);
+    expect(isDirect(await run.save({ boundary: "on" }))).toBe(true);
+    // Off after the seal and before the permission: no permission is given any more.
+    await fs.writeFile(path.join(run.root, "code.txt"), "one more turn\n");
+    told = []; store.requests.length = 0;
+    computer.afterSeal = () => theSwitch(false);
+    const during = await run.save({ boundary: "during" });
+    expect(during.status).toBe("committed"); expect(isDirect(during)).toBe(false);
+    expect(told.map(step => step.step)).toEqual(["seal"]); expect(carried("computer")).toBe(0);
+    // And from then on nothing begins. What was saved directly before stays readable.
+    await fs.writeFile(path.join(run.root, "code.txt"), "and another\n");
+    told = [];
+    expect(isDirect(await run.save())).toBe(false); expect(told).toEqual([]);
+
+    // The query of the page for operators.
+    const page = await fs.readFile(new URL("../../../doc/workspace-storage.md", import.meta.url), "utf8");
+    const query = /```sql\n(-- Direct saves of the last 24 hours[\s\S]*?)```/.exec(page)![1]!.replaceAll(":'company'", `'${ids.company}'`);
+    expect([...await db.execute(sql.raw(query))]).toEqual([{ sent: 1, refused_by_the_store: 0, ordinary_way_after_all: 1 }]);
   }, 120_000);
 
   it("gives a turn that lost its folder no permission, and what it still sends counts for nothing", async () => {

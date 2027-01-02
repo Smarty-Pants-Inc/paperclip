@@ -249,6 +249,14 @@ function setSandboxExecSpanFailure(
   span.setStatus({ code: SPAN_STATUS_CODE_ERROR });
 }
 
+/**
+ * Only for providers whose way for a command's input has been read. Boat's has a private field for it, which its history
+ * leaves out, if the environment says exactly `true`. Any other value or provider counts as not private.
+ */
+function handsInputOverPrivately(config: Record<string, unknown>): boolean {
+  return config.provider === "boat" && config.inlineCommandInputs === true;
+}
+
 export async function resolveEnvironmentExecutionTarget(input: {
   db: Db;
   companyId: string;
@@ -440,6 +448,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       kind: "remote",
       transport: "sandbox",
       providerKey: sandboxConfig.provider,
+      privateCommandInput: handsInputOverPrivately(sandboxConfig as Record<string, unknown>),
       shellCommand,
       remoteCwd,
       enableSandboxDuplexBridge,

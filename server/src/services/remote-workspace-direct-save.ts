@@ -1,11 +1,12 @@
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { agents, executionWorkspaceSnapshots, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { loadDirectWorkspaceSaves, type DirectWorkspaceSaveConfig } from "../storage/config.js";
+import { loadDirectSaveSigningKey, loadDirectWorkspaceSaves, type DirectWorkspaceSaveConfig } from "../storage/config.js";
 import { isStorageUnavailableError, storageOutageWaitFor, waitOutStorageOutages } from "../storage/storage-unavailable.js";
 import { collectStorageRequestStats, newStorageRequestStats } from "../storage/request-stats.js";
 import type { AnnouncedPart, StorageService } from "../storage/types.js";
+import { instanceSettingsService } from "./instance-settings.js";
 import { workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
 import { beginDirectUpload, enterDirectUpload, recordDirectUpload, type DirectUpload, type SavedArchiveList,
   type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
@@ -28,11 +29,6 @@ const EVERY_SAVE_FOR_MS = 24 * 3_600_000;
 const UNREACHABLE_FOR_MS = 30 * 60_000;
 const SECOND_TRY_WITHIN_MS = 120_000;
 const NO_ANSWER = "no_answer";
-/**
- * The add-ons whose way for a command's standard input has been read: private, in no command text and no history. Another
- * one may write the input into the command itself (one of ours does), and with it the key and the permission.
- */
-const PRIVATE_INPUT = ["boat"];
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Fallback = { step: "seal" | "permission" | "upload" | "store"; reason: string; status?: number; detail?: string };
@@ -71,18 +67,33 @@ function knownFor(db: Db, companyIds: string[]): Promise<Known> {
 export function forgetDirectSaves(db: Db) { known.delete(db); }
 
 /**
- * An agent without a way to the internet keeps the ordinary save. The store's address serves many other customers too:
+ * Whether this is one of the named agents, and one with a way to the internet. An agent without one keeps the ordinary save. The store's address serves many other customers too:
  * who may reach it can put things into a stranger's store, with that stranger's permission.
  */
-async function networkOpen(db: Db, companyId: string, runId: string): Promise<boolean> {
+async function networkOpen(db: Db, config: DirectWorkspaceSaveConfig, companyId: string, runId: string): Promise<boolean> {
   if (process.env.PAPERCLIP_RUNNER_NETWORK_ACCESS === "disabled") return false;
-  const [run] = await db.select({ policy: sql<Record<string, unknown> | null>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`, permissions: agents.permissions })
+  const [run] = await db.select({ agentId: heartbeatRuns.agentId, policy: sql<Record<string, unknown> | null>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`, permissions: agents.permissions })
     .from(heartbeatRuns).innerJoin(agents, eq(agents.id, heartbeatRuns.agentId)).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
-  if (!run) return false;
+  if (!run || config.agentIds !== "all" && !config.agentIds.includes(run.agentId)) return false;
   // Run preparation opens the network for the standard trust preset only, and keeps any other on the run.
   const presets = [run.policy?.trustPreset, (run.policy?.authorizationPolicy as { trustPreset?: unknown } | undefined)?.trustPreset,
     (run.permissions as { trustPreset?: unknown } | null)?.trustPreset];
   return presets.every(preset => preset === undefined || preset === null || preset === "standard");
+}
+
+/** A chat with a person, a private task, and a task of a private project. A save without a task counts as one too. */
+async function taskAllows(db: Db, config: DirectWorkspaceSaveConfig, companyId: string, issueId: string | null): Promise<boolean> {
+  const [task] = issueId ? await db.select({ person: issues.conversationUserId, visibility: issues.visibility, privacyRoot: issues.privacyRootIssueId,
+    projectId: issues.projectId, project: projects.visibility }).from(issues).leftJoin(projects, eq(projects.id, issues.projectId))
+    .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))) : [];
+  if (!task) return config.personal && !config.excludedProjectIds.length;
+  if (task.projectId && config.excludedProjectIds.includes(task.projectId)) return false;
+  return config.personal || !task.person && !task.privacyRoot && task.visibility === "open" && (task.project ?? "open") === "open";
+}
+
+/** The switch: an instance setting, read from the database each time, so that off counts on every server with the next step. */
+async function switchedOn(db: Db): Promise<boolean> {
+  return (await instanceSettingsService(db).getExperimentalReadOnly()).directWorkspaceSavesEnabled === true;
 }
 
 export type DirectSave = {
@@ -95,18 +106,18 @@ export type DirectSave = {
 
 /** The direct way for one save, or null where it isn't open. */
 export async function directSaveFor(input: {
-  db: Db; storage: StorageService; companyId: string; workspaceId: string; snapshotId: string; runId: string; target: RemoteWorkspaceTarget;
+  db: Db; storage: StorageService; companyId: string; workspaceId: string; snapshotId: string; runId: string; issueId: string | null; target: RemoteWorkspaceTarget;
   /** The agent's computer, which stays the same over many turns. */
   computerId: string;
   assertOwned: () => Promise<void>; assertWriter: (tx: Transaction) => Promise<void>; config?: DirectWorkspaceSaveConfig;
   /** For tests. */
   sample?: () => boolean; permissionSeconds?: number;
 }): Promise<DirectSave | null> {
-  const config = input.config ?? loadDirectWorkspaceSaves(), { db, storage, target } = input;
+  const config = input.config ?? loadDirectWorkspaceSaves(), { db, storage, target } = input, signWith = loadDirectSaveSigningKey();
   if (!config.companyIds.includes(input.companyId.toLowerCase()) || target.transport !== "sandbox"
-    || !PRIVATE_INPUT.includes(target.providerKey ?? "")) return null;
+    || target.privateCommandInput !== true || !signWith) return null;
   if (!storage.directStore || !config.stores.includes(storage.directStore.toLowerCase()) || !storage.presignPutObject) return null;
-  if (!await networkOpen(db, input.companyId, input.runId)) return null;
+  if (!await switchedOn(db) || !await networkOpen(db, config, input.companyId, input.runId) || !await taskAllows(db, config, input.companyId, input.issueId)) return null;
   const facts = await knownFor(db, config.companyIds);
   if (facts.closed.has(input.companyId)) return null;
   const sample = input.sample ?? (() => randomInt(SAMPLE) === 0), timing: DirectSaveTiming = {};
@@ -118,8 +129,15 @@ export async function directSaveFor(input: {
       logger.info({ code: "direct_save_fallback", snapshotId: input.snapshotId, companyId: input.companyId, ...fallback }, "A large folder is saved through the server");
       return null;
     };
-    const stopped = (step: Fallback["step"], answer: DirectStopped) => giveUp({ step, reason: answer.reason,
+    const stopped = (step: Fallback["step"], answer: DirectStopped) => {
+      // The settings said that the input is private, and it wasn't. Nothing was sent under that key. Somebody has to look.
+      if (answer.reason === "input_not_private") {
+        unreachable.set(input.computerId, Date.now() + UNREACHABLE_FOR_MS);
+        logger.error({ page: true, code: "direct_save_input_not_private", companyId: input.companyId, workspaceId: input.workspaceId }, "A sandbox provider handed over the input of a direct save in a readable file");
+      }
+      return giveUp({ step, reason: answer.reason,
       ...(answer.status ? { status: answer.status } : {}), ...(answer.code ? { detail: answer.code } : {}) });
+    };
     await input.assertOwned();
     const upload = await beginDirectUpload(db, input);
     if (!upload) return null;
@@ -130,6 +148,7 @@ export async function directSaveFor(input: {
         ...secret, aad: upload.aad.toString("base64"), partBytes: config.partBytes }).catch(unanswered);
       timing.sealMs = Math.round(performance.now() - started);
       if (!sealed.ok) return stopped("seal", sealed);
+      if (!await switchedOn(db)) return giveUp({ step: "permission", reason: "switched_off" });
       const format = workspaceArchiveFormat(Buffer.from(sealed.archiveHead, "base64"));
       if (!format || sealed.byteSize !== upload.head.length + receipt.byteSize + 16 || !wholeFile(sealed.parts, sealed.byteSize, config.partBytes)) return giveUp({ step: "seal", reason: "answer_invalid" });
 
@@ -159,11 +178,12 @@ export async function directSaveFor(input: {
         if (timing.sends) {
           await input.assertOwned();
           await db.transaction(input.assertWriter);
+          if (!await switchedOn(db)) return giveUp({ step: "permission", reason: "switched_off" });
         }
         const parts = await Promise.all(missing.map(async part => {
           const bytes = sealed.parts[part.partNumber - 1]!;
           const permission = await storage.presignPutObject!(identity.companyId, objectKey, { expiresInSeconds: input.permissionSeconds ?? PERMISSION_SECONDS,
-            contentType, contentLength: part.byteSize, contentMd5: bytes.md5, ...(uploadId ? { part: { uploadId, partNumber: part.partNumber } } : {}) });
+            contentType, contentLength: part.byteSize, contentMd5: bytes.md5, signWith, ...(uploadId ? { part: { uploadId, partNumber: part.partNumber } } : {}) });
           return { number: part.partNumber, start: bytes.start, end: bytes.end, url: permission.url, headers: permission.headers };
         })).catch(onlyOutages);
         if (!parts) return giveUp({ step: "permission", reason: "not_signed" });
@@ -196,7 +216,7 @@ export async function directSaveFor(input: {
           break;
         }
         // A folder that changes, a computer that doesn't answer and a long first try are no reason to make the turn wait again.
-        if (last?.reason === "archive_changed" || last?.code === NO_ANSWER || failures && performance.now() - started > SECOND_TRY_WITHIN_MS) break;
+        if (last?.reason === "archive_changed" || last?.reason === "input_not_private" || last?.code === NO_ANSWER || failures && performance.now() - started > SECOND_TRY_WITHIN_MS) break;
       }
       // What was sent stays named on the row, and the clean-up takes it with the row. Nothing is deleted here: another
       // server can be about to enter it.

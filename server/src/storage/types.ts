@@ -85,6 +85,8 @@ export interface PresignObjectInput {
   contentMd5?: string;
   /** Only this part of an upload in parts. */
   part?: { uploadId: string; partNumber: number };
+  /** Sign with this key instead of the server's own. It has to be another one: a key that may do less. */
+  signWith?: { accessKeyId: string; secretAccessKey: string };
 }
 
 /** One part of an upload in parts, as the server announced it: nothing else counts as that part. */

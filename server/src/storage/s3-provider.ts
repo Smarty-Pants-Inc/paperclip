@@ -524,7 +524,9 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     },
 
     async presignPutObject(input: PresignObjectInput): Promise<PresignedUrlResult> {
-      const credentials = await client.config.credentials();
+      const own = await client.config.credentials();
+      if (input.signWith?.accessKeyId === own.accessKeyId) throw new Error("s3_presign_key_not_separate");
+      const credentials: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } = input.signWith ?? own;
       return presignS3Url({
         method: "PUT",
         bucket,

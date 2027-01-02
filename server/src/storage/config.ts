@@ -47,11 +47,17 @@ export function loadRemoteWorkspaceSnapshotCompression(env: NodeJS.ProcessEnv = 
 
 /**
  * Server-only opt-in for folders that the agent's computer sends into the store itself. See doc/workspace-storage.md.
- * Both lists must name what they mean, and both are empty at first: a company that isn't named, and a store that isn't
- * named, keep the way through the server. So a move to another store closes the direct way until somebody names that store.
+ * The lists must name what they mean, and all are empty at first: a company, an agent and a store that isn't named keep
+ * the way through the server. It also needs a signing key of its own, and the instance setting that is its switch. So a move to another store closes the direct way until somebody names that store.
  */
 export interface DirectWorkspaceSaveConfig {
   companyIds: string[];
+  /** Whose saves: these agents, or `all` of the named companies. */
+  agentIds: string[] | "all";
+  /** Chats with a person, private tasks and private projects count too. They come last, when the others have shown that it holds. */
+  personal: boolean;
+  /** Projects whose tasks keep the way through the server in any case. */
+  excludedProjectIds: string[];
   /** `<host>/<bucket>`, as the provider names itself. */
   stores: string[];
   /** Only an archive above this size goes directly. */
@@ -74,11 +80,28 @@ export function loadDirectWorkspaceSaves(env: NodeJS.ProcessEnv = process.env): 
     if (!Number.isSafeInteger(count) || count < least || count > most) throw new Error(`${DIRECT_SAVE}_${name} must be a whole number from ${least} to ${most}`);
     return count;
   };
-  const companyIds = list("COMPANIES"), stores = list("STORES");
-  if (companyIds.some(id => !z.guid().safeParse(id).success)) throw new Error(`${DIRECT_SAVE}_COMPANIES must be comma-separated company UUIDs`);
+  const companyIds = list("COMPANIES"), stores = list("STORES"), agents = list("AGENTS"), excludedProjectIds = list("EXCLUDE_PROJECTS");
+  const agentIds = agents.length === 1 && agents[0] === "all" ? "all" as const : agents;
+  for (const [name, ids] of [["COMPANIES", companyIds], ["AGENTS", agentIds], ["EXCLUDE_PROJECTS", excludedProjectIds]] as const) {
+    if (ids !== "all" && ids.some(id => !z.guid().safeParse(id).success)) throw new Error(`${DIRECT_SAVE}_${name} must be comma-separated UUIDs${name === "AGENTS" ? " or all" : ""}`);
+  }
+  const personal = env[`${DIRECT_SAVE}_PERSONAL`] ?? "off";
+  if (personal !== "on" && personal !== "off") throw new Error(`${DIRECT_SAVE}_PERSONAL must be on or off`);
+  loadDirectSaveSigningKey(env);
   if (stores.some(store => !/^[a-z0-9.-]+(?::\d{1,5})?\/[a-z0-9.-]+$/.test(store))) throw new Error(`${DIRECT_SAVE}_STORES must be comma-separated <host>/<bucket> names`);
-  return { companyIds, stores, minBytes: bytes("MIN_BYTES", 100_000_000, 0, Number.MAX_SAFE_INTEGER),
+  return { companyIds, agentIds, personal: personal === "on", excludedProjectIds, stores, minBytes: bytes("MIN_BYTES", 100_000_000, 0, Number.MAX_SAFE_INTEGER),
     partBytes: bytes("PART_BYTES", 5_000_000_000, 5 * 1024 * 1024, 5_000_000_000) };
+}
+
+/**
+ * The key that signs the permissions of direct saves: one that may only put objects below `<company>/workspace-snapshots/`.
+ * So a fault in the store's own checks could not reach anything else. It's read apart from the other settings, because
+ * they can be logged and this can't.
+ */
+export function loadDirectSaveSigningKey(env: NodeJS.ProcessEnv = process.env): { accessKeyId: string; secretAccessKey: string } | null {
+  const accessKeyId = env[`${DIRECT_SAVE}_ACCESS_KEY_ID`]?.trim(), secretAccessKey = env[`${DIRECT_SAVE}_SECRET_ACCESS_KEY`]?.trim();
+  if (Boolean(accessKeyId) !== Boolean(secretAccessKey)) throw new Error(`${DIRECT_SAVE}_ACCESS_KEY_ID and ${DIRECT_SAVE}_SECRET_ACCESS_KEY belong together`);
+  return accessKeyId && secretAccessKey ? { accessKeyId, secretAccessKey } : null;
 }
 
 export interface StorageConfig {

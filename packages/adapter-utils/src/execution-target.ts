@@ -252,6 +252,8 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
   inspectRunnerAllocation?: () => Promise<{ providerLeaseId: string; state: string } | undefined>;
   readRunnerProviderLeaseId?: () => Promise<string | null>;
   shellCommand?: "bash" | "sh" | null;
+  /** The environment's settings make the provider hand over a small command's standard input privately: in no file, command text or history. */
+  readonly privateCommandInput?: boolean;
   environmentId?: string | null;
   leaseId?: string | null;
   remoteCwd: string;

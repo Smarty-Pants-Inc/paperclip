@@ -28,6 +28,7 @@ describe("instance settings service", () => {
       enableEnvironments: true,
       enableNativeRunner: false,
       remoteWorkspaceStorageEnabled: true,
+      directWorkspaceSavesEnabled: false,
       enableAiConnectionRouters: false,
       enableManagedSandboxOnly: false,
       enableIsolatedWorkspaces: true,

@@ -89,6 +89,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: true,
   },
+  directWorkspaceSavesEnabled: {
+    title: "Direct saves of large workspaces",
+    description: "Let sandboxes send large workspaces into object storage themselves, for the companies, agents and stores that the server's environment names. Turning it off takes effect with the next save.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableIsolatedWorkspacesByDefault: {
     title: "Isolated Workspaces By Default",
     description:

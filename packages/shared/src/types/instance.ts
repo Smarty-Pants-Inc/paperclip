@@ -65,6 +65,8 @@ export interface InstanceExperimentalSettings {
   enableIsolatedWorkspaces: boolean;
   /** Enroll eligible native sandbox workspaces in remote, snapshot-backed storage. */
   remoteWorkspaceStorageEnabled: boolean;
+  /** Let sandboxes send large workspaces into the store themselves. Off brings back the way through the server with the next save. */
+  directWorkspaceSavesEnabled: boolean;
   /**
    * Move the execution workspace default for a project that carries no policy
    * of its own from the shared project checkout to an isolated per-task

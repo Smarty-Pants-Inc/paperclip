@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { PutBucketPolicyCommand, S3Client } from "@aws-sdk/client-s3";
 
 /**
  * A real S3 store of its own on this machine: it checks signatures, times and checksums itself, which no stand-in of ours
@@ -51,7 +52,7 @@ export async function startRealObjectStore(bucket: string) {
   const file = await program();
   let store: ChildProcess | undefined;
   const start = async () => {
-    store = spawn(file, ["--port", `127.0.0.1:${port}`, "--quiet", "posix", data], { stdio: "ignore",
+    store = spawn(file, ["--port", `127.0.0.1:${port}`, "--quiet", "--iam-dir", path.join(folder, "keys"), "posix", data], { stdio: "ignore",
       env: { PATH: process.env.PATH, ROOT_ACCESS_KEY: credentials.accessKeyId, ROOT_SECRET_KEY: credentials.secretAccessKey } });
     for (let tries = 0; ; tries++) {
       if (await new Promise<boolean>(done => { const socket = net.connect(port, "127.0.0.1", () => { socket.destroy(); done(true); }).on("error", () => done(false)); })) return;
@@ -60,7 +61,16 @@ export async function startRealObjectStore(bucket: string) {
     }
   };
   const stop = async () => { const running = store; store = undefined; if (running && running.exitCode === null) { running.kill("SIGKILL"); await once(running, "exit"); } };
+  await fs.mkdir(path.join(folder, "keys"));
   await start();
+  // The second key, which may only put, and only below each company's folder of saves.
+  const putOnly = { accessKeyId: `put${randomBytes(6).toString("hex")}`, secretAccessKey: randomBytes(24).toString("hex") };
+  await promisify(execFile)(file, ["admin", "--access", credentials.accessKeyId, "--secret", credentials.secretAccessKey, "--endpoint-url", `http://127.0.0.1:${port}`,
+    "create-user", "--access", putOnly.accessKeyId, "--secret", putOnly.secretAccessKey, "--role", "user"]);
+  const owner = new S3Client({ region: "us-east-1", endpoint: `http://127.0.0.1:${port}`, forcePathStyle: true, credentials });
+  await owner.send(new PutBucketPolicyCommand({ Bucket: bucket, Policy: JSON.stringify({ Version: "2012-10-17", Statement: [{ Effect: "Allow",
+    Principal: { AWS: [putOnly.accessKeyId] }, Action: ["s3:PutObject"], Resource: [`arn:aws:s3:::${bucket}/*/workspace-snapshots/*`] }] }) }));
+  owner.destroy();
 
   const requests: StoreRequest[] = [];
   let damage: (request: StoreRequest) => OnTheWay | Promise<OnTheWay> = () => "pass", released: () => void = () => undefined;
@@ -101,7 +111,7 @@ export async function startRealObjectStore(bucket: string) {
   const road = http.createServer((request, response) => carry(request, response, false)).on("checkContinue", (request, response) => carry(request, response, true));
   road.listen(0, "127.0.0.1"); await once(road, "listening");
   const host = `127.0.0.1:${(road.address() as net.AddressInfo).port}`;
-  return { endpoint: `http://${host}`, name: `${host}/${bucket}`, credentials, requests, start, stop,
+  return { endpoint: `http://${host}`, name: `${host}/${bucket}`, credentials, putOnly, requests, start, stop,
     onUpload: (next: typeof damage) => { damage = next; }, release: () => released(),
     /** The objects as they lie on the store's own disk. */
     objects: async () => (await fs.readdir(path.join(data, bucket), { recursive: true, withFileTypes: true })).filter(entry => entry.isFile())
