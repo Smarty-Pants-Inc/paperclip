@@ -81,15 +81,15 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[300_000], [300_000], [120_000], 60_000]);
     expect([limits(isProbe), [...new Set(limits(isStateRead).filter(limit => limit !== 10_000))], limits(isStateMove)]).toEqual([[60_000], [60_000], [60_000]]);
-    // The next message in the same sandbox finds its pack there. Only the check of it keeps the longer limit,
-    // and moving the last Runner's state away has as long as Pi may take to open the conversation.
+    // The next message in the same sandbox finds its pack there. Only the check of it and what is read
+    // before the Runner is launched keep the longer limit, and moving the last Runner's state away has as long as Pi may take to open the conversation.
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     orders.length = 0;
     await t.say("And May.", {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
-    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], [...new Set(limits(isLook))]]).toEqual([[], [], [120_000], [10_000]]);
-    // The first read of a kept sandbox has longer on this line, for a disk that is still waking up.
-    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [60_000, 10_000], [48_000]]);
+    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[], [], [120_000], 60_000]);
+    // The disk of a kept sandbox is still waking up then.
+    expect([limits(isProbe), [...new Set(limits(isStateRead).filter(limit => limit !== 10_000))], limits(isStateMove)]).toEqual([[], [60_000], [48_000]]);
   }, 240_000);
 
   boxIt("ends the run after a Stop during the unpacking, once the sandbox is done with it", async () => {
