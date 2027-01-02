@@ -305,9 +305,10 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
  * A destroy claim the caller holds (`pending_cleanup`, its attempt id) becomes
  * the stop in place, so its retries dispatch a stop, never the destroy. */
 export async function prepareOwedWarmSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect,
-  options: { claimAttemptId?: unknown; condition?: SQL; /** Fork: also one that counts as stopped already. */ stopAgain?: boolean } = {}) {
+  options: { claimAttemptId?: unknown; condition?: SQL; /** Fork: also one that counts as stopped already. */ stopAgain?: boolean;
+    /** Fork: files that are in no save are only there. A provider without a stop may put it away instead (putAwayWithoutStop). */ forItsFiles?: boolean } = {}) {
   if (!lease.heartbeatRunId || !lease.providerLeaseId || readStopOnlyCleanup(lease)) return null;
-  const recovery = { warmSessionBackupOwed: true };
+  const recovery = { warmSessionBackupOwed: true, ...(options.forItsFiles ? { keptForItsFiles: true } : {}) };
   if (options.stopAgain && lease.status === "released" && lease.metadata?.pendingCleanupInFlight !== true) {
     return prepareStopAndRetain(db, lease, "released", recovery, undefined, and(options.condition, sql`not exists (select 1 from environment_leases other
       where other.id <> ${lease.id} and other.provider = ${lease.provider} and other.provider_lease_id = ${lease.providerLeaseId}

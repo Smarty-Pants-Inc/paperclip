@@ -20,14 +20,15 @@ export const REPLACED_SANDBOX_CLEANUP_REASON = "replaced_sandbox_unowned";
  * Fork: a running sandbox that was replaced while its own run or its held files still needed it. The replacement only
  * marked it, and no run ever resumes a marked sandbox. The warm expiry leaves it out, so this is its only way down.
  * A sandbox marked to be kept is never listed, nor one with an operation in progress, held files or another live lease.
- * One that its provider put away without a word about a stop is listed as well: the cleanup comes back to it at `until`.
+ * One that its provider put away without a word about a stop is listed as well: the cleanup comes back to it at `until`. So is one that
+ * was not replaced, but put away for files that are only there.
  */
 const putAwayUntilSql = () => sql`(${environmentLeases.metadata}#>>${`{${SANDBOX_PUT_AWAY_KEY},until}`})::timestamptz`;
 
 function replacedSandboxCondition() {
   return and(
     sql`${environmentLeases.status} = 'retained'`,
-    reusableSandboxRetiredSql(),
+    sql`(${reusableSandboxRetiredSql()} or ${environmentLeases.metadata} ? ${SANDBOX_PUT_AWAY_KEY})`,
     sql`${environmentLeases.provider} is not null and ${environmentLeases.provider} <> 'local'`,
     sql`${environmentLeases.providerLeaseId} is not null`,
     sql`not (${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain',

@@ -2,7 +2,7 @@ import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils
 import { and, asc, eq, sql } from "drizzle-orm";
 import { controllerInstances, environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
-import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import { prepareSupersededWarmSandboxStop, SANDBOX_PUT_AWAY_KEY } from "./sandbox-stop-and-retain.js";
 import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { logger } from "../middleware/logger.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
@@ -105,6 +105,8 @@ export function warmSandboxExpiryCandidateCondition() {
       'sandboxStopAndRetain', 'workspaceRestoreRecovery', 'workspaceRecoveryCleanup',
       'portableTaskSuccessor', 'reusableLeaseSuccessor',
       ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}])`,
+    // Fork: its provider has no stop and put it away already. The cleanup of replaced sandboxes comes back to it.
+    sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SANDBOX_PUT_AWAY_KEY})`,
     // Fork: a box whose saved session went on in another box still runs, and no later settle stops it while its task stays.
     sql`coalesce(${environmentLeases.metadata}#>>'{reusableSandboxLeaseSuperseded,reason}', 'harness_backup_restored_elsewhere')
       = 'harness_backup_restored_elsewhere'`,

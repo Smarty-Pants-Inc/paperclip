@@ -89,7 +89,7 @@ export async function keepSandboxForHomeLeftOut(db: Db, lease: { id: string }, c
     // A sandbox can start again by itself after its stop was recorded, and the destroy would have ended that too. So the first time it is
     // stopped in any case, and after that nobody has a reason to wake it.
     const stopAgain = (row?.metadata?.[ORPHANED_SANDBOX_RECOVERY_KEY] as { homeLeftOut?: unknown } | undefined)?.homeLeftOut !== true;
-    if (row) await prepareOwedWarmSandboxStop(tx as unknown as Db, row, { claimAttemptId, stopAgain });
+    if (row) await prepareOwedWarmSandboxStop(tx as unknown as Db, row, { claimAttemptId, stopAgain, forItsFiles: true });
     await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [ORPHANED_SANDBOX_RECOVERY_KEY]: {
       homeLeftOut: true, runId: row?.heartbeatRunId, recoveredAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.id, lease.id));
   });

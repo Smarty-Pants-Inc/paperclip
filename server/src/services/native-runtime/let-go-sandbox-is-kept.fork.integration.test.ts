@@ -13,6 +13,8 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { settleRetainedOrphanSandbox } from "../environment-retained-orphan-settlement.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { cleanUpReplacedSandboxes } from "../replaced-sandbox-cleanup.js";
+import { stopWarmSandboxesPastWindow } from "../warm-sandbox-expiry.js";
 import { idleWarmNativeSessionOwners } from "./native-session-executor.js";
 
 const LATER = "Check each invoice twice.\n", LEFT = "They are still in the sandbox.";
@@ -64,16 +66,21 @@ describeEmbeddedPostgres("a sandbox whose warm session was only let go", () => {
     await expect.poll(async () => { await sweep(); return [t.boxes.has(box), t.running.has(box)]; }, { timeout: 60_000, interval: 500 }).toEqual([true, false]);
     expect(t.cleanup.filter(call => call.providerLeaseId === box).map(call => call.method)).not.toContain("environmentDestroyLease");
     expect(await late(), "the late change is in the sandbox").toBe(true);
-    expect(await lease(box)).toMatchObject({ status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+    expect(await lease(box)).toMatchObject(t.provider.cannotStop ? { status: "retained", cleanupStatus: "success", metadata: { sandboxPutAway: { until: expect.any(String) } } }
+      : { status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" } } });
   }
   async function settleOrphans() {
     for (const row of await t.db.select().from(environmentLeases)) await settleRetainedOrphanSandbox(t.db,
       { recordId: row.id, runId: row.heartbeatRunId } as Parameters<typeof settleRetainedOrphanSandbox>[1], { now: new Date(), proof: { reason: "test" } as never });
+    await stopWarmSandboxesPastWindow(t.db, new Date(Date.now() + 24 * 60 * 60_000));
+    await cleanUpReplacedSandboxes(t.db);
     await sweep();
   }
 
-  boxIt("is stopped and kept when a person closes the task, and goes when its time is over", async () => {
+  // A provider without a stop can only put it away for its next use, or delete it.
+  boxIt.each([["stops it", false], ["has no stop", true]] as const)("is stopped and kept when a person closes the task, and goes when its time is over: its provider %s", async (_how, cannotStop) => {
     const task = await restartedByItself();
+    t.provider.cannotStop = cannotStop;
     expect(held(task.box), "the closing of the task lets it go").toBe(true);
     await close();
     await expect.poll(() => held(task.box), { timeout: 60_000 }).toBe(false);
@@ -83,8 +90,8 @@ describeEmbeddedPostgres("a sandbox whose warm session was only let go", () => {
     await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }).destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
     await settleOrphans();
     await stoppedAndKept(task);
-    await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{warmSessionLetGo,until}', '"2026-01-01T00:00:00.000Z"')` })
-      .where(sql`${environmentLeases.metadata} ? 'warmSessionLetGo'`);
+    for (const mark of ["warmSessionLetGo", "sandboxPutAway"]) await t.db.update(environmentLeases)
+      .set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, ${`{${mark},until}`}::text[], '"2026-01-01T00:00:00.000Z"')` }).where(sql`${environmentLeases.metadata} ? ${mark}`);
     await settleOrphans();
     expect(t.boxes.has(task.box)).toBe(false);
   }, 300_000);

@@ -4124,13 +4124,13 @@ function createSandboxEnvironmentDriver(
   }
 
   /**
-   * Fork: a replaced sandbox with the only copy of a turn, on a provider without a stop call. It can't be destroyed and it
+   * Fork: a replaced sandbox with the only copy of a turn, or any with the only copy of files, on a provider without a stop call. It can't be destroyed and it
    * may run. Such a provider has one way to put a reusable sandbox down with its disk: the release that ends its every use.
    * Only a lease recorded as reusable takes it: without that, a release may destroy.
    */
   function putAwayWithoutStop(lease: EnvironmentLease, pluginId: string): boolean {
-    const intent = lease.metadata?.[SANDBOX_STOP_AND_RETAIN_KEY] as { warmSessionBackupOwed?: unknown } | undefined;
-    return intent?.warmSessionBackupOwed === true && reusableSandboxRetired(lease)
+    const intent = lease.metadata?.[SANDBOX_STOP_AND_RETAIN_KEY] as { warmSessionBackupOwed?: unknown; keptForItsFiles?: unknown } | undefined;
+    return intent?.warmSessionBackupOwed === true && (reusableSandboxRetired(lease) || intent.keptForItsFiles === true)
       && lease.leasePolicy === "reuse_by_environment" && lease.metadata?.reuseLease === true
       && !pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentStopLease")
       && pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentReleaseLease");
