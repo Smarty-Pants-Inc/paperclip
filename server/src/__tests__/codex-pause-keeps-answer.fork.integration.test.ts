@@ -69,15 +69,16 @@ async function answerInTheTurn(server: Server, kind: Kind, options: { modelReads
 }
 type Work = Awaited<ReturnType<typeof answerInTheTurn>>;
 
+const pauseTask = ({ avery }: Server, { issueId }: Work) => avery("pause the task", "POST", `/api/issues/${issueId}/tree-holds`, { mode: "pause" });
+/** The page's Resume of a task has a box, "Wake affected agents". It isn't ticked unless the person does it. */
+const resumeTask = (wakeAgents: boolean) => async ({ avery, db }: Server, { issueId }: Work) => {
+  const [hold] = await db.execute<{ id: string }>(sql`select id from issue_tree_holds where root_issue_id = ${issueId}::uuid and status = 'active'`);
+  await avery("resume the task", "POST", `/api/issues/${issueId}/tree-holds/${hold!.id}/release`, { metadata: { wakeAgents } });
+};
 /** The Pause and the Resume, as the person presses them. */
 const pauses = {
-  "the task": {
-    pause: ({ avery }: Server, { issueId }: Work) => avery("pause the task", "POST", `/api/issues/${issueId}/tree-holds`, { mode: "pause" }),
-    resume: async ({ avery, db }: Server, { issueId }: Work) => {
-      const [hold] = await db.execute<{ id: string }>(sql`select id from issue_tree_holds where root_issue_id = ${issueId}::uuid and status = 'active'`);
-      await avery("resume the task", "POST", `/api/issues/${issueId}/tree-holds/${hold!.id}/release`, { metadata: { wakeAgents: true } });
-    },
-  },
+  "the task": { pause: pauseTask, resume: resumeTask(false) },
+  "the task, with its agents woken,": { pause: pauseTask, resume: resumeTask(true) },
   "the agent": {
     pause: ({ avery }: Server, { agentId }: Work) => avery("pause the agent", "POST", `/api/agents/${agentId}/pause`),
     resume: ({ avery }: Server, { agentId }: Work) => avery("resume the agent", "POST", `/api/agents/${agentId}/resume`),
@@ -110,6 +111,7 @@ describe("a Pause of a Codex agent's turn keeps the person's answer for the Resu
 
   realProcessIt.each([
     ...kinds.flatMap(kind => (["the task", "the agent"] as const).map(paused => ({ kind, paused }))),
+    { kind: "per_turn" as const, paused: "the task, with its agents woken," as const },
     { kind: "per_turn" as const, paused: "the company" as const },
   ])("the person pauses and resumes $paused ($kind): the next turn has the answer, and is told that it may have been read", async ({ kind, paused }) => {
     const work = await answerInTheTurn(server!, kind);
