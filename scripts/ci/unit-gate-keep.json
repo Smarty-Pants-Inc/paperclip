@@ -16,6 +16,8 @@
   "packages/paperclip-runner/src/cli/acpx-tool-detail-redaction.test.ts",
   "packages/paperclip-runner/src/cli/opencode-proxy-permission-mode.test.ts",
   "packages/paperclip-runner/src/contracts/provider-tool-schema-shape.test.ts",
+  "packages/plugins/plugin-llm-wiki/tests/issue-attachments.spec.ts",
+  "packages/plugins/plugin-llm-wiki/tests/plugin.spec.ts",
   "packages/shared/src/telemetry/retention.test.ts",
   "packages/shared/src/validators/access.test.ts",
   "packages/tailscale-https-broker/src/authorization.test.ts",
