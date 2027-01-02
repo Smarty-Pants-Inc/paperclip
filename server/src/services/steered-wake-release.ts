@@ -178,29 +178,35 @@ async function addToWaitingWake(tx: Tx, input: { companyId: string; issueId: str
 }
 
 /**
- * These messages come back from this run, which had them from an earlier turn whose card held them. That turn's run still reads as the one that
- * received them, and a message that a run received is left out of every later one: it gave them back, too.
+ * These messages come back from this run. An earlier turn of the chat can have had them too: they opened it, or its card held them. Its run still
+ * reads as the one that received them, and a message that a run received is left out of every later one: it gave them back, too.
+ * The messages name those runs, not the run that started this one: after a refused start, or by a Retry, they come without the turn that asked.
  */
-async function markGivenBack(tx: Tx, companyId: string, run: { contextSnapshot: unknown; resultJson?: unknown }, given: Record<string, unknown>, now: Date) {
-  const heldBy = (row: { contextSnapshot: unknown; resultJson?: unknown }) => [record(row.contextSnapshot).sourceRunId,
-    ...Object.values(record(record(row.resultJson).cardHolds)).flatMap(hold => record(hold).fromRunIds ?? [])].filter((id): id is string => typeof id === "string" && isUuidLike(id));
-  const seen = new Set<string>(), next = heldBy(run);
-  for (let id = next.pop(); id && Object.keys(given).length; id = next.pop()) {
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const [source] = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, id), eq(heartbeatRuns.companyId, companyId))).for("no key update");
-    if (!source) continue;
-    const result = record(source.resultJson), released = record(result.steeredWakeReleases), holds = record(result.cardHolds);
-    const mine = Object.entries(given).filter(([commentId]) => holds[commentId] && !released[commentId]);
-    if (mine.length) await tx.update(heartbeatRuns).set({ resultJson: { ...result, steeredWakeReleases: { ...released, ...Object.fromEntries(mine) } }, updatedAt: now })
-      .where(and(eq(heartbeatRuns.id, id), eq(heartbeatRuns.companyId, companyId)));
-    next.push(...heldBy(source));
+async function markGivenBack(tx: Tx, run: { id: string; companyId: string; agentId: string; contextSnapshot: unknown }, given: Record<string, unknown>, now: Date) {
+  const ids = Object.keys(given), chatId = record(run.contextSnapshot).issueId;
+  if (!ids.length || typeof chatId !== "string" || !isUuidLike(chatId)) return;
+  const named = sql`array[${sql.join(ids.map(id => sql`${id}::text`), sql`, `)}]`;
+  // Only what these messages opened (by its index), and what put a card up, is looked into: a run's record can be a megabyte.
+  const earlier = await tx.execute<{ id: string; ids: string[] }>(sql`select had.id, mine.ids from heartbeat_runs had
+    cross join lateral (select array_agg(message.id) as ids from unnest(${named}) message(id)
+      where (${runOpenedWith(sql`message.id`, sql`had`)} or coalesce(had.result_json->'cardHolds' ? message.id, false))
+        and not coalesce(had.result_json->'steeredWakeReleases' ? message.id, false)) mine
+    where had.company_id = ${run.companyId}::uuid and had.agent_id = ${run.agentId}::uuid and had.context_snapshot->>'issueId' = ${chatId}
+      and had.created_at < (select own.created_at from heartbeat_runs own where own.id = ${run.id}::uuid) and mine.ids is not null
+      and had.id in (select opened.id from heartbeat_runs opened where opened.company_id = ${run.companyId}::uuid
+          and jsonb_typeof(opened.context_snapshot->'wakeCommentIds') = 'array' and (opened.context_snapshot->'wakeCommentIds') ?| ${named}
+        union select card.source_run_id from issue_thread_interactions card where card.company_id = ${run.companyId}::uuid and card.issue_id = ${chatId}::uuid)
+    order by had.id for no key update of had`);
+  for (const had of earlier) {
+    const back = JSON.stringify(Object.fromEntries(had.ids.map(id => [id, given[id]])));
+    await tx.update(heartbeatRuns).set({ updatedAt: now, resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+      || jsonb_build_object('steeredWakeReleases', ${back}::jsonb || coalesce(${heartbeatRuns.resultJson}->'steeredWakeReleases', '{}'::jsonb))` })
+      .where(and(eq(heartbeatRuns.id, had.id), eq(heartbeatRuns.companyId, run.companyId)));
   }
 }
 
 /** What a pass reads of the run's context: a long task's is megabytes. */
-const CONTEXT_KEYS_READ = ["issueId", "conversationSessionGeneration", "firstTurnQueuedInput", "sourceRunId"] as const;
+const CONTEXT_KEYS_READ = ["issueId", "conversationSessionGeneration", "firstTurnQueuedInput"] as const;
 
 const HOLDING_KINDS = new Set(["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"]);
 const ANSWERED_STATUSES: Record<string, string[]> = { ask_user_questions: ["answered"], request_confirmation: ["accepted", "rejected"],
@@ -273,7 +279,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
   const cardWake = new Map<string, string>();
   for (const runId of [...new Set(closed.map(row => row.run_id))]) {
     const cardIds = new Set(closed.filter(row => row.run_id === runId).map(row => row.card_id));
-    const [run] = await tx.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson,
+    const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, resultJson: heartbeatRuns.resultJson,
       contextSnapshot: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, scope.companyId))).for("no key update");
     if (!run) continue;
@@ -321,7 +327,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
     if (changed) {
       await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHoldSettlements: settlements, steeredWakeReleases: released }, updatedAt: now })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, scope.companyId)));
-      await markGivenBack(tx, scope.companyId, run, Object.fromEntries(restored.filter(id => holds[id]).map(id => [id, released[id]])), now);
+      await markGivenBack(tx, run, Object.fromEntries(restored.filter(id => holds[id]).map(id => [id, released[id]])), now);
     }
   }
   // A person's cancel or withdrawal woke the agent with the card's own close, which the native run presents as the typed close (its id, kind and
@@ -373,8 +379,7 @@ async function holdOnQuestionAskedAnew(tx: Tx, run: { id: string; companyId: str
       && withdrawn.some(card => card.runId === runId && card.id === record(value).cardId));
     if (!holds.length) continue;
     for (const [commentId, value] of holds) {
-      const { fromRunIds } = record(value);
-      moved[commentId] = { ...record(value), cardId: asked.id, covers: false, at: now.toISOString(), fromRunIds: [...(Array.isArray(fromRunIds) ? fromRunIds : []), runId] };
+      moved[commentId] = { ...record(value), cardId: asked.id, covers: false, at: now.toISOString() };
       settlements[commentId] = { movedTo: asked.id, cardId: record(value).cardId, at: now.toISOString() };
     }
     await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHoldSettlements: settlements }, updatedAt: now })
@@ -792,7 +797,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       for (const commentId of afterCard) released[commentId] = { wakeId, at: now.toISOString() };
       done.push(...afterCard);
     }
-    await markGivenBack(tx, input.companyId, run, Object.fromEntries(done.map(id => [id, released[id]])), now);
+    await markGivenBack(tx, run, Object.fromEntries(done.map(id => [id, released[id]])), now);
     if (done.length > 0 || held || warned) {
       await tx.update(heartbeatRuns).set({ resultJson: { ...result, steeredWakeReleases: released, ...(held ? { cardHolds: holds } : {}),
         ...(warned ? { fileReadNotices: notices } : {}) }, updatedAt: now })

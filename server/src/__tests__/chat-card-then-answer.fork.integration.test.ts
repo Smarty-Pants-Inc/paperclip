@@ -854,6 +854,57 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     } finally { watching = false; await watch; }
   }, 150_000);
 
+  // What a question held goes to the turn that brings the person's answer. If that turn leaves it open, it goes to the next one, and no earlier turn
+  // that had it may count as the one that answered it. After a server has died, the answer's own start is refused, and a later turn brings it all.
+  it.each([["once", "starts", "answers only that one"], ["anew", "starts", "answers only that one"], ["anew", "starts", "falls"],
+    ["once", "is refused", "answers only that one"], ["once", "is refused", "falls"], ["anew", "is refused", "answers only that one"], ["anew", "is refused", "falls"]] as const)(
+    "the agent asks %s, the turn with the person's answer %s, and the turn that has it reads one more message and %s: what it left open reaches the next turn, once", async (asked, start, end) => {
+    const f = await chat(), working = Promise.withResolvers<void>(), again = Promise.withResolvers<void>(), asks = asked === "anew" ? 2 : 1, cardIds: string[] = [];
+    script = async turn => {
+      if (turn.number <= asks) {
+        if (turn.number === 1) { working.resolve(); await turn.read(); }
+        else {
+          const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+          await issueThreadInteractionService(db).withdrawInteraction(task!, cardIds[0]!, { reason: "Asked again below." }, { agentId: f.agentId, runId: turn.runId });
+        }
+        await turn.card("questions", "Which colour?", {}, card => { cardIds.push(card.id); });
+      } else if (turn.number === asks + 1) {
+        // Only Pi's driver takes a message into a turn that several messages opened.
+        await db.update(heartbeatRuns).set({ driverKind: "pi_rpc" }).where(eq(heartbeatRuns.id, turn.runId));
+        again.resolve();
+        await turn.read();
+        if (end === "falls") throw new Error("the provider went away");
+        await turn.final("Water at seven.");
+      } else await turn.final("Beans north, peas south, all in blue.");
+    };
+    const sent = [await f.send("Where do the beans go?")];
+    await working.promise;
+    sent.push(await f.sendInto("And the peas?"));
+    await waitForCondition("the question", () => cardIds.length === 1, 30_000);
+    await f.settled();
+    if (asks === 2) {
+      sent.push(await f.send("Are you there?"));
+      await waitForCondition("the new question", () => cardIds.length === 2, 30_000);
+      await f.settled();
+    }
+    if (start === "is refused") {
+      await closeIdleWarmNativeSessionsForRestart();
+      refused = 1;
+      await f.answer(cardIds.at(-1)!);
+      await waitForCondition("the start to be refused", async () => (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "failed")))).length > 0, 30_000);
+      sent.push(await f.send("Hello?"));
+    } else await f.answer(cardIds.at(-1)!);
+    await again.promise;
+    const last = await f.sendInto("And when do I water?");
+    if (end === "falls") sent.push(last);
+    await f.reply("Beans north, peas south, all in blue.");
+    await f.ended();
+    const [next] = await db.select({ given: sql<string[]>`${heartbeatRuns.contextSnapshot}->'wakeCommentIds'` }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turns.at(-1)!.runId));
+    expect({ turns: turns.length, given: next!.given, unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, [...sent, last]), waiting: await f.waiting() }).toEqual({
+      turns: asks + 2, given: sent, unanswered: [], waiting: 0 });
+  }, 150_000);
+
   it("on a task a question stops the turn at once as well", async () => {
     const f = await chat(false);
     let after = false, instruction: string | undefined;
