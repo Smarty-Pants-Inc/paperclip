@@ -33,14 +33,14 @@ concurrency:
 jobs:
   e2e_native:
     # In parts, on a machine each. The journeys before a merge take two: the count knows the names and wants every config's end.
-    # All configs take seven: the longest one then has a part to itself, so more parts would not end sooner.
+    # All configs take nine. More would not end sooner: the longest config that stays in one piece takes as long as a part.
     name: e2e native (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.journeys && '[{"part":"1/2","report":"native"},{"part":"2/2","report":"native-2"}]' || '[{"part":"1/7","report":"native-1-of-7"},{"part":"2/7","report":"native-2-of-7"},{"part":"3/7","report":"native-3-of-7"},{"part":"4/7","report":"native-4-of-7"},{"part":"5/7","report":"native-5-of-7"},{"part":"6/7","report":"native-6-of-7"},{"part":"7/7","report":"native-7-of-7"}]') }}
+        include: ${{ fromJSON(inputs.journeys && '[{"part":"1/2","report":"native"},{"part":"2/2","report":"native-2"}]' || '[{"part":"1/9","report":"native-1-of-9"},{"part":"2/9","report":"native-2-of-9"},{"part":"3/9","report":"native-3-of-9"},{"part":"4/9","report":"native-4-of-9"},{"part":"5/9","report":"native-5-of-9"},{"part":"6/9","report":"native-6-of-9"},{"part":"7/9","report":"native-7-of-9"},{"part":"8/9","report":"native-8-of-9"},{"part":"9/9","report":"native-9-of-9"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -287,6 +287,8 @@ jobs:
           done
 
       - name: Run native e2e configs
+        # A step that runs out of time fails. A job that does ends as "cancelled", like a run that a newer push replaced.
+        timeout-minutes: ${{ inputs.journeys && 45 || 30 }}
         env:
           PAPERCLIP_PLAYWRIGHT_CHANNEL: "chrome"
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
