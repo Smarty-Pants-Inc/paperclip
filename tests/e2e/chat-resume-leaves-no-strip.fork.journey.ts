@@ -2,11 +2,12 @@ import { expect, test, type Route } from "@playwright/test";
 import { idle, json, send, setup } from "./agent-chat.shared";
 
 // A person's agent is paused while they are in its chat, and they press "Resume agent". The notice goes, and so must
-// the room it took: the messages are as tall as they were before. The page may hold on to "paused, resuming" for a
-// while (a long resume, or an older read of the agents that arrives late), and the notice then draws nothing.
+// the room it took: the messages are as tall as they were before, and the newest reply can still be scrolled clear of
+// the message box. The page may hold on to "paused, resuming" for a while (a long resume, or an older read of the
+// agents that arrives late), and the notice then draws nothing.
 for (const size of [{ name: "desktop", width: 1280, height: 900 }, { name: "phone", width: 390, height: 844 }]) {
   test(`${size.name}: after Resume no empty strip stays above the message box`, async ({ page, request }) => {
-    test.setTimeout(120_000);
+    test.setTimeout(240_000);
     const f = await setup(request);
     try {
       let idleHeard = false;
@@ -16,12 +17,27 @@ for (const size of [{ name: "desktop", width: 1280, height: 900 }, { name: "phon
       }));
       await page.setViewportSize(size);
       await page.goto(f.route);
-      await send(page, "Made-up test message.");
-      await idle(request, f.chatPath);
-      await expect(page.getByText("Reply generation 0: Made-up test message.")).toBeVisible();
+      // A chat longer than the screen, so that its end lies where the message box floats.
+      const words = "Some more made-up words to fill the chat. ".repeat(6).trim();
+      const replies = 6;
+      for (let sent = 1; sent <= replies; sent++) {
+        await send(page, `Made-up message ${sent}. ${words}`);
+        await idle(request, f.chatPath, sent);
+        await expect(page.getByText(`Reply generation 0: Made-up message ${sent}.`)).toBeVisible();
+      }
       const messages = page.getByTestId("task-chat-scroller");
       const height = () => messages.evaluate(element => element.clientHeight);
       const before = await height();
+      const newestReply = page.getByText(`Reply generation 0: Made-up message ${replies}.`);
+      // Scrolled to the very end: how far the newest reply reaches under the message box.
+      const hidden = async () => {
+        await messages.evaluate(element => { element.scrollTop = element.scrollHeight; });
+        const reply = (await newestReply.boundingBox())!;
+        const composer = (await page.getByTestId("task-chat-composer-dock").boundingBox())!;
+        return Math.max(0, Math.round(reply.y + reply.height - composer.y));
+      };
+      expect(await messages.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
+      expect(await hidden()).toBe(0);
 
       const roster = `**/api/companies/${f.company.id}/agents`;
       let rosterReads = 0;
@@ -61,6 +77,7 @@ for (const size of [{ name: "desktop", width: 1280, height: 900 }, { name: "phon
       await expect(page.getByTestId("issue-assignee-paused-notice")).toHaveCount(0);
       // Measured once, right then: a later read of the agents would mend the page and hide the strip.
       expect(await height()).toBe(before);
+      expect(await hidden()).toBe(0);
       await test.info().attach(`${size.name}-after-resume`, { body: await page.screenshot(), contentType: "image/png" });
     } finally {
       await f.restore();

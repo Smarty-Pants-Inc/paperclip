@@ -10,6 +10,11 @@ function isTerminalIssueDisposition(issueStatus: string | undefined): boolean {
   return issueStatus === "done" || issueStatus === "cancelled";
 }
 
+/** The queued turn and its inline connection card show these lifecycle steps, so the notice says nothing. */
+export function pausedNoticeSaysNothing(agent: Pick<Agent, "lifecycleState" | "pauseReason">) {
+  return !agent.pauseReason && ["preparing", "resuming"].includes(agent.lifecycleState ?? "");
+}
+
 export function IssueAssigneePausedNotice({
   agent,
   issueStatus,
@@ -29,8 +34,7 @@ export function IssueAssigneePausedNotice({
     </InlineBanner>;
   }
 
-  // The queued turn and its inline connection card show other lifecycle steps.
-  if (!agent.pauseReason && ["preparing", "resuming"].includes(agent.lifecycleState ?? "")) return null;
+  if (pausedNoticeSaysNothing(agent)) return null;
 
   // A freshly created agent is stored as paused with pauseReason "setup" until
   // its setup finishes. That is not an operator pause, so say what is actually

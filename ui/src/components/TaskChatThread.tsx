@@ -74,7 +74,7 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
-import { IssueAssigneePausedNotice } from "@/components/IssueAssigneePausedNotice";
+import { IssueAssigneePausedNotice, pausedNoticeSaysNothing } from "@/components/IssueAssigneePausedNotice";
 import type { IssueChatThread } from "@/components/IssueChatThread";
 import {
   useLiveRunTranscripts,
@@ -7415,9 +7415,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const QueuedMessagesComponent = resolvedTaskChatQueuedMessages ?? LazyTaskChatQueuedMessages;
 
   const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
-  const assigneeNotice = assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
-    // While the agent resumes, the notice draws nothing: the box around it then takes no room either.
-    <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2 empty:hidden",
+  // The notice's box holds the composer's room and marks the thread, so there is neither while the notice says nothing.
+  const assigneeNotice = assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus)
+    && !pausedNoticeSaysNothing(assignedAgentForNotice) ? (
+    <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2",
       !noticeInDock && "md:mb-[calc(var(--task-composer-dock-height)+var(--task-chat-status-space))]", ANALYTICS_MASK_CLASS)}>
       <IssueAssigneePausedNotice
         agent={assignedAgentForNotice}
