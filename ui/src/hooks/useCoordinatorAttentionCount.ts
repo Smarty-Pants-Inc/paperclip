@@ -8,6 +8,7 @@ import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 import { seedSharedAttentionSummaryCache, selectLatestAttentionCounts, useCoordinatorAttentionCounts } from "./useAttentionSummary";
 import { coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useLocation } from "@/lib/router";
+import { useFinishedWork } from "./useFinishedWork.fork";
 
 const MAX_TRACKED_FIRED_SNOOZES = 64;
 const firedSnoozesByClient = new WeakMap<QueryClient, Set<string>>();
@@ -51,6 +52,8 @@ export function useCoordinatorAttentionCount(
   const feedPage = isAttentionFeedLocation(location.pathname, location.search ?? "");
   const taskPage = coordinatorWorkspaceEnabled !== false && isAttentionTasksLocation(location.pathname, location.search ?? "");
   const queryClient = useQueryClient();
+  // Fork: only the coordinator Inbox lists finished work, so only its badge counts it.
+  const finished = useFinishedWork(companyId, userId, canRead && coordinatorWorkspaceEnabled !== false && chatChromeReady);
   const { feed: attention, summary } = useCoordinatorAttentionCounts(companyId, {
     view: "mine",
     enabled: canRead,
@@ -96,5 +99,5 @@ export function useCoordinatorAttentionCount(
     schedule();
     return () => window.clearTimeout(timer);
   }, [canRead, companyId, userId, nextSnoozeAt, queryClient]);
-  return canRead ? latest?.deskBadgeCount ?? 0 : 0;
+  return canRead ? (latest?.deskBadgeCount ?? 0) + (finished?.length ?? 0) : 0;
 }

@@ -1571,6 +1571,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/issues/{id}/pending-questions",
   "GET /api/issues/{id}/decision-receipts",
   "GET /api/issues/{id}/chat-handoffs",
+  "GET /api/companies/{companyId}/attention/finished",
   "GET /api/companies/{companyId}/attention/history",
   "GET /api/companies/{companyId}/attention/run-history",
   "GET /api/companies/{companyId}/attention/summary",
@@ -7391,6 +7392,23 @@ registry.registerPath({
 });
 
 // ─── Decisions ──────────────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/attention/finished",
+  tags: ["inbox"],
+  summary: "List finished tasks the caller asked for and has not looked at",
+  description: "Requires a user. Returns up to 100 finished tasks that the caller made or that were made in the caller's own chat, newest first. Opening or archiving a task takes it out.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: {
+    200: r.ok(z.array(z.object({
+      id: z.string().uuid(), identifier: z.string().nullable(), title: z.string(), finishedAt: z.string().datetime(),
+      agentId: z.string().uuid().nullable(), projectId: z.string().uuid().nullable(),
+    }))),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
 
 registry.registerPath({
   method: "get",

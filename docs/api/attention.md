@@ -151,6 +151,25 @@ for the caller. Filters include `search`, `outcome`, `agentId`, `projectId`,
 Withdrawn requests, expired requests, and requests closed with their task have
 separate outcomes. Personal archive and snooze do not record consent.
 
+## Finished work
+
+```text
+GET /api/companies/{companyId}/attention/finished
+```
+
+Returns a JSON array of up to 100 finished tasks that the caller asked for and
+has not looked at since, newest first. A task counts as asked for when the caller
+made it, or when it was made in the caller's own chat with an agent. A sub-task of
+such a task is left out. Each entry has `id`, `identifier`, `title`, `finishedAt`,
+`agentId` and `projectId`.
+
+Nothing is stored for this list. A task leaves it when the caller opens or archives
+it, and returns when it is finished again. The Inbox shows it as "Ready to look
+at", and the Inbox badge counts it. `deskBadgeCount` does not.
+
+Tasks finished before January 4, 2027, 05:00 UTC are left out. Set
+`PAPERCLIP_FINISHED_WORK_SINCE` to an ISO date-time to start at another moment.
+
 ## Recent run history
 
 ```text

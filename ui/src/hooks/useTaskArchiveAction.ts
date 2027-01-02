@@ -66,7 +66,7 @@ export function useTaskArchiveAction(companyId: string | null, userId: string | 
     }
   }
 
-  return (issue: Issue): IssueRowArchiveAction | undefined => {
+  return (issue: Pick<Issue, "id" | "companyId" | "isArchivedForMe">): IssueRowArchiveAction | undefined => {
     if (!companyId || !userId || issue.companyId !== companyId || issue.isArchivedForMe === undefined) return;
     const input = { companyId, issueId: issue.id, archive: !issue.isArchivedForMe, owner: userId };
     return {
