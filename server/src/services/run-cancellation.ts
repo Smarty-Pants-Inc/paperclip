@@ -1,3 +1,4 @@
+import { stopPress } from "./person-stop-clock.js";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQLWrapper } from "drizzle-orm";
 
@@ -210,6 +211,9 @@ export function userStopBoundaryAt(run: Pick<Run, "status" | "finishedAt" | "res
   if (!run.finishedAt) return null;
   const cancellation = recordedUserStop(run);
   if (!cancellation) return run.finishedAt;
+  const press = cancellation.source === "operator" ? stopPress(run.resultJson, false) : undefined;
+  // A later effective Stop may return input even after the first cancellation settled.
+  if (press && Number.isFinite(Date.parse(press))) return new Date(press);
   const requestedAt = new Date(cancellation.recordedAt);
   return Number.isFinite(requestedAt.getTime()) && requestedAt < run.finishedAt ? requestedAt : run.finishedAt;
 }

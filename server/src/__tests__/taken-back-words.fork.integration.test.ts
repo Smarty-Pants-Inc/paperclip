@@ -225,9 +225,9 @@ describeAttentionEmbeddedPostgres("words a person took back with a Stop", () => 
     const continuation = (more: object = {}) => buildExecutionContinuation({ db: t.db, companyId: t.companyId, issueId: t.issueId, agentId: t.agentId,
       context: { issueId: t.issueId }, summary: null, exposeLowTrustRaw: false, ...more });
     const [sent] = await t.db.select().from(issueComments).where(eq(issueComments.id, t.aprilId));
-    /** The last turn of the conversation, and what the next one adds to it. */
+    /** The last turn of the conversation, which ended well (one that was cut proves nothing about what the conversation holds), and what the next one adds to it. */
     const next = async (messages: Awaited<ReturnType<typeof continuation>>["messages"]) => {
-      const last = await t.laid({ runtimeMode: "native", nativeIssueId: t.issueId, nativeSessionId, contextSnapshot: { issueId: t.issueId, executionContinuation: { messages, coverage: { nativeSessionId, providerSessionId: nativeProviderSessionId } } },
+      const last = await t.laid({ status: "succeeded", runtimeMode: "native", nativeIssueId: t.issueId, nativeSessionId, contextSnapshot: { issueId: t.issueId, executionContinuation: { messages, coverage: { nativeSessionId, providerSessionId: nativeProviderSessionId } } },
         runnerProfileJson: { nativeDeliveredContinuationMessages: { [t.aprilId]: sent!.updatedAt.toISOString() } } }, april);
       const added = (more: object) => continuation({ previousContextRunId: last, ...more }).then(({ resumeDelta }) => resumeDelta!.messages.map(message => message.body));
       const [native, other] = [await added({ nativeSessionId, nativeProviderSessionId }), await added({})];

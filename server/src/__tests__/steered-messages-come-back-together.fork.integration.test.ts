@@ -365,7 +365,7 @@ const CONFIRMATION = { kind: "request_confirmation", continuationPolicy: "wake_a
     await c.send("Is the north bed in the sun?");
     const [closed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, t.runId));
     await createHeartbeatRunControl(db, callbacks(db)).resumeRemoteStopComments(closed!);
-    expect(await c.waits()).toEqual([expect.objectContaining({ reason: "execution_recovery", message: "Your message is saved. Your agent takes it as soon as the reply before it is finished." })]);
+    expect(await c.waits()).toEqual([expect.objectContaining({ reason: "execution_recovery", message: "Your message is saved. It goes with your agent's next turn." })]);
     // A recovery that is open is named.
     expect(unnamedExecutionWait(randomUUID()).message).toBe("Waiting for execution recovery. Your message is saved.");
   }, 60_000);

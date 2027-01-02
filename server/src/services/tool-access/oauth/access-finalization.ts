@@ -4,6 +4,7 @@ import { connectionActorUserId } from "../actor.js";
 import type { ActorInfo } from "../types.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
 import { emitConnectionUpdated } from "../../connector-telemetry.js";
+import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrantMembers, connectionGrantDelegations, connectionGrants, companySecrets, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
@@ -17,6 +18,10 @@ import type { OAuthCredentialStore } from "./credential-store.js";
 import type { FinishConnectionSetup } from "../catalog/contracts.js";
 import { connectionRemovedOrSignInCancelled, lockConnectionForSignIn } from "../connections/first-sign-in.js";
 import { savedConnectionAccess } from "../profiles/taken-away-access.fork.js";
+import { alignSharedCredentialRefs, connectionOwnRefs, keepRefsTakenOff, onlySharedCredentialRefs } from "../connections/organization-grant.js";
+import { withAccessTokenHeader, withOwnRefs } from "../connections/own-credential-paths.js";
+import { oauthGrantConfig } from "./client-settings.js";
+import { asRecord } from "./metadata.js";
 
 type Dependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
@@ -29,6 +34,8 @@ type Dependencies = {
 export function createOAuthAccessFinalization(db: Db, dependencies: Dependencies) {
   const { getConnectionRow, secrets, store, assertAgentsInCompany, finishGalleryAppConnection } = dependencies;
   const { createOrRotateOAuthSecret, syncCredentialBindings } = store;
+  const lockGrant = async (tx: Pick<Db, "select">, grant: Pick<typeof connectionGrants.$inferSelect, "id" | "companyId">) =>
+    (await tx.select().from(connectionGrants).where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, grant.companyId))).for("update"))[0];
   /**
    * Finish the one decision that cannot safely be guessed for a browser OAuth
    * connection: whether the consenting identity stays personal or becomes the
@@ -104,36 +111,26 @@ async function finalizeOAuthAccess(
         );
       }
     } else if (input.grantKind === "user") {
-      if (
-        !personalGrant ||
-        personalGrant.status !== "active" ||
-        personalGrant.credentialSecretRefs.length === 0
-      ) {
-        throw conflict(
-          "Your connected identity is missing. Connect this app again before choosing Just me.",
-        );
-      }
-      if (
-        connection.credentialPolicy === "shared" &&
-        connection.credentialSecretRefs.length > 0
-      ) {
-        throw conflict("This connection already uses a company identity");
-      }
       connection = await writeToolConnectionHealthChange(db, connection, async tx => {
-        await lockConnectionForSignIn(tx, connection);
+        // Read under the locks, the grant's before the connection's: a sharing
+        // may have moved this identity to the company since.
+        const ownGrant = personalGrant && await lockGrant(tx, personalGrant);
+        const locked = await lockConnectionForSignIn(tx, connection);
+        if (!ownGrant || ownGrant.status !== "active" || ownGrant.credentialSecretRefs.length === 0) {
+          throw conflict(
+            "Your connected identity is missing. Connect this app again before choosing Just me.",
+          );
+        }
+        if (locked.credentialPolicy === "shared" && locked.credentialSecretRefs.length > 0) {
+          throw conflict("This connection already uses a company identity");
+        }
         await notifyGitHubCredentialChange(tx, connection);
         const [updated] = await tx
           .update(toolConnections)
           .set({
             credentialPolicy: "per_user",
-            credentialRefs: connection.credentialRefs.filter(
-              (ref) => ref.name !== "oauth.access_token",
-            ),
-            credentialSecretRefs: connection.credentialSecretRefs.filter(
-              (ref) =>
-                ref.configPath !== "oauth.access_token" &&
-                ref.configPath !== "oauth.refresh_token",
-            ),
+            credentialRefs: withAccessTokenHeader(locked.credentialRefs, null),
+            credentialSecretRefs: withOwnRefs(locked.credentialSecretRefs, { "oauth.access_token": null, "oauth.refresh_token": null }),
             status: "active",
             enabled: true,
             updatedAt: new Date(),
@@ -147,7 +144,7 @@ async function finalizeOAuthAccess(
           .returning();
         await syncCredentialBindings(
           updated,
-          personalGrant.credentialSecretRefs,
+          ownGrant.credentialSecretRefs,
           tx,
         );
         return updated;
@@ -175,6 +172,7 @@ async function finalizeOAuthAccess(
           scope: companySecrets.scope,
           ownerUserId: companySecrets.ownerUserId,
           userSecretDefinitionId: companySecrets.userSecretDefinitionId,
+          latestVersion: companySecrets.latestVersion,
         })
         .from(companySecrets)
         .where(
@@ -245,14 +243,6 @@ async function finalizeOAuthAccess(
           throw unprocessable(
             "The connected identity is missing its OAuth access token",
           );
-        const connectionCredentialSecretRefs = [
-          ...connection.credentialSecretRefs.filter(
-            (ref) =>
-              ref.configPath !== "oauth.access_token" &&
-              ref.configPath !== "oauth.refresh_token",
-          ),
-          ...promotedRefs,
-        ];
         const nowAt = new Date();
         await db.transaction(async (tx) => {
           await tx.select({ id: connectionGrants.id }).from(connectionGrants)
@@ -262,7 +252,31 @@ async function finalizeOAuthAccess(
           await tx.select({ id: toolApplications.id }).from(toolApplications)
             .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)))
             .for("update");
-          await lockConnectionForSignIn(tx, connection);
+          const locked = await lockConnectionForSignIn(tx, connection);
+          // The copies above are of the sign-in as it was read. A renewal that
+          // is under way, or has ended since, replaces its tokens.
+          const ownGrant = await lockGrant(tx, personalGrant);
+          const versions = new Map((await tx.select({ id: companySecrets.id, latestVersion: companySecrets.latestVersion }).from(companySecrets)
+            .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, personalSecretIds)))).map((row) => [row.id, row.latestVersion]));
+          const lease = asRecord(oauthGrantConfig(ownGrant ?? personalGrant).refreshLease);
+          if (ownGrant?.status !== "active"
+            || !isDeepStrictEqual(ownGrant.credentialSecretRefs, personalGrant.credentialSecretRefs)
+            || personalSecretRows.some((row) => versions.get(row.id) !== row.latestVersion)
+            || (typeof lease.expiresAt === "string" && Date.parse(lease.expiresAt) > Date.now())) {
+            throw conflict("Your sign-in to this app is changing right now. Try again in a moment.", {
+              code: "connected_identity_changed", retryable: true,
+            });
+          }
+          // The company's connection goes on with every credential of its own
+          // that an organization grant can carry, as it is under the lock.
+          const { credentialRefs, credentialSecretRefs } = await onlySharedCredentialRefs(tx, companyId,
+            await alignSharedCredentialRefs(tx, companyId, {
+              credentialRefs: withAccessTokenHeader(locked.credentialRefs, accessRef),
+              credentialSecretRefs: withOwnRefs(locked.credentialSecretRefs, {
+                "oauth.access_token": null, "oauth.refresh_token": null,
+                ...Object.fromEntries(promotedRefs.map((ref) => [ref.configPath, ref])),
+              }),
+            }, "credentialSecretRefs", locked.credentialSecretRefs));
           const [existingOrganizationGrant] = await tx
             .select()
             .from(connectionGrants)
@@ -281,15 +295,15 @@ async function finalizeOAuthAccess(
             await tx
               .update(connectionGrants)
               .set({
-                providerTenant: personalGrant.providerTenant,
-                credentialSecretRefs: connectionCredentialSecretRefs,
+                providerTenant: ownGrant.providerTenant,
+                credentialSecretRefs,
                 status: "active",
                 revokedAt: null,
                 revokedByAgentId: null,
                 revokedByUserId: null,
                 updatedAt: nowAt,
               })
-              .where(eq(connectionGrants.id, existingOrganizationGrant.id));
+              .where(and(eq(connectionGrants.id, existingOrganizationGrant.id), eq(connectionGrants.companyId, companyId)));
           } else {
             const [createdOrganizationGrant] = await tx
               .insert(connectionGrants)
@@ -298,8 +312,8 @@ async function finalizeOAuthAccess(
                 connectionId: connection.id,
                 kind: "organization",
                 subjectUserId: null,
-                providerTenant: personalGrant.providerTenant,
-                credentialSecretRefs: connectionCredentialSecretRefs,
+                providerTenant: ownGrant.providerTenant,
+                credentialSecretRefs,
                 status: "active",
                 isDefault: true,
                 createdByUserId: actorUserId,
@@ -333,23 +347,14 @@ async function finalizeOAuthAccess(
               revokedByUserId: actorUserId,
               updatedAt: nowAt,
             })
-            .where(eq(connectionGrants.id, personalGrant.id));
+            .where(and(eq(connectionGrants.id, personalGrant.id), eq(connectionGrants.companyId, companyId)));
           await notifyToolConnectionHealth(tx, connection);
           [connection] = await tx
             .update(toolConnections)
             .set({
               credentialPolicy: "shared",
-              credentialSecretRefs: connectionCredentialSecretRefs,
-              credentialRefs: [
-                {
-                  name: "oauth.access_token",
-                  secretId: accessRef.secretId,
-                  version: "latest",
-                  placement: "header",
-                  key: "Authorization",
-                  prefix: "Bearer ",
-                },
-              ],
+              credentialSecretRefs,
+              credentialRefs,
               status: "active",
               enabled: true,
               updatedAt: nowAt,
@@ -361,6 +366,8 @@ async function finalizeOAuthAccess(
               ),
             )
             .returning();
+          await keepRefsTakenOff(tx, connection, connectionOwnRefs(locked), connectionOwnRefs(connection));
+          await syncCredentialBindings(connection, [], tx);
         });
       } catch (error) {
         await Promise.all(
@@ -370,7 +377,6 @@ async function finalizeOAuthAccess(
         );
         throw error;
       }
-      await syncCredentialBindings(connection);
       // The source values are no longer referenced by either grant or
       // connection. Removing them makes the promotion a move, not a copy.
       for (const secretId of personalSecretIds) await secrets.remove(secretId);

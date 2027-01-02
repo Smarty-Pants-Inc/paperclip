@@ -56,7 +56,8 @@ describe("a task that waits for its environment provider", () => {
     const local = environmentRuntimeService(db).getDriver("local")!;
     const heartbeat = heartbeatService(db, { environmentRuntime: environmentRuntimeService(db, { drivers: [{ ...local,
       async acquireRunLease(input) {
-        const answer = answers.shift();
+        // A retry that an earlier case left waiting can come due here. It takes none of this case's answers.
+        const answer = input.companyId === companyId ? answers.shift() : undefined;
         if (answer) throw answer();
         return local.acquireRunLease(input);
       } }] }) });
@@ -155,7 +156,7 @@ describe("a task that waits for its environment provider", () => {
     "asks a person when the resume is still refused after thirty minutes ($refusal)", async ({ answer }) => {
     const f = await fixture();
     await f.start(outage, outage, outage);
-    await f.waited(ENVIRONMENT_PROVIDER_WAIT.ceilingMs + 1_000);
+    await f.waited(ENVIRONMENT_PROVIDER_WAIT.ceilingMs + 60_000);
     await f.next(answer);
     expect(await f.waiting()).toMatchObject({ reason: undefined });
     expect(await f.handedOver()).toEqual({ status: "blocked", holds: ["board"] });

@@ -1,3 +1,4 @@
+import type { LifecycleLockBounds } from "./execution-workspace-lifecycle-lock.js";
 import type { RecoverableScanLease } from "./instance-scan-lease.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -11,6 +12,9 @@ export function notifyTerminalWorkspaceWork(transaction: object, hint?: string) 
   return notifyDeliveryWork(transaction, DELIVERY_QUEUES.terminalWorkspaces, hint);
 }
 
+/** One workspace that somebody else is working on must not hold up a sweep that serves every controller. */
+const SHARED_SWEEP_LOCK_BOUNDS: LifecycleLockBounds = { waitMs: 2_000, idleMs: 10_000 };
+export type ScanPageGuard = ReturnType<RecoverableScanLease["pageGuard"]>;
 export type TerminalWorkspaceTargets = { workspaceIds: string[]; issueIds: string[] };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -36,10 +40,12 @@ export function registerTerminalWorkspaceWork(
     sweepTerminalWorkspaces(
       limit?: number,
       signal?: AbortSignal,
-      options?: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets },
+      options?: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets;
+        scanGuard?: ScanPageGuard; lockBounds?: LifecycleLockBounds },
     ): Promise<{ checked: number }>;
     nextTerminalWorkspaceSweepAt(): Promise<number | null>;
     hasTerminalWorkspaceSweepContinuation(): boolean;
+    restartTerminalWorkspaceRotation?(): void;
     terminalWorkspaceWorkSettled?(hints?: ReadonlySet<string>, options?: { targeted?: boolean }): void;
     takeDueTerminalWorkspaceTargets?(): { workspaceIds: string[]; rotation: boolean };
     listPluginTerminalWorkspaceIds?(): Promise<string[]>;
@@ -89,7 +95,8 @@ export function registerTerminalWorkspaceWork(
       next = Date.now() + TERMINAL_WORKSPACE_RETRY_MS;
       const startup = !startupSweepStarted;
       startupSweepStarted = true;
-      const options = { compact: !startup, allowRemoteDeliveryChecks: !startup };
+      const options = { compact: !startup, allowRemoteDeliveryChecks: !startup,
+        ...(service.scanLease ? { lockBounds: SHARED_SWEEP_LOCK_BOUNDS } : {}) };
       let prelude = false;
       const legacyDue = due && !startup && !service.takeDueTerminalWorkspaceTargets;
       if (due && !startup && service.takeDueTerminalWorkspaceTargets) {
@@ -109,7 +116,10 @@ export function registerTerminalWorkspaceWork(
       const backstopDue = backstopArmed && Date.now() >= lastFullRotationAt + TERMINAL_WORKSPACE_BACKSTOP_MS;
       if (startup || rotationOwed || backstopDue || legacyDue || (continuing && Date.now() >= lastRotationPageAt + 1000)) {
         rotationOwed = Boolean(service.scanLease);
-        const admitted = !service.scanLease || await service.scanLease.admit(continuing);
+        const admitted = !service.scanLease || await service.scanLease.admit(continuing, () => {
+          continuing = false;
+          service.restartTerminalWorkspaceRotation?.();
+        });
         if (service.scanLease && (signal.aborted || !canRun())) return { checked: 0 };
         if (admitted) {
           lastRotationPageAt = Date.now();
@@ -118,9 +128,16 @@ export function registerTerminalWorkspaceWork(
             backstopArmed = false;
             if (!service.scanLease) pluginRefresh = false;
           }
-          const result = await service.sweepTerminalWorkspaces(50, signal, options);
+          // Consume only this request. A transfer noticed while the page is in
+          // flight must still be owed when the coordinator replays its wake.
           rotationOwed = false;
-          return result;
+          try {
+            return await service.sweepTerminalWorkspaces(50, signal, service.scanLease
+              ? { ...options, scanGuard: service.scanLease.pageGuard() } : options);
+          } catch (error) {
+            if (service.scanLease) rotationOwed = true;
+            throw error;
+          }
         }
         // An empty target set runs the local folder prelude without
         // selecting the fleet. Never discard a hint on a denied rotation.
@@ -159,6 +176,6 @@ export function registerTerminalWorkspaceWork(
     },
     nextRunAt: () => next,
   });
-  unsubscribe = service.scanLease?.subscribe(worker.wake);
+  unsubscribe = service.scanLease?.subscribe(() => { rotationOwed = true; worker.wake(); });
   return { ...worker, hasUnrecoveredWork: () => !recovered };
 }

@@ -55,7 +55,7 @@ import { grokBotRoutes } from "./routes/grok-bot.js";
 import { createGrokRoutineDispatcher } from "./services/grok-bot/dispatcher.js";
 import { dotRunnerRoutes } from "./routes/dot-runner.js";
 import { createPublicMcpTransfers } from "./services/public-mcp/file-transfers.js";
-import { createMcpApiDispatch, createPublicMcpExecutor } from "./services/public-mcp/capabilities.js";
+import { createMcpApiDispatch, createPublicMcpExecutor, offeredMcpCapabilities } from "./services/public-mcp/capabilities.js";
 import { createPublicMcpEvents, type PublicMcpEvents } from "./services/public-mcp/events.js";
 import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "./routes/public-mcp.js";
 import { agentAvatarRoutes } from "./routes/agent-avatars.js";
@@ -257,7 +257,7 @@ import { sandboxedFrameRoutes } from "./routes/sandboxed-frame.js";
 import { photonLinkPreviewRoutes } from "./routes/photon-link-previews.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
-import { applyUiBranding, uiThemeMarker } from "./ui-branding.js";
+import { applyUiBranding, namedManifest, uiThemeMarker } from "./ui-branding.js";
 import { logger } from "./middleware/logger.js";
 import {
   DEFAULT_LOCAL_PLUGIN_DIR,
@@ -603,11 +603,12 @@ export async function createApp(
   // HTTP admission and /api/health flip as soon as identity commits, while
   // background work stays held until the signed bootstrap response finishes.
   const isWarmStandby = () => isHttpWarmStandby() || isCloudBootstrapBackgroundHeld();
-  // A page that lists themes gets the list and the instance's choice. A plain page is returned as it is. An unclaimed
-  // standby page gets the list alone, with no settings read; a settings read failure serves the build's own look.
+  // A page that lists themes gets the list, the instance's theme and its product name. A plain page is returned as it is.
+  // An unclaimed standby page gets the list alone, with no settings read; a read failure serves the build's own look.
+  const readLook = async () => (isWarmStandby() ? null : instanceSettingsService(db).getGeneral().catch(() => null));
   const withUiTheme = async (html: string) => {
     const mark = uiThemeMarker(html);
-    return mark ? mark(isWarmStandby() ? null : await instanceSettingsService(db).getGeneral().then((general) => general.uiTheme, () => null)) : html;
+    return mark ? mark(await readLook()) : html;
   };
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) useCommitBoundDatabaseWorkSignals(db);
@@ -1309,7 +1310,7 @@ export async function createApp(
     });
     const transfers = createPublicMcpTransfers(db, publicMcpOAuth, dispatch, opts.storageService);
     publicMcpIngress.use(transfers.router);
-    publicMcpIngress.use(publicMcpIngressRoutes(publicMcpOAuth, createPublicMcpExecutor(db, publicMcpOAuth, dispatch, transfers), publicMcpEvents));
+    publicMcpIngress.use(publicMcpIngressRoutes(publicMcpOAuth, createPublicMcpExecutor(db, publicMcpOAuth, dispatch, transfers), publicMcpEvents, undefined, () => offeredMcpCapabilities(db)));
     const dotOAuth = createPublicMcpOAuth(db, livePublicMcpConfig(() => publicMcpOAuth.config.origin, DOT_RUNNER_MCP_PATH, publicMcpOAuth.config.authorizationOrigin));
     dotPrincipalOAuth = dotOAuth;
     dotMcpEvents = createPublicMcpEvents(db, dotOAuth, dispatch, { enableDotRunner: true, isBackgroundWorkEnabled: canRunControllerWork });
@@ -1377,6 +1378,14 @@ export async function createApp(
           .type("html")
           .set("Cache-Control", "no-cache")
           .send(html);
+      });
+      // The installed app takes the instance's name where the page does. Otherwise the file is served as it is.
+      staticUi.get("/site.webmanifest", async (_req, res, next) => {
+        if (!uiThemeMarker(readBrandedStaticIndexHtml(uiDist))) return next();
+        res.set("Cache-Control", "no-cache"); // the name can change at any load
+        const name = (await readLook())?.productName;
+        if (!name) return next();
+        res.type("application/manifest+json").send(namedManifest(fs.readFileSync(path.join(uiDist, "site.webmanifest"), "utf-8"), name));
       });
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version

@@ -16,8 +16,6 @@ const proposal: SecretProposalView = {
   proposedName: "dev/github/token",
   proposedKey: "token",
   proposedDescription: null,
-  valueFingerprintSha256: "abcdef0123456789abcdef",
-  valueLength: 40,
   secretId: null,
   secretName: null,
   secretProposalId: null,

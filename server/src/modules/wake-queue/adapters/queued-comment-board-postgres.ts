@@ -38,6 +38,7 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
 import {
+  chatReportRunTakesPersonMessage,
   deferredWakeIsChatRequest,
   firstTurnClaimedCommentIds,
   firstTurnQueuedCommentIds,
@@ -136,7 +137,8 @@ async function findQueuedCommentWake(
         '_paperclipWakeContext', jsonb_build_object(
           ${firstTurnWakeContextFields(agentWakeupRequests.payload)},
           'wakeCommentIds', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds',
-          'forceFreshSession', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'forceFreshSession')
+          'forceFreshSession', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'forceFreshSession',
+          'workspaceRefreshReason', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'workspaceRefreshReason')
       )`,
     })
     .from(agentWakeupRequests)
@@ -378,21 +380,39 @@ function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
   return wait.savedAtPauseStop === true || wait.trigger === "pause_lifted";
 }
 
-/** Why a later message is held from this run, so that the release drain takes it: a report run publishes only its
- * opening reply, never a separate reply to a steer, and an opening of several messages lets it in only when one reply can
+type ReportWake = Pick<IssueQueueWake, "payload"> & Partial<Pick<IssueQueueWake, "requestedByActorType" | "requestedByActorId">>;
+
+/** A finished task's report takes into its live turn only what its first turn would take (first-turn-queued-input.ts):
+ * the chat person's own message of the chat's current session. Anything else waits for a turn of its own. Without a
+ * requester the question is about the chat person's next message. */
+async function reportTurnRefuses(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id" | "contextSnapshot">, wake: ReportWake) {
+  if (run.contextSnapshot?.wakeReason !== "chat_task_completed") return false;
+  const [row] = await executor.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId,
+    conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+    conversationSessionGeneration: issues.conversationSessionGeneration,
+  }).from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
+    sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`)).where(eq(heartbeatRuns.id, run.id));
+  return !row || !chatReportRunTakesPersonMessage(wake.requestedByActorType === undefined
+    ? { requestedByActorType: "user", requestedByActorId: row.conversationUserId }
+    : { requestedByActorType: wake.requestedByActorType, requestedByActorId: wake.requestedByActorId ?? null },
+    { agentId: row.agentId, responsibleUserId: row.responsibleUserId, contextSnapshot: run.contextSnapshot }, row);
+}
+
+/** Why a later message is held from this run, so that the release drain takes it: a report run takes only its own chat
+ * person's message (reportTurnRefuses), and an opening of several messages lets it in only when one reply can
  * be shown to cover them all (severalMessageOpening). A failed read holds it. */
 async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id" | "companyId" | "driverKind" | "contextSnapshot">,
-  wake: Pick<IssueQueueWake, "payload">) {
+  wake: ReportWake) {
   // Parked input has no independent turn. Interaction responses have their own delivery contract.
   if (wake.payload?.preDispatchInputOnly === true || isInteractionWake(wake)) return null;
-  if (run.contextSnapshot?.wakeReason === "chat_task_completed") return "The agent is reporting a finished task.";
+  if (await reportTurnRefuses(executor, run, wake).catch(() => true)) return "The agent is reporting a finished task.";
   const several = await severalMessageOpening(executor, run).catch(() => ({ name: null }));
   return several && !several.name ? "The agent is answering a batch of messages." : null;
 }
 
-/** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run, if a message did. What the queue passes over
- * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, a wake-up without a message (a finished
- * task's report, a monitor, an answered card, which goes next), or a waiting message whose files the turn can't take. One whose files it can take counts as a text does. */
+/** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run. What the queue passes over
+ * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, an automatic wake-up without a message
+ * (a finished task's report, a monitor), or a waiting message whose files the turn can't take. One whose files it can take counts as a text does. */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const w = agentWakeupRequests, c = issueComments, created = activeRun.createdAt.getTime();
@@ -410,19 +430,15 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
       or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
         and case when ${c.id} is not null then ${currentConversationCommentCondition()}
-          else ${w.payload} ? 'commentId' end))`)).orderBy(c.createdAt, c.id);
+          else ${w.requestedByActorType} = 'user' or ${w.payload} ?| array['commentId', 'interactionId'] end))`)).orderBy(c.createdAt, c.id);
   const waiting = await waitingFileCommentIds(executor, issue, activeRun.id, all.flatMap(row => row.filed && row.id ? [row.id] : []));
   const rows = all.filter(row => !row.filed || !waiting.has(row.id!));
   // Several receipts of the opening can belong to this run (a delivery tried again merges into it). One that still waits would steer the opening in twice.
   // A text put aside or changed only after this reply began moves nobody else's line: the older ones still join in their order.
   const counted = rows.filter(row => !row.changed || row.held || row.run === activeRun.id), [opening] = counted;
   if (counted.some(row => row.changed)) return counted.some(row => row.held) ? Infinity : created;
-  const oneOwner = !!opening?.user && counted.every(row => row.ordinary && row.user === opening.user);
-  // No message opened this reply, a monitor's wake-up did: the oldest waiting text goes in first, or a later one would pass it.
-  if (!activeRun.contextSnapshot?.wakeCommentId && !queuedCommentIdsFromRunContext(activeRun.contextSnapshot).length)
-    return oneOwner && opening!.at ? opening!.at.getTime() : created;
-  return oneOwner && opening!.at && opening!.run === activeRun.id && opening!.id === activeRun.contextSnapshot?.wakeCommentId &&
-    counted.every(row => row.run === activeRun.id || row.id !== opening!.id) ? opening!.at.getTime() : created;
+  return opening?.user && opening.at && opening.run === activeRun.id && opening.id === activeRun.contextSnapshot?.wakeCommentId &&
+    counted.every(row => row.ordinary && row.user === opening.user && (row.run === activeRun.id || row.id !== opening.id)) ? opening.at.getTime() : created;
 }
 
 // The messages whose files the live turn can't take, by steerableCopy's own check. Read the attachment registry
@@ -569,8 +585,9 @@ export async function findAutomaticSteeringHead(
     // A Stop projection never steers by itself. Its author's next eligible
     // Send can carry it, including in an Agent Chat.
     if (isPersonStopHeldAnswer(wake.payload)) continue;
-    if (steerAnswers && isInteractionWake(wake)) {
-      const id = queuedInteractionId(wake.payload);
+    // The message that an answer names is the one its card came from. A turn has read it: it never waits, and holds nobody up.
+    if (isInteractionWake(wake)) {
+      const id = steerAnswers ? queuedInteractionId(wake.payload) : null;
       if (id && !claimed.has(id) && !skip?.has(id)) {
         const disposition = await automaticAnswerDisposition(executor, issue, activeRun, wake, id, receiver);
         if (disposition === unresolvedAnswerReservation) return null;
@@ -1216,6 +1233,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
               result.queuedSteeringReservations = reservations;
             }
             const providerAck = await storedSteeringAcknowledgement(tx, { companyId, runId: targetRunId, messageId: commentId }, turnId);
+            combinedOpeningId ??= (await steeredOpeningInstruction(tx, { companyId, runId: targetRunId, messageId: commentId }))?.combinedOpeningId; // a replayed receipt brings none
             if (identity) await acceptSteeredIdentity(tx, identity);
 
             const now = new Date();

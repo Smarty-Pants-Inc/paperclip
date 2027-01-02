@@ -14,7 +14,7 @@ import { readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
-import { foreignNativeFinalizationControllerHeld, liveNativeFinalizationReserved, nativeFinalizationControllerColumns } from "./live-native-finalization.js";
+import { foreignNativeFinalizationControllerHeld, liveNativeFinalizationReserved, nativeFinalizationControllerColumns, nativeFinalizationLeftToOthers } from "./live-native-finalization.js";
 
 const LIVE_HEARTBEAT_RECHECK_MS = 30_000;
 
@@ -189,7 +189,7 @@ export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun,
     // the recheck still finds the run if that notification is lost.
     if (liveNativeFinalizationReserved(current.id)) return { ...due, dueAt: Math.max(due.dueAt, Date.now() + LIVE_HEARTBEAT_RECHECK_MS) };
     if (due.dueAt > Date.now()) return due;
-    if ("controllerBootId" in row && await foreignNativeFinalizationControllerHeld(row)) {
+    if (nativeFinalizationLeftToOthers(row) || "controllerBootId" in row && await foreignNativeFinalizationControllerHeld(row)) {
       return { ...due, dueAt: Date.now() + LIVE_HEARTBEAT_RECHECK_MS };
     }
     const [run] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)

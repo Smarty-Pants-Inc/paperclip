@@ -1,4 +1,5 @@
 import { lockConnectionAddress } from "../../connection-credential-destination.js";
+import { keepsTakenOffRefs } from "../../connection-taken-off-refs-grant.js";
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, toolConnections, toolOauthStates } from "@paperclipai/db";
@@ -56,31 +57,36 @@ export function connectionAwaitsFirstSignIn(connection: ConnectionRow, grants: G
     && !connectionHasOAuthCredential(connection, grants);
 }
 
+/** Returns the connection as it stands under the lock: the credentials a sign-in's result is merged into. */
 export async function lockConnectionForSignIn(
   tx: ToolAccessMutationDb,
-  connection: Pick<ConnectionRow, "id" | "companyId" | "config">,
-) {
+  connection: ConnectionRow,
+): Promise<ConnectionRow> {
   const locked = await lockConnectionAddress(tx, connection);
   if (locked && connectionRemovedOrSignInCancelled(locked)) {
     throw conflict("This sign-in was cancelled. Start the connection again.", { code: SIGN_IN_CANCELLED });
   }
+  return locked ?? connection;
 }
 
 type Dependencies = {
   removeConnection(connectionId: string, companyId?: string, actor?: ActorInfo): Promise<ToolConnectionRemovalResult>;
 };
 
+/** What a connection's grants say about a sign-in. A token that was taken off the connection is no sign of one. */
 async function grantEvidence(db: ToolAccessMutationDb, companyId: string, connectionIds: string[]): Promise<GrantEvidence[]> {
   if (connectionIds.length === 0) return [];
-  return db
+  const grants = await db
     .select({
       connectionId: connectionGrants.connectionId,
       credentialSecretRefs: connectionGrants.credentialSecretRefs,
       providerTenant: connectionGrants.providerTenant,
       externalCredential: connectionGrants.externalCredential,
+      kind: connectionGrants.kind, status: connectionGrants.status, isDefault: connectionGrants.isDefault,
     })
     .from(connectionGrants)
     .where(and(eq(connectionGrants.companyId, companyId), inArray(connectionGrants.connectionId, connectionIds)));
+  return grants.filter((grant) => !keepsTakenOffRefs(grant));
 }
 
 export async function isConnectionAwaitingFirstSignIn(

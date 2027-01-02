@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 import { json, setup } from "./agent-chat.shared";
 
 // Ours. The next reply can start only once the turn before it is saved. While another server still saves that turn, the reply
@@ -184,6 +184,59 @@ for (const view of [{ name: "desktop", width: 1280, height: 800 }, { name: "phon
     }
   });
 }
+
+for (const view of [{ name: "desktop", width: 1280, height: 800 }, { name: "phone", width: 390, height: 844 }])
+test(`one calm line (${view.name}, he writes nothing more)`, async ({ page, request }) => {
+  // Nothing he does makes the page read the runs again. It met the reply while its server still prepared it, and from then on
+  // hears that server's startup steps: each try names the wait, and its end takes the name back.
+  await page.setViewportSize(view);
+  const f = await setup(request);
+  const sql = database(), sockets: WebSocketRoute[] = [];
+  try {
+    await page.routeWebSocket(/\/events\/ws/, socket => { socket.connectToServer(); sockets.push(socket); });
+    const chat = await json(await request.post(`/api/companies/${f.company.id}/chats/${f.agent.id}`, { data: {} }));
+    await json(await request.post(`/api/issues/${chat.id}/comments`, { data: { body: "What is the first step?", clientRequestId: randomUUID() } }));
+    await expect.poll(async () => (await sql`select id from heartbeat_runs where company_id = ${f.company.id} and status = 'succeeded'`).length, { timeout: 90_000 }).toBe(1);
+    const reply: Reply = { runId: randomUUID(), companyId: f.company.id, agentId: f.agent.id, issueId: chat.id }, question = randomUUID();
+    await sql`insert into issue_comments (id, company_id, issue_id, author_type, author_user_id, body)
+      select ${question}, company_id, issue_id, author_type, author_user_id, 'And the second step?' from issue_comments
+      where issue_id = ${chat.id} and author_type = 'user' order by created_at limit 1`;
+    await sql`update agents set adapter_type = 'paperclip_runner' where id = ${f.agent.id}`;
+    await sql`insert into heartbeat_runs (id, company_id, agent_id, issue_id, status, created_at, started_at, updated_at, context_snapshot)
+      values (${reply.runId}, ${reply.companyId}, ${reply.agentId}, ${chat.id}, 'running', now(), now(), now(),
+        ${sql.json({ issueId: chat.id, conversationSessionGeneration: chat.conversationSessionGeneration, wakeCommentId: question })})`;
+    await event(sql, reply, 1, "lifecycle", "run started", {});
+    await page.goto(`/${f.company.issuePrefix}/chats/${f.agent.id}`);
+    await expect(page.getByText("And the second step?", { exact: true }).first()).toBeVisible({ timeout: 45_000 });
+    await expect(page.locator(".task-chat-status-label")).toBeVisible({ timeout: 30_000 });
+    await page.waitForLoadState("networkidle");
+    const words = await watchWords(page);
+
+    await sql`update heartbeat_runs set runtime_mode = 'native', native_issue_id = ${chat.id} where id = ${reply.runId}`;
+    await waits(sql, reply);
+    await event(sql, reply, 2, "native.runner_connection", "The last turn of this conversation is not saved yet. This turn starts once it is.", { state: "saving_last_turn" });
+    const says = (stage: string | null) => {
+      const at = new Date().toISOString();
+      for (const socket of sockets) socket.send(JSON.stringify({ id: Date.now(), companyId: reply.companyId, type: "heartbeat.run.startup_stage", createdAt: at,
+        payload: { runId: reply.runId, agentId: reply.agentId, issueId: chat.id, stage, sessionResumed: false, updatedAt: at } }));
+    };
+    for (let ask = 0; ask < 4; ask++) {
+      says("saving_last_turn");
+      await page.waitForTimeout(2_000);
+      says(null);
+      await page.waitForTimeout(3_000);
+    }
+    const shown = await words(), calm = shown.findIndex(line => CALM.test(line));
+    console.log("save-wait-one-calm-line, quiet", view.name, JSON.stringify(shown));
+    expect.soft(shown.join(", ")).not.toMatch(ALARM);
+    expect(calm === -1 ? shown : shown.slice(calm), "once it stands, one line and nothing else").toEqual(["Waiting until your last turn is saved"]);
+  } finally {
+    await sql`update native_run_finalizations set phase = 'terminal_failure', next_attempt_at = null, lease_owner = null, lease_expires_at = null where company_id = ${f.company.id}`;
+    await sql`update heartbeat_runs set status = 'cancelled', finished_at = now() where company_id = ${f.company.id} and status = 'running'`;
+    await sql.end();
+    await f.restore();
+  }
+});
 
 for (const [state, label] of [
   ["native_session_interrupted", "a turn that failed and is tried again still says so"],

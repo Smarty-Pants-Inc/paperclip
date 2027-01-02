@@ -1,3 +1,4 @@
+import { assertOwnComputerAnswer, messagesLeftOut, paidUsageAllowed, refuseOwnComputerRun } from "./own-computer.js";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { pendingMuseTerminalAssignmentCondition } from "./muse-terminal-settlement.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
@@ -7,7 +8,7 @@ import { z } from "zod";
 import { agents, companies, projects, activityLog, heartbeatRuns, issues, issueComments, issueDocuments, documents, nativeRunFinalizations, agentWakeupRequests,
   museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museRunnerOperations as operations,
   museMailboxItems as mailbox, museInputDeliveries as inputs, museIdleReceipts as idleReceipts, externalAgentHolds as holds,
-  museReceiverContactBuckets, mcpOauthGrants, mcpOauthTokens, type Db } from "@paperclipai/db";
+  museReceiverContactBuckets, agentApiKeys, mcpOauthGrants, mcpOauthTokens, type Db } from "@paperclipai/db";
 import { MUSE_TICKET_TTL_MS, MUSE_CLEANUP_TTL_MS, MUSE_RESOURCE_PATH, museStopBoundarySchema, MUSE_ASSET_VERSION, type AgentConnectionSubject, type MuseBinding, type MuseCommand,
   type MuseQuery, type MusePairing, type MuseStopBoundary, type MuseQualificationEvidence, type MuseQualificationBeginResult, museDetectorCleanupAttestationSchema, type MuseDetectorCleanupEvidence, type MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
 import { externalOperationDigest, parsePaperclipQuestionSet, type MuseBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
@@ -115,7 +116,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   function authorizerActor(s:AgentConnectionSubject):AuthorizationActor { return {type:"board",userId:s.authorizingUserId,source:"session",ignoreInstanceAdmin:true}; }
   async function subjectBinding(s:AgentConnectionSubject,ready=true,paused=false,stopControl=false) {
     const b=await assertMuseSubjectCredential(db,s,s.credentialSource==="oauth"?connectionResource():undefined);
-    if(!await identity.enabled()) {
+    if(!await identity.enabled(undefined,b.kind)) {
       if(!stopControl)throw forbidden("Muse normal authority is unavailable.");
       await assertMuseDisabledStopControlCredential(db,s,s.credentialSource==="oauth"?connectionResource():undefined);
     }
@@ -170,6 +171,10 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     if(!run||run.status!=="running"||run.runtimeMode!=="native"||run.nativeSessionId!==a.normalizedSessionId||!owns||!owner||owner.controllerGeneration!==a.controllerGeneration||!owner.leaseExpiresAt||owner.leaseExpiresAt<=new Date()
       ||["terminal_failure","turn_stopping","turn_stopped"].includes(run.nativePhase??"")||company?.status!=="active"||!agent||["paused","terminated","pending_approval"].includes(agent.status)
       ||await budgetServiceInTransaction(db).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
+    if(b.kind==="own_computer") {
+      const refusal=await refuseOwnComputerRun(db,{run,ownerId:b.operatorId});
+      if(refusal)throw forbidden("Only work that the owner of this computer started can reach it.",{code:"own_computer_"+refusal});
+    }
     return {b,a,run};
   }
   async function fence(tx:ExternalAdmissionTransaction,b:typeof bindings.$inferSelect,reason:string,assignmentId?:string) {
@@ -185,6 +190,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     return live.map(a=>a.runId);
   }
   async function revokeOAuthAuthority(tx:ExternalAdmissionTransaction,b:typeof bindings.$inferSelect) {
+    if(b.apiKeyId)await tx.update(agentApiKeys).set({revokedAt:new Date()}).where(and(eq(agentApiKeys.id,b.apiKeyId),eq(agentApiKeys.companyId,b.companyId),eq(agentApiKeys.agentId,b.agentId),eq(agentApiKeys.responsibleUserId,b.operatorId),isNull(agentApiKeys.revokedAt)));
     if(!b.grantId)return;
     await tx.update(mcpOauthGrants).set({revokedAt:new Date()}).where(and(eq(mcpOauthGrants.id,b.grantId),eq(mcpOauthGrants.companyId,b.companyId),eq(mcpOauthGrants.agentId,b.agentId),eq(mcpOauthGrants.userId,b.operatorId)));
     await tx.update(mcpOauthTokens).set({usedAt:new Date(),expiresAt:new Date()}).where(eq(mcpOauthTokens.grantId,b.grantId));
@@ -192,14 +198,14 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   async function revokeBinding(tx:ExternalAdmissionTransaction,b:typeof bindings.$inferSelect,operatorId:string,reason:string,actorType:"user"|"system"="user") {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, "*");
     const runs=await fence(tx,b,reason);
-    await tx.update(bindings).set({status:"revoked",revokedAt:new Date(),ticketHash:null,challengeHash:null,cleanupExpiresAt:new Date(Date.now()+MUSE_CLEANUP_TTL_MS),deadlineEnforcedAt:b.deadlineEnforcedAt??(b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date()?new Date():null),revision:b.revision+1,updatedAt:new Date()}).where(eq(bindings.id,b.id));
+    await tx.update(bindings).set({status:"revoked",revokedAt:new Date(),ticketHash:null,challengeHash:null,cleanupExpiresAt:new Date(Date.now()+MUSE_CLEANUP_TTL_MS),deadlineEnforcedAt:b.deadlineEnforcedAt??(b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date()?new Date():null),revision:b.revision+1,updatedAt:new Date()}).where(and(eq(bindings.id,b.id),eq(bindings.companyId,b.companyId),eq(bindings.agentId,b.agentId),eq(bindings.generation,b.generation)));
     await tx.update(credentials).set({revokedAt:new Date()}).where(and(eq(credentials.bindingId,b.id),inArray(credentials.kind,["access","refresh","signal"])));
     await tx.update(credentials).set({expiresAt:new Date(Date.now()+MUSE_CLEANUP_TTL_MS)}).where(and(eq(credentials.bindingId,b.id),inArray(credentials.kind,["cleanup","detector_cleanup"]),isNull(credentials.revokedAt)));
     await revokeOAuthAuthority(tx,b);
     await logActivity(tx as unknown as Db,{companyId:b.companyId,actorType,actorId:operatorId,action:"muse.binding_revoked",entityType:"agent",entityId:b.agentId,details:{bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,source:reason,externalStopConfirmed:false}});
     return runs;
   }
-  const nativeBroker=createNativeExternalBroker<AgentConnectionSubject>(db,"muse",{enabled:database=>identity.enabled(database),expectedResource:connectionResource,
+  const nativeBroker=createNativeExternalBroker<AgentConnectionSubject>(db,"muse",{enabled:(database,kind)=>identity.enabled(database,kind==="own_computer"?kind:"muse"),expectedResource:connectionResource,
     assertSubjectCredential:async(tx,s)=>{await assertMuseSubjectCredential(tx,s,s.credentialSource==="oauth"?connectionResource():undefined);},
     authorize:async(s,id,settled)=>{const {b,a}=await authorizeAssignment(s,id,settled);return {binding:b,assignment:a};}});
   const operation=nativeBroker.operation;
@@ -257,6 +263,38 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       await Promise.all(replacedRuns.map(async runId=>{await nativeBroker.revokeRun(runId);await(await heartbeat()).cancelRun(runId,"Muse connection replaced");}));
       return {bindingId:b.id,generation:b.generation,revision:b.revision,ticket,expiresAt:b.ticketExpiresAt!.toISOString(),assetVersion:MUSE_ASSET_VERSION,setupInstruction};
     },
+    /** Connects a person's own computer to their agent. An older computer of this agent is disconnected in the same step. */
+    async bindOwnComputerInTransaction(tx:ExternalAdmissionTransaction,input:{
+      companyId:string;agentId:string;ownerId:string;apiKeyId:string;replacesBindingId:string|null;replacesRevision:number|null;paidUsageAllowed:boolean;
+    }) {
+      return withExternalAdmissionGuard(tx,input.companyId,input.agentId,async()=>{
+        const [agent]=await tx.select().from(agents).where(and(eq(agents.id,input.agentId),eq(agents.companyId,input.companyId))).for("no key update");
+        if(!agent||agent.adapterType!=="paperclip_runner"||agent.adapterConfig.provider!=="own_computer")throw conflict("This agent does not work on a person's own computer.");
+        const [old]=await tx.select().from(bindings).where(and(eq(bindings.companyId,input.companyId),eq(bindings.agentId,input.agentId),isNull(bindings.revokedAt))).for("update");
+        // A computer gets a new binding id on every pairing. Never consume a Muse pairing
+        // or someone else's connection, even when the caller supplies its id.
+        if ((old?.id ?? null) !== input.replacesBindingId ||
+            (old?.revision ?? null) !== input.replacesRevision ||
+            (old && (old.kind !== "own_computer" || old.operatorId !== input.ownerId))) {
+          throw conflict("The connection changed. Review it again.", { code: "own_computer_target_changed" });
+        }
+        const replacedRuns=old?await revokeBinding(tx,old,input.ownerId,"reconnect"):[];
+        const [latest]=await tx.select({generation:bindings.generation}).from(bindings).where(and(eq(bindings.companyId,input.companyId),eq(bindings.agentId,input.agentId))).orderBy(desc(bindings.generation)).limit(1);
+        const now=new Date();
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, "*");
+        const [created]=await tx.insert(bindings).values({companyId:input.companyId,agentId:input.agentId,operatorId:input.ownerId,kind:"own_computer",apiKeyId:input.apiKeyId,
+          generation:(latest?.generation??0)+1,status:"connected",pairedAt:now,workerActivityAt:now,
+          // Only this approval's own answer. The yes of an earlier connection is never carried over.
+          ...(input.paidUsageAllowed?{paidUsageAllowedByUserId:input.ownerId,paidUsageAllowedAt:now}:{})}).returning();
+        await updateAgentConfigurationInTransaction(tx as unknown as Db,agent.id,{adapterConfig:{...agent.adapterConfig,museBindingId:created!.id,museBindingGeneration:created!.generation}},{recordRevision:{createdByUserId:input.ownerId,source:"own-computer"}});
+        await logActivity(tx as unknown as Db,{companyId:input.companyId,actorType:"user",actorId:input.ownerId,action:"own_computer.connected",entityType:"agent",entityId:input.agentId,details:{bindingId:created!.id,generation:created!.generation,agentApiKeyId:input.apiKeyId,paidUsageAllowed:paidUsageAllowed(created!)}});
+        return {bindingId:created!.id,replacedRuns};
+      });
+    },
+    /** After the commit: ends what still ran on the computer that was replaced. */
+    async endReplacedRuns(runIds:string[]) {
+      await Promise.all(runIds.map(async runId=>{await nativeBroker.revokeRun(runId);await(await heartbeat()).cancelRun(runId,"Another computer was connected");}));
+    },
     async bindingForAgent(companyId:string,agentId:string):Promise<MuseBinding|null> {
       const [b]=await museLatestBindingStatement(db).execute({companyId,agentId});
       if(!b)return null;
@@ -282,8 +320,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         stop:{status:!stop?.stopBoundary?"none":stop.operatorAttestedAt?"operator_attested":stop.workerReportedAt?"worker_reported":"cannot_confirm",nativeEffectsUnknown:!!stop?.nativeEffectsUnknown,boundary:stop?.stopBoundary??null,bindingRevision:stopBinding?.revision??null}};
     },
     async snapshot(companyId:string,agentId:string,bindingId:string):Promise<MuseBindingSnapshot> {
-      if(!await identity.enabled())throw forbidden("Muse is disabled for new work.");
       const [b]=await db.select().from(bindings).where(and(eq(bindings.id,bindingId),eq(bindings.companyId,companyId),eq(bindings.agentId,agentId),isNull(bindings.revokedAt)));
+      if(!await identity.enabled(undefined,b?.kind))throw forbidden(b?.kind==="own_computer"?"Connecting a person's own computer is disabled for new work.":"Muse is disabled for new work.");
       if(!b||b.status!=="ready"||!b.receiverContactAt||!b.verifiedReplyAt)throw conflict("Pair Muse, detect its receiver, and verify an independent background reply first.");
       if(b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date()){await broker.endQualification({companyId,agentId,bindingId,qualificationId:b.qualificationId!,operatorId:b.operatorId});throw conflict("Qualification deadline elapsed.");}
       await assertMuseCurrentAuthority(db,b);
@@ -291,7 +329,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       return {companyId,agentId,bindingId,bindingGeneration:b.generation,acceptByUnixMs:Date.now()+10*60_000,expiresAtUnixMs:Math.min(Date.now()+2*60*60_000,b.qualificationExpiresAt?.getTime()??Infinity)};
     },
     async verify(companyId:string,agentId:string,input:{bindingId:string;generation:number;expectedRevision:number},operatorId?:string) {
-      if(!await identity.enabled())throw forbidden("Muse is disabled.");
+      const [known]=await db.select({kind:bindings.kind}).from(bindings).where(and(eq(bindings.id,input.bindingId),eq(bindings.companyId,companyId)));
+      if(!await identity.enabled(undefined,known?.kind))throw forbidden(known?.kind==="own_computer"?"Connecting a person's own computer is disabled.":"Muse is disabled.");
       const nonce=randomBytes(24).toString("base64url");
       const publications:ActivityPublication[]=[];
       const result=await db.transaction(tx=>withExternalAdmissionGuard(tx,companyId,agentId,async()=>{
@@ -485,13 +524,13 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           await assertMuseSubjectCredential(tx,s,connectionResource());await assertMuseCurrentAuthority(tx,current,true);
           await tx.update(bindings).set({clientVersion:q.clientVersion}).where(and(eq(bindings.id,current.id),eq(bindings.generation,s.generation),isNull(bindings.revokedAt)));
         }));
-        return {companyId:b.companyId,agentId:b.agentId,bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,idleOperations:["identify","task.list","task.search","task.read","task.history","task.document.read","task.create","task.comment"],usage:null,cost:null};
+        return {...(b.kind==="own_computer"?{paidUsageAllowed:paidUsageAllowed(b)}:{}),companyId:b.companyId,agentId:b.agentId,bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,idleOperations:["identify","task.list","task.search","task.read","task.history","task.document.read","task.create","task.comment"],usage:null,cost:null};
       }
       if(q.query==="mailbox")return db.transaction(async tx=>{
         const [current]=await tx.select().from(bindings).where(and(eq(bindings.id,b.id),eq(bindings.generation,b.generation),isNull(bindings.revokedAt))).for("update");if(!current)throw forbidden("Binding changed.");
         await assertMuseSubjectCredential(tx,s,s.credentialSource==="oauth"?connectionResource():undefined);
         await assertMuseCurrentAuthority(tx,current,true,true);
-        const disabled=!await identity.enabled();
+        const disabled=!await identity.enabled(undefined,current.kind);
         if(disabled)await assertMuseDisabledStopControlCredential(tx,s,s.credentialSource==="oauth"?connectionResource():undefined);
         const boundaries=tx.select({boundary:holds.stopBoundary}).from(holds).where(inArray(holds.id,museStopControlBoundaryIds(tx,current)));
         const rows=await tx.select().from(mailbox).where(and(eq(mailbox.bindingId,b.id),eq(mailbox.bindingGeneration,b.generation),gt(mailbox.id,q.after),
@@ -500,9 +539,17 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         await tx.update(bindings).set({workerCursor:Math.max(current.workerCursor,q.after)}).where(eq(bindings.id,b.id));
         return {bindingId:b.id,generation:b.generation,items:rows,nextCursor:cursor};
       });
-      if(q.query==="assignment.read") {const {a}=await authorizeAssignment(s,q.assignmentId);return {assignmentId:a.id,revision:a.revision,status:a.status,...a.projection,accounting:{usage:null,cost:null}};}
+      if(q.query==="assignment.read") {const {a,run}=await authorizeAssignment(s,q.assignmentId);
+        return {...(b.kind==="own_computer"?{taskId:run!.nativeIssueId??run!.issueId,startedByUserId:run!.responsibleUserId,messagesLeftOut:messagesLeftOut(run!),paidUsageAllowed:paidUsageAllowed(b)}:{}),assignmentId:a.id,revision:a.revision,status:a.status,...a.projection,accounting:{usage:null,cost:null}};}
       if(q.query==="operation.receipt") return nativeBroker.operationStatus(s,q.assignmentId,q.requestId);
-      if(q.query==="input.pending") {const {a}=await authorizeAssignment(s,q.assignmentId);const [delivery]=await db.select().from(inputs).where(and(eq(inputs.assignmentId,a.id),eq(inputs.requestId,q.nativeRequestId),eq(inputs.turnId,a.turnId)));return delivery?{assignmentId:a.id,bindingId:b.id,generation:b.generation,requestId:delivery.requestId,turnId:delivery.turnId,inputDigest:delivery.inputDigest,response:delivery.response,consumed:!!delivery.consumedAt}:{status:"pending"};}
+      if(q.query==="input.pending") {
+        const {a}=await authorizeAssignment(s,q.assignmentId);
+        const [delivery]=await db.select().from(inputs).where(and(eq(inputs.companyId,a.companyId),
+          eq(inputs.assignmentId,a.id),eq(inputs.requestId,q.nativeRequestId),eq(inputs.turnId,a.turnId)));
+        if(delivery&&b.kind==="own_computer") await assertOwnComputerAnswer(db,a,b.operatorId,delivery.requestId);
+        return delivery?{assignmentId:a.id,bindingId:b.id,generation:b.generation,requestId:delivery.requestId,turnId:a.turnId,
+          inputDigest:delivery.inputDigest,response:delivery.response,consumed:!!delivery.consumedAt}:{status:"pending"};
+      }
       if(q.query==="task.list"||q.query==="task.search")return listReadableIssues(s,q);
       const issue=await assertIssue(s,q.issueId);
       if(q.query==="task.read")return {task:issue};
@@ -575,9 +622,9 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     },
     async authorizingUserIdForBinding(ref:{companyId:string;agentId:string;bindingId:string;bindingGeneration:number}, options: { allowPaused?: boolean } = {}) {
       const [b]=await db.select().from(bindings).where(and(eq(bindings.id,ref.bindingId),eq(bindings.generation,ref.bindingGeneration),eq(bindings.companyId,ref.companyId),eq(bindings.agentId,ref.agentId),isNull(bindings.revokedAt)));
-      if(!b||!await identity.enabled())throw forbidden("Muse binding unavailable.");await assertMuseCurrentAuthority(db,b,false,options.allowPaused === true);if((await inspectMuseConnectionCredential(db,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credential authority is unavailable.");return b.operatorId;
+      if(!b||!await identity.enabled(undefined,b.kind))throw forbidden("Muse binding unavailable.");await assertMuseCurrentAuthority(db,b,false,options.allowPaused === true);if((await inspectMuseConnectionCredential(db,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credential authority is unavailable.");return b.operatorId;
     },
-    async assertRunAuthority(execution:Execution,database:Db=db) {const ref=execution.provider.binding;const [b]=await database.select().from(bindings).where(and(eq(bindings.id,ref.bindingId),eq(bindings.generation,ref.bindingGeneration),eq(bindings.companyId,ref.companyId),eq(bindings.agentId,ref.agentId),isNull(bindings.revokedAt)));if(!b||!await museIdentity(database).enabled())throw forbidden("Muse binding unavailable.");await assertMuseCurrentAuthority(database,b);if((await inspectMuseConnectionCredential(database,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credential authority is unavailable.");const [a]=await database.select().from(assignments).where(and(eq(assignments.runId,execution.binding.runId),eq(assignments.bindingId,b.id),eq(assignments.bindingGeneration,b.generation)));if(!a||a.status==="fenced"||!Number.isFinite(a.expiresAt.getTime())||a.expiresAt.getTime()<=Date.now())throw forbidden("Muse assignment unavailable.");},
+    async assertRunAuthority(execution:Execution,database:Db=db) {const ref=execution.provider.binding;const [b]=await database.select().from(bindings).where(and(eq(bindings.id,ref.bindingId),eq(bindings.generation,ref.bindingGeneration),eq(bindings.companyId,ref.companyId),eq(bindings.agentId,ref.agentId),isNull(bindings.revokedAt)));if(!b||!await museIdentity(database).enabled(undefined,b.kind))throw forbidden("Muse binding unavailable.");await assertMuseCurrentAuthority(database,b);if((await inspectMuseConnectionCredential(database,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credential authority is unavailable.");const [a]=await database.select().from(assignments).where(and(eq(assignments.runId,execution.binding.runId),eq(assignments.bindingId,b.id),eq(assignments.bindingGeneration,b.generation)));if(!a||a.status==="fenced"||!Number.isFinite(a.expiresAt.getTime())||a.expiresAt.getTime()<=Date.now())throw forbidden("Muse assignment unavailable.");},
     port:(execution:Execution):ExternalProviderPort & Required<Pick<ExternalProviderPort,"inputAvailable">>=>nativeBroker.port(execution),
   };
   async function idleMutation(s:AgentConnectionSubject,c:Extract<MuseCommand,{command:"task.create"|"task.comment"}>,assignToSelf=false) {
@@ -586,7 +633,11 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     return db.transaction(async tx=>{
       // Task lock precedes admission and binding. Parent creation locks its
       // existing parent first; new issue rows cannot be owned by another tx.
-      if(c.command==="task.create")await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${s.companyId}`},0))`);
+      if(c.command==="task.create") {
+        // A new task also changes the organization, and that lock comes before all of these.
+        await tx.select({id:companies.id}).from(companies).where(eq(companies.id,s.companyId)).for("no key update");
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${s.companyId}`},0))`);
+      }
       const issueId=c.command==="task.comment"?c.issueId:c.parentId;
       if(issueId)await tx.select({id:issues.id}).from(issues).where(and(eq(issues.id,issueId),eq(issues.companyId,s.companyId))).for("update");
       return withExternalAdmissionGuard(tx,s.companyId,s.agentId,async()=>{

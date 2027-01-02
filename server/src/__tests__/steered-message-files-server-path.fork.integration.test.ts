@@ -9,12 +9,16 @@ import { sql } from "drizzle-orm";
 import { createDb, type Db } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { fakeCodexAppServer, realProcessIt } from "./helpers/native-restart.js";
+import { fakeCodexAppServer, realProcessIt as nativeTest } from "./helpers/native-restart.js";
+import { inParts } from "./helpers/test-parts.fork.js";
 
 // Fork. A picture joins a running chat reply by tool, but waits on a task for a turn that opens with the file already there.
 // The real server as its own process, its own PostgreSQL, the real Runner; messages go through the HTTP routes. Only the
 // model is a stand-in, in front of the repository's Codex protocol fixture. It does what an agent does with a line that names download_artifact:
 // it calls the tool, reads the file in its work folder and notes what it saw. Its turn stays open while the file HOLD lies there: an event, not a timer.
+
+const parts = 6;
+const realProcessIt = inParts(nativeTest, parts);
 
 const repoRoot = path.resolve(import.meta.dirname, "../../..");
 const SECRET = `made-up-${randomBytes(12).toString("hex")}`;
@@ -544,7 +548,8 @@ describe("a message with a file while the agent works, on the real server (fork)
     expect([t.steers("Pat's picture.").length, t.turns("Pat's picture.").length, t.opened(shot)]).toEqual([0, 1, 1]);
   }, 600_000);
 
-  (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true" ? realProcessIt : realProcessIt.skip).each(["task", "chat"] as const)("reaches the server that has the run when another one takes the message: %s", async where => {
+  const crossProcessIt = inParts(process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true" ? nativeTest : nativeTest.skip, parts);
+  crossProcessIt.each(["task", "chat"] as const)("reaches the server that has the run when another one takes the message: %s", async where => {
     const t = await atWork(where), shot = picture(), first = base;
     await t.began();
     const other = await startServer();

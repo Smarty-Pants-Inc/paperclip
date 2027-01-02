@@ -49,9 +49,8 @@ export function piConversationFixture(externalRunner?: ExternalRunner, beforeFir
 const { spawn } = require('node:child_process');
 const { appendFileSync, existsSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
-const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
-const piExit = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'pi-exit';
-const unconfirmed = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'history-unconfirmed';
+const fault = readFileSync(${JSON.stringify(mode)}, 'utf8'), policy = fault === 'policy';
+const piExit = fault === 'pi-exit', unconfirmed = fault === 'history-unconfirmed';
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
   ...(piExit || unconfirmed || policy || readFileSync(${JSON.stringify(mode)}, 'utf8') === 'accepted-then-failed' ? ['--fail-turn-immediately']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'hold' ? ['--hold-turn', '--held-final-message']
@@ -61,6 +60,18 @@ const requests = new Map();
 let threadId;
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
+  if (frame.method === 'item/tool/call' && frame.params.tool === 'paperclip_finish' &&
+      (fault === 'environment blocker' || fault === 'agent blocker')) {
+    const result = frame.params.arguments;
+    frame.params.tool = 'paperclip_block';
+    result.reportedWorkDisposition = 'blocked';
+    result.summary = 'March still needs checking.';
+    result.completionClaim.objectiveSatisfied = false;
+    for (const criterion of result.completionClaim.criteria) criterion.status = 'not_satisfied';
+    result.completionClaim.remainingWork = [{ description: 'Check March', blocksCompletion: true }];
+    result.blocker = { scope: 'task_wide', owner: { kind: 'agent', name: ${JSON.stringify(agentId)} },
+      reasonCode: fault === 'environment blocker' ? 'tool_unavailable' : 'work_incomplete', unblockAction: 'Check the ledger again.' };
+  }
   if (piExit && frame.method === 'turn/completed' && frame.params.turn.status === 'failed')
     frame.params.turn.error = { message: 'Pi exited unexpectedly (SIGSEGV)' };
   // A command is open when Pi's driver ends the turn, because the history store did not confirm it.

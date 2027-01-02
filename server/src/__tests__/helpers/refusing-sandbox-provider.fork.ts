@@ -12,7 +12,7 @@ import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { createServer, getCACertificates, setDefaultCACertificates } from "node:tls";
 import { and, asc, desc, eq } from "drizzle-orm";
-import { afterAll, beforeAll, expect, vi } from "vitest";
+import { afterAll, beforeAll, expect, onTestFinished, TestRunner, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import { environmentSyncErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environments, heartbeatRuns,
@@ -27,6 +27,7 @@ import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../
 import { resolveManagedInstructionsRoot } from "../../services/agent-instructions.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
+import { boxCommandServer, runBoxCommand } from "./box-commands.fork.js";
 import { crossProcessServer } from "./cross-process-server.fork.js";
 import { fakeCodexAppServer, type nativeRestartFixture } from "./native-restart.js";
 
@@ -52,7 +53,7 @@ function boxArguments(files?: string, ownProcesses = false): string[] {
   return [...args, "--remount-ro", "/"];
 }
 export const boxSupported = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary())
-  && spawnSync("bwrap", [...boxArguments(), "true"]).status === 0 && spawnSync("nsenter", ["--version"]).status === 0;
+  && spawnSync("bwrap", [...boxArguments(), "true"]).status === 0;
 
 /** A sealed Pi pack. Only the model behind its driver is a stand-in: it keeps its conversation in the Runner's own
  * state directory, so an old conversation opens in a new box only when its files came along. */
@@ -288,6 +289,14 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
+      const release = () => {
+        if (!existsSync(shared + "/release-turn")) return;
+        watcher.close();
+        renameSync(shared + "/release-turn", shared + "/released");
+        child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
+      };
+      const watcher = require("node:fs").watch(shared, release);
+      release();
       return;
     }
   }
@@ -370,19 +379,21 @@ function killAll(pid: number, named?: string) {
   }
 }
 
-/** The Runners alive on the network of this box, as the host knows them. */
+/** The Runners alive on the network of this box, as the host knows them. The save of a folder starts the same program for a moment, as
+ * `reap-lineage`, to end what a Runner left behind. That one is no Runner. */
 function runnersOf(pid: number): number[] {
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
   return !own || own === network(process.pid) ? [] : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
-    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).map(Number);
+    && (() => { try { const [program, work] = readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0");
+      return program!.endsWith("paperclip-runnerd") && work !== "reap-lineage"; } catch { return false; } })()).map(Number);
 }
 
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean | number | "gone", cutOff: () => boolean, bootsAnew: () => boolean, ownProcesses = false, ownServices = false) {
   const files = join(root, "files"), bootId = join(root, "boot-id"), kernelBootId = "/proc/sys/kernel/random/boot_id";
   await mkdir(files, { recursive: true });
   await writeFile(bootId, readFileSync(kernelBootId));
-  const socket = join(root, "in.sock"), router = join(root, "router.cjs");
+  const socket = join(root, "in.sock"), commands = join(root, "run.sock"), router = join(root, "router.cjs");
   await writeFile(router, `
 const { createConnection, createServer } = require("node:net");
 ${ownServices ? `// Two services of the box itself. They run from its start as children of its first process, under the same user as a Runner.
@@ -392,21 +403,7 @@ require("node:child_process").spawnSync("sh", ["-c", "${SERVICE} & ${SERVICE} &"
   for (const end of [outer, inner]) end.on("error", () => { outer.destroy(); inner.destroy(); });
   outer.pipe(inner).pipe(outer);
 }).listen(${JSON.stringify(socket)}, () => console.log(process.pid));
-// The provider's service in the box starts the commands of its API, so each has a living parent there.
-createServer({ allowHalfOpen: true }, asked => {
-  let text = "", stdout = "", stderr = "";
-  asked.setEncoding("utf8").on("data", chunk => { text += chunk; }).on("error", () => undefined).on("end", () => {
-    const { command, args, cwd, env, stdin } = JSON.parse(text);
-    const child = require("node:child_process").spawn(command, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
-    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
-    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
-    child.stdin.on("error", () => undefined);
-    child.stdin.end(stdin);
-    child.on("error", error => asked.end(JSON.stringify({ exitCode: 127, signal: null, stdout, stderr: String(error) })));
-    child.on("close", (exitCode, signal) => asked.end(JSON.stringify({ exitCode, signal, stdout, stderr })));
-    asked.on("close", () => child.kill("SIGKILL"));
-  });
-}).listen(${JSON.stringify(`${socket}.exec`)});
+${boxCommandServer(commands)}
 `);
   const init = spawn("bwrap", [...boxArguments(files, ownProcesses), "--ro-bind", bootId, kernelBootId, "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
   const said = await new Promise<number>((resolve, reject) => {
@@ -444,7 +441,7 @@ createServer({ allowHalfOpen: true }, asked => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, service: ownProcesses ? `${socket}.exec` : undefined, outside, /** Every connection into the box breaks. */
+  return { pid, commands, outside, /** Every connection into the box breaks. */
     cut: () => { for (const end of sockets) end.destroy(); }, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, runners: () => runnersOf(pid).length,
     /** The Runner crashes: whatever it had started is left to itself. */
     crashRunner: () => { for (const id of runnersOf(pid)) process.kill(id, "SIGKILL"); }, async stop() {
@@ -506,13 +503,17 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   return control;
 }
 
-export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; codex?: boolean; awaitReview?: boolean;
+export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; ownCompany?: boolean; codex?: boolean; awaitReview?: boolean;
   /** A box sees only its own processes, as a provider's boxes do. Without it, it sees the host's. */
   ownProcesses?: boolean;
   /** Such a box is a whole system: two services that belong to nobody's Runner are children of its first process. */
   ownServices?: boolean } = {}) {
-  const { companyId, runtimeRoot, temporary } = fixture.current;
+  const { runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
+  // STOP verifies every lease in the company, but this provider only knows this case's boxes.
+  const companyId = options.ownCompany ? randomUUID() : fixture.current.companyId;
+  if (options.ownCompany) await db.insert(companies).values({ id: companyId, name: "Sandbox task",
+    issuePrefix: `BOX${companyId.slice(0, 8).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
   const root = join(runtimeRoot, issueId.slice(0, 8)), shared = join(root, "model");
   await mkdir(shared, { recursive: true });
@@ -521,7 +522,20 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const tls = { key: await readFile(join(root, "k")), cert: await readFile(join(root, "c")) };
   const authorities = getCACertificates("default"), agent = https.globalAgent;
   setDefaultCACertificates([...authorities, tls.cert.toString("utf8")]);
-  https.globalAgent = new https.Agent({ ca: [...authorities, tls.cert.toString("utf8")] });
+  const boxAgent = new https.Agent({ ca: [...authorities, tls.cert.toString("utf8")] });
+  https.globalAgent = boxAgent;
+  // A failed case can outlive its afterEach timeout. Restore process-wide
+  // trust at the case boundary, not in a late close of an earlier sandbox.
+  // Multiple tasks in one case unwind in reverse registration order.
+  const restoreTls = () => {
+    boxAgent.destroy();
+    https.globalAgent = agent;
+    setDefaultCACertificates(authorities);
+  };
+  // A beforeAll preparing a database template has no current test. Its
+  // sandbox is closed explicitly before any of the cases begin.
+  const suiteSetup = !TestRunner.getCurrentTest();
+  if (!suiteSetup) onTestFinished(restoreTls);
   await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true, enableIsolatedWorkspaces: true, remoteWorkspaceStorageEnabled: true });
   const pack = await sealPack(join(root, "pack"), shared);
   // A finished warm turn is saved while its box stays up, so the run before always has a current save.
@@ -567,6 +581,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     retryAfterMs?: number;
     /** Holds an order before it reaches the box. */
     beforeOrder?: (order: { command: string; args?: string[] }) => Promise<void>;
+    /** At dispatch, after any hold or refusal, including commands after an upload. */
+    onBoxCommand?: (command: string, args: string[]) => void;
     reopenRecordedFolder?: boolean;
     /** Uploads replace the folder, as the add-on's do: what was in the target is gone. Without it they are laid over it. */
     uploadsReplaceFolder?: boolean;
@@ -654,34 +670,15 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
-    if (box.service) {
-      const asked = createConnection(box.service);
-      let text = "", late = false;
-      const timer = setTimeout(() => { late = true; asked.destroy(); }, timeoutMs ?? 30_000);
-      try {
-        await new Promise<void>((resolve, reject) => {
-          asked.setEncoding("utf8").on("data", chunk => { text += chunk; }).on("close", () => resolve()).on("error", reject);
-          asked.end(JSON.stringify({ command, args, cwd: cwd ?? HOME, stdin, env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env } }));
-        });
-      } finally { clearTimeout(timer); }
-      if (late) return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
-      return { ...JSON.parse(text) as { exitCode: number | null; signal: string | null; stdout: string; stderr: string }, timedOut: false };
-    }
-    const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
-      `--wdns=${cwd ?? HOME}`, "--",
-      ...(provider.ordinaryUser ? ["setpriv", "--bounding-set=-dac_override,-dac_read_search", "--"] : []), command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
-    let stdout = "", stderr = "", timedOut = false;
-    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
-    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
-    child.stdin.on("error", () => undefined);
-    child.stdin.end(stdin);
-    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs ?? 30_000);
-    try {
-      return await new Promise((resolve, reject) => {
-        child.once("error", reject);
-        child.once("close", (exitCode, signal) => resolve({ exitCode, signal, stdout, stderr, timedOut }));
-      });
-    } finally { clearTimeout(timer); }
+    provider.onBoxCommand?.(command, args);
+    // Use the router already inside this box. Forking nsenter from the
+    // whole Vitest worker for every command dwarfs many commands themselves.
+    return runBoxCommand(box.commands, {
+      command: provider.ordinaryUser ? "setpriv" : command,
+      args: provider.ordinaryUser ? ["--bounding-set=-dac_override,-dac_read_search", "--", command, ...args] : args,
+      cwd: cwd ?? HOME, stdin, timeoutMs: timeoutMs ?? 30_000,
+      env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env },
+    });
   }
   /** By default the model completes the task. It can also leave the decision to the board. */
   async function writeResult() {
@@ -957,6 +954,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** The next provider process holds its turn open until the turn is interrupted. */
     holdTurnOfNextProvider: (options: string[] = []) => writeFile(join(shared, "hold-turn-of-next-provider"), JSON.stringify(options)),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    releaseTurn: () => writeFile(join(shared, "release-turn"), ""),
     /** The running turn's report waits until the test lets it go on. */
     waitForInput: () => writeFile(join(shared, "hold-answer"), ""),
     releaseAnswer: () => rm(join(shared, "hold-answer"), { force: true }),
@@ -1006,7 +1004,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup", forceStopUnsettled: true } as never).catch(() => undefined);
       await endServer();
       for (const box of boxes.values()) await box.stop();
-      https.globalAgent.destroy(); https.globalAgent = agent; setDefaultCACertificates(authorities);
+      if (suiteSetup) restoreTls();
       for (const item of await readdir(root, { recursive: true, withFileTypes: true }).catch(() => [])) {
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700).catch(() => undefined);
       }

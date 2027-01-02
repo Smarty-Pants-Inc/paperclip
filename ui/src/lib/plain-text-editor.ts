@@ -261,6 +261,17 @@ export function loadPlainText(editor: LexicalEditor, text: string) {
   editor.update(() => $loadPlainText(text), { tag: PLAIN_TEXT_LOAD_TAG, discrete: true });
 }
 
+/**
+ * Put `text` above what is in the editor and leave the person's own nodes alone. A word half written on a
+ * phone keyboard is held by the browser: a load would replace it, and the keyboard would write it again.
+ */
+export function prependPlainText(editor: LexicalEditor, text: string) {
+  editor.update(() => {
+    const first = $getRoot().getFirstChild();
+    if ($isElementNode(first)) first.splice(0, 0, $plainTextNodes(text));
+  }, { tag: PLAIN_TEXT_LOAD_TAG, discrete: true });
+}
+
 export function readPlainText(editor: LexicalEditor): string {
   return editor.getEditorState().read($readPlainText);
 }

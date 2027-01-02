@@ -16,6 +16,7 @@ import { createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../
 import { buildPaperclipRuntimeMcpServers } from "../heartbeat/run-preparation.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import * as limits from "./runner-api-response-limits.js";
 import { acquireRunnerApiResponseSlot, RUNNER_API_CAPTURE_BUSY, RUNNER_API_COMPANY_CAPTURE_SLOTS as SAVING, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_COMPLETED_RESULT_LIMITS } from "./runner-api-response-limits.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES, unsavedRunnerToolResult } from "./runner-tool-results.js";
 
@@ -249,6 +250,205 @@ for await (const line of createInterface({ input: process.stdin })) {
 
   const files314 = (tool: string, count: number) => Array.from({ length: count }, (_, n) => ({ tool, bytes: 314_000 + n * 5_000, n }));
 
+  it.each([
+    ["reads", 1], ["reads", 2], ["finished writes", 1], ["finished writes", 2],
+  ] as const)("saves ten concurrent %s after one save and %i download interruptions", async (kind, failures) => {
+    const run = await task({ apiToolsEnabled: true });
+    const { projectId, runId } = run.fixture;
+    const read = () => run.authority.execute({ tool: "call_api", callId: randomUUID(),
+      arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: projectId } } });
+    await server.db.update(projects).set({ description: "x".repeat(300_000) }).where(eq(projects.id, projectId));
+    const first = await read() as { artifact: { byteSize: number } };
+    for (let i = 0; i < failures; i++) {
+      // No read-ahead: break the connection only after the first chunk has spilled to disk.
+      let sent = false;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (sent) return controller.error(new Error("connection reset"));
+          sent = true;
+          controller.enqueue(Buffer.alloc(32 * 1024));
+        },
+      }, { highWaterMark: 0 });
+      const network = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(stream));
+      try { expect(await read()).toMatchObject({ error: "api_transport_failure" }); }
+      finally { network.mockRestore(); }
+    }
+    const [row] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(row!.resultJson).toMatchObject({ apiResponseCaptureBytes: first.artifact.byteSize + failures * RUNNER_API_RESPONSE_MAX_BYTES });
+    if (kind === "reads") {
+      const answers = await Promise.all(Array.from({ length: 10 }, read)) as { error?: string }[];
+      expect(answers.filter(answer => answer.error).map(answer => answer.error)).toEqual([]);
+      expect(answers).toMatchObject(Array(10).fill({ ok: true, artifact: { byteSize: first.artifact.byteSize } }));
+    } else {
+      const answers = await turn(run, files314(run.write, 10));
+      expect(ran.map(call => call.n).sort()).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      expect(answers.map(answer => JSON.parse(answer.text))).toMatchObject(Array(10).fill({ artifact: { artifactId: expect.any(String) } }));
+    }
+  }, 90_000);
+
+  // Call the authority directly: a single Runner session sends at most ten calls at once.
+  function writes(run: Awaited<ReturnType<typeof task>>, count: number, offset = 0) {
+    return Array.from({ length: count }, (_, index) => run.authority.execute({
+      tool: run.write, callId: randomUUID(), arguments: { bytes: 314_000, n: offset + index },
+    }) as Promise<{ artifact?: unknown; responseCaptureError?: string }>);
+  }
+
+  it.each(["ten Runner results", "ten large reads", "seventeen results"])(
+    "saves %s up to the run limit while another run holds all slots", async kind => {
+      const store = lateStore();
+      const holder = await task({ storage: store.storage, apiToolsEnabled: true });
+      const run = await task({ colleague: holder.fixture });
+      const { projectId } = run.fixture;
+      await server.db.update(projects).set({ description: "x".repeat(300_000) }).where(eq(projects.id, projectId));
+      let pending!: Promise<{ artifact?: unknown }[]>;
+      const held = await store.during(Promise.all(writes(holder, SAVING)), async () => {
+        await vi.waitFor(() => expect(store.uploads).toHaveLength(SAVING), { timeout: 10_000 });
+        const attempts = vi.spyOn(limits, "waitForRunnerApiResponseSlot");
+        if (kind === "ten Runner results") {
+          pending = turn(run, files314(run.write, 10)).then(answers => answers.map(answer => JSON.parse(answer.text)));
+        } else if (kind === "ten large reads") {
+          pending = Promise.all(Array.from({ length: 10 }, () => run.authority.execute({
+            tool: "call_api", callId: randomUUID(),
+            arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: projectId } },
+          }) as Promise<{ artifact?: unknown }>));
+        } else {
+          pending = Promise.all(writes(run, 17));
+        }
+        // Don't open the store until even the last call has asked for a slot.
+        await vi.waitFor(() => expect(attempts).toHaveBeenCalledTimes(kind === "seventeen results" ? 17 : 10), { timeout: 10_000 });
+      });
+      expect(held.filter(answer => answer.artifact)).toHaveLength(SAVING);
+      expect((await pending).filter(answer => answer.artifact)).toHaveLength(kind === "seventeen results" ? 16 : 10);
+    }, 90_000,
+  );
+
+  // Bring the whole burst to admission before the first locked budget check can finish.
+  async function simultaneousWrites(run: Awaited<ReturnType<typeof task>>, count: number) {
+    const attempts = vi.spyOn(limits, "waitForRunnerApiResponseSlot");
+    const calls = await server.db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${run.fixture.companyId}`}, 0))`);
+      const pending = writes(run, count, 1);
+      await vi.waitFor(() => expect(attempts).toHaveBeenCalledTimes(count), { timeout: 10_000 });
+      return pending;
+    });
+    return { attempts, calls };
+  }
+
+  it("leaves room for six finished writes beside sixteen from a run waiting on its own save", async () => {
+    const store = lateStore();
+    const slow = await task({ storage: store.storage });
+    const other = await task({ colleague: slow.fixture });
+    await server.db.update(heartbeatRuns).set({ resultJson: { apiResponseCaptureBytes: 3 * RUNNER_API_RESPONSE_MAX_BYTES - 20_000_000 } })
+      .where(eq(heartbeatRuns.id, slow.fixture.runId));
+    await store.during(Promise.all(writes(slow, 1)), async () => {
+      await vi.waitFor(() => expect(store.uploads).toHaveLength(1), { timeout: 10_000 });
+      const { calls, attempts } = await simultaneousWrites(slow, 16);
+      const busy = await store.during(Promise.all(calls), async () => {
+        // Two calls take the remaining slots, miss the budget check and rejoin the other fourteen.
+        await vi.waitFor(() => expect(attempts).toHaveBeenCalledTimes(18), { timeout: 10_000 });
+        const answers = await Promise.all(writes(other, 6));
+        expect(answers.filter(answer => answer.artifact)).toHaveLength(6);
+      });
+      expect(busy.filter(answer => answer.artifact)).toHaveLength(16);
+    });
+  }, 90_000);
+
+  it("saves all eighteen finished writes when two return after the locked budget check", async () => {
+    const run = await task();
+    const { runId } = run.fixture;
+    // Just over 2 GiB used: only one of the three can reserve before it settles.
+    await server.db.update(heartbeatRuns).set({ resultJson: { apiResponseCaptureBytes: 2 * RUNNER_API_RESPONSE_MAX_BYTES + 1 } })
+      .where(eq(heartbeatRuns.id, runId));
+    const { calls, attempts } = await simultaneousWrites(run, 18);
+    const answers = await Promise.all(calls);
+    const rejoined = attempts.mock.settledResults.slice(18);
+    expect(rejoined.length).toBeGreaterThanOrEqual(2);
+    expect(rejoined.filter(result => result.type === "rejected")).toHaveLength(0);
+    expect(answers.filter(answer => answer.artifact)).toHaveLength(18);
+    expect(answers.filter(answer => answer.responseCaptureError === RUNNER_API_CAPTURE_BUSY)).toHaveLength(0);
+  }, 90_000);
+
+  // Each run can fund just one save. Hold its upload and let the rest reach their second slot request.
+  async function fillReturns(run: Awaited<ReturnType<typeof task>>, count: number, returning: number) {
+    await server.db.update(heartbeatRuns).set({ resultJson: { apiResponseCaptureBytes: 2 * RUNNER_API_RESPONSE_MAX_BYTES + 1 } })
+      .where(eq(heartbeatRuns.id, run.fixture.runId));
+    const { calls, attempts } = await simultaneousWrites(run, count);
+    await vi.waitFor(() => expect(attempts).toHaveBeenCalledTimes(count + returning), { timeout: 10_000 });
+    attempts.mockRestore();
+    return calls;
+  }
+
+  it("saves in a free slot even with all company waits and return places taken", async () => {
+    const store = lateStore();
+    const first = await task({ storage: store.storage });
+    const second = await task({ storage: store.storage, colleague: first.fixture });
+    const third = await task({ colleague: first.fixture });
+    const pending = [];
+    try {
+      // One active upload in each run, 16 + 8 ordinary waits and 2 + 1 returns.
+      pending.push(...await fillReturns(first, 19, 2));
+      pending.push(...await fillReturns(second, 10, 1));
+      expect((await Promise.all(writes(third, 1)))[0]).toHaveProperty("artifact");
+    } finally {
+      store.open();
+      await Promise.allSettled(pending);
+    }
+    expect((await Promise.all(pending)).filter(answer => answer.artifact)).toHaveLength(29);
+  }, 90_000);
+
+  it("keeps a free slot across a budget miss if a large read fits neither queue bytes nor return places", async () => {
+    const store = lateStore();
+    const holders = await Promise.all(Array.from({ length: 3 }, () => task({ storage: store.storage })));
+    const run = await task({ storage: store.storage, apiToolsEnabled: true });
+    const { companyId, agentId, authority, runId } = run.fixture;
+    const body = Buffer.alloc(25 * 1024 * 1024, "a");
+    const saved = await server.storage.putFile({ companyId, namespace: "eval", originalFilename: "big.txt", contentType: "text/plain", body });
+    const assetId = randomUUID();
+    await server.db.insert(assets).values({ id: assetId, companyId, ...saved, createdByAgentId: agentId });
+    const pending = [];
+    let read!: Promise<unknown>;
+    try {
+      // Six returns across the server. Four active uploads leave two slots free.
+      for (const holder of holders) pending.push(...await fillReturns(holder, 3, 2));
+      pending.push(...await fillReturns(run, 1, 0));
+      await vi.waitFor(() => expect(store.uploads).toHaveLength(4), { timeout: 10_000 });
+      const attempts = vi.spyOn(limits, "waitForRunnerApiResponseSlot");
+      read = authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+        operationId: "GET /api/assets/{assetId}/content", pathParams: { assetId }, saveResponse: true,
+      } });
+      await vi.waitFor(() => expect(attempts).toHaveBeenCalledTimes(2), { timeout: 10_000 });
+    } finally {
+      store.open();
+      await Promise.allSettled(pending);
+    }
+    expect(await read).toMatchObject({ ok: true, byteSize: body.length });
+    expect((await Promise.all(pending)).filter(answer => answer.artifact)).toHaveLength(10);
+    const [row] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(row!.resultJson).toMatchObject({ apiResponseCaptureBytes: 2 * RUNNER_API_RESPONSE_MAX_BYTES + 1 + 837_489 + body.length });
+  }, 90_000);
+
+  it("leaves the other company slots free while a run waits for its own budget, and ends those waits on stop", async () => {
+    const store = lateStore();
+    const run = await task({ storage: store.storage });
+    const other = await task({ storage: store.storage, colleague: run.fixture });
+    const { runId } = run.fixture;
+    // Only one more reservation fits. Hold that upload until the other run has both remaining slots.
+    const charged = 2 * RUNNER_API_RESPONSE_MAX_BYTES + 1;
+    await server.db.update(heartbeatRuns).set({ resultJson: { apiResponseCaptureBytes: charged } }).where(eq(heartbeatRuns.id, runId));
+    const answers = await store.during(turn(run, files314(run.write, 3)), async () => {
+      await vi.waitFor(() => expect([ran.length, store.uploads.length]).toEqual([3, 1]), { timeout: 10_000 });
+      const others = await store.during(turn(other, files314(other.write, SAVING - 1)), async () => {
+        await vi.waitFor(() => expect(store.uploads).toHaveLength(SAVING), { timeout: 10_000 });
+        expect(run.ended).toHaveLength(0);
+        await server.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"cancelledByUserId":"a-person"}'::jsonb` }).where(eq(heartbeatRuns.id, runId));
+        await vi.waitFor(() => expect(run.ended).toHaveLength(2), { timeout: 5_000 });
+      });
+      expect(others.every(answer => JSON.parse(answer.text).artifact)).toBe(true);
+    });
+    // The open upload was given up at the stop, too: this store only answers later.
+    expect(answers.filter(answer => JSON.parse(answer.text).responseCaptureError === "tool_result_not_saved")).toHaveLength(3);
+  }, 90_000);
+
   it.each([3, 8])("saves each of %i large files read at once, runs each read once, and closes the session", async (count) => {
     const run = await task();
     const calls = files314(run.read, count);
@@ -342,7 +542,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       return typeof value === "function" ? value.bind(target) : value;
     } });
     const run = await task({ db });
-    const held = [acquireRunnerApiResponseSlot(run.fixture.companyId), acquireRunnerApiResponseSlot(run.fixture.companyId)];
+    const held = Array.from({ length: SAVING }, () => acquireRunnerApiResponseSlot(run.fixture.companyId));
     try {
       const answers = turn(run, [{ tool: run.read, bytes: 314_000, n: 0 }]);
       await vi.waitFor(() => expect(ran).toHaveLength(1), { timeout: ANSWER_DEADLINE_MS });
@@ -397,7 +597,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
   // A result of a 314,000 byte file has 837,489 bytes, one of a 740,000 byte file 1,973,489: near the most the gateway lets through.
   it.each([
-    { count: 40, runs: 4, bytes: 314_000, waiting: 16, bound: "number" },
+    { count: 40, runs: 4, bytes: 314_000, waiting: 24, bound: "number" },
     { count: 24, runs: 3, bytes: 740_000, waiting: 12, bound: "size" },
   ])("holds only a bounded $bound of $count large results while the file store is late, and answers the others at once", async ({ count, runs, bytes, waiting }) => {
     const store = lateStore();
@@ -424,11 +624,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     const { held, start } = await burst(40, 4, 314_000, store.storage), other = await task({ storage: store.storage });
     let otherAnswers: Answer[] = [];
     await store.during(start(), async () => {
-      await vi.waitFor(() => expect({ held: held() }).toEqual({ held: SAVING + 16 }), { timeout: BURST_DEADLINE_MS });
+      await vi.waitFor(() => expect({ held: held() }).toEqual({ held: SAVING + 24 }), { timeout: BURST_DEADLINE_MS });
       const answers = turn(other, files314(other.read, 3), BURST_DEADLINE_MS);
       otherAnswers = await store.during(answers, async () => {
-        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: SAVING + 2 }), { timeout: BURST_DEADLINE_MS });
-        expect(held(), "the burst has kept its share meanwhile").toBe(SAVING + 16);
+        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: 2 * SAVING }), { timeout: BURST_DEADLINE_MS });
+        expect(held(), "the burst has kept its share meanwhile").toBe(SAVING + 24);
       });
     });
     expect(otherAnswers.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true]);
@@ -439,7 +639,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const { db, queries } = watchedDb();
     const runs = [await task({ storage: store.storage, db }), await task({ storage: store.storage, db })];
     await store.during(Promise.all(runs.map((run) => turn(run, files314(run.read, 6)))), async () => {
-      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: SAVING + 2 }), { timeout: 10_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: 2 * SAVING }), { timeout: 10_000 });
       queries.length = 0;
       await vi.waitFor(() => expect(queries.at(-1)! - queries[0]!).toBeGreaterThan(1_500), { timeout: 8_000 });
       expect(queries.length).toBeLessThanOrEqual(4);
@@ -482,7 +682,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     // The two share the places as their calls come in. What isn't being saved of this run's results waits.
     let waiting = 0;
     const [answers, otherAnswers] = await store.during(Promise.all([run, other].map((each) => turn(each, files314(each.write, 6)))), async () => {
-      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: SAVING + 2 }), { timeout: 10_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: 2 * SAVING }), { timeout: 10_000 });
       waiting = 6 - store.uploads.filter((key) => key.includes(companyId)).length;
       expect(waiting).toBeGreaterThanOrEqual(2);
       if (how === "stopped by a person") {
@@ -500,7 +700,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       } finally { if (how !== "stopped by a person") await moveTo(companyId); }
     });
     const unsaved = answers!.map((answer) => JSON.parse(answer.text)).filter((answer) => !answer.artifact);
-    expect(unsaved).toHaveLength(waiting);
+    // Those that waited, and those whose uploads were under way: on this line they end with the run too.
+    expect(unsaved).toHaveLength(6);
     for (const answer of unsaved) expect(answer).toMatchObject({ responseCaptureError: "tool_result_not_saved", guidance: expect.stringMatching(/^The action has been carried out/) });
     expect(otherAnswers!.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true, true, true, true]);
     expect(store.uploads).toHaveLength(12 - waiting);

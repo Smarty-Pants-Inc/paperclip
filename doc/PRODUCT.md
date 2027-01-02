@@ -78,6 +78,16 @@ configuration permission as saving the upgrade. The server checks the saved
 computer and its company binding. Company owners do not need instance-admin
 access for this step; general instance environment management remains restricted.
 
+When the server enables personal computers (off by default), a person can
+connect their own computer for their primary agent. The server gives a new
+agent the general role. A moved agent keeps its instructions and skills, not
+the former model, AI account, pool, trial or environment settings. The computer
+asks for work and uses the person's own sign-in. Only the owner starts work or
+answers the agent's questions. This includes manually started routines, not
+scheduled starts. The server can continue the owner's work; a request from
+another agent counts only when it belongs to the owner and is working on a
+turn the owner started.
+
 Paperclip supports several ways to run an agent's heartbeat:
 
 1. **Local CLI/session adapters** — Paperclip starts or resumes local coding-tool sessions such as Claude Code, Codex, Gemini, OpenCode, Pi, and Cursor, then tracks the run.

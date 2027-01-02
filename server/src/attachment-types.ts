@@ -196,6 +196,11 @@ const allowedPatterns: string[] = parseAllowedTypes(
   process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES,
 );
 
+/** Describe the same startup configuration that checks uploads, including wildcard patterns. */
+export function allowedAttachmentTypes(): readonly string[] {
+  return [...allowedPatterns];
+}
+
 /** Convenience wrapper using the process-level allowed list. */
 export function isAllowedContentType(contentType: string): boolean {
   return matchesContentType(contentType, allowedPatterns);

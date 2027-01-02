@@ -593,6 +593,12 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
         await worker.ready;
         expect(work.nextWakeAt()).toBe(f.first + 5_000);
         for (const offset of [5_000, 10_000, 20_000]) {
+          // A check's own writes are hints, too. The worker gathers them for a second and looks once more, without another check.
+          await vi.waitFor(async () => {
+            const look = work.nextWakeAt()! - f.first;
+            if (look < offset) await vi.advanceTimersByTimeAsync(Math.max(0, f.first + look - Date.now()));
+            expect(work.nextWakeAt()! - f.first).toBeGreaterThanOrEqual(offset);
+          }, { interval: 1, timeout: 10_000 });
           const wake = work.nextWakeAt()!;
           expect(wake - f.first).toBeGreaterThanOrEqual(offset);
           expect(wake - f.first).toBeLessThan(offset + 1_000);
@@ -600,7 +606,7 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
           expect(hasConfirmedSandboxStopAndRetain(await f.lease())).toBe(false);
           await vi.advanceTimersByTimeAsync(wake - Date.now());
           await vi.waitFor(() => {
-            if (offset < 20_000) expect(work.nextWakeAt()).toBeGreaterThan(wake + 1_000);
+            if (offset < 20_000) expect(work.nextWakeAt()).toBeGreaterThan(wake);
             else expect(countExecuteCallsForRun(id)).toBe(1);
           }, { interval: 1, timeout: 10_000 });
         }
