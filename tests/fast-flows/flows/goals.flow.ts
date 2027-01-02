@@ -9,9 +9,10 @@ const titles = async (x: X): Promise<string[]> => (await x.stored(`/api/companie
 const fillIn: Steps = async (x) => {
   await x.go('/goals');
   await x.step('none', () => expect(button(x.main, NAME.add).first()).toBeVisible());
-  await x.step('form', async () => { await button(x.main, NAME.add).first().click(); await expect(dialog(x)).toBeVisible(); });
+  await x.step('form', async () => { await button(x.main, NAME.add).first().click(); await expect(dialog(x)).toBeVisible(); await expect(button(dialog(x), NAME.create)).toBeDisabled(); });
+  await x.step('filled in', async () => { const title = dialog(x).getByPlaceholder(NAME.title); await title.fill(GOAL); await expect(title).toBeVisible(); await expect(title).toHaveValue(GOAL); await expect(button(dialog(x), NAME.create)).toBeEnabled(); });
 };
-const submit = async (x: X) => { await dialog(x).getByPlaceholder(NAME.title).fill(GOAL); await button(dialog(x), NAME.create).click(); };
+const submit = (x: X) => button(dialog(x), NAME.create).click();
 const add: Steps = async (x) => {
   await fillIn(x);
   await x.step('made', async () => {

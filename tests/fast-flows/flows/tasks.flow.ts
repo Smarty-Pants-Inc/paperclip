@@ -5,7 +5,7 @@ import { RECENT, button, dialog, readsWhy, visible, type Make, type PaperclipFlo
 const NAME = {
   newTask: 'New Task', create: /^Create task$/i, send: 'Send', message: 'editable markdown', search: /Search tasks/,
   status: /^Change status/, done: /Done$/, cancelled: /Cancelled$/, board: 'Board view', column: 'In Review', list: 'List view', nothingOfMine: 'Inbox zero.', noMatch: 'No tasks match this view',
-  view: /^Change view/, filter: 'Filter', archive: 'Archive', assignee: 'Select assignee', nobody: 'No assignee', add: 'Add to composer', plan: /^Plan mode/,
+  view: /^Change view/, filter: 'Filter', filterOn: /^Filter/, archive: 'Archive', assignee: 'Select assignee', nobody: 'No assignee', add: 'Add to composer', plan: /^Plan mode/,
   more: 'More task actions', pause: 'Pause work', paused: 'Task is paused.', resume: 'Resume task', resumeWork: 'Resume work', edit: 'Edit task brief', subject: 'Edit subject', body: /^(Edit|Add) body$/, subtask: 'Add subtask', createSubtask: 'Create sub-task',
 };
 const COVERS = { list: ['pages/Issues.tsx', 'pages/CoordinatorTasks.tsx', 'components/TaskList.tsx', 'components/TaskListToolbar.tsx'], one: ['pages/IssueDetail.tsx', 'components/TaskChatThread.tsx'] };
@@ -104,11 +104,15 @@ const views: Steps = async (x) => {
   expect((await x.stored(`/api/issues/${x.other.id}`)).status).toBe('done');
 };
 const filter: Steps = async (x) => {
-  const pick = (name: string) => x.screen.getByRole('checkbox', { name, exact: true }).first().click();
+  const backlog = x.screen.getByRole('checkbox', { name: 'Backlog', exact: true }).first();
+  const open = async (name: string | RegExp) => { await button(x.main, name).first().click(); await expect(x.screen.getByText('Backlog', { exact: true, ...visible }).first()).toBeVisible(); };
   await x.go('/issues?view=all');
   await x.step('all', async () => { await x.see(x.task.title); await x.see(x.other.title); });
-  await x.step('only the backlog', async () => { await button(x.main, NAME.filter).click(); await pick('Backlog'); await x.browser.keyboard.press('Escape'); await x.see(x.other.title); await gone(x, x.task.title); });
-  await x.step('taken off', async () => { await x.main.getByRole('button', { name: /^Filter/ }).first().click(); await pick('Backlog'); await x.browser.keyboard.press('Escape'); await x.see(x.task.title); await x.see(x.other.title); });
+  await x.step('what one can choose', async () => { await open(NAME.filter); await expect(backlog).not.toBeChecked(); });
+  await x.step('the backlog chosen', async () => { await backlog.click(); await expect(backlog).toBeChecked(); });
+  await x.step('only the backlog', async () => { await x.browser.keyboard.press('Escape'); await x.see(x.other.title); await gone(x, x.task.title); });
+  await x.step('still chosen', async () => { await open(NAME.filterOn); await expect(backlog).toBeChecked(); });
+  await x.step('taken off', async () => { await backlog.click(); await expect(backlog).not.toBeChecked(); await x.browser.keyboard.press('Escape'); await x.see(x.task.title); await x.see(x.other.title); });
   expect((await x.stored(`/api/issues/${x.other.id}`)).status).toBe('backlog');
 };
 const oldAddress: Steps = async (x) => {
@@ -177,7 +181,8 @@ const cancelRefused: Steps = async (x) => {
 const SUBTASK = 'Check the opening hours';
 const subtaskForm: Steps = async (x) => {
   await open(x);
-  await x.step('form', async () => { await more(x, NAME.subtask); await expect(dialog(x)).toContainText(x.task.identifier); });
+  await x.step('what one can do', async () => { await button(x.main, NAME.more).first().click(); await expect(button(x.screen, NAME.subtask)).toBeVisible(); });
+  await x.step('form', async () => { await button(x.screen, NAME.subtask).click(); await expect(dialog(x)).toContainText(x.task.identifier); });
   await x.step('filled in, for nobody', async () => { await dialog(x).getByRole('textbox').first().fill(SUBTASK); await button(dialog(x), NAME.assignee).click(); await x.screen.getByRole('option', { name: NAME.nobody }).click(); await expect(button(dialog(x), NAME.createSubtask)).toBeEnabled(); });
 };
 const children = async (x: X) => (await x.stored(`/api/companies/${x.company.id}/issues`)).filter((t: any) => t.parentId === x.task.id).map((t: any) => t.title);
