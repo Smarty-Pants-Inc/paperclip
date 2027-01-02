@@ -48,7 +48,7 @@ export async function startServerProcess(databaseUrl: string, home: string, port
       PAPERCLIP_AGENT_JWT_SECRET: "private-work-switch-agent-jwt", BETTER_AUTH_SECRET: "private-work-switch-better-auth-secret",
       PAPERCLIP_DECISION_SIGNING_SECRET: "private-work-switch-decision-signing-secret-0000",
       PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "private-work-switch-tool-action", PAPERCLIP_AUTH_RATE_LIMIT_ENABLED: "false",
-      PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false", PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
+      PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false", PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: extra.PAPERCLIP_UI_DEV_MIDDLEWARE ?? "false",
       PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_LOG_LEVEL: "info",
       ...(hiddenSettings === undefined ? {} : { PAPERCLIP_HIDDEN_SETTINGS: hiddenSettings }),
     },
