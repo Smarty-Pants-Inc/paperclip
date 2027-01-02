@@ -1251,6 +1251,10 @@ export function createPostgresRunDispatchAdapter(
           ? await settleRefusedRemoval(tx, run, gate.issueId, "pending") : undefined;
         const errorCode = removalWait ? "issue_dependencies_blocked" : gate.errorCode;
         const reason = removalWait ? `Waiting for ${removalWait.waitFor} before starting work` : gate.reason;
+        // Fork: what waits behind this run has perhaps just been looked at. Name it, so that it isn't left until the next look at everything.
+        if (errorCode === "issue_disposition_repair_superseded" && gate.issueId && factsResult.facts.issueExecutionRunId === run.id) {
+          await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId: gate.issueId });
+        }
         const cancelled = await cancelSuppressedRetryInTx(tx as unknown as Db, {
           removalWait,
           runId: input.runId,

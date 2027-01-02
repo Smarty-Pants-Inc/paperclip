@@ -118,6 +118,7 @@ function createFakeTransaction(overrides: Partial<WakeQueueTransaction> = {}): W
     isWatcherCommentDuringFinishingRun: vi.fn(async () => false),
     hasConsumedInteractionResponse: vi.fn(async () => false),
     owedInteractionAnswer: vi.fn(async (): Promise<"deliver" | "blocked" | null> => null),
+    personClosedWhileWaiting: vi.fn(async () => false),
     isCompletedDelegationMention: vi.fn(async () => false),
     resumeConsumedInteractionIssue: vi.fn(async () => null),
     reopenIssue: vi.fn(async () => null),

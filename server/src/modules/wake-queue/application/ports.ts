@@ -196,6 +196,8 @@ export interface WakeQueueTransaction {
    */
   owedInteractionAnswer(input: { companyId: string; issueId: string; wakeId: string; actorId: string | null;
     payload: Record<string, unknown> }): Promise<"deliver" | "blocked" | "question" | null>;
+  /** Fork: a person closed the task while this wake waited, and nobody has opened it since. */
+  personClosedWhileWaiting(input: { companyId: string; issueId: string; wakeId: string }): Promise<boolean>;
   getCommentSelfAuthorship(input: {
     companyId: string;
     issueId: string;

@@ -37,6 +37,7 @@ import { insertIssueComment } from "./issue-comment-writes.js";
 import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-final-comment-receipt.js";
 import { retryDeadlockVictim, retryTransientLockContention } from "./transient-lock-contention.js";
 import { PERSON_BLOCKED_ACTION, personBlockMark } from "./native-runtime/person-block.fork.js";
+import { PERSON_DONE_ACTION, personDoneMark } from "./person-done.fork.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
@@ -14965,6 +14966,15 @@ export function issueService(db: Db) {
             actorId: actorUserId, action: PERSON_BLOCKED_ACTION, entityType: "issue", entityId: updated.id,
             details: { identifier: updated.identifier, ...personBlockMark({ newBlockAt, standingBlockAt: updated.blockedTransitionAt,
               awaitsTasks: Boolean(blockedByIssueIds?.length) }) } });
+          activityPublications.push(publication);
+        }
+        // Fork: a person's Done is the last word on what waits at that moment, also on a task that the agent has just closed itself.
+        const doneMark = actorUserId && !actorAgentId && issueData.status === "done" && updated.status === "done"
+          ? await personDoneMark(tx, updated) : null;
+        if (actorUserId && doneMark) {
+          const { publication } = await persistActivity(tx as unknown as Db, { companyId: updated.companyId, actorType: "user",
+            actorId: actorUserId, action: PERSON_DONE_ACTION, entityType: "issue", entityId: updated.id,
+            details: { identifier: updated.identifier, ...doneMark } });
           activityPublications.push(publication);
         }
         emitTaskStatusTransitionAfterCommit({
