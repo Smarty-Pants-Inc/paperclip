@@ -9,7 +9,7 @@ import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { S3Client, CreateBucketCommand, DeleteBucketCommand, DeleteObjectsCommand, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, gt } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, agents, agentFileRoots, agentInstructionWorkingCopies, companies, executionWorkspaces, executionWorkspaceSnapshots, issues, workspaceOperations, createDb, closeFileStorageDb, heartbeatRuns, providerTraceRecords } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -34,16 +34,13 @@ import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput } from "
 import { snapshotFile } from "../services/skill-snapshot.js";
 import { hasLocalRuntimeSkillObligations } from "../services/native-runtime/runtime-skill-preservation.js";
 
-// This suite includes explicit expiry qualification; set policy before imports load.
-const originalRetention = vi.hoisted(() => {
-  const original = process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS;
-  process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS = "86400000";
-  return original;
-});
-afterAll(() => {
-  if (originalRetention === undefined) delete process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS;
-  else process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS = originalRetention;
-});
+// Exercise the expiry paths without a server setting.
+vi.mock("../services/provider-trace-policy.js", () => ({
+  keepProviderTraces: false,
+  retainedTraceDeadline: Date.now() + 86_400_000,
+  providerTraceExpired: (expiresAt: Date, now: Date) => expiresAt <= now,
+  traceWithinRetention: (now: Date) => gt(providerTraceRecords.expiresAt, now),
+}));
 
 // Explicit real-dependency qualification. Never contacts off-host storage in
 // the default test path; use a disposable S3-compatible service and PostgreSQL.

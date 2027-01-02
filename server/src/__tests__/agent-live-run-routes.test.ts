@@ -2257,14 +2257,19 @@ describe("agent live run routes", () => {
     },
   );
 
-  // A trace only expires while the server has a time limit; without one it keeps them all.
-  // The routes read the limit when they are loaded, so it has to be set before each case begins.
+  // Exercise the expiry guard separately from the server's real keep policy.
   describe.each([
-    ["does not write from an expired trace while a time limit is set", "86400000", 0],
-    ["still reads a trace with an old expiry date while the server keeps its traces", "0", 1],
-  ] as const)("trace retention", (name, retentionMs, reads) => {
-    beforeAll(() => { vi.stubEnv("PAPERCLIP_PROVIDER_TRACE_RETENTION_MS", retentionMs); });
-    afterAll(() => { vi.unstubAllEnvs(); });
+    ["does not write from an expired trace while a time limit is set", true, 0],
+    ["still reads a trace with an old expiry date while the server keeps its traces", false, 1],
+  ] as const)("trace retention", (name, expires, reads) => {
+    beforeAll(() => {
+      if (expires) vi.doMock("../services/provider-trace-policy.js", () => ({
+        providerTraceExpired: (expiresAt: Date, now: Date) => expiresAt <= now,
+      }));
+    });
+    afterAll(() => {
+      if (expires) vi.doUnmock("../services/provider-trace-policy.js");
+    });
 
     it(name, async () => {
       mockProviderTraceStore.getByRun.mockResolvedValue({

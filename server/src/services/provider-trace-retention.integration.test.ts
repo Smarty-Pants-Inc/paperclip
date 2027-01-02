@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { eq, gt, sql } from "drizzle-orm";
 import { createDb, providerTraceRecords, type Db } from "@paperclipai/db";
 import {
   S3Client,
@@ -16,16 +16,13 @@ import { providerTraceStore } from "./provider-trace-store.js";
 import { idleWorkSnapshot } from "./task-admission.js";
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
 
-// Expiry-policy rows must load the module with an explicit 24-hour policy.
-const originalRetention = vi.hoisted(() => {
-  const original = process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS;
-  process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS = "86400000";
-  return original;
-});
-afterAll(() => {
-  if (originalRetention === undefined) delete process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS;
-  else process.env.PAPERCLIP_PROVIDER_TRACE_RETENTION_MS = originalRetention;
-});
+// Exercise the expiry paths without a server setting.
+vi.mock("./provider-trace-policy.js", () => ({
+  keepProviderTraces: false,
+  retainedTraceDeadline: Date.now() + 86_400_000,
+  providerTraceExpired: (expiresAt: Date, now: Date) => expiresAt <= now,
+  traceWithinRetention: (now: Date) => gt(providerTraceRecords.expiresAt, now),
+}));
 vi.mock("./activity-log.js", () => ({ logActivity: vi.fn(async () => undefined) }));
 const databaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_RUN_EVIDENCE_MIGRATION_DATABASE_URL");
 const endpoint = process.env.PAPERCLIP_LOG_TEST_S3_ENDPOINT;
@@ -96,11 +93,11 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
     vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_PREFIX", "");
   }
-  async function keepingStore(policy: "0" | "unset" = "0") {
-    vi.stubEnv("PAPERCLIP_PROVIDER_TRACE_RETENTION_MS", policy === "unset" ? undefined : policy);
+  async function keepingStore() {
+    vi.doUnmock("./provider-trace-policy.js");
     vi.resetModules();
     const module = await import("./provider-trace-store.js");
-    expect(module.PROVIDER_TRACE_RETENTION_MS).toBe(0);
+    expect((await import("./provider-trace-policy.js")).keepProviderTraces).toBe(true);
     return module.providerTraceStore(db);
   }
 
@@ -134,7 +131,7 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
   );
 
   it("keeps a resumed capture readable, sealable and without an idle deadline by default", async () => {
-    const store = await keepingStore("unset");
+    const store = await keepingStore();
     const { projectIdleProviderTraceSchedule } = await import("./provider-trace-idle-schedule.js");
     const input = { companyId: randomUUID(), runId: randomUUID(), provider: "codex", requestedBy: "test" };
     const { companyId, runId } = input;
