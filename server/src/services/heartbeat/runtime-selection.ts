@@ -62,6 +62,7 @@ import { readPortableTaskReseed } from "../plugin-task-ownership.js";
 import type { PluginTaskDescription } from "../environment-task-runtime.js";
 import { managedAgentProfileService } from "../managed-agent-profiles.js";
 import { NO_REQUEST_LEFT } from "../person-stop-result.js";
+import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { remoteAgentProfileService } from "../remote-agent-profiles.js";
 import { authorizeCompanyMicrosoftFoundryConnection } from "../microsoft-foundry/index.js";
 import {
@@ -659,6 +660,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           (response) => response.id === executionContinuation.trigger.interactionId,
         )?.id
       : undefined;
+    // Fork: each person who writes on a task gets a turn. A message newer than the ones this turn is for may have had its own turn
+    // already. The history shows it as answered, and it is nothing that this turn has to do a second time.
+    const newestRequest = executionContinuation?.objectiveSource;
+    const newestRequestHadItsTurn = !nativeReviewRequest && newestRequest?.kind === "comment" &&
+      (safeWakeComments.length > 0 || Boolean(safeWakeCommentContext?.body)) &&
+      (await deliveredQueuedCommentIds(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id,
+        commentIds: [newestRequest.id] })).has(newestRequest.id);
     const immediateCompletion = (() => {
       if (nativeReviewRequest) return { requests: [nativeReviewRequest], sources: [null] };
       const { requests, sources } = nativeCompletionRequestsWithSources(
@@ -708,6 +716,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const latestRequestText = latestRequest ? trimMessageBody(latestRequest) : "";
       if (
         latestRequest &&
+        !newestRequestHadItsTurn &&
         !wakeCommentIds.has(latestComment!.id) &&
         !requests.some(
           (request) => request === latestRequestText,
