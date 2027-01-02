@@ -89,9 +89,9 @@ export async function readBeforeRemoval(db: Db, storage: StorageService, ref: Na
   let scratch: string | undefined;
   try {
     if (key.length !== 32) fail("key_invalid");
-    const decipher = createNativeHarnessObjectDecipher(ref, wrapped, key), object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
     // A compressed save is unpacked only after its tag was checked over the whole file. So it waits for that on this server's disk.
     if (ref.encoding) scratch = await mkdtemp(join(tmpdir(), "pc-harness-check-"));
+    const decipher = createNativeHarnessObjectDecipher(ref, wrapped, key), object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
     const file = scratch && join(scratch, "opened"), count = () => new Writable({ write(bytes: Buffer, _encoding, callback) { plaintext.update(bytes); opened += bytes.length; callback(); } });
     const ciphertext = createHash("sha256"), plaintext = createHash("sha256");
     let received = 0, opened = 0;

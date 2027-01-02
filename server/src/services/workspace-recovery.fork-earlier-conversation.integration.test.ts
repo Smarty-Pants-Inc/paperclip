@@ -370,6 +370,27 @@ describe("a fresh conversation after retained workspace recovery", () => {
     await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  // The old sandbox is removed, or the day's look at old saves comes round, in the seconds in which the new conversation reads the save.
+  it.each([["fullRead", { versionId: "v1", byteSize: 1, at: "2027-01-01T00:00:00.000Z" }, true],
+    ["readTry", { tries: 1, nextAt: "2027-01-01T00:00:00.000Z" }, true],
+    ["sha256", hash("another object"), false]] as const)("brings the answered turn when only a look at the save is noted meanwhile: %s", async (field, value, brought) => {
+    const f = await answered(), store = getStorageService(), get = store.getObject.bind(store);
+    let noted = 0;
+    const spy = vi.spyOn(store, "getObject").mockImplementation(async (...args) => {
+      const response = await get(...args);
+      noted += (await db.update(nativeHarnessBackups).set({ reference: sql`${nativeHarnessBackups.reference} || ${JSON.stringify({ [field]: value })}::jsonb` })
+        .where(and(eq(nativeHarnessBackups.runId, f.runId), sql`${nativeHarnessBackups.reference}->>'objectKey' = ${args[1]}`)).returning()).length;
+      return response;
+    });
+    try {
+      const next = await fresh(f, { elsewhere: true });
+      expect(noted).toBe(1);
+      if (brought) expect(await readFile(next.file, "utf8")).toContain("I sent the receipt.");
+      else expect(next.logs).toEqual([[{ runId: next.runId, reason: "unreadable" }, fileEvent]]);
+      expect(next.prompt.includes(next.file)).toBe(brought);
+    } finally { spy.mockRestore(); }
+  });
+
   it.each(["person", "author", "private", "policy", "restricted", "deleted", "reset", "company", "agent", "task", "superseded",
     "generation", "digest", "ambiguous", "manifest", "runner", "state", "marker", "path", "header", "cancelled", "key", "pem"])("refuses a saved conversation: %s", async fault => {
     const f = await answered(fault), next = await fresh(f, { person: fault === "person" ? "other" : undefined,

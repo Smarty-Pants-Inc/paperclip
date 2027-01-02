@@ -16,6 +16,7 @@ import { redactRegisteredSecretValues, redactionForms, registeredSecretEdges } f
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { conversationCopyKey, conversationHoldsDeletedContent, dropConversationCopy, noteConversationSource } from "./conversation-copies.fork.js";
+import { boundReference } from "./native-harness-object.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
 import { CONVERSATION_BYTE_LIMIT as LIMIT, CONVERSATION_FILE_LIMIT, SESSION_HEAD_LIMIT as HEAD,
@@ -360,7 +361,7 @@ async function readAnswered(db: Db, input: Handoff, prior: Prior, signal: AbortS
   const [still, other] = await current(), latest = await priorTurn(db, input);
   if ("reason" in latest) return latest;
   if (!still || other || still.id !== backup.id || still.manifestSha256 !== backup.manifestSha256
-    || JSON.stringify(still.reference) !== JSON.stringify(backup.reference)
+    || boundReference(still.reference) !== boundReference(backup.reference)
     || latest.id !== prior.id || latest.status !== prior.status || latest.runnerInstanceId !== prior.runnerInstanceId
     || latest.nativeSessionId !== prior.nativeSessionId || conversationId(latest, latest.checkpoint) !== providerSessionId) return skip("unreadable");
   const { values } = await providerInputRedactor(db, { companyId, issueId, runId: prior.id, extraValues: input.values });

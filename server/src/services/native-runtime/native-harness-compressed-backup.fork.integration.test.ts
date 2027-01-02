@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { statSync, watch } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { agents, companies, createDb, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
@@ -16,6 +16,16 @@ import { readBrokenOffTurn } from "./broken-off-turn.fork.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup,
   verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { exportNativeHarnessPiSessions } from "./native-harness-session-export.js";
+
+// zlib asks the system for the decoder's memory. A full machine is the one thing here that a test can't bring about.
+const memory = vi.hoisted(() => ({ full: false }));
+vi.mock("node:zlib", async original => {
+  const zlib = await original<typeof import("node:zlib")>();
+  return { ...zlib, createZstdDecompress: (...options: Parameters<typeof zlib.createZstdDecompress>) => {
+    if (memory.full) throw Object.assign(new Error("Initialization failed"), { code: "ERR_ZLIB_INITIALIZATION_FAILED" });
+    return zlib.createZstdDecompress(...options);
+  } };
+});
 
 const V1 = "paperclip.native-harness-object.v1", V2 = "paperclip.native-harness-object.v2";
 const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -167,6 +177,25 @@ describe("compressed session backups from a later server", () => {
     const asked = verifyDurableNativeHarnessBackup({ ...input, manifestSha256: row.manifestSha256, backupId: row.id, beforeRemoval: true });
     if (reason) await expect(asked).rejects.toThrow(reason); else expect(await asked).toBe(true);
     expect(await readdir(scratch)).toEqual([]);
+  });
+
+  it.skipIf(process.platform !== "linux")("waits for memory, and leaves no file open that is already deleted", async () => {
+    const { input, current, scratch } = await received(), check = await keepCurrent(current, scratch);
+    memory.full = true;
+    try {
+      await expect(restoreDurableNativeHarnessBackup(input)).rejects.toMatchObject({ code: "ENOMEM" });
+      await expect(verifyDurableNativeHarnessBackup({ ...input, manifestSha256: row.manifestSha256, backupId: row.id, beforeRemoval: true })).rejects.toMatchObject({ code: "ENOMEM" });
+    } finally { memory.full = false; }
+    await check();
+    const open = async () => (await Promise.all((await readdir("/proc/self/fd")).map(fd => readlink(`/proc/self/fd/${fd}`).catch(() => "")))).filter(file => file.startsWith(scratch));
+    await expect.poll(open).toEqual([]);
+  });
+
+  it("asks the store for nothing if this server has no place to unpack", async () => {
+    const { input, scratch } = await received(), get = vi.spyOn(input.storage, "getObject");
+    vi.stubEnv("TMPDIR", join(scratch, "missing"));
+    await expect(verifyDurableNativeHarnessBackup({ ...input, manifestSha256: row.manifestSha256, backupId: row.id, beforeRemoval: true })).rejects.toMatchObject({ code: "ENOENT" });
+    expect(get).not.toHaveBeenCalled();
   });
 
   it("reads the record of a turn that broke off", async () => {

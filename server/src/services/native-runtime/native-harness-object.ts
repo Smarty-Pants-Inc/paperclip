@@ -40,6 +40,13 @@ type Row = typeof nativeHarnessBackups.$inferSelect;
 type Binding = NativeHarnessObjectBinding;
 type Reference = NativeHarnessObjectReference;
 
+/** Fork: what a save's row binds, to compare it before and after a reading. When the server last fetched the object, or
+ * tried to, says nothing about that, and the look before a sandbox is removed can note it while somebody else reads. */
+export function boundReference(stored: Row["reference"]): string {
+  const { fullRead: _fullRead, readTry: _readTry, ...bound } = stored;
+  return JSON.stringify(bound);
+}
+
 export function fail(reason: string): never { throw new Error(`native_harness_storage_${reason}`); }
 /** Fork: this copy itself is damaged or gone, so another try reads the same. An outage of the storage is neither. */
 export const isDamagedSave = (error: unknown): boolean => error instanceof Error && ((error as { status?: unknown }).status === 404
@@ -121,8 +128,12 @@ export const isNativeHarnessDecodeFailure = (error: unknown) => /^(?:ZSTD|Z)_(?!
 
 /** Decompress the opened file of a v2 object, whose tag was checked when it was written, into `target`. */
 export async function decodeNativeHarnessArchive(ref: Reference, opened: string, target: Writable, signal?: AbortSignal) {
-  try { await pipeline([createReadStream(opened), ...nativeHarnessArchiveDecoder(ref), target], { signal }); }
-  catch (error) {
+  try {
+    // zlib takes its memory here. Only then is the file opened: a pipeline that never began closes nothing.
+    const decoder = nativeHarnessArchiveDecoder(ref);
+    await pipeline([createReadStream(opened), ...decoder, target], { signal });
+  } catch (error) {
+    target.destroy();
     if (isNativeHarnessDecodeFailure(error)) fail("plaintext_mismatch");
     // No memory is this server's trouble. By this code a start waits, and does not give the save up.
     if (/^(?:ZSTD_error_memory_allocation|Z_MEM_ERROR|ERR_ZLIB_INITIALIZATION_FAILED)$/.test(String((error as NodeJS.ErrnoException | null)?.code ?? ""))) throw Object.assign(new Error("native_harness_storage_no_memory", { cause: error }), { code: "ENOMEM" });

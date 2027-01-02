@@ -33,7 +33,7 @@ import { heartbeatRuns } from "@paperclipai/db/schema/heartbeat_runs";
 import { nativeHarnessBackups } from "@paperclipai/db/schema/native_harness_backups";
 import type { GetObjectResult, StorageService } from "../../storage/types.js";
 import { HttpError } from "../../errors.js";
-import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, isNativeHarnessDecodeFailure, nativeHarnessArchiveDecoder,
+import { assertNativeHarnessPlaintext, boundReference, createNativeHarnessObjectDecipher, isNativeHarnessDecodeFailure, nativeHarnessArchiveDecoder,
   receiveObject, reference, unwrapNativeHarnessObjectKey,
   type NativeHarnessObjectKeyRecord, type NativeHarnessObjectReference } from "./native-harness-object.js";
 import { MAX_NATIVE_HARNESS_BYTES, nativeHarnessArchiveGuard } from "./native-harness-backup-archive.js";
@@ -229,10 +229,8 @@ async function selectBinding(db: Db, company: string, row: NativeHarnessSessionE
 function bindingOf(selected: NonNullable<Awaited<ReturnType<typeof selectBinding>>>): Binding | null {
   const { backup, run } = selected;
   if (!run) return null;
-  // Fork: when the server last fetched the object, or tried to, says nothing about what the row binds.
-  const { fullRead: _fullRead, readTry: _readTry, ...reference } = backup.reference;
   return { status: backup.status, manifestSha256: backup.manifestSha256, issueId: backup.issueId, runId: backup.runId,
-    reference: JSON.stringify(reference), agentId: run.agentId, nativeIssueId: run.nativeIssueId,
+    reference: boundReference(backup.reference), agentId: run.agentId, nativeIssueId: run.nativeIssueId,
     nativeSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId };
 }
 
