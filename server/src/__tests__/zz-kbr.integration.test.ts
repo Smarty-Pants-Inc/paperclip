@@ -485,6 +485,15 @@ describe("a run started again before its provider conversation opened", () => {
       if (heard.length && rows.every(r => !["queued", "running", "scheduled_retry"].includes(r.status))) break;
       await new Promise(resolve => setTimeout(resolve, 2_000));
     }
+    {
+      const e = await import("../services/fresh-continuation-eligibility.js"), d = await import("../services/workspace-recovery-fallback-discovery.js"), { issueRecoveryActions } = await import("@paperclipai/db");
+      const now = new Date(Date.now() + 120_000), ask = async (name: string, where: unknown) => {
+        const r = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId)).where(and(eq(issueRecoveryActions.sourceIssueId, issueId), where as never)).catch(x => [{ id: String(x).slice(0, 200) }]);
+        write({ ask: name, yes: r.map(x => x.id.slice(0, 8)) }); };
+      await ask("all", sql`true`); await ask("held", e.heldExecutionWhere()); await ask("due", e.freshContinuationCheckDue(now)); await ask("recent", e.recentInterruptionSourceSql(now));
+      await ask("sibling owns", d.interruptionOwnsRetiredAttach()); await ask("fallback pending", d.retainedSourceFallbackPendingCondition()); await ask("fallback due", d.retainedSourceFallbackDueCondition(now.getTime()));
+      for (const h of await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))) write({ hold: h.id.slice(0, 8), cause: h.cause, status: h.status, kind: h.kind, owner: [h.ownerType, !!h.ownerUserId, !!h.returnOwnerAgentId], outcome: h.outcome, evidence: JSON.parse(JSON.stringify(h.evidence, (k, v) => ["nextAction", "message", "userMessage", "note"].includes(k) ? undefined : v)) });
+    }
     write({ log: last.length });
     write({ end: inputs((await seen()).slice(from)).map(e => copies(e.text!, marker)), opens: opens((await seen()).slice(from)) });
   }, 1_200_000);

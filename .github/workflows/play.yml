@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
         - exp: pi_rpc:database
-          until: '1100000'
+          until: '150000'
     steps:
     - name: Check out the commit of this side
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
