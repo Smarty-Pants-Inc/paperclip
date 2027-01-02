@@ -36,6 +36,9 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
     { where: "task", next: "comment, save lost" }, { where: "task", next: "comment, work recorded" }, { where: "task", next: "comment, save lost at launch" },
     { where: "task", next: "comment, attempt for other person" }, { where: "task", next: "comment, attempt revoked" },
     { where: "task", next: "retry stopped, comment" });
+  // With a check saved on the task, the withdrawn retry gets no follow-up. The comment starts its own run, without a link to it.
+  cases.push({ where: "task", next: "comment, check saved" }, { where: "task", next: "comment, check saved, save lost" },
+    { where: "task", next: "comment, check saved, two comments" });
   // None of these moves the saved pointer or the task's checkout. Each must still end at the board.
   cases.push({ where: "task", next: "allocation timeout then later run" }, { where: "task", next: "allocation timeout then run at launch" },
     { where: "task", next: "allocation timeout then other person" }, { where: "chat", next: "allocation timeout twice, wake cancelled" });
@@ -160,15 +163,13 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
       const withdrawn = next.startsWith("allocation timeout then") || next.endsWith("wake cancelled")
         || comment && /save lost|work recorded|attempt/.test(next);
       const loseSave = () => db.update(nativeHarnessBackups).set({ status: "superseded" }).where(eq(nativeHarnessBackups.runId, first!.id));
-      const write = async (body: string) => {
-        const app = express().use(express.json(), (req, _res, go) => {
-          req.actor = { type: "board", source: "session", userId: owner, companyIds: [companyId], isInstanceAdmin: false,
-            memberships: [{ companyId, membershipRole: "owner", status: "active" }] } as never;
-          go();
-        }).use("/api", issueRoutes(db, {} as never, { pluginWorkerManager: t.pluginWorkerManager })).use(errorHandler);
-        expect((await request(app).post(`/api/issues/${issueId}/comments`)
-          .send({ body, ...(chat ? { clientRequestId: randomUUID() } : {}) })).status).toBe(201);
-      };
+      const api = express().use(express.json(), (req, _res, go) => {
+        req.actor = { type: "board", source: "session", userId: owner, companyIds: [companyId], isInstanceAdmin: false,
+          memberships: [{ companyId, membershipRole: "owner", status: "active" }] } as never;
+        go();
+      }).use("/api", issueRoutes(db, {} as never, { pluginWorkerManager: t.pluginWorkerManager })).use(errorHandler);
+      const write = async (body: string) => expect((await request(api).post(`/api/issues/${issueId}/comments`)
+        .send({ body, ...(chat ? { clientRequestId: randomUUID() } : {}) })).status).toBe(201);
       // Another run worked on the task, after the retry was made.
       const laterRun = async () => {
         const at = new Date();
@@ -221,7 +222,9 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
           .set({ status: "cancelled", error: "scheduled_retry_superseded" }).where(eq(agentWakeupRequests.id, empty.wakeupRequestId!));
         if (next === "allocation timeout, late message") await say("And May.");
         if (comment) {
-          if (next === "comment, save lost") await loseSave();
+          if (next.includes("check saved")) expect((await request(api).patch(`/api/issues/${issueId}`).send({ executionPolicy: {
+            monitor: { nextCheckAt: new Date(Date.now() + 86_400_000).toISOString(), notes: "Look again", scheduledBy: "board" } } })).status).toBe(200);
+          if (next === "comment, save lost" || next === "comment, check saved, save lost") await loseSave();
           if (next === "comment, work recorded") await db.update(heartbeatRuns).set({
             resultJson: sql`${heartbeatRuns.resultJson} || '{"firstTurnDispatchCommitted":true}'::jsonb`,
           }).where(eq(heartbeatRuns.id, fallen.id));
@@ -232,7 +235,7 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
           // A Stop withdrew this retry, no comment did. What comes next owes it nothing.
           if (next === "retry stopped, comment") await heartbeat.cancelRun(rows[3 + attempt]!.id, "Stopped");
           const before = t.provider.before!;
-          if (next === "comment, then no sandbox" || next.endsWith("at launch")) t.provider.before = async (method, id) => {
+          if (next === "comment, then no sandbox" || next.endsWith("two comments") || next.endsWith("at launch")) t.provider.before = async (method, id) => {
             await before(method, id);
             if (method !== "environmentAcquireLease") return;
             t.provider.before = before;
@@ -242,7 +245,14 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
           await write("And May.");
           // The route starts the run after its answer.
           if (!chat) await expect.poll(async () => (await t.runs()).length, { timeout: 30_000 }).toBe(6);
+          if (next.includes("check saved")) expect((await t.runs())[5]!.retryOfRunId).toBeNull();
           await t.drain();
+          if (next.endsWith("two comments")) {
+            expect((await t.runs()).at(-1)!.status).toBe("scheduled_retry");
+            await write("And June.");
+            await expect.poll(async () => (await t.runs()).length, { timeout: 30_000 }).toBe(8);
+            await t.drain();
+          }
         }
         await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 120_000));
         await t.drain();
@@ -251,7 +261,7 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
       const runs = (await t.drain()).filter(run => run.wakeupRequestId);
       if (lateFailure || next === "message") expect(runs[3]?.contextSnapshot?.requireSameSession).toBe(true);
       const prefix = ["succeeded", "failed", "failed", ...Array(failures).fill("failed"), ...(comment && !chat ? ["cancelled"] : []),
-        ...(next === "comment, then no sandbox" ? ["failed"] : [])];
+        ...(next === "comment, then no sandbox" ? ["failed"] : next.endsWith("two comments") ? ["failed", "cancelled"] : [])];
       if (lateFailure || withdrawn) {
         if (lateFailure) expect(changed).toBe(true);
         expect(runs.map(r => r.status), runs.at(-1)?.error ?? "no fresh turn").toEqual([...prefix, "failed"]);

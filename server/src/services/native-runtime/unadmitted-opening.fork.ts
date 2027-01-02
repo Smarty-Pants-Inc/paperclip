@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNull, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentTaskSessions, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations,
   nativeRunResults, toolInvocations, type Db } from "@paperclipai/db";
@@ -148,17 +148,26 @@ export async function onlyStartsSince(db: Pick<Db, "select">, binding: Binding, 
 }
 
 /** The scheduled retry this run replaced because a comment withdrew it: never started, for the same person, and bound to the
- * saved conversation. Only the stored link counts. Without `wake` it says what the run owes, not that it may go on. */
+ * saved conversation. The server's own follow-up links to it. A comment's run doesn't, as when the task has a check saved: then
+ * it's the last run on the task before this one. Read from the runs themselves, so a deferred, merged or repeated wake can't
+ * lose it. Without `wake` it says what the run owes, not that it may go on. */
 export async function withdrawnRetry(db: Pick<Db, "select">, binding: Binding, wake?: string[]): Promise<string | null> {
   const { companyId, issueId, agentId } = binding, r = heartbeatRuns, retry = alias(heartbeatRuns, "withdrawn"), w = agentWakeupRequests;
-  const [found] = await db.select({ id: retry.id }).from(r).innerJoin(retry, and(eq(retry.id, r.retryOfRunId), eq(retry.companyId, companyId),
+  const between = alias(heartbeatRuns, "between");
+  const [found] = await db.select({ id: retry.id }).from(r).innerJoin(retry, and(eq(retry.companyId, companyId),
     eq(retry.agentId, agentId), eq(retry.issueId, issueId), eq(retry.status, "cancelled"), eq(retry.errorCode, "scheduled_retry_superseded"),
     isNull(retry.startedAt), eq(retry.scheduledRetryReason, "transient_failure"), eq(retry.responsibleUserId, r.responsibleUserId),
-    sql`${retry.contextSnapshot}->'requireSameSession' = 'true'::jsonb and ${retry.createdAt} <= ${r.createdAt}`))
+    sql`${retry.contextSnapshot}->'requireSameSession' = 'true'::jsonb and ${retry.createdAt} <= ${r.createdAt}`,
+    or(eq(retry.id, r.retryOfRunId), and(isNull(r.retryOfRunId), notExists(db.select({ id: between.id }).from(between).where(and(
+      eq(between.companyId, companyId), ne(between.id, r.id), ne(between.id, retry.id),
+      sql`(${between.issueId} = ${issueId} or ${between.nativeIssueId} = ${issueId} or ${between.contextSnapshot}->>'issueId' = ${issueId})`,
+      sql`${between.createdAt} between ${retry.createdAt} and ${r.createdAt}`,
+      sql`not (${between.startedAt} is null and ${between.status} in ('queued', 'cancelled'))`)))))))
     .where(and(eq(r.companyId, companyId), eq(r.agentId, agentId), eq(r.issueId, issueId), eq(r.id, binding.runId), isNull(r.scheduledRetryReason),
       sql`${r.contextSnapshot}->'forceFreshSession' is distinct from 'true'::jsonb`,
       wake && and(sql`${r.contextSnapshot}->'requireSameSession' = 'true'::jsonb`, exists(db.select({ id: w.id }).from(w).where(and(
-        eq(w.companyId, companyId), eq(w.agentId, agentId), eq(w.id, r.wakeupRequestId), inArray(w.status, wake)))))));
+        eq(w.companyId, companyId), eq(w.agentId, agentId), eq(w.id, r.wakeupRequestId), inArray(w.status, wake)))))))
+    .orderBy(desc(retry.createdAt), desc(retry.id)).limit(1);
   return found?.id ?? null;
 }
 

@@ -192,7 +192,7 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
     }
     retry = await withdrawnRetry(db, first, first.runId === binding.runId ? ["queued", "claimed"] : ["failed"]);
     replacing.push(first.runId);
-  } while (retry && replacing.length < 2);
+  } while (retry && replacing.length < 8); // Each round is one more comment of the person's, and lies before the last.
   return null;
 }
 

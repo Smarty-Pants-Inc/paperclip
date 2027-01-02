@@ -2678,7 +2678,7 @@ export function heartbeatService(
       const context = parseObject(run.contextSnapshot);
       // Fork: a comment withdrew the retry that had to go on in the saved conversation. The run in its place still has to.
       if (dispatchIssueId && agent.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc" && !run.nativeSessionId &&
-          run.retryOfRunId && !context.requireSameSession && !context.preTurnRetrySession && !shouldResetTaskSessionForWake(context)) {
+          !run.scheduledRetryReason && !context.requireSameSession && !context.preTurnRetrySession && !shouldResetTaskSessionForWake(context)) {
         const { replacesExactRetry } = await import("./native-runtime/unadmitted-opening.fork.js");
         if (await replacesExactRetry(db, { companyId: run.companyId, agentId: run.agentId, issueId: dispatchIssueId, runId: run.id })) {
           context.requireSameSession = true;
