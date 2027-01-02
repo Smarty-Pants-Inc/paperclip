@@ -630,6 +630,8 @@ export function normalizeEnvironmentConfigForProbe(input: {
 export async function normalizeEnvironmentConfigForPersistence(input: {
   db: Db;
   operation?: "create" | "update";
+  /** The config is new, not an edit of a saved one, so unset values take the provider's defaults. */
+  applyProviderDefaults?: boolean;
   companyId: string;
   environmentName: string;
   driver: EnvironmentDriver;
@@ -707,6 +709,10 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
     });
     const validated = await validatePluginSandboxProviderConfig({
       db: input.db, workerManager: input.pluginWorkerManager, provider: parsed.data.provider, config: hydratedForPersistence,
+      // Parsing supplies false for an omitted value. Only a new config may replace that fallback.
+      ...(input.applyProviderDefaults && input.config?.reuseLease === undefined
+        ? { applyReuseLeaseDefault: true }
+        : {}),
     });
     const persisted = await persistConfigSecretRefs({
       db: input.db,
