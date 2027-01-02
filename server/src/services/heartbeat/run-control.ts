@@ -2,7 +2,7 @@ import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsCommentAgainSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
-import { COMMENT_AGAIN_KEY } from "../../lib/queued-comment-context.js";
+import { COMMENT_AGAIN_KEY, CRASH_START_WAIT } from "../../lib/queued-comment-context.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
 import { preTurnRetrySession } from "../native-runtime/pre-turn-session.js";
@@ -1810,10 +1810,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       });
     }
     // Fork: the live worker asks for one request. It sets a later time only for one with a wait on it, so one without is looked at
-    // now, however young it is. The pass over all requests keeps the pace for both.
+    // now, however young it is. So is one that waited for a decision after a crash and is due since its last look: a person was asked
+    // (native-interruption-continuation.ts). The pass over all requests keeps the pace for all of them.
     const lookedAtLongEnoughAgo = () => {
       const paced = lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000));
-      return scope.requestId ? or(paced, sql`${agentWakeupRequests.payload}->'executionWait' is null`) : paced;
+      return scope.requestId ? or(paced, sql`${agentWakeupRequests.payload}->'executionWait' is null`,
+        sql`(${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${CRASH_START_WAIT}
+          and (${agentWakeupRequests.payload}#>>'{executionWait,expediteAt}')::bigint >= floor(extract(epoch from ${agentWakeupRequests.updatedAt}) * 1000))`) : paced;
     };
     const afterStopRunId = sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,afterStopRunId}'`;
     const waits = await db.select({

@@ -7,7 +7,8 @@ import { expect } from "vitest";
 import { activityLog } from "@paperclipai/db";
 import { ANSWER, askedPersons, CRASHED, crashScene, crashStage, eachInARunOfTheirOwn, heardOnce, inReviewBothHeard, inReviewHeardOnce, inReviewRefused, inReviewSecondCrash, inReviewSecondPersonAfterwards, OTHER_WORDS, stayedInReview, THIRD_WORDS, times, WORDS, type Person, type Scene } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
-import { commentComesBack } from "../../lib/queued-comment-context.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
+import { commentComesBack, CRASH_START_WAIT } from "../../lib/queued-comment-context.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { FRESH_CONTINUATIONS_PER_HOUR } from "../fresh-continuation-fallback.js";
 import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "./native-terminal-hold.js";
@@ -18,7 +19,7 @@ const again = Array.from({ length: Number(process.env.CASE_RUNS ?? 1) }, (_, n) 
 const SECOND_WORDS = "The coral ledger is ready";
 
 describeEmbeddedPostgres("a comment on a task in review whose run fell at the opening", () => {
-  const { boxIt, open } = crashStage("a sandbox");
+  const stage = crashStage("a sandbox"), boxIt = inParts(stage.boxIt, 6), { open } = stage;
   async function review(question = false, change = {}) {
     const s = await crashScene(await open());
     await s.begins("in_review", change, question);
@@ -240,8 +241,10 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
       await Promise.all(workers.map(worker => worker.ready));
       s.startsGo();
       const theirs = await s.says(OTHER_WORDS, s.second);
-      await new Promise(resolve => setTimeout(resolve, 5_000));
-      expect([(await s.nextRuns()).length, (await askedPersons(s)).length], `nobody goes before that decision: ${await s.story()}`).toEqual([0, 0]);
+      // Their request waits for the decision, and a look at what waits starts nothing.
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.companyId });
+      const waits = (await s.wakes()).filter(wake => JSON.stringify(wake.payload).includes(theirs.id)).map(wake => [wake.status, (wake.payload?.executionWait as { reason?: string } | undefined)?.reason]);
+      expect([waits, (await s.nextRuns()).length, (await askedPersons(s)).length], `nobody goes before that decision: ${await s.story()}`).toEqual([[["deferred_issue_execution", CRASH_START_WAIT]], 0, 0]);
       await s.steps.settles();
       expect(await askedPersons(s), await s.story()).toHaveLength(1);
       await expect.poll(async () => (await s.nextRuns()).map(run => run.status), { timeout: 60_000 }).toEqual(["succeeded"]).catch(async error => { throw new Error(`${error.message} ${await s.story()}`); });

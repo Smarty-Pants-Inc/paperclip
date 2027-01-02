@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNull, not, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { CRASH_START_WAIT } from "../lib/queued-comment-context.js";
 import { LEGACY_LAUNCH_UNPREPARED_FAILURE, RESTART_CLASS_FAILURE_CODES, isLegacyLaunchUnpreparedFailure,
   isRestartClassFailureCode } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -50,7 +51,12 @@ export async function handOffProviderCrash(tx: Db, candidate: typeof issueRecove
   const [run] = task.status === "in_review" ? await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))) : [];
   const unheard = run !== undefined && await commentsOfFallenOpening(tx, run, issueId) !== null;
   await blockForProviderCrash(tx, task, unheard ? { ...action, evidence: { ...action.evidence, [COMMENT_UNHEARD_KEY]: true } } : action, runId, reason, now);
-  if (unheard) await notifyDeferredWakesForIssue(tx, { companyId, issueId });
+  if (!unheard) return;
+  // Due now, for one look, also when the server has looked at it a moment ago (run-control.ts, resumeExecutionWaitComments).
+  await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait,expediteAt}', to_jsonb(${now.getTime()}::bigint))` })
+    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${CRASH_START_WAIT}`));
+  await notifyDeferredWakesForIssue(tx, { companyId, issueId });
 }
 
 /** A delivered keep has consumed its one attempt. If the adapter changed, return
