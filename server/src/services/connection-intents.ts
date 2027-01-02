@@ -35,6 +35,7 @@ import {
   companies,
   toolConnections,
   connectionGrants,
+  connectionGrantMembers,
   toolCatalogEntries,
   toolProfiles,
   toolProfileEntries,
@@ -111,7 +112,7 @@ export function savedChatSetupPath(prefix: string, endpoint: { id: string; provi
 }
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
-type DiscoveryGrant = Pick<typeof connectionGrants.$inferSelect, "kind" | "status" | "subjectUserId" | "subjectAgentId">;
+type DiscoveryGrant = Pick<typeof connectionGrants.$inferSelect, "id" | "isDefault" | "kind" | "status" | "subjectUserId" | "subjectAgentId">;
 type DiscoveryCatalogEntry = Pick<typeof toolCatalogEntries.$inferSelect, "toolName" | "description" | "lastSeenAt">;
 type PendingManagement = Map<
   ConnectionSearchResultItem,
@@ -407,7 +408,7 @@ function createConnectionIntentService(db: Db) {
     return binding && aiBindingMatchesService(binding.provider, serviceSlug) ? { agent, binding, adapterConfig: agent.adapterConfig, requiresAdoption: !saved } : null;
   }
 
-  async function usableConnectionForAgent(input: {
+  async function usableConnectionsForAgent(input: {
     companyId: string;
     agentId: string;
     responsibleUserId: string;
@@ -425,19 +426,19 @@ function createConnectionIntentService(db: Db) {
     };
     /** GitHub only: the connection this repository is routed to. */
     repository?: string;
-  }) {
+  }, mode: "single" | "list"): Promise<ToolConnection[]> {
     const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId, agentRow: input.agentRow }) : null;
     if (managed) {
       try {
         const selected = await aiConnectionService(db).select({ companyId: input.companyId, agentId: input.agentId, userId: input.responsibleUserId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding });
-        return access.getConnection(selected.connection.id, input.companyId);
-      } catch (error) { if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) return null; throw error; }
+        return access.getConnection(selected.connection.id, input.companyId).then(connection => [connection]);
+      } catch (error) { if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) return []; throw error; }
     }
-    if (input.purpose === "ai") return null;
+    if (input.purpose === "ai") return [];
     if (input.purpose === "channel") {
-      if (input.serviceSlug !== "agentmail") return null;
+      if (input.serviceSlug !== "agentmail") return [];
       const inboxes = await assignedAgentmailInboxes(db, input.companyId, input.agentId);
-      return inboxes[0] ? access.getConnection(inboxes[0].connectionId, input.companyId) : null;
+      return inboxes[0] ? [await access.getConnection(inboxes[0].connectionId, input.companyId)] : [];
     }
     let matching = input.discovery?.matching;
     if (!matching) {
@@ -447,7 +448,7 @@ function createConnectionIntentService(db: Db) {
         && connection.status !== "archived" && connection.connectionPurpose !== "ai"
       );
     }
-    if (matching.length === 0) return null;
+    if (matching.length === 0) return [];
     const effective = await access.getConnectionAssignmentsForAgent(input.companyId, input.agentId, matching.map(connection => connection.id));
     const installedIds = new Set(effective.installedConnections.map((connection) => connection.id));
     const permittedIds = new Set(effective.allowedConnectionIds);
@@ -455,7 +456,7 @@ function createConnectionIntentService(db: Db) {
       && installedIds.has(connection.id) && permittedIds.has(connection.id)
       && connection.status === "active" && connection.enabled
       && (["mcp_remote", "local_stdio"].includes(connection.transport) || Boolean(restConnectorFor(connection) || nativeProviderCatalogFor(connection)))
-      && !isToolConnectionAttentionHealth(connection.healthStatus) ? connection : null;
+      && !isToolConnectionAttentionHealth(connection.healthStatus) ? [connection] : [];
     if (input.serviceSlug === "github") {
       const selection = await resolveManagedGitHubIdentitySelection(db, input.companyId, {
         agentId: input.agentId, responsibleUserId: input.responsibleUserId, repository: input.repository,
@@ -477,7 +478,7 @@ function createConnectionIntentService(db: Db) {
       .map((grant) => ({ connection, grant })));
     if (dedicated.length > 0) {
       const active = dedicated.filter(({ grant }) => grant.status === "active");
-      return active.length === 1 ? usable(active[0]!.connection) : null;
+      return active.length === 1 ? usable(active[0]!.connection) : [];
     }
 
     const personal = grantsByConnection.flatMap(({ connection, grants }) => grants
@@ -485,14 +486,33 @@ function createConnectionIntentService(db: Db) {
       .map((grant) => ({ connection, grant })));
     if (personal.length > 0) {
       const active = personal.filter(({ grant }) => grant.status === "active");
-      return active.length === 1 ? usable(active[0]!.connection) : null;
+      return active.length === 1 ? usable(active[0]!.connection) : [];
     }
 
     const organization = grantsByConnection.flatMap(({ connection, grants }) => grants
-      .filter((grant) => grant.kind === "organization")
-      .map((grant) => ({ connection, grant })));
-    const activeOrganization = organization.filter(({ grant }) => grant.status === "active");
-    return activeOrganization.length === 1 ? usable(activeOrganization[0]!.connection) : null;
+      .filter(grant => grant.kind === "organization" && grant.status === "active")
+      .map(grant => ({ connection, grant })));
+    if (organization.length <= 1) return usable(organization[0]?.connection);
+    if (mode === "single") return [];
+
+    // For each additional choice the run gateway needs the connection's
+    // default shared grant and the responsible user's membership in its audience.
+    const { resolveCredentialGrantKind, isConnectionGrantAudienceAllowed } = await import("./tool-gateway.js");
+    const shared = organization.filter(({ connection, grant }) => grant.isDefault
+      && resolveCredentialGrantKind(connection.credentialPolicy, input.responsibleUserId, false) === "organization");
+    if (!shared.length) return [];
+    const members = await db.select({ grantId: connectionGrantMembers.grantId, userId: connectionGrantMembers.subjectId })
+      .from(connectionGrantMembers).where(and(eq(connectionGrantMembers.companyId, input.companyId),
+        inArray(connectionGrantMembers.grantId, shared.map(({ grant }) => grant.id))));
+    return shared.flatMap(({ connection, grant }) => {
+      const audience = members.filter(member => member.grantId === grant.id).map(member => member.userId);
+      return isConnectionGrantAudienceAllowed(audience, input.responsibleUserId, true) ? usable(connection) : [];
+    })
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  }
+
+  async function usableConnectionForAgent(input: Parameters<typeof usableConnectionsForAgent>[0]) {
+    return (await usableConnectionsForAgent(input, "single"))[0] ?? null;
   }
 
   // An agent's own GitHub grant answers when no repository is named, but its runs
@@ -539,6 +559,8 @@ function createConnectionIntentService(db: Db) {
     if (!connectionIds.length) return { grantsByConnection, catalogsByConnection };
 
     const grants = await db.select({
+      id: connectionGrants.id,
+      isDefault: connectionGrants.isDefault,
       connectionId: connectionGrants.connectionId,
       kind: connectionGrants.kind,
       status: connectionGrants.status,
@@ -922,11 +944,12 @@ function createConnectionIntentService(db: Db) {
       );
       if (!score) continue;
       if (definition && !matching.length && yieldsToAggregators(definition)) yieldingServices.add(service);
-      const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id,
+      const readyConnections = await usableConnectionsForAgent({ companyId: run.companyId, agentId: agent.id,
         responsibleUserId: userId, serviceSlug: service, purpose: aiOnly ? "ai" : service === "agentmail" ? "channel" : undefined,
-        discovery: { matching, grantsByConnection }, agentRow: discoveryAgentRow });
+        discovery: { matching, grantsByConnection }, agentRow: discoveryAgentRow }, "list");
+      const ready = readyConnections[0] ?? null;
       const usableConnections = service === "github" ? await usableGitHubConnections({ companyId: run.companyId, agentId: agent.id,
-        responsibleUserId: userId, serviceSlug: service, discovery: { matching, grantsByConnection } }, ready, matching) : [];
+        responsibleUserId: userId, serviceSlug: service, discovery: { matching, grantsByConnection } }, ready, matching) : readyConnections;
       const denied = !aiOnly && !ready && matching.length > 0 && await deniedForService(service);
       // Management capability and tool-access summaries cost several
       // authorization reads per method. Only returned results need them, so
@@ -954,9 +977,18 @@ function createConnectionIntentService(db: Db) {
           const declaredPurpose = availableMethods.find(candidate => candidate.key === method.key)?.purpose;
           const purpose = declaredPurpose === "channel" ? "chat" : declaredPurpose === "ai" ? "ai" : "tool";
           const capability = await managementCapability(workerDb, purpose, managedService, ready);
-          const toolAccess = ready && purpose === "tool" ? await connectionToolAccess(workerDb, ready.id) : null;
-          resolvedMethods.push({ ...method, management: { ...capability, canUse: toolAccess ? toolAccess.allowedCount > 0 : Boolean(ready),
-            requiresApproval: Boolean(toolAccess?.askFirstCount), requiresHumanAuthentication: method.auth !== "none" && !ready,
+          let canUse = purpose !== "tool" && Boolean(ready);
+          let requiresApproval = false;
+          if (purpose === "tool") {
+            for (const connection of readyConnections) {
+              const summary = await connectionToolAccess(workerDb, connection.id);
+              canUse ||= summary.allowedCount > 0;
+              requiresApproval ||= summary.askFirstCount > 0;
+              if (canUse && requiresApproval) break;
+            }
+          }
+          resolvedMethods.push({ ...method, management: { ...capability, canUse, requiresApproval,
+            requiresHumanAuthentication: method.auth !== "none" && !ready,
             nextApiOperation: purpose === "chat" ? "POST /api/companies/{companyId}/chat-endpoints"
               : purpose === "ai" ? "POST /api/companies/{companyId}/ai-connections" : "POST /api/companies/{companyId}/tools/apps/connect" } });
         }
