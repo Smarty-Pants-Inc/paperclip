@@ -2242,9 +2242,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // New messages cannot change that verdict: a resolved hold has its own
         // pass. Never shortcut a replacement, a refused waiter, a cancellation
         // (including an obsolete stall), or a coordinator still able to commit.
-        // Input handback and steer settlement have already run. This probe
-        // grants no admission; the locked checks below still decide all work.
-        if (input.resumeStrandedQueue && !input.settledRecoveryHoldId && run.runtimeMode === "native" &&
+        // Only a completed steer release has already waited behind a replacement's
+        // task lock. A queue-only recheck must take the lock and reread the run
+        // below, or it can spend its only wake on the old terminal failure.
+        if (input.steeredWakesReleased && input.resumeStrandedQueue && !input.settledRecoveryHoldId && run.runtimeMode === "native" &&
             run.status === "failed" && run.errorCode !== NATIVE_WARM_OWNER_HANDOVER_TIMEOUT &&
             !agentRunSupersededByFreshContinuation(run) && contextIssueId && run.nativeIssueId === contextIssueId) {
           const [failed] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(

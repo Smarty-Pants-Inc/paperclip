@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { sql as query } from "drizzle-orm";
 import { expect, it } from "vitest";
+import { continueFreshInTransaction } from "../services/fresh-continuation-fallback.js";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
   issueRecoveryActions, issues, issueTreeHolds, nativeRunFinalizations, startEmbeddedPostgresTestDatabase, type Db,
@@ -32,11 +34,12 @@ async function save(db: Db, home: string, gate: typeof gates[number]) {
       pauseReason: paused ? gate === "budget" ? "budget" : "manual" : null, pausedAt: paused ? ended : null,
       adapterConfig: { command: process.execPath, args: ["-e", "console.log('received')"], cwd: home },
       runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } } });
-    await tx.insert(issues).values({ id: issueId, companyId, title: gate, assigneeAgentId: agentId, status: "blocked" });
+    await tx.insert(issues).values({ id: issueId, companyId, title: gate, assigneeAgentId: agentId,
+      status: gate === "failure" ? "in_progress" : "blocked" });
     await tx.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, scopeKind: "issue", runtimeMode: "native",
       nativeIssueId: issueId, createdAt: started, startedAt: started, finishedAt: ended, runtimeModeResolvedAt: started,
       responsibleUserId: user, status: failed ? "failed" : "succeeded", contextSnapshot: { issueId, skipIssueComment: true },
-      errorCode: failed ? "native_execution_failed" : null,
+      errorCode: gate === "failure" ? "native_session_interrupted" : failed ? "native_execution_failed" : null,
       runnerProfileJson: gate === "workspace" || gate === "settled" ? { nativeWorkspaceFinalizationOwner: "worker" } : null });
     if (gate !== "finalization") await tx.insert(nativeRunFinalizations).values({
       runId, companyId, issueId, phase: failed ? "terminal_failure" : "committed",
@@ -142,6 +145,23 @@ it.each([1, 3])("rechecks saved inputs without repeating run completion (%i serv
 
     if (count > 1) await kill(children[0]!);
     const failure = inputs.find(i => i.gate === "failure")!;
+    const hint = ({ companyId, requestId }: typeof failure) => JSON.stringify({ companyId, requestId, immediate: true });
+    // A replacement owns the task when the worker sees the failed turn's only hint.
+    // Wait for actual lock contention, not a guessed gap before committing the replacement.
+    await db.transaction(async tx => {
+      await tx.execute(query`select id from issues where id = ${failure.issueId} for update`);
+      await notify([hint(failure)]);
+      await expect.poll(async () => (await tx.execute(query`select exists (
+        select 1 from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))
+      ) as waiting`))[0]?.waiting, { timeout: 10_000 }).toBe(true);
+      const result = await continueFreshInTransaction(tx as unknown as Db, {
+        companyId: failure.companyId, runId: failure.runId, trigger: "recovery_refused",
+      });
+      expect(result.kind).toBe("continued");
+    });
+    // The waiting pass must bind this exact message before any other gate opens.
+    await expect.poll(async () => (await sql`select run_id from agent_wakeup_requests
+      where id = ${failure.requestId}`)[0]?.run_id, { timeout: 5_000 }).toBeTruthy();
     await sql.begin(async tx => {
       await tx`update agents set status='idle', pause_reason=null, paused_at=null where status='paused'`;
       await tx`update companies set status='active' where status='paused'`;
@@ -150,10 +170,9 @@ it.each([1, 3])("rechecks saved inputs without repeating run completion (%i serv
       await tx`insert into native_run_finalizations(company_id,issue_id,run_id,phase)
         select company_id,issue_id,id,'committed' from heartbeat_runs where runtime_mode='native' on conflict do nothing`;
       await tx`update heartbeat_runs set runner_profile_json=null where runner_profile_json ? 'nativeWorkspaceFinalizationOwner'`;
-      await tx`update heartbeat_runs set result_json=jsonb_build_object('freshContinuationSupersededAt',now()::text) where id=${failure.runId}`;
       await tx`update agent_wakeup_requests set status='cancelled' where payload ? 'earlier'`;
     });
-    await notify(inputs.map(({ companyId, requestId }) => JSON.stringify({ companyId, requestId, immediate: true })));
+    await notify(inputs.filter(i => i !== failure).map(hint));
     // One gate-cleared pass, before the worker could reconstruct that hint again.
     const received = async () => (await sql`select c.id from heartbeat_runs r join issue_comments c
       on c.company_id=r.company_id and c.issue_id=r.issue_id and r.context_snapshot->'wakeCommentIds' ? c.id::text
