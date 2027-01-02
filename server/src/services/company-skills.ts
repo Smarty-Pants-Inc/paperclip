@@ -422,6 +422,8 @@ export type RuntimeSkillVersionSelection = {
 };
 
 type RuntimeSkillEntryOptions = {
+  // Fork: only persistent adapters need the skill's pre-upgrade versions directory.
+  includeLegacyVersionsDir?: boolean;
   environmentRows?: InstalledRuntimeSkill[];
   publishVersion?: (db: Db, version: StoredSkillVersion) => Promise<{ source: string }>;
   selectVersions?: (entries: RuntimeSkillVersionSelection[]) => Promise<Set<string>>;
@@ -6115,8 +6117,14 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (!rows.length) return consume([]);
     return withSkillPackageReadScope(db, async () => {
       for (const { version, receipt } of rows) if (version) packageReader.remember(version, receipt);
-      const entries = await mapWithConcurrency(rows, 8, async row =>
-        runtimeEntry(row.selection, await consumeRuntimeSkill(row, options)));
+      // Fork: only the old per-skill directory identifies which skill owned a link.
+      const entries = await mapWithConcurrency(rows, 8, async row => {
+        const entry = runtimeEntry(row.selection, await consumeRuntimeSkill(row, options));
+        if (options.includeLegacyVersionsDir) {
+          entry.legacyVersionsDir = path.join(resolveManagedSkillsRoot(companyId), "__versions__", row.selection.skillId);
+        }
+        return entry;
+      });
       return measureRunPhase("skills.consume", () => consume(entries));
     });
   }
@@ -7417,7 +7425,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function listReadOnlyRuntimeSkillEntries(
     companyId: string,
-    options: Pick<RuntimeSkillEntryOptions, "versionSelections"> = {},
+    // Fork: recognize pre-upgrade links on the read-only skills page too.
+    options: Pick<RuntimeSkillEntryOptions, "versionSelections" | "includeLegacyVersionsDir"> = {},
   ): Promise<PaperclipSkillEntry[]> {
     return listRuntimeSkillEntries(companyId, { ...options, materializeMissing: false });
   }

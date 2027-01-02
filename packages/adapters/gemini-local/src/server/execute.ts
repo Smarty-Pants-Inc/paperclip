@@ -179,7 +179,8 @@ async function ensureGeminiSkillsInjected(
     const target = path.join(skillsHome, entry.runtimeName);
 
     try {
-      const result = await ensurePaperclipSkillSymlink(entry.source, target);
+      // Fork: pass the entry to migrate pre-upgrade links.
+      const result = await ensurePaperclipSkillSymlink(entry, target);
       if (result === "skipped") continue;
       await onLog(
         "stderr",

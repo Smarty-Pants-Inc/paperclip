@@ -4,7 +4,8 @@ import {
   type PaperclipSkillEntry,
 } from "@paperclipai/adapter-utils/server-utils";
 import type { Db } from "@paperclipai/db";
-import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
+// Fork: recognize legacy links only for adapters that keep them.
+import { keepsSkillLinks, skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import {
   annotateConnectorSkills,
   applyConnectorSkills,
@@ -79,7 +80,8 @@ export async function buildAgentSkillSnapshotPayload(input: {
   getExperimentalSettings: () => Promise<{ enableBetaSkills?: boolean }>;
   listReadOnlyRuntimeSkillEntries: (
     companyId: string,
-    opts?: { versionSelections?: Map<string, string | null> },
+    // Fork: see keepsSkillLinks.
+    opts?: { versionSelections?: Map<string, string | null>; includeLegacyVersionsDir?: boolean },
   ) => Promise<PaperclipSkillEntry[]>;
   withAssignedSkillVersions: (
     snapshot: AdapterSkillSnapshot,
@@ -107,7 +109,11 @@ export async function buildAgentSkillSnapshotPayload(input: {
       const versionSelections = skillVersionSelectionMap(preference.desiredSkillEntries, {
         versionPinsEnabled: betaSkillsEnabled,
       });
-      return input.listReadOnlyRuntimeSkillEntries(input.agent.companyId, { versionSelections });
+      // Fork: distinguish a pre-upgrade link from an external installation.
+      return input.listReadOnlyRuntimeSkillEntries(input.agent.companyId, {
+        versionSelections,
+        ...(keepsSkillLinks(input.agent.adapterType) ? { includeLegacyVersionsDir: true } : {}),
+      });
     })(),
     resolveConnectorAssignments(input.db, {
       companyId: input.agent.companyId,

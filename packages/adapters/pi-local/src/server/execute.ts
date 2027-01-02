@@ -118,7 +118,8 @@ async function ensurePiSkillsInjected(
     const target = path.join(PI_AGENT_SKILLS_DIR, entry.runtimeName);
 
     try {
-      const result = await ensurePaperclipSkillSymlink(entry.source, target);
+      // Fork: pass the entry to migrate pre-upgrade links.
+      const result = await ensurePaperclipSkillSymlink(entry, target);
       if (result === "skipped") continue;
       await onLog(
         "stderr",
