@@ -195,7 +195,7 @@ describeEmbeddedPostgres("a person's yes or no on a card, and a Pause", () => {
   }, 120_000);
 
   // Both presses can meet: the Stop comes before the Pause, while the Pause is being carried out, or after it has stopped the run.
-  realProcessIt.each(["before the Pause", "within the Pause", "after the Pause"])("a yes whose run they stop %s waits for their next message", async when => {
+  realProcessIt.each(["before the Pause", "within the Pause", "after the Pause"])("a yes whose run they stop %s starts nothing after the Resume", async when => {
     const t = await task(), pausing = createAgentLifecycle(t.db);
     await t.answer("accept");
     const run = (await t.runs()).at(-1)!, stop = () => t.press(`/heartbeat-runs/${run.id}/cancel`);
