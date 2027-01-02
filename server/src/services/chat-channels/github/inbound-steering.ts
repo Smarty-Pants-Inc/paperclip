@@ -1,3 +1,4 @@
+import { AnsweredAfterThisTurnError } from "../../answered-after-turn.fork.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import {
@@ -208,7 +209,10 @@ export async function steerGitHubInboundWake(
   });
   if (!candidate) return;
   const identity = await reserveSteeredIdentity(db, { companyId: request.companyId, runId: candidate.run.id,
-    issueId: request.issueId, messageId: request.commentId });
+    issueId: request.issueId, messageId: request.commentId }).catch(error => {
+    if (error instanceof AnsweredAfterThisTurnError) return null; // Fork: it stays saved for its own run
+    throw error;
+  });
   if (!identity) return;
   let deliveryAttempted = false;
   try {

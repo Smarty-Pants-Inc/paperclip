@@ -61,6 +61,7 @@ import { wakeDispatchOrder } from "../dispatch-order.js";
 import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "../../../services/held-answer-reads.js";
 import { answerCustody, wakeHoldsUnsettledAnswer } from "../../../services/question-response-delivery.js";
 import { isPersonStopHeldAnswer, PERSON_STOP_ANSWER_HOLD } from "../../../lib/person-stop-answer-hold.js";
+import { answeredAfterThisTurn, markAnsweredAfterTurn, messagesAnsweredAfterThisTurn } from "../../../services/answered-after-turn.fork.js";
 import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, readChatWaitingCommentIds, type ChatDispatchIssue } from "./chat-dispatch-group.js";
 
 type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -584,6 +585,9 @@ export async function findAutomaticSteeringHead(
   // a person's messages, so it waits for the next turn with the answer.
   const answerWaits = wakes.some(wake => isInteractionWake(wake) && chatAnswerGoesAsNextTurn(issue, wake));
   let chatBoundary: number | undefined;
+  // Fork: a message that is answered after this turn isn't sent into it. It holds no later message.
+  const turn = { ...activeRun, companyId: issue.companyId };
+  const afterTurn = await messagesAnsweredAfterThisTurn(executor, turn, issue.id, wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
   const files = await waitingFileCommentIds(executor, issue, activeRun.id, wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
   // A task can have several deferred wakes. Only ordinary, still waiting messages take part;
   // parked input has no next run of its own, and an interaction's source isn't a waiting message.
@@ -605,6 +609,7 @@ export async function findAutomaticSteeringHead(
       if (id && !claimed.has(id) && !skip?.has(id)) {
         const disposition = await automaticAnswerDisposition(executor, issue, activeRun, wake, id, receiver);
         if (disposition === unresolvedAnswerReservation) return null;
+        if (disposition && await answeredAfterThisTurn(executor, turn, issue.id, disposition)) continue; // Fork
         if (disposition) return { queueId: wake.id, commentId: id, answeredByUserId: disposition };
       }
       continue;
@@ -647,7 +652,7 @@ export async function findAutomaticSteeringHead(
     const exempt = parked || wakeCarriesExplicitSteer(wake.payload, activeRun.id);
     for (const comment of ordered) {
       // Check the wake's reset, pause and interrupt barriers before skipping held messages.
-      if (files.has(comment.id) || heldForOwnRun.has(comment.id) || (!parked && behind?.has(comment.id))) continue;
+      if (files.has(comment.id) || heldForOwnRun.has(comment.id) || afterTurn.has(comment.id) || (!parked && behind?.has(comment.id))) continue;
       // Admission left this task message for its own author. Starting the retry or finishing a tool
       // must not steer it back in. A deliberate Steer and parked input still have their usual routes.
       if (mode === "automatic" && !issue.conversationAgentId && !parked && comment.authorUserId &&
@@ -880,8 +885,10 @@ export async function readBoardQueuedComments(input: {
     const waitingCommentIds = await readChatWaitingCommentIds(input.executor, input.issue, comments.map(({ id }) => id), claimedByFirstTurn);
     if (waitingCommentIds) queue.waitingCommentIds = waitingCommentIds;
   }
-  if (queueState?.state === "deferred" && activeRun?.status === "running")
+  if (queueState?.state === "deferred" && activeRun?.status === "running") {
     await markAutomaticHolds(input.executor, input.issue, activeRun.id, wake, queue);
+    await markAnsweredAfterTurn(input.executor, input.issue, activeRun.id, queue);
+  }
   if (wake && queuedInteractionId(wake.payload)) {
     // A chat's card answer goes as the chat's next turn (a person's own Steer included): the tray does not offer it.
     if (response?.source.requiresFreshSession || isPersonStopHeldAnswer(wake.payload)

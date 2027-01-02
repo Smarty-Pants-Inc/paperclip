@@ -20,6 +20,8 @@ type AutomaticGoalCommentSteeringPorts = {
    * when it cannot be masked: nothing is sent, and the comment takes its boundary wake as it does on any refusal.
    */
   prepareText?(input: { companyId: string; issueId: string; agentId: string; text: string }): Promise<string | null>;
+  /** Fork: whether the comment may join the running turn. One that may not takes its boundary wake. */
+  joinsTurn?(input: { companyId: string; issueId: string; commentId: string }): Promise<boolean>;
 };
 
 /** True only when the live runner acknowledges delivery of this saved comment. */
@@ -38,6 +40,7 @@ export function createAutomaticGoalCommentSteering(ports: AutomaticGoalCommentSt
     const goal = await ports.readGoal(issue.companyId, issue.id, agentId);
     if (goal?.goal?.status !== "active" || !goal.workingNow) return false;
 
+    if (ports.joinsTurn && !await ports.joinsTurn({ companyId: issue.companyId, issueId: issue.id, commentId: comment.id })) return false;
     const text = ports.prepareText
       ? await ports.prepareText({ companyId: issue.companyId, issueId: issue.id, agentId, text: comment.body }).catch(() => null)
       : comment.body;

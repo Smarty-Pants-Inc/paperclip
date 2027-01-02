@@ -215,11 +215,19 @@ describe("a person whose own accepted comment joined a conversation continues it
 
   it("(c) pat steered in, then sam steered back into the same turn: pat starts over", async () => {
     const f = await company();
-    await f.personalCredential(f.pat);
     const first = await f.samsTurn(async runId => { await f.steer(runId, f.pat); await f.steer(runId, f.sam); });
+    await f.personalCredential(f.pat);
     const next = await f.nextTurn(f.pat, first.row);
     console.log("OBS (c, steer back)", JSON.stringify(next.seen));
     expect(next.seen).toMatchObject(startedOver);
+  }, 120_000);
+
+  it("(c) pat, who holds a personal credential, steered in: sam's message waits for a run of its own, and pat continues", async () => {
+    const f = await company();
+    await f.personalCredential(f.pat);
+    const first = await f.samsTurn(async runId => { await f.steer(runId, f.pat);
+      await expect(f.steer(runId, f.sam)).rejects.toMatchObject({ details: { code: "queued_comment_answered_after_turn" } }); });
+    expect((await f.nextTurn(f.pat, first.row)).seen).toEqual(continued);
   }, 120_000);
 
   it("(d) another grant, or another credential epoch, than the saved conversation's: pat starts over", async () => {

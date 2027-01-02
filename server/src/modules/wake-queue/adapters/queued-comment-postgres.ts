@@ -30,6 +30,7 @@ import { decideQueuedCommentReorder, decideQueuedCommentWakeLookup } from "../do
 import { WAKE_DISPATCH_SLOT, WAKE_PLACE_CHANGED_AT } from "../dispatch-order.js";
 import { isChatDispatchRevision, lockChatDispatchGroup } from "./chat-dispatch-group.js";
 import { markAutomaticHolds, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
+import { markAnsweredAfterTurn } from "../../../services/answered-after-turn.fork.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
@@ -278,7 +279,10 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         : [];
       if (firstTurnCommentIds.length > 0) queue.firstTurnCommentIds = firstTurnCommentIds;
       // An edited or discarded row keeps the same hold the read path shows.
-      if (state === "deferred" && activeRun?.status === "running") await markAutomaticHolds(tx, issue, activeRun.id, wake ?? null, queue);
+      if (state === "deferred" && activeRun?.status === "running") {
+        await markAutomaticHolds(tx, issue, activeRun.id, wake ?? null, queue);
+        await markAnsweredAfterTurn(tx, issue, activeRun.id, queue);
+      }
       return queue;
     },
 

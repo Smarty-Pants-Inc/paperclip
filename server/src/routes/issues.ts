@@ -132,6 +132,7 @@ import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from ".
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
 import { chatPinnedMessageBeaconHandler, type ChatPinnedMessageBeaconRouteOptions } from "./chat-pinned-message-beacon.js";
+import { commentJoinsRunningTurn } from "../services/answered-after-turn.fork.js";
 import { chatDeliveryForSend, chatManualSteeringAllowed, readAgentChatDelivery } from "../services/agent-chat-delivery.js";
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
@@ -4275,6 +4276,7 @@ export function issueRoutes(
   const steerAutomaticGoalComment = createAutomaticGoalCommentSteering({
     readGoal: runnerGoals.projection,
     queueCommand: queueLiveRunnerPrpCommand,
+    joinsTurn: input => commentJoinsRunningTurn(db, input),
     // Ours: the steered text is masked like every other live-provider copy of a person's input (provider-input-redaction.ts).
     prepareText: async ({ companyId, issueId, text }) => {
       const [current] = await db.select({ executionRunId: issueRows.executionRunId }).from(issueRows)

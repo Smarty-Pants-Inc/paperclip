@@ -15,6 +15,7 @@ import { conflict, forbidden, HttpError } from "../errors.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run-task-binding.js";
+import { AnsweredAfterThisTurnError, answeredAfterThisTurn, personOfMessage } from "./answered-after-turn.fork.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
@@ -609,6 +610,7 @@ export async function reserveSteeredIdentityWithTaskLock(
     )
     .for("no key update");
   if (run) await options?.beforeReserve?.(tx, run);
+  if (run) await refuseForItsOwnTurn(tx, run, input);
   // Processes started before the broker rollout keep their original environment.
   if (!run?.activeIdentityContextId) return null;
   const [pending] = await tx
@@ -674,6 +676,33 @@ export async function onRecordAsSent(tx: Pick<Db, "select">, run: typeof heartbe
     or(sql`${agentWakeupRequests.payload}->'queuedSteeringReservations'->${messageId}::text->>'targetRunId' = ${run.id}`,
       place ? sql`${agentWakeupRequests.payload}->'githubSteering' @> (select jsonb_build_object('identityId', id, 'place', xmin::text) from run_identity_contexts where id = ${place})` : undefined))).limit(1);
   return wake !== undefined;
+}
+
+/**
+ * Fork: every message on its way into a running turn passes here, under the lock of its task. One that was let in before is not
+ * asked about again: the Runner can have it already.
+ */
+async function refuseForItsOwnTurn(tx: IdentityTransaction, run: typeof heartbeatRuns.$inferSelect, input: Parameters<typeof prepareSteeredIdentity>[1]) {
+  const [letIn] = await tx.select({ id: runIdentityContexts.id }).from(runIdentityContexts).where(and(eq(runIdentityContexts.runId, run.id),
+    eq(runIdentityContexts.messageId, input.messageId), inArray(runIdentityContexts.status, ["pending", "accepted"]))).limit(1);
+  // A run without an identity of its own keeps the receipt only.
+  if (letIn || (run.resultJson?.queuedSteeringAcknowledgements as Record<string, { status?: unknown }> | undefined)?.[input.messageId]?.status === "acknowledged") return;
+  const person = await steeringAuthor(tx, input);
+  // The Runner's receipt can be there before the queue has it. Then this settles it.
+  if (await answeredAfterThisTurn(tx, run, input.issueId, person) && !await storedSteeringAcknowledgement(tx, { companyId: run.companyId, runId: run.id, messageId: input.messageId }))
+    throw new AnsweredAfterThisTurnError();
+}
+
+/** The person whose message or answer it is; nobody for an agent's message, which works for the run's person. */
+async function steeringAuthor(tx: IdentityTransaction, input: Parameters<typeof prepareSteeredIdentity>[1]): Promise<string | null> {
+  if (input.source === "interaction") {
+    const [answer] = await tx.select({ person: issueThreadInteractions.resolvedByUserId }).from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.id, input.messageId), eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId)));
+    return answer?.person ?? null;
+  }
+  const [comment] = await tx.select({ authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId, authorType: issueComments.authorType }).from(issueComments).where(and(
+    eq(issueComments.id, input.messageId), eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId)));
+  return personOfMessage(comment);
 }
 
 export async function rejectSteeredIdentity(
