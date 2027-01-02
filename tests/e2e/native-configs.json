@@ -1,5 +1,5 @@
 {
-  "$comment": "Every tests/e2e/playwright-*.config.ts the e2e shards do not run. scripts/native-e2e.mjs runs them in the e2e native job: strict ones fail the job, report ones only warn. A config marked journeys also runs in Fix-line CI, which is counted before a merge. \"seconds\" is how long a config takes on GitHub, without the set-up. Two numbers cut it in two pieces (Playwright's --shard), which can go to two machines. --check fails on an unlisted or missing config. Move a report entry to strict once it passes on fix-line.",
+  "$comment": "Every tests/e2e/playwright-*.config.ts the e2e shards do not run. scripts/native-e2e.mjs runs them in the e2e native job: strict ones fail the job, report ones only warn. A config marked journeys also runs in Fix-line CI, which is counted before a merge. Any other one runs there, too, if the pull request adds or edits it (scripts/ci/edited-flows.mjs), and a new one that is red counts even as report. \"seconds\" is how long a config takes on GitHub, without the set-up. Two numbers cut it in two pieces (Playwright's --shard), which can go to two machines. --check fails on an unlisted or missing config. Move a report entry to strict once it passes on fix-line.",
   "version": 1,
   "configs": [
     {
@@ -163,7 +163,7 @@
       "mode": "report",
       "server": "authenticated",
       "port": 3105,
-      "reason": "needs an authenticated-mode server; start-e2e-server.ts only writes local_trusted",
+      "reason": "only played when a pull request edits it; then 3 of 3 fail, the first on a heading that the app no longer has",
       "seconds": 0
     },
     {

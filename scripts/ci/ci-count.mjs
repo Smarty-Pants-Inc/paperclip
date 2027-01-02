@@ -31,6 +31,7 @@ const SELF = /^Count of own reds/;
 const JOURNEYS = /(?:^| \/ )fork journeys \(own server\)(?: \/ e2e native(?: \(\d+\/\d+\))?)?$/;
 const JOURNEY_CONFIGS = JSON.parse(readFileSync(new URL('../../tests/e2e/native-configs.json', import.meta.url), 'utf8'))
   .configs.filter(entry => entry.journeys).map(entry => entry.config);
+const EDITED = /(?:^| \/ )edited flows \(own server\)(?: \/ e2e native(?: \(\d+\/\d+\))?)?$/;
 const GATE = /^(?:suite \/ )?Full-suite plan$/;
 const BROWSER = /^tests\/e2e\/.+\.(?:spec|journey|config)\.ts$/;
 const PLAN = 'ci-count: browser plan ';
@@ -134,6 +135,64 @@ function countServer(jobs, didRun, skipped, changed, verdict, pr, off, full) {
   } catch {
     verdict.unread.push('Incomplete server test inventory or base lists');
   }
+}
+
+/** What the gate's log says about the edited flows: null without a line, {} if the line can't be read. */
+function flowPlan(jobs) {
+  const gate = jobs.find(job => GATE.test(job.name) && job.conclusion === 'success');
+  const lines = [...strip(gate?.log ?? '').matchAll(/^ci-count: edited flows (.+)$/gm)];
+  if (!lines.length) return null;
+  try {
+    const { flows, report } = JSON.parse(lines[0][1]);
+    const names = list => Array.isArray(list) && list.every(flow => typeof flow === 'string');
+    return lines.length === 1 && names(flows) && names(report) ? { flows, report } : {};
+  } catch { return {}; }
+}
+
+/**
+ * A flow that the base lists as "report" has reds of its own. They stay a warning, unless they stand in a test file that
+ * the change adds or edits: those are read like any other red, also if the job ended green. A flow that failed
+ * without a failing test never got as far as its known reds, so it counts by name. Returns the log without these flows.
+ */
+function reportFlows(job, report, ownTests, dirs, verdict, seen) {
+  let rest = '', from = 0;
+  const log = strip(job.log);
+  for (const mark of log.matchAll(ENDED)) {
+    const text = log.slice(from, mark.index + mark[0].length);
+    from = mark.index + mark[0].length;
+    if (!report.includes(mark[1])) { rest += text; continue; }
+    const failures = readFailures(text, dirs);
+    if (mark[2] !== '0' && !failures.length) {
+      const error = text.split('\n').find(line => /^\s*\w*Error\b/.test(line))?.trim().slice(0, 300) ?? 'it failed';
+      verdict.own.push({ title: mark[1], error: `no test of this edited flow failed, but the flow did: ${error}`, job: job.name });
+    }
+    for (const failure of failures) {
+      if (!ownTests.includes(failure.file)) verdict.warned.push({ ...failure, job: job.name });
+      else if (!seen.has(failure.title)) seen.set(failure.title, { ...failure, job: job.name });
+    }
+  }
+  return rest + log.slice(from);
+}
+
+/**
+ * The flows with a server of their own that the change adds or edits (scripts/ci/edited-flows.mjs). The gate names them,
+ * and each has to come to its end: one whose machine was cut off or never started counts against the change, by name.
+ */
+function countFlows(jobs, verdict, pr, finished) {
+  const plan = flowPlan(jobs);
+  // A run from before this choice has no such list. That only matters if the change touches a flow.
+  if (!plan && !pr?.files?.some(file => file.startsWith('tests/e2e/'))) return;
+  if (!plan?.flows) { verdict.unread.push('Missing list of the edited flows'); return; }
+  const { flows } = plan;
+  const mine = jobs.filter(job => EDITED.test(job.name));
+  const ended = new Set(mine.filter(job => job.conclusion === 'success' || job.conclusion === 'failure')
+    .flatMap(job => [...strip(job.log ?? '').matchAll(ENDED)].map(mark => mark[1])));
+  const config = flow => flow.split(' ')[0];
+  const missing = flows.filter(flow => !ended.has(flow));
+  for (const flow of flows) if (!missing.some(other => config(other) === config(flow))) finished.add(config(flow));
+  // A log that can't be read, or a job still at work, says nothing yet. The job loop reports both.
+  if (mine.some(job => job.logError || !job.conclusion)) return;
+  for (const flow of missing) verdict.own.push({ title: flow, error: 'the change adds or edits this flow, and no log shows its end', job: 'edited flows (own server)' });
 }
 
 const ENDED = /^ci-count: (.+) ended with (\d+)$/gm;
@@ -318,7 +377,7 @@ export function checkKnown(known) {
  */
 export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
   const standing = new Map((known.standing ?? []).map((entry) => [plain(entry.title), entry.error]));
-  const verdict = { own: [], unread: [], standing: 0, changed: [], chance: [], byDesign: [], notRun: [], titles: 0 };
+  const verdict = { own: [], unread: [], standing: 0, changed: [], chance: [], byDesign: [], notRun: [], warned: [], titles: 0 };
   const seen = new Map();
   const ran = new Set(), skipped = new Set();
   // The workflow supplies its gate. By hand, count a full run unless count-start skipped the suite itself.
@@ -350,7 +409,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
   }
   if (pr && !jobs.some(job => GATE.test(job.name) && job.conclusion === 'success')) verdict.unread.push('Missing or unsuccessful suite plan');
   if (full && !jobs.some(job => JOURNEYS.test(job.name))) verdict.unread.push('fork journeys (own server): missing job');
-  for (const job of jobs) {
+  for (let job of jobs) {
     // Without a log that was asked for there's no evidence, in a green job neither.
     if (job.logError) { verdict.unread.push(`${job.name}: no log (${job.logError})`); continue; }
     if (full && !plan && /(?:^| \/ )e2e shard(?: |$)/.test(job.name) && job.conclusion === 'skipped') verdict.unread.push(`${job.name}: skipped`);
@@ -362,7 +421,10 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
       }
     }
     if (job.log) for (const file of filesRun(job.log, dirs, skipped)) ran.add(file);
+    if (job.log && EDITED.test(job.name)) job = { ...job, log: reportFlows(job, flowPlan(jobs)?.report ?? [], ownTests, dirs, verdict, seen) };
     if (job.conclusion === 'success' || job.conclusion === 'skipped') continue;
+    // The edited flows are asked for by name below, also when their machine was cut off.
+    if (job.conclusion && job.conclusion !== 'failure' && EDITED.test(job.name)) continue;
     if (job.conclusion !== 'failure') { verdict.unread.push(`${job.name}: ${job.conclusion ?? 'not finished'}`); continue; }
     if (known.summaryJobs?.includes(job.name)) continue;
     if (!job.log) { verdict.unread.push(`${job.name}: no log`); continue; }
@@ -386,6 +448,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
       verdict.own.push({ title: `job ${job.name}${part.name ? `: ${part.name}` : ''}`, error: shown.slice(0, 300), job: job.name });
     }
   }
+  countFlows(jobs, verdict, pr, finished);
   // The configs are spread over the parts, so ask only when every part is read.
   const parts = jobs.filter(job => JOURNEYS.test(job.name) && (job.conclusion === 'success' || job.conclusion === 'failure'));
   if (full && !plan && parts.length) for (const config of JOURNEY_CONFIGS) {
@@ -443,6 +506,7 @@ export function report(verdict, line) {
       ...list('Not chosen by a server lane', server.omitted), ...list('All cases skipped with a reason', server.excused)] : []),
     ...list('To read: the change\'s own until cleared', verdict.own), ...list('No result', verdict.unread),
     ...list('Required files without results', verdict.notRun), ...list('Known by chance (title and error match)', verdict.chance),
+    ...list('Red in an edited flow that the line lists as report, in a file the change leaves alone: a warning', verdict.warned),
     ...list('Red by design (twin green)', verdict.byDesign), ...list('Standing, but with another error than on the line', verdict.changed)].join('\n');
 }
 
