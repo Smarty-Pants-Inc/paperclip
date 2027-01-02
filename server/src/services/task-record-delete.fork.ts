@@ -10,7 +10,7 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
  * their task. An agent never erases that record: it can delete a task only while nothing is on it. Call this in the
  * delete's own transaction, after it has locked the task's row: a message or file that arrives meanwhile waits for it.
  */
-export async function assertAgentDeletesNoTaskRecord(tx: Pick<Db, "select">, task: { id: string; companyId: string }) {
+export async function assertNoTaskRecord(tx: Pick<Db, "select">, task: { id: string; companyId: string }) {
   const one = { one: sql<number>`1` };
   // Every way a run names its task, older rows included (heartbeat_runs_company_bound_issue_updated_idx).
   const runOfTask = and(eq(heartbeatRuns.companyId, task.companyId), eq(boundRunIssueIdSql(), task.id));
@@ -26,7 +26,7 @@ export async function assertAgentDeletesNoTaskRecord(tx: Pick<Db, "select">, tas
   for (const [kind, lookup] of Object.entries(lookups)) if ((await lookup()).length > 0) kept.push(kind);
   if (kept.length === 0) return;
   throw forbidden(
-    "An agent can't delete a task that already has messages, cards, files, documents, work products or runs, because that erases its record. Cancel the task instead: that keeps everything.",
+    "Only a person with permission can delete a task with messages, cards, files, documents, work products or runs. Cancel the task instead: that keeps everything.",
     { code: "task_record_kept", kept },
   );
 }

@@ -164,7 +164,7 @@ describeEmbeddedPostgres("issueService.remove referential integrity", () => {
       userId: "board-user",
     });
 
-    const removed = await svc.remove(issueId);
+    const removed = await svc.remove(issueId, { type: "board", source: "local_implicit", userId: "local-board" });
     expect(removed).not.toBeNull();
     expect(removed?.id).toBe(issueId);
 

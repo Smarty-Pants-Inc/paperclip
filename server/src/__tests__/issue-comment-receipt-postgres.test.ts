@@ -202,7 +202,8 @@ describePostgres("accepted comment finalization", () => {
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    const deleting = (kind === "task" ? issueService(wrap(true)).remove(issueId)
+    const deleting = (kind === "task"
+      ? issueService(wrap(true)).remove(issueId, { type: "board", source: "local_implicit", userId: "local-board" })
       : deleteCompany(wrap(true), companyId)).catch(error => error);
     let completing: Promise<unknown> | undefined;
     try {
