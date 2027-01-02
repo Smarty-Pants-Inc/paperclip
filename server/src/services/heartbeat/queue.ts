@@ -22,6 +22,7 @@ import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, W
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
+import { taskStartedSince } from "../recovery/task-first-run.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { pendingHeldReview } from "../held-github-review.js";
@@ -6630,6 +6631,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
             )).limit(1).then(rows => rows.length > 0)
           )) return { kind: "skipped" as const };
+          // Fork: a sweep starts a task that its assignee has yet to run. Every server sweeps it at the same moment, and its
+          // assigner's wake can land after the sweep's last read, so what the sweep read is asked again under the issue lock.
+          if (issueStateGuard?.newestRunId !== undefined && await taskStartedSince(tx as unknown as Db,
+            { companyId: issue.companyId, issueId: issue.id, newestRunId: issueStateGuard.newestRunId })) {
+            issueStateGuard.onOvertaken?.();
+            return { kind: "skipped" as const };
+          }
           if (
             issueStateGuard &&
             (!issueStateGuard.statuses.includes(issue.status) ||

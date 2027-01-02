@@ -50,6 +50,7 @@ import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockDecisionSql } from ".
 import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
+import { assignerWakeDueBy } from "./task-first-run.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
@@ -68,6 +69,9 @@ import {
   continuationActivityMessage,
   continuationAllowance,
   CONTINUATION_PENDING_MESSAGE,
+  FIRST_START_MESSAGE,
+  FIRST_START_PENDING_MESSAGE,
+  FIRST_START_REFUSED_MESSAGE,
   SAVED_WORK_RECOVERY_START_BOUND_MS,
   savedWorkRecoveryDueSince,
   CONTINUATION_REFUSED_MESSAGE,
@@ -692,6 +696,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           status: issue.status, assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId,
           hidden: Boolean(issue.hiddenAt), blockedTransitionAt: issue.blockedTransitionAt, updatedAt: issue.updatedAt,
           createdAt: issue.createdAt,
+          // On the process's own connection, not the claim's: the wait is remembered there.
+          assignerWakeDueBy: issue.status !== "blocked" && (!latest || latest.agentId !== issue.assigneeAgentId)
+            ? new Date(assignerWakeDueBy(db, issue)) : null,
           unblockOwner: (issue.unblockDescriptor?.owner ?? null) as AssignedWorkFacts["issue"]["unblockOwner"],
           monitorNextCheckAt: workspace?.owed ? null : issue.monitorNextCheckAt,
           isConversation: Boolean(issue.conversationAgentId)
@@ -1161,15 +1168,19 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     }
     const release = async () => { if (slot && !slot.heldUntil) await slot.release(); };
     const continuedBefore = await wakeBecameFreshContinuation(db, issue.companyId, issue.id);
+    const firstStart = !facts.latestRun || facts.latestRun.agentId !== issue.assigneeAgentId;
+    let overtaken = false;
     const run = await deps.enqueueWakeup(issue.assigneeAgentId!, {
       source: facts.latestRun ? "automation" : "assignment", triggerDetail: "system",
       reason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
       payload: { issueId: issue.id, mutation: "assigned_work_invariant" },
-      // A scheduled retry may win between the claim and wake admission.
+      // A scheduled retry, or the first run that another wake starts, may win
+      // between the claim and wake admission.
       // Fork: and a person may block or close the task there: their decision stands.
       issueStateGuard: {
         companyId: issue.companyId, statuses: [claimed.restoredTo ?? issue.status], assigneeAgentId: issue.assigneeAgentId!,
         ...(facts.latestRun?.workspaceWait ? { withoutSuccessorOfRunId: facts.latestRun.id } : {}),
+        ...(firstStart ? { newestRunId: facts.latestRun?.id ?? null, onOvertaken: () => { overtaken = true; } } : {}),
       },
       requestedByActorType: "system", requestedByActorId: null,
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: facts.latestRun ? "issue_continuation_needed" : "issue_assigned",
@@ -1183,6 +1194,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // stuck one, or a refused wake, stays a violation spaced by the claim; a block lifted for it is put back.
     const continued = !run && !continuedBefore && await wakeBecameFreshContinuation(db, issue.companyId, issue.id);
     if (!run) await release();
+    // Fork: the queue found under the task lock that the assigner's wake, or another server's sweep, was first. Nothing was
+    // continued or refused here, so the history says nothing and no attempt counts. Any other refusal, or an error after the
+    // wake was saved, keeps its line. A block that the claim lifted stays told.
+    if (overtaken && !run && !continued && !claimed.restoredTo) {
+      pace?.release();
+      await db.delete(activityLog).where(eq(activityLog.id, claimed.activityId));
+      return { verdict: claimed.verdict, outcome: "changed", retryAt: null };
+    }
     if (!run && !continued && claimed.restoredTo) await revertRestoredBlock(issue, claimed);
     await settleContinuationActivity(claimed, claimed.reason, run || continued ? "queued" : "not_started", continued
       ? { continuedFromSavedWork: "true" }
@@ -1194,7 +1213,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   }
 
   function stateKey(facts: AssignedWorkFacts, verdict: Extract<AssignedWorkVerdict, { kind: "violation" }>) {
-    const { updatedAt: _updatedAt, blockedTransitionAt: _blockedTransitionAt, ...issue } = facts.issue;
+    const { updatedAt: _updatedAt, blockedTransitionAt: _blockedTransitionAt, assignerWakeDueBy: _assignerWakeDueBy, ...issue } = facts.issue;
     const blockedAt = facts.issue.status === "blocked" ? (facts.issue.blockedTransitionAt ?? facts.issue.updatedAt).toISOString() : null;
     const agent = facts.agent ? {
       invokable: facts.agent.invokable,
@@ -1299,7 +1318,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     restoredTo: "todo" | "in_progress" | "in_review" | null; restoredStatusVersion: number | null;
     blockedTransitionAt: Date | null; originalUpdatedAt: Date; unblockDescriptor: IssueRow["unblockDescriptor"];
     blockedOwnerNotifiedAt: Date | null; resolvedHold: ResolvedHoldSnapshot | null;
-    stalledFence: { version: string; attachedWakes: number } | null };
+    stalledFence: { version: string; attachedWakes: number } | null;
+    /** Fork: the task's last run, if it had one, was not its assignee's, so no interruption is known. */
+    firstStart: boolean };
 
   /**
    * The durable, serialized claim. Under the task's row lock it loads the
@@ -1384,15 +1405,16 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         const [restored] = await tx.select({ statusVersion: issues.statusVersion }).from(issues).where(eq(issues.id, issue.id));
         restoredStatusVersion = restored?.statusVersion ?? null;
       }
+      const firstStart = verdict.reason === "no_pending_path" && (!fresh.latestRun || fresh.latestRun.agentId !== current.assigneeAgentId);
       const activity = await logActivity(tx as unknown as Db, {
         companyId: issue.companyId, actorType: "system", actorId: "system", agentId: issue.assigneeAgentId, runId: null,
         action: ASSIGNED_WORK_CONTINUED_ACTION, entityType: "issue", entityId: issue.id,
-        details: { identifier: issue.identifier, message: CONTINUATION_PENDING_MESSAGE, outcome: "pending", violation: verdict.reason,
+        details: { identifier: issue.identifier, message: firstStart ? FIRST_START_PENDING_MESSAGE : CONTINUATION_PENDING_MESSAGE, outcome: "pending", violation: verdict.reason,
           ...(restoredTo ? { status: restoredTo, previousStatus: "blocked" } : {}),
           attempt: recent.length + 1 },
       }, publications);
       const next = continuationAllowance([at, ...attempts.started], at, [at, ...attempts.all]);
-      return { kind: "claimed" as const, activityId: activity.id, publications, verdict, reason: verdict.reason, stalledFence,
+      return { kind: "claimed" as const, activityId: activity.id, publications, verdict, reason: verdict.reason, stalledFence, firstStart,
         issue: current, source: fresh.latestRun,
         restoredTo, restoredStatusVersion, blockedTransitionAt: current.blockedTransitionAt, originalUpdatedAt: current.updatedAt,
         unblockDescriptor: current.unblockDescriptor, blockedOwnerNotifiedAt: current.blockedOwnerNotifiedAt, resolvedHold,
@@ -1485,9 +1507,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    * continuation stays a violation and is tried again under the same cap. */
   async function settleContinuationActivity(claimed: Claimed,
     reason: ViolationReason, outcome: "queued" | "not_started" | "restored_to_review", extra: Record<string, string> = {}) {
-    const update = outcome === "queued" ? { outcome, message: continuationActivityMessage(reason), ...extra }
+    const update = outcome === "queued" ? { outcome, message: claimed.firstStart ? FIRST_START_MESSAGE : continuationActivityMessage(reason), ...extra }
       : outcome === "restored_to_review" ? { outcome, message: CONTINUATION_REVIEW_MESSAGE }
-        : { outcome, message: CONTINUATION_REFUSED_MESSAGE, ...extra };
+        : { outcome, message: claimed.firstStart ? FIRST_START_REFUSED_MESSAGE : CONTINUATION_REFUSED_MESSAGE, ...extra };
     const settle = (tx: Db, details: typeof update & { refusalEpisode?: string }) => tx.update(activityLog)
       .set({ details: sql`coalesce(${activityLog.details}, '{}'::jsonb) || ${JSON.stringify(details)}::jsonb` })
       .where(eq(activityLog.id, claimed.activityId));
