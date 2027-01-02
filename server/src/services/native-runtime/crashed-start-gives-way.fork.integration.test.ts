@@ -438,11 +438,15 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(await readFile(await ownCopy(), "utf8"), "the server's own copy").toBe(whole);
     if (then === "shows the whole conversation again") await writeFile(file, whole);
     if (then === "is gone") {
-      // Only after what the fallen start left behind in it is dealt with, the task's own files too.
-      let gone = false;
-      t.provider.before = async method => { gone ||= method === "environmentResumeLease" && (await t.holds()).some(h => h.evidence.runId === fallen.id
-        && (h.evidence.systemRecovery as { state?: string } | undefined)?.state === "complete"); };
-      t.provider.resume = box => gone && box === sandbox ? "expired" : undefined;
+      // Only after what the fallen start left behind in it is dealt with, the task's own files too. No start comes before that:
+      // one that still finds the older version begins a new conversation, as in the first two cases.
+      const before = (await t.runs()).length;
+      await expect.poll(async () => {
+        await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 20 * 60_000));
+        return (await t.holds()).filter(h => h.evidence.runId === fallen.id).map(h => (h.evidence.systemRecovery as { state?: string } | undefined)?.state);
+      }, { timeout: 60_000 }).toContain("complete");
+      expect(await t.runs(), "no start yet").toHaveLength(before);
+      t.provider.resume = box => box === sandbox ? "expired" : undefined;
     }
     await expect.poll(async () => { await pass(20, other?.wakeup as never); return t.heard(WORDS); }, { timeout: 150_000 }).toBe(1);
     const last = (await t.turns()).at(-1)!, [opened] = await t.opens();
