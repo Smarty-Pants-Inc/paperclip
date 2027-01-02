@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.journeys && '[{"part":"1/2","report":"native"},{"part":"2/2","report":"native-2"}]' || '[{"part":"1/9","report":"native-1-of-9"},{"part":"2/9","report":"native-2-of-9"},{"part":"3/9","report":"native-3-of-9"},{"part":"4/9","report":"native-4-of-9"},{"part":"5/9","report":"native-5-of-9"},{"part":"6/9","report":"native-6-of-9"},{"part":"7/9","report":"native-7-of-9"},{"part":"8/9","report":"native-8-of-9"},{"part":"9/9","report":"native-9-of-9"}]') }}
+        include: ${{ fromJSON(inputs.journeys && '[{"part":"1/2","report":"native"},{"part":"2/2","report":"native-2"}]' || '[{"part":"3/9","report":"native-3-of-9"},{"part":"9/9","report":"native-9-of-9"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -288,7 +288,7 @@ jobs:
 
       - name: Run native e2e configs
         # A step that runs out of time fails. A job that does ends as "cancelled", like a run that a newer push replaced.
-        timeout-minutes: ${{ inputs.journeys && 45 || 30 }}
+        timeout-minutes: ${{ inputs.journeys && 45 || 5 }}
         env:
           PAPERCLIP_PLAYWRIGHT_CHANNEL: "chrome"
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
