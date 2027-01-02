@@ -101,7 +101,7 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
     "reason not saved", "warm", "warm, last answer on another server",
     "warm, last answer on another server and without a record of its settings",
     "warm, last turn failed", "warm, last turn stopped", "written during the refusal", "warm, written during the refusal",
-    "model put back later, written during the refusal"])("selects the conversation: %s", async scenario => {
+    "model put back later, written during the refusal", "the task's own model, written during the refusal"])("selects the conversation: %s", async scenario => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const warm = scenario.startsWith("warm"), moved = scenario.includes("on another server"), unrecorded = scenario.includes("without a record");
     const ended = scenario === "warm, last turn failed" ? "failed" : scenario === "warm, last turn stopped" ? "cancelled" : null;
@@ -353,14 +353,19 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
       // The start with the unknown model is still opening. The person puts the model back and writes at once.
       let later = "";
       const putBackLater = scenario.startsWith("model put back later");
+      // In a chat the model is chosen for the task, not for its agent.
+      const own = scenario.startsWith("the task's own model");
+      const choose = (model: string | null) => db.update(issues).set({ assigneeAdapterOverrides: model ? { adapterConfig: { model } } : null }).where(eq(issues.id, issueId));
+      if (own) await choose(changed);
       const starting = () => vi.waitFor(async () => {
         const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
         expect(run!.id).not.toBe(first.run.id);
         expect(run!.status).toBe("running");
       }, { timeout: 10_000, interval: 20 });
-      await wake(question, changed, async () => {
+      await wake(question, own ? original : changed, async () => {
         await starting();
-        if (!putBackLater) await db.update(agents).set({ adapterConfig: config }).where(eq(agents.id, agentId));
+        if (own) await choose(null);
+        else if (!putBackLater) await db.update(agents).set({ adapterConfig: config }).where(eq(agents.id, agentId));
         later = await say("And the grey parcel?");
       });
       const settle = async () => { for (let pass = 0; pass < 3; pass++) { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); } };
