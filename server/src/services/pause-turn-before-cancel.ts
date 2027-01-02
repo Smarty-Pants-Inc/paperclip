@@ -184,25 +184,19 @@ const personSavedCommentSql = personCommentSql(and(eq(agentWakeupRequests.status
 /** The same comment while it is still queued, or already saved. */
 const personWaitingCommentSql = personCommentSql(personWaitingWakeSql);
 
-/** The lifted pause sends only the task assignee's saved messages. */
-const agentsOwnTaskSql = sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
-  and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
-  and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`;
-
-/** Fork: a message that a fallen start gave back (native-predispatch-input.ts). It starts nothing by itself, so a pause has nothing to stop here: the
- * task's next start after the Resume takes it along, as it would without the pause. */
-const parkedMessageSql = sql`(${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
-  and coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb, false) and ${agentsOwnTaskSql})`;
-
 /**
  * A person's chat receipt, or an Interrupt's queue, still waiting when any temporary pause stops the
  * agent. Each resumes through its own path (the chat's live authorization, the Interrupt's own resume),
  * whose admission still refuses a paused agent, so the pause's stop keeps it as it is.
- * Fork: and a message that a fallen start gave back.
  */
-export const keptPersonPauseMessageSql = sql`((${ordinaryCompanyPauseSql} or ${otherTemporaryPauseSql}) and (${parkedMessageSql}
-  or (${personWaitingWakeSql} and (coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
-    or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null))))`;
+export const keptPersonPauseMessageSql = sql`(${personWaitingWakeSql} and (${ordinaryCompanyPauseSql} or ${otherTemporaryPauseSql})
+  and (coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
+    or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null))`;
+
+/** The lifted pause sends only the task assignee's saved messages. */
+const agentsOwnTaskSql = sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
+  and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
+  and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`;
 
 /**
  * Every person's message a temporary pause keeps for its stopping agent: a chat receipt or an Interrupt's

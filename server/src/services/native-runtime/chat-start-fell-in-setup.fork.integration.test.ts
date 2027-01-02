@@ -1,5 +1,5 @@
 // Fork: a start in an agent's chat falls while it is set up, and the person's message is saved. The server begins again by itself and the message is
-// heard once; without a saved message nothing starts. Real queue, sweep, lifecycle worker, PostgreSQL, executor and Runner; sandbox, model and time are stand-ins.
+// heard once; without a saved message nothing starts. Real queue, sweep, PostgreSQL, executor and Runner; sandbox, model and time are stand-ins.
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import express from "express";
@@ -13,8 +13,6 @@ import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
-import { createLifecycleDriver } from "../agent-lifecycle-driver.js";
-import { configureAgentLifecycle, createAgentLifecycle } from "../agent-lifecycle.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { assignedWorkSweep } from "../recovery/assigned-work-sweep.js";
 
@@ -129,22 +127,6 @@ describeEmbeddedPostgres("a chat whose start fell in its setup", () => {
     await t.say(B);
     await expect.poll(async () => (await t.drain()).map(run => run.status), { timeout: 60_000 }).toEqual(["failed", "succeeded"]);
     expect([(await t.turns()).length, await t.heard(A), await t.heard(B), await open()]).toEqual([1, 1, 1, []]);
-  }, 240_000);
-
-  boxIt("keeps the message while the agent is paused, and begins again after the Resume", async () => {
-    await falls(A);
-    const lifecycle = createAgentLifecycle(t.db), work = configureAgentLifecycle(t.db, createLifecycleDriver(t.db, {} as never));
-    const state = async () => { await work.process(t.agentId); return (await t.db.select().from(agents).where(eq(agents.id, t.agentId)))[0]!.lifecycleState; };
-    try {
-      await lifecycle.pauseAgent(t.agentId);
-      await expect.poll(state, { timeout: 30_000 }).toBe("paused");
-      expect(await waiting()).toMatchObject([{ payload: { preDispatchInputOnly: true } }]);
-      expect(await look(91)).toBeNull();
-      await lifecycle.resumeAgent(t.agentId);
-      await expect.poll(state, { timeout: 30_000 }).toBe("ready");
-    } finally { await work.stop(); }
-    expect((await look(91))?.outcome).toBe("repaired");
-    expect([await t.heard(A), (await t.turns()).length, await open()]).toEqual([1, 1, []]);
   }, 240_000);
 
   boxIt("gives the message back when the person stops the server's own start, and starts nothing more", async () => {
