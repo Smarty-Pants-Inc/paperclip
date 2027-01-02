@@ -7,6 +7,7 @@ import {
 } from "@paperclipai/db";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { TASK_PAUSE_STOP_REASON } from "../services/governance-pause-stop.js";
 import { stopTaskPauseTurn } from "../services/pause-turn-before-cancel.js";
 import { resumeClaimedPauseMember, resumePauseInterruptedWork as resumeInterruptedWork } from "../services/issue-tree-resume.js";
 import { ISSUE_TREE_RESUME_EXECUTABLE_STATUSES } from "../services/issue-tree-control.js";
@@ -214,7 +215,7 @@ export function issueTreeControlRoutes(
               && await stopTaskPauseTurn(db, heartbeatRunId, req.actor.userId ?? null, result.hold.id).catch(() => false);
             if (!turnStopped) await heartbeat.cancelRun(
               heartbeatRunId,
-              `Cancelled by a user's subtree ${result.hold.mode}`,
+              result.hold.mode === "pause" ? TASK_PAUSE_STOP_REASON : "Cancelled by a user's subtree cancel",
               {
                 resultJson: {
                   cancelledByActorType: "user",

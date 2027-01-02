@@ -225,6 +225,7 @@ export function buildNativeContinuationPrompt(input: {
   const savedFolderNotice = asString(rawWake.savedFolderNotice, "").trim();
   const finishedCalls = asString(rawWake.finishedCalls, "").trim();
   const answersOnTheWay = asString(rawWake.answersOnTheWay, "").trim();
+  const answersSentAgain = humanResponses.length ? asString(rawWake.answersSentAgain, "").trim() : "";
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
@@ -233,6 +234,8 @@ export function buildNativeContinuationPrompt(input: {
     ...(finishedCalls ? { finishedCalls } : {}),
     // Fork: cards that a person has answered while this turn waited (answers-not-brought.fork.ts).
     ...(answersOnTheWay ? { answersOnTheWay } : {}),
+    // Fork: the answer below may have been read in a turn that a pause cut (the same file).
+    ...(answersSentAgain ? { answersSentAgain } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
     ...(input.issue.notice ? { taskNotice: input.issue.notice } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
