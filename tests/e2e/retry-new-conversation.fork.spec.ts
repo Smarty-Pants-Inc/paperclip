@@ -68,6 +68,8 @@ async function failedTry(page: Page, request: APIRequestContext, status: "blocke
           invocation_source, trigger_detail, status, error, error_code, context_snapshot, created_at, started_at, finished_at)
         values (${randomUUID()}, ${company.id}, ${other.id}, 'issue', ${task.id}, ${task.id}, 'codex_app_server', 'native', 'local-board', 'assignment',
           'system', 'failed', 'Native session failed', 'adapter_failed', ${sql.json(context)}, now() + interval '1 second', now() - interval '30 seconds', now())`;
+      await sql`update agents set status = 'idle', lifecycle_state = 'ready', lifecycle_holds = '[]', lifecycle_error = null, lifecycle_operation = null
+        where company_id = ${company.id} and id = ${other.id}`;
       await sql`update issues set assignee_agent_id = ${other.id} where company_id = ${company.id} and id = ${task.id}`;
     }
     if (scenario === "rejected") {
