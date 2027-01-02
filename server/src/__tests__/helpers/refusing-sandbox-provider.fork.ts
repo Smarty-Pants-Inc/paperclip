@@ -209,7 +209,9 @@ createInterface({ input: process.stdin }).on("line", line => {
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
     if (existsSync(shared + "/crash-next-resume")) {
-      renameSync(shared + "/crash-next-resume", shared + "/resume-crashed");
+      const more = readFileSync(shared + "/crash-next-resume", "utf8").length;
+      if (more) writeFileSync(shared + "/crash-next-resume", "+".repeat(more - 1));
+      else renameSync(shared + "/crash-next-resume", shared + "/resume-crashed");
       process.exit(1);
     }
     if (existsSync(shared + "/hold-next-resume")) {
@@ -923,8 +925,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
     /** Pi's own process ends in the middle of its turn. The Runner stays. */
     crashPi: () => { for (const box of boxes.values()) killAll(box.pid, "pi-app-server-proxy.cjs"); },
-    /** Pi's own process ends while it opens the saved conversation, once. */
-    crashNextResume: () => writeFile(join(shared, "crash-next-resume"), ""),
+    /** Pi's own process ends while it opens the saved conversation, so many times in a row. */
+    crashNextResume: (times = 1) => writeFile(join(shared, "crash-next-resume"), "+".repeat(times - 1)),
     /** The provider ends the next turn by itself, before its answer. Nobody asked it to stop. */
     cutNextTurn: (as: "interrupted" | "cancelled" = "interrupted") => writeFile(join(shared, "cut-next-turn"), as),
     /** The next turn begins and goes on without an end, until its Runner is gone or a person stops it. */

@@ -214,7 +214,7 @@ import {
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
-import { answerCameBack, liftBlockForReturnedAnswer, messageAfterStoppedFallKeepsConversation, returnedMessageKeepsConversation, returnedMessageMayStart, mayStartAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
+import { answerCameBack, liftBlockForReturnedAnswer, messageAfterStoppedFallKeepsConversation, returnedMessageKeepsConversation, returnedChatConversation, returnedMessageMayStart, mayStartAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
@@ -8375,6 +8375,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               enrichedContextSnapshot.crashStartKept = keptAfter;
             } else enrichedContextSnapshot.forceFreshSession = true;
           } else if (stoppedFall && enrichedContextSnapshot.forceFreshSession !== true) enrichedContextSnapshot.crashStartKept = explicitContinuation!.previousRunId;
+          // A message from a connected chat that came back in this way comes on its own request, which names that start.
+          const chatAfterFall = durableRequest?.resumeDeferred && !failedChatRetry && opts.contextSnapshot?.forceFreshSession !== true
+            ? await returnedChatConversation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, requestId: durableRequest.id }) : null;
+          if (chatAfterFall?.conversation === "waits") return { kind: "deferred" as const };
+          if (chatAfterFall) {
+            enrichedContextSnapshot.previousRunId = chatAfterFall.after;
+            if (chatAfterFall.conversation === "anew") Object.assign(enrichedContextSnapshot, freshAfterUnfinishedRun(enrichedContextSnapshot));
+            else {
+              delete enrichedContextSnapshot.forceFreshSession;
+              enrichedContextSnapshot.crashStartKept = chatAfterFall.after;
+            }
+          }
 
           // Recovery, Retry and a person's follow-up meet here under the task lock. Only
           // withdraw an implicit reset; /new and external chat isolation still win.
