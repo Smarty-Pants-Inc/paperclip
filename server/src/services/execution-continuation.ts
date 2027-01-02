@@ -436,7 +436,7 @@ export async function buildExecutionContinuation(input: {
   const producerRunId = triggerInteraction?.sourceRunId ?? null;
   const requestedSourceRunId = resumeSourceRunId ?? producerRunId;
   const loadRun = async (id: string) => (await db
-    .select({ context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson })
+    .select({ context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId })
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)))
   )[0];
@@ -486,13 +486,20 @@ export async function buildExecutionContinuation(input: {
   // Fork: a source run can name what waits for its own turn as well: a fallen run that carried the words of several people gave them all back.
   const waits = (id: string) => left.has(id) && allRows.some(row => row.id === id);
   const sourceOrigins = continuationOriginCommentIds(sourceRun?.context);
+  // The sweep names a predecessor even on a fresh request. Its source can change when a comment joins.
+  // Retain history and explicit origins; only retire inherited requests with delivery proof for this revision.
+  const answeredBySweepSource = input.context.assignedWorkViolation && sourceRun?.status === "succeeded"
+    && sourceRunId === input.context.previousRunId && !explicitUserSource && !input.context.retryOfRunId
+    ? await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: sourceRun.agentId,
+        commentIds: sourceOrigins.filter(id => rows.some(row => row.id === id)) })
+    : new Set<string>();
   // The storage retry copies its source's origins. A message returned to the queue in between still waits for its own turn.
   // A person's new message can join that retry and give it another reason. What it copied and still waits is left out then too.
   const storageRetry = input.context.wakeReason === STORAGE_UNAVAILABLE_RETRY.wakeReason && sourceRunId === input.context.retryOfRunId;
   const originCommentIds = [
     ...new Set([
       ...continuationOriginCommentIds(input.context).filter(id => !((storageRetry || left.waiting?.has(id)) && waits(id) && sourceOrigins.includes(id))),
-      ...sourceOrigins.filter(id => !waits(id)),
+      ...sourceOrigins.filter(id => !waits(id) && !answeredBySweepSource.has(id)),
       ...recordedOrigins.filter(id => !inheritedForeignIds.has(id)),
       ...(triggerInteraction?.sourceCommentId
         ? [triggerInteraction.sourceCommentId]
