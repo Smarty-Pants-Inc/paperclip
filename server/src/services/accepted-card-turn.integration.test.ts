@@ -137,7 +137,7 @@ describe("a confirmation has one executing turn", () => {
     /** What waits behind this turn starts through the turn's own queue, as on a server that has just ended it. */
     const release = async (runId: string) => {
       const unexpected = async () => { throw new Error("unexpected escalation"); };
-      await createWakeQueue(db, { resolveResponsibleUserId: async (_company, _agent, context) => typeof context?.responsibleUserId === "string" ? context.responsibleUserId : person, resolveSessionBeforeForWakeup: async () => null,
+      await createWakeQueue(db, { resolveResponsibleUserId: async (_company: unknown, _agent: unknown, context?: Record<string, unknown> | null) => typeof context?.responsibleUserId === "string" ? context.responsibleUserId : person, resolveSessionBeforeForWakeup: async () => null,
         getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
         wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
         recovery: { escalateStrandedAssignedIssue: unexpected, escalateStrandedRecoveryIssueInPlace: unexpected } } as never)
