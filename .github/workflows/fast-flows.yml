@@ -9,7 +9,7 @@ run-name: Fast flows ${{ github.event.pull_request.number || github.sha }}
 
 on:
   push:
-    branches: [future-line]
+    branches: ["ci/pictures/**"]
   pull_request:
     types: [ready_for_review, labeled, synchronize]
     branches: [future-line, test/fast-user-flows]
@@ -292,7 +292,7 @@ jobs:
       contents: read
       actions: read
     env:
-      LINE: future-line
+      LINE: ci/pictures/line-f
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
