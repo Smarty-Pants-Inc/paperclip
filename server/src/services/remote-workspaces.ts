@@ -36,12 +36,12 @@ import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAcces
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
 import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { persistActivity } from "./activity-log.js";
-import { bootAtSave, bootAtStart, filesAfterRestart, type FilesAfterRestart, type RestartLook } from "./sandbox-restart-files.fork.js";
+import { bootAtSave, bootAtStart, filesAfterRestart, restartQuestion, type FilesAfterRestart, type RestartLook } from "./sandbox-restart-files.fork.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
   captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, removeRemoteRepositoryStaging, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, pendingRepositoryCause, hasRemoteRecoveryAttachment,
-  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
+  requireRemoteWorkspaceTarget, putBackDamagedFiles, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
@@ -545,6 +545,34 @@ const logRestart = (tx: Transaction, workspace: Workspace, runId: string, { snap
   persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces",
     action: `workspace.${found}_after_restart`, entityType: "execution_workspace", entityId: workspace.id, runId, details: { snapshotId, epoch } });
 
+/**
+ * Fork: takes what a restart of the sandbox's kernel damaged out of the last save. A store or a sandbox that doesn't answer ends this try
+ * as it ends the fetch for a new sandbox: the save stays, and the start is tried again. Without a save to fetch, the folder stays as it is.
+ */
+async function putBackAfterRestart(input: Parameters<typeof prepareRemoteWorkspace>[0], authority: RemoteWorkspaceAuthority,
+  target: ReturnType<typeof requireRemoteWorkspaceTarget>, identity: string): Promise<FilesAfterRestart> {
+  if (input.workspace.metadata?.nativeWorkspaceMigration) return "kept";
+  let step: RemoteWorkspaceRestoreStep = "snapshot_lookup";
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-restore-")), archivePath = path.join(scratch, "workspace.pcws");
+  try {
+    const snapshot = await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: authority.snapshotId! });
+    if (!snapshot) throw new HttpError(404, "remote_workspace_snapshot_missing");
+    step = "snapshot_download";
+    await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: snapshot, targetPath: archivePath, temporaryParent: scratch });
+    step = "sandbox_restore";
+    return await measureRunPhase("workspace.snapshot.sandbox_restore", () => putBackDamagedFiles({ target, remoteCwd: authority.location!.remoteCwd, archivePath,
+      manifestDigest: snapshot.manifestDigest, restorationIdentity: identity, restorationEpoch: authority.epoch, question: restartQuestion(input.workspace, authority, input.lease) }));
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    await input.assertOwned?.();
+    const repeats = error instanceof HttpError && error.status === 404 || isLocalDiskFullError(error)
+      || error instanceof Error && / (?:reason|archive)=(?!restore_lock_busy)[a-z_]+/.test(error.message);
+    if (!repeats) throw new RemoteWorkspaceRestoreError(step, true, error);
+    logger.warn({ err: error, runId: input.runId, workspaceId: input.workspace.id }, "Files damaged by a restart of the sandbox could not be put back; the turn starts with them as they are");
+    return "kept";
+  } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
+}
+
 // The originals-only checkpoint protects a failed acquisition, but it is not yet
 // the handoff. Keep checking the pins until a writer saves the completed setup.
 const RECOVERED_REPOSITORIES = "recovered_repositories";
@@ -747,16 +775,13 @@ export async function prepareRemoteWorkspace(input: {
     try { checkout = pinnedInitialSource(recovering, source, commands, input.workspace.projectWorkspaceId); }
     catch (error) { return refuseInitialRecovery(input, recovering, initial.epoch, { path: null }, error); }
   }
-  const sameSandbox = initial.location?.providerLeaseId === input.lease.providerLeaseId
+  const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
     && initial.location?.environmentId === input.lease.environmentId;
-  // Fork: after a restart of the kernel the files of the last turn can be empty. Then the folder comes out of its last save, as a
-  // new sandbox takes it, but only if this sandbox's last use ended in that save.
-  let afterRestart = sameSandbox ? filesAfterRestart(input.workspace.metadata, initial, input.restartLook) : null;
-  if (afterRestart === "restored" && (input.workspace.metadata?.nativeWorkspaceMigration
-    || !await isRetiredOwnAllocation(input.db, input.workspace, input.lease, initial.location!.remoteCwd, initial.epoch))) afterRestart = "kept";
+  // Fork: after a restart of the kernel the files of the last turn can be empty.
+  const look = sameAllocation ? filesAfterRestart(input.workspace.metadata, initial, input.restartLook) : null;
+  let afterRestart: FilesAfterRestart | "unread" | null = look === "hurt" ? null : look;
   if (afterRestart === "unread") logger.warn({ runId: input.runId, workspaceId: input.workspace.id },
     "The sandbox could not say whether its files outlived a restart; the turn starts with them as they are");
-  const sameAllocation = sameSandbox && afterRestart !== "restored";
   if (initial.location && !sameAllocation && initial.dirty) {
     throw conflict("The prior workspace has unsaved work; recover it before replacing its allocation.",
       { code: "remote_workspace_prior_allocation_unsaved" });
@@ -764,7 +789,7 @@ export async function prepareRemoteWorkspace(input: {
   const migration = input.workspace.metadata?.nativeWorkspaceMigration
     ? await readNativeWorkspaceMigration(input.db, input.workspace) : null;
   if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
-  const remoteRoot = sameSandbox ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
+  const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
     publishedWorkspaceDirectory(input.workspace, initial) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
@@ -813,6 +838,7 @@ export async function prepareRemoteWorkspace(input: {
     if (!cleanupResult.value) throw new Error("remote_workspace_export_cleanup_pending");
     if (retiredResult.status === "rejected") throw retiredResult.reason;
     retiredOperationIds = retiredResult.value;
+    if (look === "hurt") afterRestart = await putBackAfterRestart(input, initial, target, preparationIdentity);
   }
   if (!sameAllocation) {
     if (initial.snapshotId) {

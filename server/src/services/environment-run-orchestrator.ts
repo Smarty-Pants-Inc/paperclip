@@ -951,8 +951,8 @@ export function environmentRunOrchestrator(
       const cwd = typeof lease.metadata.remoteCwd === "string" ? lease.metadata.remoteCwd : "";
       const cleared = await environmentRuntime.execute({ environment, lease, command: "node",
         // Fork: the same command looks whether the folder outlived a restart of the sandbox's kernel.
-        args: ["-e", withRestartLook(clearEarlierConversations), "--", cwd, restartQuestion(persistedExecutionWorkspace?.metadata,
-          readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata), lease.providerLeaseId)], cwd: "/", bypassSession: true, timeoutMs: CLEAR_CONVERSATIONS_TIMEOUT_MS });
+        args: ["-e", withRestartLook(clearEarlierConversations), "--", cwd, restartQuestion(persistedExecutionWorkspace,
+          readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata), lease)], cwd: "/", bypassSession: true, timeoutMs: CLEAR_CONVERSATIONS_TIMEOUT_MS });
       if (cleared.timedOut || cleared.exitCode !== 0) {
         throw new EnvironmentRunError("workspace_realization_failed", "Could not clear temporary conversations in the sandbox");
       }

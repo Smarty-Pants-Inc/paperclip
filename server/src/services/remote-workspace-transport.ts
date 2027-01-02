@@ -15,7 +15,7 @@ import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWor
 import { readWorkspaceGitCheck, readWorkspaceGitCheckRuns, type WorkspaceGitCheck, type WorkspaceGitCheckRuns } from "./remote-workspace-git-check.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
-import { NOTE_LAST_WRITES, readLastWrites, type LastWrites } from "./sandbox-restart-files.fork.js";
+import { NOTE_LAST_WRITES, PUT_BACK, readLastWrites, type FilesAfterRestart, type LastWrites } from "./sandbox-restart-files.fork.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import type { GitRemoteAuthProvider } from "./git-credentials.js";
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
@@ -1336,6 +1336,24 @@ async function downloadVerifiedManifest(target: RemoteWorkspaceTarget, operation
   } catch (error) {
     await rm(root, { recursive: true, force: true });
     throw error;
+  }
+}
+
+/**
+ * Fork: unpacks the save beside the folder and puts back only the files that a restart of the sandbox's kernel damaged. The folder
+ * is never cleared, so a failed try leaves it as it was. `question` is what the look was asked (restartQuestion).
+ */
+export async function putBackDamagedFiles(input: Omit<Parameters<typeof restoreRemoteWorkspaceDirectory>[0], "remoteCwd"> & { remoteCwd: string; question: string }): Promise<FilesAfterRestart> {
+  const { question, ...restore } = input, beside = `${input.remoteCwd}.saved`;
+  const clear = () => command(input.target, "cleanup", ["-e", PUT_BACK, "--", question, beside, "clear"]);
+  await clear();
+  const restored = await restoreRemoteWorkspaceDirectory({ ...restore, remoteCwd: beside });
+  try {
+    const word = await command(input.target, "restore", ["-e", PUT_BACK, "--", question, beside], undefined, remoteWorkspaceArchiveTimeoutMs(null));
+    return word === "restored" ? "restored" : "kept";
+  } finally {
+    // What is left here belongs to no folder, and the next try clears it first.
+    await Promise.allSettled([clear(), cleanupRemoteWorkspaceArchive({ target: input.target, remoteCwd: restored.stagingRoot, operationId: restored.operationId })]);
   }
 }
 

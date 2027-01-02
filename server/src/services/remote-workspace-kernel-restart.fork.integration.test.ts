@@ -4,11 +4,11 @@
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { and, eq, like } from "drizzle-orm";
+import { and, eq, like, sql } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
-import { activityLog, executionWorkspaces, issues, workspaceOperations } from "@paperclipai/db";
+import { activityLog, executionWorkspaces, executionWorkspaceSnapshots, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { logger } from "../middleware/logger.js";
@@ -18,7 +18,7 @@ import { closeWarmNativeSessionsForEnvironment } from "./native-runtime/native-s
 import { reconcileRetainedWorkspaces } from "./workspace-recovery.js";
 
 const LIST = ".paperclip-runtime/workspace-last-writes.json";
-const RESTORED = "your task folder was put back from the save", KEPT = "your task folder stayed as it was";
+const RESTORED = "were put back from the save", KEPT = "can be empty or incomplete, so check them";
 const BEFORE = "January\n", AFTER = "January\nFebruary\n", LARGE = "0123456789abcdef".repeat(18_750);
 /** The files of the turn before the restart, and what each of them had before it. */
 const WRITTEN = { "months.txt": AFTER, "small.txt": "new\n", "large.txt": LARGE }, LOST = { "months.txt": BEFORE, "small.txt": "", "large.txt": "" };
@@ -64,6 +64,13 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
       expect(run.status, run.error ?? words).toBe("succeeded");
       return run;
     };
+    /** A kernel's loss has no time of its own. Nobody can set a change time back, so in the record the save's time moves behind it. */
+    const asLost = async () => {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      await t.db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspaceBoot,saved,at}', ${String(Date.now())}::jsonb)` })
+        .where(and(eq(executionWorkspaces.id, (await workspace()).id), sql`${executionWorkspaces.metadata}#>'{remoteWorkspaceBoot,saved}' is not null`));
+      await new Promise(resolve => setTimeout(resolve, 20));
+    };
     /** The kernel starts again. What was written after the last complete `sync` was only in its memory: new files come back empty,
      * lengthened ones (here with what they had before) with zeros, all with their old times. */
     const restart = async (lost: Record<string, string> = {}) => {
@@ -75,17 +82,41 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
         await writeFile(file, before ? Buffer.concat([Buffer.from(before), Buffer.alloc(size - before.length)]) : "");
         await utimes(file, atime, mtime);
       }
+      await asLost();
     };
     /** The sandbox goes to sleep and wakes on another machine: another boot, and every file is there. */
     const sleep = async () => {
       expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ closed: 1, failed: 0 });
       bootAnew();
     };
+    /** On a new machine the provider writes every file anew: its content, mode and time come back, and its change time is new. */
+    const onNewDisk = async () => {
+      const root = await folder();
+      for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) if (entry.isFile()) {
+        const file = join(entry.parentPath, entry.name);
+        await chmod(file, (await stat(file)).mode & 0o7777);
+      }
+    };
+    /** As `cp -p`, `mv` and `tar` do it: another content, and a time from before the save. */
+    const swap = async (name: string, text: string) => {
+      const file = join(await folder(), name), { atime, mtime } = await stat(file).catch(() => stat(join(file, "../months.txt")));
+      await writeFile(`${file}.new`, text);
+      await utimes(`${file}.new`, atime, mtime);
+      await rename(`${file}.new`, file);
+    };
+    /** The store no longer has the save that the folder belongs to. */
+    const loseSave = async () => {
+      const [saved] = await t.db.select({ key: executionWorkspaceSnapshots.objectKey }).from(executionWorkspaceSnapshots)
+        .where(and(eq(executionWorkspaceSnapshots.executionWorkspaceId, (await workspace()).id), eq(executionWorkspaceSnapshots.status, "committed")));
+      const object = `${process.env.PAPERCLIP_STORAGE_S3_ENDPOINT}/maintenance-test/${saved!.key}`;
+      expect((await fetch(object)).status).toBe(200);
+      await fetch(object, { method: "DELETE" });
+    };
     /** The boot on which the last start found the sandbox. */
     const boot = async () => (await t.db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
       .where(eq(executionWorkspaces.id, (await workspace()).id)))[0]!.metadata!.remoteWorkspaceBoot as { turn: string };
-    const fetched = async () => (await t.db.select().from(workspaceOperations).where(and(eq(workspaceOperations.executionWorkspaceId, (await workspace()).id),
-      eq(workspaceOperations.phase, "remote_workspace_restore")))).length;
+    /** Each save that went into the sandbox. */
+    const fetched = async () => t.transfers.filter(({ direction, to, refused }) => direction === "in" && to.endsWith(".pcws") && !refused).map(({ to }) => to);
     const entries = async () => (await t.db.select().from(activityLog).where(and(eq(activityLog.entityId, (await workspace()).id), like(activityLog.action, "%_after_restart"))))
       .map(({ action, details }) => ({ action, details }));
     /** What the agent hears in its last turn about a restart. */
@@ -101,10 +132,11 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
         await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
         await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60_000));
         await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+        await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 30 * 60_000));
         return false;
       }, 180_000);
     };
-    return { ...t, files, held, settled, boot, box, folder, turn, restart, sleep, fetched, entries, told, read, hang: () => writeFile(hangs, ""), begun: () => lines(begun), done: () => lines(done) };
+    return { ...t, files, held, settled, boot, onNewDisk, swap, loseSave, asLost, box, folder, turn, restart, sleep, fetched, entries, told, read, hang: () => writeFile(hangs, ""), begun: () => lines(begun), done: () => lines(done) };
   }
 
   boxIt("keeps what the turn wrote, because its save also starts to write it to the disk", async () => {
@@ -113,8 +145,10 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
     await t.turn("Check February.", WRITTEN);
     await waitForCondition("the last sync", async () => t.done().length === t.begun().length, 10_000);
     await t.restart(LOST);
+    expect(await t.files()).toEqual(WRITTEN);
     await t.turn("Check March.");
     expect(await t.files()).toEqual(WRITTEN);
+    expect(await t.fetched()).toEqual([]);
     expect(t.boxes.size).toBe(1);
   }, 300_000);
 
@@ -131,7 +165,7 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
     await waitForCondition("the end of each sync", async () => t.begun().every(pid => !existsSync(`/proc/${pid}`)), 10_000);
   }, 300_000);
 
-  boxIt.each(["one server", "two servers", "a list that is lost too"])("takes the folder out of its save when the restart cost files: %s", async which => {
+  boxIt.each(["one server", "two servers", "a list that is lost too", "a long sleep after it"])("puts back what the restart damaged, and nothing else: %s", async which => {
     const t = await task();
     await t.hang();
     const other = which === "two servers" ? await t.otherServer() : undefined;
@@ -143,17 +177,21 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
       await gone;
     }
     const save = (await t.runs()).at(-1)!.runnerProfileJson!.remoteWorkspace as { snapshotId: string };
+    await writeFile(join(await t.folder(), "later.txt"), "not saved\n");
     await t.restart({ ...LOST, ...(which === "a list that is lost too" ? { [LIST]: "" } : {}) });
+    if (which === "a long sleep after it") await t.onNewDisk();
     expect(await t.files()).not.toEqual(WRITTEN);
     await t.turn("Check March.");
     expect(await t.files()).toEqual(WRITTEN);
+    expect(await t.read("later.txt")).toBe("not saved\n");
+    expect((await readdir(join(await t.folder(), ".."))).filter(name => name.includes(".saved"))).toEqual([]);
     expect(await t.told()).toEqual({ restored: 1, kept: 0 });
-    expect(await t.fetched()).toBe(1);
+    expect(await t.fetched()).toHaveLength(1);
     expect(await t.entries()).toEqual([{ action: "workspace.restored_after_restart", details: { snapshotId: save.snapshotId, epoch: expect.any(Number) } }]);
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
     await t.turn("Check April.");
     expect(await t.told()).toEqual({ restored: 0, kept: 0 });
-    expect(await t.fetched()).toBe(1);
+    expect(await t.fetched()).toHaveLength(1);
     expect(t.boxes.size).toBe(1);
   }, 300_000);
 
@@ -164,12 +202,13 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
     for (const words of ["Check March.", "Check April."]) {
       const { turn } = await t.boot();
       await t.sleep();
+      await t.onNewDisk();
       await t.turn(words);
       expect((await t.boot()).turn).not.toBe(turn);
       expect(await t.files()).toEqual(WRITTEN);
       expect(await t.told()).toEqual({ restored: 0, kept: 0 });
     }
-    expect(await t.fetched()).toBe(0);
+    expect(await t.fetched()).toEqual([]);
     expect(await t.entries()).toEqual([]);
     expect(t.boxes.size).toBe(1);
   }, 300_000);
@@ -189,7 +228,7 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
     expect(await t.files()).toEqual(damaged);
     expect(await t.told()).toEqual({ restored: 0, kept: 1 });
     expect(await t.entries()).toMatchObject([{ action: "workspace.kept_after_restart" }]);
-    expect(await t.fetched()).toBe(0);
+    expect(await t.fetched()).toEqual([]);
     await t.turn("Check March.");
     expect(await t.told()).toEqual({ restored: 0, kept: 0 });
   }, 400_000);
@@ -211,25 +250,71 @@ describeEmbeddedPostgres("a restart of the sandbox's kernel after a turn", () =>
     t.provider.refuse = () => false;
     t.provider.needs = undefined;
     await t.settled("succeeded");
+    await t.asLost();
     await t.turn("Check March.");
     expect(await t.files()).toEqual(archived ? WRITTEN : damaged);
     expect(await t.told()).toEqual(archived ? { restored: 1, kept: 0 } : { restored: 0, kept: 1 });
     expect((await t.entries()).map(entry => entry.action)).toContain(archived ? "workspace.restored_after_restart" : "workspace.kept_after_restart");
-    expect(await t.fetched()).toBe(archived ? 1 : 0);
+    expect(await t.fetched()).toHaveLength(archived ? 1 : 0);
   }, 400_000);
 
-  boxIt("never replaces what a program wrote after the save", async () => {
+  boxIt.each(["the same disk", "a new machine"])("never touches a file that was swapped after the save and kept its old time: %s", async where => {
+    const t = await task();
+    await t.turn("Check January.", { "months.txt": BEFORE });
+    await t.turn("Check February.", WRITTEN);
+    await t.swap("months.txt", "January\nFEBRUARY\n");
+    await t.swap("added.txt", "not saved\n");
+    await t.sleep();
+    if (where === "a new machine") await t.onNewDisk();
+    await t.turn("Check March.");
+    expect(await t.files()).toEqual({ ...WRITTEN, "months.txt": "January\nFEBRUARY\n" });
+    expect(await t.read("added.txt")).toBe("not saved\n");
+    // On a new machine nobody can tell who changed it. So it stays, and the agent is asked to look.
+    expect(await t.told()).toEqual({ restored: 0, kept: where === "a new machine" ? 1 : 0 });
+  }, 300_000);
+
+  boxIt("puts back the damaged files beside one that was swapped after the save", async () => {
+    const t = await task();
+    await t.hang();
+    await t.turn("Check January.", { "months.txt": BEFORE });
+    await t.turn("Check February.", WRITTEN);
+    await t.restart({ "small.txt": "", "large.txt": "" });
+    await t.swap("months.txt", "January\nFEBRUARY\n");
+    await t.turn("Check March.");
+    expect(await t.files()).toEqual({ ...WRITTEN, "months.txt": "January\nFEBRUARY\n" });
+    expect(await t.told()).toEqual({ restored: 1, kept: 0 });
+  }, 300_000);
+
+  boxIt.each(["the save doesn't arrive in the sandbox", "the files aren't put back in time"])("loses nothing when the repair breaks off, and the next try ends it: %s", async where => {
     const t = await task();
     await t.hang();
     await t.turn("Check January.", { "months.txt": BEFORE });
     await t.turn("Check February.", WRITTEN);
     await writeFile(join(await t.folder(), "later.txt"), "not saved\n");
     await t.restart(LOST);
-    await t.turn("Check March.");
+    let broken = 0;
+    if (where.startsWith("the save")) t.provider.refuse = ({ direction, to }) => direction === "in" && to.endsWith(".pcws") && broken++ === 0;
+    else t.provider.needs = async command => command.includes("putBack") && !command.endsWith("clear") && broken++ === 0 ? Number.MAX_SAFE_INTEGER : 0;
+    await t.say("Check March.");
+    await t.settled("succeeded");
+    expect(broken).toBeGreaterThan(0);
+    expect(await t.files()).toEqual(WRITTEN);
     expect(await t.read("later.txt")).toBe("not saved\n");
+    expect(await t.told()).toEqual({ restored: 1, kept: 0 });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+  }, 400_000);
+
+  boxIt("starts with the folder as it is, and says so, when the save is gone from the store", async () => {
+    const t = await task(), warn = vi.spyOn(logger, "warn");
+    await t.hang();
+    await t.turn("Check January.", { "months.txt": BEFORE });
+    await t.turn("Check February.", WRITTEN);
+    await t.restart(LOST);
+    await t.loseSave();
+    await t.turn("Check March.");
     expect(await t.files()).toEqual(damaged);
     expect(await t.told()).toEqual({ restored: 0, kept: 1 });
-    expect(await t.fetched()).toBe(0);
+    expect(warn.mock.calls.filter(([, text]) => String(text).includes("could not be put back"))).toHaveLength(1);
   }, 300_000);
 
   boxIt("starts the turn as before when the look at the files finds no end", async () => {
