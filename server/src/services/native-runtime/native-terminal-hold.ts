@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNull, ne, notExists, or, sql } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
@@ -179,9 +179,21 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
   // A transient failure to get a replacement has no Pi checkpoint. Keep the
   // scheduler's immediate parent for accounting, not as the source of the save.
   const chain = await allocationRetryChain(db, binding);
-  if (!chain) return null;
-  const kept = await deliveredCrash(db, { ...binding, runId: chain.at(-1)! });
-  return kept?.stoppedOpening && await onlyStartsSince(db, binding, kept.sourceRunId, chain) ? { ...kept, runId: binding.runId } : null;
+  const first = { ...binding, runId: chain?.at(-1) ?? binding.runId };
+  const delivered = chain && await deliveredCrash(db, first), kept = delivered ?? await boundOpening(db, first);
+  return kept?.stoppedOpening && await onlyStartsSince(db, binding, kept.sourceRunId, chain ?? [binding.runId], !delivered)
+    ? { ...kept, runId: binding.runId } : null;
+}
+
+// The run was bound to this opening when it started (openingToContinue). The mark alone proves nothing.
+async function boundOpening(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
+  const context = heartbeatRuns.contextSnapshot;
+  const [run] = await db.select({ opening: sql<string | null>`${context}->>'stoppedOpeningRunId'` }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.id, binding.runId),
+    isNull(heartbeatRuns.scheduledRetryReason), sql`${context}->'requireSameSession' = 'true'::jsonb and ${context}->>'issueId' = ${binding.issueId}`));
+  if (!run?.opening || await messageOpeningPolicy(db, { ...binding, runId: run.opening }) !== "exact") return null;
+  const kept = await personsPiCrash(db, binding, run.opening);
+  return kept ? { ...kept, stoppedOpening: true } : null;
 }
 
 async function deliveredCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
@@ -217,7 +229,13 @@ async function deliveredCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash 
 /** The same for a run that the system's pass did not deliver: a message or a Retry of the person that start acted for,
  * or an agent's comment for that same person. Never with another person's words in it. */
 export async function personsPiCrash(db: Db, binding: RunBinding, failedRunId: unknown): Promise<KeptPiCrash | null> {
-  if (typeof failedRunId !== "string") return null;
+  if (typeof failedRunId !== "string" || !await actsForSamePerson(db, binding, failedRunId)) return null;
+  const saved = await unansweredPiStart(db, { ...binding, runId: failedRunId });
+  return saved ? { ...binding, ...saved, sourceRunId: failedRunId } : null;
+}
+
+/** The run acts for the person the failed one acted for, and nobody else wrote in it or asked for a new conversation. */
+export async function actsForSamePerson(db: Pick<Db, "select">, binding: RunBinding, failedRunId: string) {
   const context = heartbeatRuns.contextSnapshot, person = heartbeatRuns.responsibleUserId;
   const [own] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
     eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.agentId, binding.agentId),
@@ -229,8 +247,7 @@ export async function personsPiCrash(db: Db, binding: RunBinding, failedRunId: u
     sql`not exists (select 1 from ${issueComments} where ${issueComments.companyId} = ${binding.companyId}
       and ${issueComments.issueId} = ${binding.issueId} and ${issueComments.authorType} = 'user' and ${issueComments.authorUserId} is distinct from ${person}
       and (${issueComments.id}::text = ${context}->>'wakeCommentId' or ${context}->'wakeCommentIds' ? ${issueComments.id}::text))`));
-  const saved = own && await unansweredPiStart(db, { ...binding, runId: failedRunId });
-  return saved ? { ...binding, ...saved, sourceRunId: failedRunId } : null;
+  return Boolean(own);
 }
 
 /**

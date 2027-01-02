@@ -2,11 +2,16 @@
 // Runner, object storage, sandbox namespaces and two server processes. Only the provider is scripted.
 import { dirname, join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { expect } from "vitest";
 import { agentWakeupRequests, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { errorHandler } from "../../middleware/index.js";
+import { issueRoutes } from "../../routes/issues.js";
 import { personMessageAlarm } from "../person-message-alarm.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -26,6 +31,9 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
   cases.push({ where: "task", next: "allocation timeout" }, { where: "task", next: "allocation timeout with message" },
     { where: "chat", next: "allocation timeout twice with message" }, { where: "task", next: "allocation timeout then work" });
   cases.push({ where: "task", next: "allocation timeout, late message" }, { where: "chat", next: "allocation timeout, late message" });
+  // Through the real comment route. In a task a comment withdraws the waiting retry and starts a run of its own.
+  cases.push({ where: "task", next: "comment" }, { where: "chat", next: "comment" }, { where: "task", next: "comment, then no sandbox" },
+    { where: "task", next: "comment, save lost" }, { where: "task", next: "comment, work recorded" }, { where: "task", next: "comment, save lost at launch" });
   // None of these moves the saved pointer or the task's checkout. Each must still end at the board.
   cases.push({ where: "task", next: "allocation timeout then later run" }, { where: "task", next: "allocation timeout then run at launch" },
     { where: "task", next: "allocation timeout then other person" }, { where: "chat", next: "allocation timeout twice, wake cancelled" });
@@ -145,9 +153,20 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
           if (method === "environmentAcquireLease" && !changed) await invalidate();
         };
       }
-      const timeout = next.startsWith("allocation timeout");
+      const comment = next.startsWith("comment"), timeout = comment || next.startsWith("allocation timeout");
       const failures = next.startsWith("allocation timeout twice") ? 2 : timeout ? 1 : 0;
-      const withdrawn = next.startsWith("allocation timeout then") || next.endsWith("wake cancelled");
+      const withdrawn = next.startsWith("allocation timeout then") || next.endsWith("wake cancelled")
+        || comment && /save lost|work recorded/.test(next);
+      const loseSave = () => db.update(nativeHarnessBackups).set({ status: "superseded" }).where(eq(nativeHarnessBackups.runId, first!.id));
+      const write = async (body: string) => {
+        const app = express().use(express.json(), (req, _res, go) => {
+          req.actor = { type: "board", source: "session", userId: owner, companyIds: [companyId], isInstanceAdmin: false,
+            memberships: [{ companyId, membershipRole: "owner", status: "active" }] } as never;
+          go();
+        }).use("/api", issueRoutes(db, {} as never, { pluginWorkerManager: t.pluginWorkerManager })).use(errorHandler);
+        expect((await request(app).post(`/api/issues/${issueId}/comments`)
+          .send({ body, ...(chat ? { clientRequestId: randomUUID() } : {}) })).status).toBe(201);
+      };
       // Another run worked on the task, after the retry was made.
       const laterRun = async () => {
         const at = new Date();
@@ -199,13 +218,32 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         if (next.endsWith("wake cancelled") && attempt === 2) await db.update(agentWakeupRequests)
           .set({ status: "cancelled", error: "scheduled_retry_superseded" }).where(eq(agentWakeupRequests.id, empty.wakeupRequestId!));
         if (next === "allocation timeout, late message") await say("And May.");
+        if (comment) {
+          if (next === "comment, save lost") await loseSave();
+          if (next === "comment, work recorded") await db.update(heartbeatRuns).set({
+            resultJson: sql`${heartbeatRuns.resultJson} || '{"firstTurnDispatchCommitted":true}'::jsonb`,
+          }).where(eq(heartbeatRuns.id, fallen.id));
+          const before = t.provider.before!;
+          if (next.includes(", then no sandbox") || next.endsWith("at launch")) t.provider.before = async (method, id) => {
+            await before(method, id);
+            if (method !== "environmentAcquireLease") return;
+            t.provider.before = before;
+            if (next.endsWith("at launch")) await loseSave();
+            else throw Object.assign(new Error("sandbox unavailable"), { code: "ETIMEDOUT" });
+          };
+          await write("And May.");
+          // The route starts the run after its answer.
+          if (!chat) await expect.poll(async () => (await t.runs()).length, { timeout: 30_000 }).toBe(6);
+          await t.drain();
+        }
         await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 120_000));
         await t.drain();
       }
       // The run another case inserts isn't part of the chain.
       const runs = (await t.drain()).filter(run => run.wakeupRequestId);
       if (lateFailure || next === "message") expect(runs[3]?.contextSnapshot?.requireSameSession).toBe(true);
-      const prefix = ["succeeded", "failed", "failed", ...Array(failures).fill("failed")];
+      const prefix = ["succeeded", "failed", "failed", ...Array(failures).fill("failed"), ...(comment && !chat ? ["cancelled"] : []),
+        ...(next === "comment, then no sandbox" ? ["failed"] : [])];
       if (lateFailure || withdrawn) {
         if (lateFailure) expect(changed).toBe(true);
         expect(runs.map(r => r.status), runs.at(-1)?.error ?? "no fresh turn").toEqual([...prefix, "failed"]);
@@ -225,11 +263,23 @@ describeEmbeddedPostgres("a provider still present after a failed opening", () =
         expect(await t.turns()).toHaveLength(1);
         expect(await t.heard("And May.")).toBe(0);
         expect(await t.heard("Check April too.")).toBe(0);
+        if (comment) {
+          // The task isn't a dead end: what the person writes next is the decision. Everything is heard once, in a new conversation.
+          await write("And June.");
+          await expect.poll(async () => {
+            await files();
+            await recover(heartbeat.wakeup);
+            await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 120_000));
+            return (await t.drain()).at(-1)!.status;
+          }, { timeout: 120_000, interval: 1_000 }).toBe("succeeded");
+          expect(await t.turns()).toHaveLength(2);
+          for (const words of ["Check April too.", "And May.", "And June."]) expect(await t.heard(words)).toBe(1);
+        }
         return;
       }
       const [opened] = await t.opens();
       // In a chat, a message sent while the retry waits gets its own turn after it. In a task the retry takes it along.
-      const ownTurn = chat && next.endsWith("late message") ? [[opened!.thread, 2]] : [];
+      const ownTurn = chat && (comment || next.endsWith("late message")) ? [[opened!.thread, 2]] : [];
       expect(runs.map(r => r.status), runs.at(-1)?.error ?? "recovery").toEqual([...prefix, "succeeded", ...ownTurn.map(() => "succeeded")]);
       expect(runs.at(-1)!.nativeSessionId).toBe(first!.nativeSessionId);
       expect((await t.turns()).map(turn => [turn.thread, turn.before])).toEqual([[opened!.thread, 0], [opened!.thread, 1], ...ownTurn]);

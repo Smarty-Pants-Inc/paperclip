@@ -2676,6 +2676,20 @@ export function heartbeatService(
         return;
       }
       const context = parseObject(run.contextSnapshot);
+      // Fork: the run that replaces a waiting retry, after a comment, still owes that retry's conversation. Without its proofs the
+      // board decides. The scheduler's own retries carry their authority with them.
+      if (dispatchIssueId && agent.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc" && !run.nativeSessionId &&
+          !run.scheduledRetryReason && !context.requireSameSession && !context.preTurnRetrySession && !shouldResetTaskSessionForWake(context)) {
+        const { openingToContinue } = await import("./native-runtime/unadmitted-opening.fork.js");
+        const opening = await openingToContinue(db, { companyId: run.companyId, agentId: run.agentId, issueId: dispatchIssueId, runId: run.id });
+        if (opening) {
+          const bound = { requireSameSession: true, stoppedOpeningRunId: opening };
+          Object.assign(context, bound);
+          await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(bound)}::jsonb` })
+            .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+          run = { ...run, contextSnapshot: context };
+        }
+      }
       const hasChatFailedRunRetryKey = Object.hasOwn(context, "chatFailedRunRetry");
       const [runtime, wakeupActionIsFailedRunRetry] = await Promise.all([
         timePreparation("runtime_state", () => ensureRuntimeState(agent)),
