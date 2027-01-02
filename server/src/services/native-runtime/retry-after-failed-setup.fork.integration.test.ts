@@ -278,6 +278,10 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(next?.status, next?.error ?? "the server's own next run").toBe("succeeded");
     expect(next!.nativeSessionId).not.toBe(first!.nativeSessionId);
     expect(await newSessionNotes(next!)).toEqual([LOST]);
+    // An agent without an AI connection may not know of the conversation before. That the task's files are not all there, it has to know.
+    expect(await t.heard("No previous session is available to this run.")).toBe(1);
+    expect(await t.heard("Some of this task's files could not be saved.")).toBe(1);
+    expect(await t.heard("Why this conversation is new")).toBe(0);
     expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
     expect(await t.heard(WORDS)).toBe(1);
     expect(await takenTwice(), "leases written twice to take their sandbox").toBe(0);

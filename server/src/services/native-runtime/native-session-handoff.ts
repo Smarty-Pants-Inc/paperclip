@@ -12,7 +12,7 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { SAVED_CONVERSATION_LOST_HANDOFF, savedConversationWasLost } from "./unread-saved-conversation.fork.js";
-import { lastTurnWasNotSaved, NOT_CONTINUED_HANDOFF, unsavedLastTurnHandoff } from "./unsaved-last-turn.fork.js";
+import { lastTurnWasNotSaved, NOT_CONTINUED_HANDOFF, UNSAVED_FILES_HANDOFF, unsavedLastTurnHandoff } from "./unsaved-last-turn.fork.js";
 import { takenBackByStop } from "../person-stop-result.js";
 import { messagesKeptForTheirOwnRun } from "../heartbeat/waiting-try-person.fork.js";
 import { earlierConversationNotice, noEarlierConversation, type ConversationRecipient } from "./earlier-conversation.fork.js";
@@ -334,12 +334,12 @@ async function handoffPacket(input: {
   const hasPreviousSession = !!previous?.ids.length;
   // Fork: only for a run that may know of the conversation before. One that goes on without its last turns has none.
   let why: string | undefined;
+  const lost = missing ? null : await lastTurnWasNotSaved(db, input);
   if (hasPreviousSession) {
-    const lost = await lastTurnWasNotSaved(db, input);
     if (lost) why = unsavedLastTurnHandoff(lost);
     else if (await savedConversationWasLost(db, input)) why = SAVED_CONVERSATION_LOST_HANDOFF;
     else if (input.notContinued) why = NOT_CONTINUED_HANDOFF;
-  }
+  } else if (lost === "files") why = UNSAVED_FILES_HANDOFF;
   // Fork: the file holds an earlier session too, so whoever may not read that gets none. Asked at the open, and again when the file's text is there.
   const readable = async (runId: string) => !caller || !!(await previousSession(db, caller))?.ids.includes(runId);
   const conversation = async (recipient: ConversationRecipient) => {

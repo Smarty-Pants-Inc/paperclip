@@ -21,6 +21,9 @@ export const UNSAVED_LAST_TURN_FILES_REASON = "your last turn and its files coul
 const UNSAVED_LAST_TURN_FILES_HANDOFF = "Why this conversation is new: the last turn of the one before could not be saved, and neither could its files. The person has been told so. "
   + "The task is the same; the history below is what is left of that conversation. A file it names may be missing or older: look at what is there before you go on.";
 
+/** Fork: the files alone, for a run that may not know of the conversation before. They belong to the task, so this names no turn and no conversation. */
+export const UNSAVED_FILES_HANDOFF = "Some of this task's files could not be saved. A file that the history names may be missing or older: look at what is there before you go on.";
+
 /** What of the last turn could not be saved: the conversation, or its files as well. */
 export type UnsavedLastTurn = "conversation" | "files";
 export const unsavedLastTurnReason = (lost: UnsavedLastTurn) => lost === "files" ? UNSAVED_LAST_TURN_FILES_REASON : UNSAVED_LAST_TURN_REASON;

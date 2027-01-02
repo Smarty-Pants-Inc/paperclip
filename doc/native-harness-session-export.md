@@ -49,7 +49,9 @@ checks every run of that conversation, and the calling run as well:
 This includes earlier turns without a native session.
 If a check fails, the handoff says only that no previous session is available
 to this run, and it offers no reader. The reason for a new conversation is
-given only when the agent may be told of the earlier session. The handoff names
+given only when the agent may be told of the earlier session. The task's files
+are no part of that session: if some of them could not be saved, the handoff
+tells every run so, without naming a turn or a conversation. The handoff names
 no earlier run in any case. Access is checked again on every read, before and
 after the text is put together. No argument selects a run, agent, company or
 task.
