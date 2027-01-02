@@ -326,6 +326,9 @@ async function automaticAnswerDisposition(executor: IssueQueueDb, issue: Automat
 
   const saved = await readStandaloneQuestionResponse(executor, issue, wake, id);
   if (!saved) return null;
+  // /ask puts the question in its own comment, without a source run. Its answer
+  // is for the next turn, not an interruption of the one still at work.
+  if (issue.status === "blocked" && saved.interaction.sourceCommentId && !saved.interaction.sourceRunId) return null;
   const activeTurnId = await readActiveNativeTurn(executor, issue.companyId, run.id);
   if (!activeTurnId) return null;
   const response = await readQueuedInteractionResponse(executor as Db, issue.companyId, issue.id, wake.payload);
