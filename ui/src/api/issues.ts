@@ -49,7 +49,7 @@ import type {
   UpsertIssueWatchdog,
   UpsertIssueDocument,
 } from "@paperclipai/shared";
-import { api, ApiError, detachInflightGet, type RequestOptions } from "./client";
+import { api, ApiError, detachInflightGet, requestResponse, type RequestOptions } from "./client";
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
@@ -895,6 +895,16 @@ export const issuesApi = {
     );
   },
   deleteAttachment: (id: string) => api.delete<{ ok: true }>(`/attachments/${id}`),
+  /** Whether the viewer can open this file now. Reads one byte past the browser's cache; an empty file answers 416. */
+  attachmentExists: async (id: string) => {
+    try {
+      await requestResponse(`/attachments/${id}/content`, { headers: { Range: "bytes=0-0" }, cache: "no-store" });
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 404 || error.status === 416)) return error.status === 416;
+      throw error;
+    }
+  },
   // --- Privacy / sharing (PAP-16066) -------------------------------------
   // Enriched grants for the share sheet: implicit-by-source rows (assignment /
   // project) plus explicit grants, each carrying subjectDisplayName / avatar /

@@ -49,7 +49,6 @@ import { useLocation } from "@/lib/router";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactFileRow, ArtifactRow, ROW_ACTION_CLASS, fileRowSourceFromAttachment, fileRowSourceFromWorkProduct, subjectFromAttachment, subjectFromIssueDocument, subjectFromWorkProduct, workProductStateBadge, type ArtifactSubject } from "@/components/artifacts/v1";
 import { artifactUrl } from "@/lib/artifact-card-data";
-import { DeleteFile } from "@/components/person-delete/DeleteFileButton";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { PersonDeleteContext, type PersonDelete } from "@/context/PersonDeleteContext";
 
@@ -157,6 +156,8 @@ function MarkdownWorkProductRow({
   face?: ArtifactFace;
 }) {
   const openTextAttachment = useContext(TextAttachmentContext);
+  const askToDelete = useContext(PersonDeleteContext)?.askToDeleteFile;
+  const inMenu = Boolean(face && askToDelete);
   const [expanded, setExpanded] = useState(false);
   const [annotationPanelOpen, setAnnotationPanelOpen] = useState(false);
   const headerRef = useRef<HTMLDivElement | null>(null);
@@ -292,14 +293,14 @@ function MarkdownWorkProductRow({
                   <FileText className="h-3 w-3" />
                 </button>
               ) : null}
-              {face ? null : (
+              {inMenu ? null : (
                 <a
                   href={metadata.openPath}
                   target="_blank"
                   rel="noreferrer"
                   aria-label={`Open raw ${workProduct.title}`}
                   title="Open raw"
-                  className="shrink-0 px-1.5 py-1.5 text-muted-foreground hover:text-foreground"
+                  className={face ? ROW_ACTION_CLASS : "shrink-0 px-1.5 py-1.5 text-muted-foreground hover:text-foreground"}
                 >
                   <ExternalLink className="h-3 w-3" />
                 </a>
@@ -312,7 +313,7 @@ function MarkdownWorkProductRow({
               >
                 <Download className="h-3 w-3" />
               </a>
-              {face ? <MarkdownFileMenu metadata={metadata} filename={metadata.originalFilename ?? workProduct.title} /> : null}
+              {inMenu ? <MarkdownFileMenu metadata={metadata} filename={metadata.originalFilename ?? workProduct.title} onDelete={askToDelete!} /> : null}
             </>
   );
   return (
@@ -343,26 +344,28 @@ function MarkdownWorkProductRow({
   );
 }
 
-/** This row has more controls than the panel is wide: the rarer ones share a menu, so that the file's name keeps its place. */
-function MarkdownFileMenu({ metadata, filename }: { metadata: AttachmentArtifactWorkProductMetadata; filename: string }) {
+/** With a delete, this row has more controls than the panel is wide: the rarer ones share a menu, so that the file's name keeps its place. */
+function MarkdownFileMenu({ metadata, filename, onDelete }: {
+  metadata: AttachmentArtifactWorkProductMetadata;
+  filename: string;
+  onDelete: NonNullable<PersonDelete["askToDeleteFile"]>;
+}) {
   return (
-    <DeleteFile attachmentId={metadata.attachmentId} filename={filename}>
-      {(ask) => (
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button type="button" className={ROW_ACTION_CLASS} aria-label={`More actions for ${filename}`} title="More actions">
-              <MoreHorizontal className="h-3 w-3" aria-hidden="true" />
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem asChild>
-              <a href={metadata.openPath} target="_blank" rel="noreferrer"><ExternalLink aria-hidden="true" />Open raw</a>
-            </DropdownMenuItem>
-            {ask ? <DropdownMenuItem variant="destructive" onSelect={ask}><Trash2 aria-hidden="true" />Delete file</DropdownMenuItem> : null}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      )}
-    </DeleteFile>
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button type="button" className={ROW_ACTION_CLASS} aria-label={`More actions for ${filename}`} title="More actions">
+          <MoreHorizontal className="h-3 w-3" aria-hidden="true" />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem asChild>
+          <a href={metadata.openPath} target="_blank" rel="noreferrer"><ExternalLink aria-hidden="true" />Open raw</a>
+        </DropdownMenuItem>
+        <DropdownMenuItem variant="destructive" onSelect={() => onDelete({ attachmentId: metadata.attachmentId, filename })}>
+          <Trash2 aria-hidden="true" />Delete file
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -465,10 +468,6 @@ export function IssuePropertiesArtifactsTab({
   uploadState,
 }: IssuePropertiesArtifactsTabProps) {
   const { enabled: v1 } = useArtifactsV1Enabled();
-  const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
-  const mayDelete = Boolean(session?.user?.id) && !issue.conversationAgentId;
-  const personDelete = useMemo<PersonDelete>(
-    () => ({ issueId: issue.id, deleteMessage: null, canDeleteFiles: mayDelete, filesReadAt: 0 }), [issue.id, mayDelete]);
   const documentAuthoring = documentEditor !== undefined;
   const {
     data: attachments,
@@ -661,7 +660,7 @@ export function IssuePropertiesArtifactsTab({
     // Artifacts V1: one flat list, newest first, no run sections; each item is a V1 row.
     const rows = [...allRows].sort((a, b) => b.date.getTime() - a.date.getTime());
     return withUploads(
-      <PersonDeleteContext.Provider value={personDelete}><div className="@container flex flex-col gap-3 py-2">
+      <div className="@container flex flex-col gap-3 py-2">
         {feedback}
         <ul data-testid="artifacts-v1-list" className="flex flex-col gap-(--artifact-row-gap)">
           {rows.map((row) => {
@@ -727,7 +726,7 @@ export function IssuePropertiesArtifactsTab({
             );
           })}
         </ul>
-      </div></PersonDeleteContext.Provider>,
+      </div>,
     );
   }
 

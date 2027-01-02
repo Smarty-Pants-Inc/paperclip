@@ -27,31 +27,33 @@ async function runsOnTask(issueId: string) {
  * Deletes a whole task after one question. A run that loses its task while it works never ends, so the yes first presses the
  * page's ordinary Stop (`stopRun` settles when that run is over) and deletes only then. A refusal at any point leaves the task.
  */
-export function useDeleteTask({ issue, pageRef, stopRun, onDeleted }: {
-  issue: Pick<Issue, "id" | "companyId"> | null | undefined;
+export function useDeleteTask({ issue, pageRef, stopRun, onDeleted, onUnseenFailure }: {
+  issue: Pick<Issue, "id"> | null | undefined;
   /** The task in the page's address. Leaving it takes the yes back, as Cancel does. */
   pageRef: string | undefined;
   stopRun: (runId: string) => Promise<unknown>;
   /** `here`: the person still looks at the task that is gone. */
   onDeleted: (here: boolean) => void;
+  /** The person has left the task after the delete was sent, and the delete failed. */
+  onUnseenFailure: (title: string, body: string) => void;
 }) {
   const client = useQueryClient();
-  const [asked, setAsked] = useState<{ id: string; companyId: string } | null>(null);
+  const [asked, setAsked] = useState<{ id: string } | null>(null);
   const [step, setStep] = useState<"checking" | "stopping" | "deleting" | null>(null);
   const [error, setError] = useState<string | null>(null);
   // A Cancel while the agent stops takes the yes back: the wait may go on, the delete does not follow.
   const yes = useRef<object | null>(null);
 
+  // The task lists leave hidden subtasks out. The preview of a pause names every task below this one, and pauses nothing.
   const subtasks = useQuery({
-    queryKey: [...queryKeys.issues.listByParent(asked?.companyId ?? "pending", asked?.id ?? "pending"), "delete-question"],
-    queryFn: ({ signal }) => issuesApi.listAll(asked!.companyId,
-      { parentId: asked!.id, includeRoutineExecutions: true, includeAgentCreatedTasks: true }, { signal, cache: "no-store" }),
+    queryKey: ["issues", "delete-question-subtasks", asked?.id ?? "pending"],
+    queryFn: async () => (await issuesApi.previewTreeControl(asked!.id, { mode: "pause" })).issues.filter((task) => task.parentId === asked!.id).length,
     enabled: asked !== null,
     staleTime: 0,
     gcTime: 0,
   });
   const subtasksView = useQueryView(subtasks);
-  const count = subtasks.data?.length;
+  const count = subtasks.data;
 
   const cancel = useCallback(() => { yes.current = null; setAsked(null); setStep(null); setError(null); }, []);
   useEffect(() => cancel, [cancel, pageRef]);
@@ -59,6 +61,7 @@ export function useDeleteTask({ issue, pageRef, stopRun, onDeleted }: {
     const own = yes.current = {};
     setError(null);
     setStep("checking");
+    let sent = false;
     try {
       for (let stops = 0; ; stops++) {
         const runs = await runsOnTask(task.id);
@@ -69,9 +72,13 @@ export function useDeleteTask({ issue, pageRef, stopRun, onDeleted }: {
         await Promise.all(runs.map(stopRun));
       }
       setStep("deleting");
+      sent = true;
       await issuesApi.remove(task.id);
     } catch (refusal) {
-      if (yes.current !== own) return;
+      if (yes.current !== own) {
+        if (sent) onUnseenFailure("Couldn’t delete the task", describeError(refusal).body);
+        return;
+      }
       setStep(null);
       setError(describeError(refusal).body);
       return;
@@ -82,7 +89,7 @@ export function useDeleteTask({ issue, pageRef, stopRun, onDeleted }: {
   };
 
   return {
-    ask: () => { if (issue) { setError(null); setAsked({ id: issue.id, companyId: issue.companyId }); } },
+    ask: () => { if (issue) { setError(null); setAsked({ id: issue.id }); } },
     /** From the delete call on, a read of this task may say "not found" before the answer is here. */
     deleting: step === "deleting",
     question: (

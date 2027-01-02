@@ -71,6 +71,7 @@ import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromN
 import { EmailThreadProvider } from "../components/EmailMessageCard";
 import { TaskTranscriptAgents } from "../components/task-chat/TaskChatBubble";
 import { PersonDeleteContext, type PersonDelete } from "../context/PersonDeleteContext";
+import { useDeleteFile } from "../components/person-delete/useDeleteFile";
 import { useDeleteTask } from "../components/person-delete/useDeleteTask";
 const LazyEmailTaskActivity = lazy(() =>
   import("../components/EmailTaskActivity").then((m) => ({
@@ -6171,6 +6172,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       invalidateIssueCollections();
       if (here) navigate("/issues/all", { replace: true });
     },
+    onUnseenFailure: (title, body) => pushToast({ title, body, tone: "error" }),
+  });
+  const deleteFile = useDeleteFile({
+    issueId: issue?.id,
+    pageRef: issueId,
+    onUnseenFailure: (title, body) => pushToast({ title, body, tone: "error" }),
   });
   const cancelTask = useTaskCancellation();
   const stopAndFinalizeRun = useMutation({
@@ -7245,9 +7252,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     invalidateIssueDocumentAnnotationState();
   }, [issueId, upsertCommentInCache, removeCommentFromCache, clearCommentHashIfCurrent, invalidateIssueDetail,
     invalidateIssueThreadLazily, invalidateIssueCollections, invalidateIssueDocumentAnnotationState]);
+  const askToDeleteFile = mayDelete ? deleteFile.ask : null;
   const personDelete = useMemo<PersonDelete>(() => ({
-    issueId: issue?.id ?? "", deleteMessage: mayDelete ? deleteOwnComment : null, canDeleteFiles: mayDelete, filesReadAt: attachmentsReadAt,
-  }), [issue?.id, mayDelete, deleteOwnComment, attachmentsReadAt]);
+    deleteMessage: mayDelete ? deleteOwnComment : null, askToDeleteFile, filesReadAt: attachmentsReadAt,
+  }), [mayDelete, deleteOwnComment, askToDeleteFile, attachmentsReadAt]);
+  // The panel beside the page shows files only. It is drawn outside this page, so it gets its own copy.
+  const panelDelete = useMemo<PersonDelete>(() => ({ deleteMessage: null, askToDeleteFile, filesReadAt: 0 }), [askToDeleteFile]);
   const deleteComment = useMutation({
     mutationFn: ({ commentId }: { commentId: string }) => deleteOwnComment(commentId),
     onSuccess: () => {
@@ -7915,7 +7925,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     };
     if (taskChatShellEnabled) {
       openPanel(
-        <IssueGalleryContext.Provider value={openIssueGallery}>
+        <IssueGalleryContext.Provider value={openIssueGallery}><PersonDeleteContext.Provider value={panelDelete}>
           <Suspense fallback={null}>
           <LazyTaskSidePanel
             documentEditor={taskDocumentEditor}
@@ -7945,7 +7955,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             onArtifactsOpened={handleArtifactsOpened}
           />
           </Suspense>
-        </IssueGalleryContext.Provider>,
+        </PersonDeleteContext.Provider></IssueGalleryContext.Provider>,
         { contentMode: "full-bleed" },
       );
     } else {
@@ -7973,6 +7983,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     handleBrowserOpened,
     closePanel,
     openIssueGallery,
+    panelDelete,
     handleIssuePropertiesUpdate,
     focusExecutionStageDecision,
     issuePanelKey,
@@ -11110,6 +11121,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           ) : null}
           <ScrollToBottom />
           {deleteTask.question}
+          {deleteFile.question}
         </div>
       </PersonDeleteContext.Provider></IssueGalleryContext.Provider></TextAttachmentContext.Provider></TaskRecordPanelContext.Provider></TaskPanelPeekContext.Provider>
       </AgentChatReadProvider>

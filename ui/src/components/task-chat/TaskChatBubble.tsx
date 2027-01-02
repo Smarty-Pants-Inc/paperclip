@@ -23,6 +23,7 @@ import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { PersonDeleteContext } from "@/context/PersonDeleteContext";
 import { DeleteFileButton } from "@/components/person-delete/DeleteFileButton";
 import { DeleteMessageButton } from "@/components/person-delete/DeleteMessageButton";
+import { UnlistedFiles } from "@/components/person-delete/UnlistedFiles";
 import { agentRouteRef, cn } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
@@ -354,22 +355,20 @@ function TaskChatBubbleContent({
     const id = ref.id ?? attachmentIdFromUrl(ref.url);
     return !(item.author === "agent" && item.sourceRunId && id && runFileCards.get(id) === item.sourceRunId);
   };
-  // A person's message names its files in its text, so the text still names one that was deleted since. The task's list tells.
+  // A person's message names its files in its text. One that a later list of the task's files lacks was deleted, or is another task's.
   const listedLater = isHuman && !item.optimistic && Boolean(item.createdAtIso) && (personDelete?.filesReadAt ?? 0) > Date.parse(item.createdAtIso!);
-  const wasDeleted = (ref: AttachmentRef) => listedLater && !ref.id && ref.url.startsWith("/api/attachments/");
-  const deletedFileCount = uniqueAttachmentRefs([...hydratedEmbeddedRefs, ...hydratedLinkedRefs]).filter(wasDeleted).length;
-  const shown = (ref: AttachmentRef) => notRunFileCard(ref) && !wasDeleted(ref);
+  const isUnlisted = (ref: AttachmentRef) => listedLater && !ref.id && ref.url.startsWith("/api/attachments/");
   const imageRefs = uniqueAttachmentRefs([
     ...hydratedEmbeddedRefs,
     ...hydratedLinkedRefs.filter(isImageAttachment),
     ...boundAttachmentRefs.filter(isImageAttachment),
-  ]).filter(shown);
+  ]).filter(notRunFileCard);
   const attachmentRefs = uniqueAttachmentRefs([
     ...hydratedLinkedRefs.filter((ref) => !isImageAttachment(ref)),
     ...boundAttachmentRefs.filter((ref) => !isImageAttachment(ref)),
-  ]).filter(shown);
+  ]).filter(notRunFileCard);
   // Only a file of this task, so never one that a message merely links to.
-  const fileActions = (ref: AttachmentRef) => personDelete?.canDeleteFiles && ref.id && attachments.some((attachment) => attachment.id === ref.id)
+  const fileActions = (ref: AttachmentRef) => personDelete?.askToDeleteFile && ref.id && attachments.some((attachment) => attachment.id === ref.id)
     ? <DeleteFileButton attachmentId={ref.id} filename={ref.name}
       className={cn(ROW_ACTION_CLASS, "transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/file:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100")} /> : undefined;
   const mediaRefs = [...imageRefs, ...attachmentRefs.filter((ref) => isVideoLikeOutput(ref.contentType, ref.name))];
@@ -383,6 +382,17 @@ function TaskChatBubbleContent({
     lightboxSrc === null
       ? -1
       : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
+  const fileRefs = [...imageRefs, ...attachmentRefs];
+  const unlistedRefs = new Map(fileRefs.filter(isUnlisted).map((ref) => [attachmentIdFromUrl(ref.url)!, ref]));
+  const fileRow = (ref: AttachmentRef) => {
+    const picture = isImageAttachment(ref) || isVideoLikeOutput(ref.contentType, ref.name);
+    const textTab = Boolean(openText && ref.id && isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }));
+    const own = { subject: subjectFromAttachmentRef(ref), trailing: fileActions(ref), className: "group/file", style: inlineRowStyle };
+    if (picture) return <ArtifactRow key={ref.url} {...own} onClick={() => openImage(ref.url)} />;
+    // A text file keeps its link (modifier clicks, copying the address) while a plain click opens the text tab.
+    if (textTab) return <ArtifactRow key={ref.url} {...own} href={ref.openPath ?? ref.url} external onClick={() => openText?.(ref.id!, ref.name)} />;
+    return <ArtifactRow key={ref.url} {...own} href={ref.openPath ?? ref.url} external />;
+  };
   if (currentRunId && (!item.sourceRunId || item.sourceRunId === currentRunId) && item.author === "agent" &&
       !bodyText.trim() && imageRefs.length === 0 && attachmentRefs.length === 0 && !beforeTurn) return null;
   return (
@@ -607,27 +617,16 @@ function TaskChatBubbleContent({
           {footerLine}
         </span>
       ) : null}
-      {artifactsV1 && imageRefs.length + attachmentRefs.length > 0 ? (
+      {artifactsV1 && fileRefs.length > 0 ? (
         // Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): the files a message produced hang under its
         // footer, 12px below, as rows inline at equal widths, wrapping past three. Pictures and video open the
         // gallery, text opens a text tab when the panel offers one, anything else opens in a new tab.
         <div className="w-full pt-2" data-testid="task-chat-bubble-artifacts-v1">
           <ArtifactRowGroup>
-            {[...imageRefs, ...attachmentRefs].map((ref) => {
-              const subject = subjectFromAttachmentRef(ref);
-              const picture = isImageAttachment(ref) || isVideoLikeOutput(ref.contentType, ref.name);
-              const textTab = Boolean(openText && ref.id && isTextAttachment({ contentType: ref.contentType ?? "", originalFilename: ref.name }));
-              const own = { subject, trailing: fileActions(ref), className: "group/file", style: inlineRowStyle };
-              if (picture) return <ArtifactRow key={ref.url} {...own} onClick={() => openImage(ref.url)} />;
-              // A text file keeps its link (modifier clicks, copying the address) while a plain click opens the text tab.
-              if (textTab) return <ArtifactRow key={ref.url} {...own} href={ref.openPath ?? ref.url} external onClick={() => openText?.(ref.id!, ref.name)} />;
-              return <ArtifactRow key={ref.url} {...own} href={ref.openPath ?? ref.url} external />;
-            })}
+            {fileRefs.filter((ref) => !isUnlisted(ref)).map(fileRow)}
+            {unlistedRefs.size > 0 ? <UnlistedFiles attachmentIds={[...unlistedRefs.keys()]} row={(id) => fileRow(unlistedRefs.get(id)!)} /> : null}
           </ArtifactRowGroup>
         </div>
-      ) : null}
-      {deletedFileCount > 0 ? (
-        <span className="px-1 text-xs text-muted-foreground">{deletedFileCount === 1 ? "1 file is" : `${deletedFileCount} files are`} no longer on this task.</span>
       ) : null}
       {/* Unmoved answers finish after every image, file and verification caveat. */}
       {footer !== undefined && (isHuman || !bodyText.length || !answerTarget) ? <>{seenCard}{footer}</> : null}

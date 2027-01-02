@@ -238,7 +238,7 @@ for (const [form, viewport] of FORMS) {
         await question(page).getByRole("button", { name: "Delete file" }).click();
         await expect(question(page)).toHaveCount(0);
         await expect(page.getByText("soup.txt")).toHaveCount(0);
-        await expect(page.getByText("1 file is no longer on this task.")).toBeVisible();
+        await expect(page.getByText("1 file is no longer available.")).toBeVisible();
         expect(await names()).toEqual(["bread.txt"]);
 
         // An agent's delivered file stands under Artifacts, with a card of its own.
@@ -262,8 +262,46 @@ for (const [form, viewport] of FORMS) {
         expect(await names()).toEqual([]);
         await page.reload();
         await expect(page.getByText("Two recipes.")).toBeVisible({ timeout: 30_000 });
-        await expect(page.getByText("2 files are no longer on this task.")).toBeVisible();
+        await expect(page.getByText("2 files are no longer available.")).toBeVisible();
         await expect(page.getByText(/soup\.txt|bread\.txt|menu\.md|The menu/)).toHaveCount(0);
+      } finally {
+        await f.restore();
+      }
+    });
+
+    test("a file's delete that breaks off says what is left, and can be tried again", async ({ page, request }, testInfo) => {
+      const f = await setup(request);
+      try {
+        const task = await newTask(request, f, "Print the programme");
+        const file = await attach(request, f, task, "programme.md", "text/markdown");
+        const card = await json(await request.post(`/api/issues/${task.id}/work-products`, { data: { type: "artifact", provider: "paperclip", title: "The programme", status: "active",
+          metadata: { attachmentId: file.id, contentType: "text/markdown", byteSize: file.byteSize, contentPath: file.contentPath, originalFilename: "programme.md" } } }));
+        await open(page, f, task);
+        const list = await openArtifacts(page, form === "phone");
+        // The connection breaks once at each of the two steps: at the file itself, and then at its card.
+        const breaks = async (path: string) => page.route(`**${path}`, (route) =>
+          route.request().method() === "DELETE" ? route.abort("connectionreset") : route.fallback());
+        const remove = () => question(page).getByRole("button", { name: "Delete file" }).click();
+        await breaks(`/api/attachments/${file.id}`);
+        await list.getByRole("button", { name: "More actions for programme.md" }).click();
+        await page.getByRole("menuitem", { name: "Delete file" }).click();
+        await remove();
+        await expect(question(page).getByRole("alert")).toContainText("The file is still on this task.");
+        await shot(page, testInfo, `file-broke-off-${form}`);
+        expect((await request.get(`/api/attachments/${file.id}/content`)).status()).toBe(200);
+        expect((await json(await request.get(`/api/issues/${task.id}/work-products`))).map((row: any) => row.id), "its card is untouched").toEqual([card.id]);
+
+        await page.unroute(`**/api/attachments/${file.id}`);
+        await breaks(`/api/work-products/${card.id}`);
+        await remove();
+        await expect(question(page).getByRole("alert")).toContainText("The file is gone, but its card is still here.");
+        expect((await request.get(`/api/attachments/${file.id}/content`)).status()).toBe(404);
+
+        await page.unroute(`**/api/work-products/${card.id}`);
+        await remove();
+        await expect(question(page)).toHaveCount(0);
+        await expect(page.getByText("programme.md")).toHaveCount(0);
+        expect(await json(await request.get(`/api/issues/${task.id}/work-products`))).toEqual([]);
       } finally {
         await f.restore();
       }
@@ -333,6 +371,42 @@ test("a run that waits for its next try is withdrawn before its task is deleted"
     } finally {
       await sql.end();
     }
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a message keeps its link to another task's file, without a delete, until that file is gone", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const other = await newTask(request, f, "Cook the soup");
+    const file = await attach(request, f, other, "recipe.txt");
+    const task = await newTask(request, f, "Set the table");
+    await json(await request.post(`/api/issues/${task.id}/comments`, { data: { body: `The recipe is here.\n\n[recipe.txt](/api/attachments/${file.id}/content)` } }));
+    await open(page, f, task);
+    const link = page.getByRole("link", { name: "Open recipe.txt" });
+    await expect(link).toHaveAttribute("href", `/api/attachments/${file.id}/content`);
+    await expect(page.getByRole("button", { name: "Delete recipe.txt" })).toHaveCount(0);
+    await expect(page.getByText("no longer available")).toHaveCount(0);
+    await json(await request.delete(`/api/attachments/${file.id}`));
+    await page.reload();
+    await expect(page.getByText("1 file is no longer available.")).toBeVisible({ timeout: 30_000 });
+    await expect(link).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
+test("the question about a task counts a hidden subtask, too", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const task = await newTask(request, f, "Light the lamps");
+    const child = await newTask(request, f, "Buy the oil", { parentId: task.id });
+    await json(await request.patch(`/api/issues/${child.id}`, { data: { hiddenAt: new Date().toISOString() } }));
+    await open(page, f, task);
+    await askToDeleteTask(page);
+    await expect(question(page).getByRole("button", { name: "Delete task" })).toBeEnabled();
+    await expect(question(page)).toContainText("Its subtask stays, as a task of its own.");
   } finally {
     await f.restore();
   }
