@@ -84,6 +84,8 @@ export type PreloadedReviewAttentionIssue = SelectedReviewIssue & {
 };
 
 export type ListReviewAttentionOptions = {
+  /** Receipts waiting on the same refusal are not independent review paths. */
+  heldWakeIds?: ReadonlySet<string>;
   readExternalReviewWaits?: ExternalReviewWaitReader;
   traceSubPhase?: AttentionReviewLivenessTracer;
   /**
@@ -562,10 +564,13 @@ export async function listIssueReviewAttentionMap(
               reviewIdSet.has(row.issueId),
           )
         : bundle.activeRuns;
-    const resolvedActiveWakes =
-      preloaded?.activeWakes !== undefined
-        ? preloaded.activeWakes.filter((row) => row.companyId === companyId)
-        : bundle.activeWakes;
+    const activeWakes = preloaded?.activeWakes !== undefined
+      ? preloaded.activeWakes.filter((row) => row.companyId === companyId)
+      : bundle.activeWakes;
+    const { heldWakeIds } = options;
+    const resolvedActiveWakes = heldWakeIds?.size
+      ? activeWakes.filter(wake => !heldWakeIds.has(wake.id))
+      : activeWakes;
 
     const lateExternalWaitsPromise =
       earlyWaits !== null

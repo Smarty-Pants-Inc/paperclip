@@ -7,7 +7,7 @@ import express from "express";
 import request from "supertest";
 import { describe, expect, it as vitestIt, vi } from "vitest";
 import { inParts } from "./helpers/test-parts.fork.js";
-import { activityLog, agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
+import { activityLog, agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, authUsers, budgetPolicies, budgetRunAttempts, chatConversations, chatEndpoints, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { patchInstanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -34,8 +34,8 @@ const FLAGGED = "This content was flagged for possible cybersecurity risk. If th
 const DECLINED = "Provider declined this request.";
 /** A Claude model's refusal as our driver passes it on: its own words, no category, no answering model. */
 const SAFEGUARDS = "Cyber safeguards flagged this message. If this is legitimate security work, you can apply for the Cyber Verification Program: https://support.claude.com/en/articles/14604842-cyber-verification-program.";
-const SOL = "gateway/gpt-6.1-sol", FABLE = "gateway/claude-fable-5-2", OPUS = "gateway/claude-opus-5-5", ASTRA = "gateway/gpt-6.3-astra", SONNET = "gateway/claude-sonnet-5-5";
-const LIST = [{ from: SOL, to: OPUS, effort: "high" }, { from: FABLE, to: SOL, effort: "high" }, { from: OPUS, to: ASTRA, effort: "high" }] as const;
+const SOL = "gateway/gpt-6.1-sol", FIRST_CLAUDE = "gateway/claude-sonnet-5-6", OPUS = "gateway/claude-opus-5-5", SECOND_GPT = "gateway/gpt-6.2-sol", SONNET = "gateway/claude-sonnet-5-5";
+const LIST = [{ from: SOL, to: OPUS, effort: "high" }, { from: FIRST_CLAUDE, to: SOL, effort: "high" }, { from: OPUS, to: SECOND_GPT, effort: "high" }] as const;
 type Entries = NonNullable<Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getGeneral"]>>["modelAfterRefusal"]>[string];
 
 const it = inParts(vitestIt, 2);
@@ -77,9 +77,24 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     expect(decision!.reasonCode).toBe("provider_policy_refusal");
     expect(await taskInterruptionPresentation(t.db, held)).toMatchObject({ canRetry: false });
   };
+  it("masks sensitive refusal text on the run, task, card and page", async () => {
+    const t = await begin(OPUS, [], []);
+    const marker = randomUUID();
+    refusing(t, [OPUS], `Authorization: Bearer ${marker}`);
+    const { row } = await t.run();
+    const held = await task(t), page = await taskInterruptionPresentation(t.db, held);
+    const notices = await cards(t);
+    expect(notices).toContain(held.unblockDescriptor?.action);
+    expect(notices.some(text => text.includes(marker))).toBe(false);
+    for (const text of [row.resultJson?.afterRefusal, held.unblockDescriptor?.action, page?.providerFailure?.message]) {
+      expect(text).toContain("Claude Opus 5.5 refused");
+      expect(String(text).includes(marker)).toBe(false);
+    }
+  }, 120_000);
+
   const CALLS = ["send_the_letter", "publish_the_branch"];
 
-  describe("OpenAI's flag: at once on the next model, and without an entry once more on the same one", () => {
+  describe("OpenAI's flag: at once on the next model, and without an entry held at once", () => {
     it("also after finished tool calls: neither call is made again, and the next model is told what was done", async () => {
       const t = await begin(SOL, [SOL]);
       t.gate.calls = CALLS;
@@ -91,20 +106,15 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const told = t.turns.at(-1)!.message;
       expect(told).toContain("send_the_letter (completed), publish_the_branch (completed)");
       expect(told.split("send_the_letter")).toHaveLength(2);
-      expect(await lines(t)).toEqual(["OpenAI refused this text. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
+      expect(await lines(t)).toEqual(["gpt-6.1-sol refused this turn. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
       expect((await task(t)).status).not.toBe("blocked");
     }, 120_000);
 
-    it("in a row without an entry: the first after some work, the second before any", async () => {
-      const t = await begin(SOL, [SOL], [{ from: OPUS, to: ASTRA }]);
-      let refused = 0;
-      t.gate.refuses = launch => {
-        if (model(launch) !== SOL) return null;
-        t.gate.speaksFirst = refused++ === 0 ? "I looked at the files." : undefined;
-        return FLAGGED;
-      };
+    it("without an entry, after some work: held at once, and the same model is not asked again", async () => {
+      const t = await begin(SOL, [SOL], [{ from: OPUS, to: SECOND_GPT }]);
+      t.gate.speaksFirst = "I looked at the files.";
       await t.run();
-      await expectHeld(t, [SOL, SOL, SOL], /refused the task's text/);
+      await expectHeld(t, [SOL, SOL], /refused the task's text/);
       await expectOneConversation(t);
     }, 120_000);
 
@@ -116,10 +126,10 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.run();
       expect((await t.runs()).find(run => run.status === "failed")!.resultJson?.providerFailure).toMatchObject({ message: FLAGGED, category: "invalid_request",
         providerCode: "provider_policy_refusal", retryability: "requires_action" });
-      if (!entries.length) return expectHeld(t, [SOL, SOL], /flagged for possible cybersecurity risk|refused this work/);
+      if (!entries.length) return expectHeld(t, [SOL, SOL], /flagged for possible cybersecurity risk|refused the task's text/);
       expect(models(t)).toEqual([SOL, SOL, OPUS]);
       await expectOneConversation(t);
-      expect(await lines(t)).toEqual(["OpenAI refused this text. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
+      expect(await lines(t)).toEqual(["gpt-6.1-sol refused this turn. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
     }, 120_000);
 
     it.each([["another error of the provider", "500 The server had an error while processing your request."],
@@ -144,28 +154,28 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.run();
       expect(models(t)).toEqual([SOL, SOL, OPUS]);
       await expectOneConversation(t);
-      expect(await lines(t)).toEqual(["OpenAI refused this text. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
+      expect(await lines(t)).toEqual(["gpt-6.1-sol refused this turn. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
     }, 120_000);
 
-    it.each([["nothing is listed for it", [{ from: OPUS, to: ASTRA }]], ["the listed model may not be used", [{ from: SOL, to: "elsewhere/claude-opus-5-5" }]]] as const)(
+    it.each([["nothing is listed for it", [{ from: OPUS, to: SECOND_GPT }]], ["the listed model may not be used", [{ from: SOL, to: "elsewhere/claude-opus-5-5" }]]] as const)(
       "the first flag before any work, and %s: held at once, and not asked again", async (_name, entries) => {
         const t = await begin(SOL, [SOL], entries);
         await t.run();
-        await expectHeld(t, [SOL, SOL], /^gpt-6\.1-sol refused the task's text \("This content was flagged .*The company's list names .*Change the text and start a fresh session/);
+        await expectHeld(t, [SOL, SOL], /^gpt-6\.1-sol refused the task's text \("This content was flagged .*The company's list names .*Choose another model for this task/);
         expect(await lines(t)).toEqual([]);
       }, 120_000);
 
-    it.each([["an empty list", []], ["a list that names only who reviews", { models: [], reviewers: { taskLabel: { key: "work", value: "review" } } }]] as const)("the first flag before any work, and %s: held at once, as before", async (_name, entries) => {
+    it.each([["an empty list", []], ["a list that names only who reviews", { models: [], reviewers: { taskLabel: { key: "work", value: "review" } } }]] as const)("the first flag before any work, and %s: held at once", async (_name, entries) => {
       const t = await begin(SOL, [SOL], entries as unknown as []);
       await t.run();
-      await expectHeld(t, [SOL, SOL], /^The AI provider refused this work\. Write on the task what to change, or choose another model/);
+      await expectHeld(t, [SOL, SOL], /^gpt-6\.1-sol refused the task's text \("This content was flagged .*"\)\. Choose another model for this task/);
     }, 120_000);
   });
 
   describe("Claude's refusal: at the first one on the next model", () => {
-    it.each([[OPUS, ASTRA, "Claude Opus 5.5 refused this turn. The work goes on with gpt-6.3-astra. The whole conversation goes along.", false],
-      [OPUS, ASTRA, "Claude Opus 5.5 refused this turn. The work goes on with gpt-6.3-astra. The whole conversation goes along.", true],
-      [FABLE, SOL, /^.*[Ff]able.* refused this turn\. The work goes on with gpt-6\.1-sol\. The whole conversation goes along\.$/, true]] as const)("%s goes to %s (%s; after work: %s)", async (from, to, line, worked) => {
+    it.each([[OPUS, SECOND_GPT, "Claude Opus 5.5 refused this turn. The work goes on with gpt-6.2-sol. The whole conversation goes along.", false],
+      [OPUS, SECOND_GPT, "Claude Opus 5.5 refused this turn. The work goes on with gpt-6.2-sol. The whole conversation goes along.", true],
+      [FIRST_CLAUDE, SOL, /^Claude Sonnet 5\.6 refused this turn\. The work goes on with gpt-6\.1-sol\. The whole conversation goes along\.$/, true]] as const)("%s goes to %s (%s; after work: %s)", async (from, to, line, worked) => {
       const t = await begin(from, [from]);
       if (worked) { t.gate.calls = CALLS; t.gate.speaksFirst = "Both are out."; }
       await t.run();
@@ -184,7 +194,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       t.gate.speaksFirst = "I begin.";
       refusing(t, [OPUS]);
       await t.run();
-      expect(models(t)).toEqual([OPUS, ASTRA]);
+      expect(models(t)).toEqual([OPUS, SECOND_GPT]);
       await expectOneConversation(t);
     }, 120_000);
 
@@ -192,13 +202,13 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const t = await begin(SONNET, [SONNET]);
       t.gate.speaksFirst = "I begin.";
       await t.run();
-      await expectHeld(t, [SONNET, SONNET], /^Claude Sonnet 5\.5 refused the task's text .*names no model after it.*Change the text and start a fresh session, or give the work to another agent/);
+      await expectHeld(t, [SONNET, SONNET], /^Claude Sonnet 5\.5 refused the task's text .*names no model after it.*Choose another model for this task, or an agent on another model, then write again to go on/);
     }, 120_000);
 
     it("a next model that the agent's AI connection does not list: the hold at once, with that reason", async () => {
       const t = await begin(OPUS, [OPUS]);
       const gateway = createServer((_req, res) => { res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ data: [{ id: OPUS }, { id: FABLE }] })); });
+        res.end(JSON.stringify({ data: [{ id: OPUS }, { id: FIRST_CLAUDE }] })); });
       await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve));
       cleanups.push(async () => { gateway.closeAllConnections(); await new Promise(resolve => gateway.close(resolve)); });
       const connection = await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "anthropic", method: "api_key", ownership: "personal",
@@ -210,11 +220,13 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const warn = vi.spyOn(logger, "warn");
       cleanups.push(async () => { warn.mockRestore(); });
       await t.run();
-      await expectHeld(t, [OPUS, OPUS], /gpt-6\.3-astra.*was not used: the agent's AI connection does not offer it/);
+      await expectHeld(t, [OPUS, OPUS], /gpt-6\.2-sol.*was not used: the agent's AI connection doesn't offer that model/);
       // The log names the error by its class and code. Its message can hold a provider's own words.
       const [fields] = warn.mock.calls.find(([, words]) => String(words).startsWith("The listed model after a refusal is not used"))! as unknown as [Record<string, unknown>];
-      expect(Object.keys(fields).sort()).toEqual(["agentId", "effort", "errorClass", "errorCode", "errorStatus", "from", "issueId", "runId", "to", "why"]);
-      expect(fields).toMatchObject({ to: ASTRA, why: "the agent's AI connection does not offer it", errorClass: "HttpError" });
+      // It names the entry by its place in the list: the names in the list are the company's own.
+      expect(Object.keys(fields).sort()).toEqual(["agentId", "effort", "entry", "errorClass", "errorCode", "errorStatus", "issueId", "runId", "why"]);
+      expect(fields).toMatchObject({ entry: LIST.findIndex(entry => entry.from === OPUS) + 1, why: "the agent's AI connection doesn't offer that model", errorClass: "HttpError" });
+      expect(JSON.stringify(warn.mock.calls.filter(([, words]) => String(words).startsWith("The listed model")))).not.toMatch(/gpt-6|claude-/);
     }, 120_000);
 
     it("a refusal that another model does not help (reasoning_extraction) never changes the model", async () => {
@@ -222,7 +234,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       refusing(t, [OPUS], { words: DECLINED, category: "reasoning_extraction" });
       t.gate.speaksFirst = "I begin.";
       await t.run();
-      await expectHeld(t, [OPUS, OPUS], /^Claude Opus 5\.5 refused the task's text .*other words, not another model/);
+      await expectHeld(t, [OPUS, OPUS], /^Claude Opus 5\.5 refused the task's text .*other words, not another model\. Make a new task and write it differently\.$/);
       expect(await choice(t)).toBeNull();
     }, 120_000);
 
@@ -231,7 +243,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       t.gate.refuses = launch => model(launch) === SOL ? { words: DECLINED, category: "reasoning_extraction" } : null;
       t.gate.speaksFirst = speaksFirst;
       await t.run();
-      await expectHeld(t, [SOL, SOL], /^gpt-6\.1-sol refused the task's text .*other words, not another model/);
+      await expectHeld(t, [SOL, SOL], /^gpt-6\.1-sol refused the task's text .*other words, not another model\. Make a new task and write it differently\.$/);
       expect(await choice(t)).toBeNull();
     }, 120_000);
 
@@ -239,34 +251,34 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const t = await begin(OPUS, []);
       refusing(t, [OPUS], { words: DECLINED, category: "cyber" });
       await t.run();
-      expect(models(t)).toEqual([OPUS, OPUS, ASTRA]);
+      expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT]);
     }, 120_000);
 
-    it("with an empty list everything stays as it was", async () => {
+    it("with an empty list no model changes, and the hold says who declined", async () => {
       const t = await begin(OPUS, [OPUS], []);
       await t.run();
       expect(models(t)).toEqual([OPUS, OPUS]);
-      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/^The AI provider refused this work\. Write on the task what to change, or choose another model/) } });
+      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/^Claude Opus 5\.5 refused the task's text \("Provider declined this request\."\)\. Choose another model/) } });
     }, 120_000);
   });
 
-  it.each([[SOL, OPUS, [SOL, SOL, OPUS]], [FABLE, SOL, [FABLE, FABLE, SOL]]] as const)(
+  it.each([[SOL, OPUS, [SOL, SOL, OPUS]], [FIRST_CLAUDE, SOL, [FIRST_CLAUDE, FIRST_CLAUDE, SOL]]] as const)(
     "the second model refuses too, after work (%s, then %s): one hold that names both, no third model and no Retry", async (from, to, turns) => {
       const t = await begin(from, [from, to]);
       t.gate.speaksFirst = "I begin.";
       await t.run();
       expect((await t.db.select().from(statusDecisions).where(eq(statusDecisions.issueId, t.issueId))).filter(row => row.toStatus === "blocked")).toHaveLength(1);
-      await expectHeld(t, [...turns], /(?:Claude Opus 5\.5|gpt-6\.1-sol) refused it too.*Change the text and start a fresh session, or give the work to another agent/);
-      expect((await task(t)).unblockDescriptor!.action).toMatch(from === SOL ? /gpt-6\.1-sol/ : /[Ff]able/);
+      await expectHeld(t, [...turns], /(?:Claude Opus 5\.5|gpt-6\.1-sol) refused it too.*Choose another model for this task, then write again to go on/);
+      expect((await task(t)).unblockDescriptor!.action).toMatch(from === SOL ? /gpt-6\.1-sol/ : /Claude Sonnet 5\.6/);
       expect(await lines(t)).toHaveLength(1);
     }, 120_000);
 
   describe("two names that one model answers count as one model", () => {
     const [NEWER, HAIKU] = ["claude-opus-5-6", "gateway/claude-haiku-5-5"], NEWER_NAME = "Claude Opus 5.6"; // as a person reads it
-    const ONE = [{ from: FABLE, to: OPUS }, { from: OPUS, to: ASTRA }];
+    const ONE = [{ from: FIRST_CLAUDE, to: OPUS }, { from: OPUS, to: SECOND_GPT }];
     /** The first turn works. Then every name that `by` answers is refused, and so is each name in `also`. */
     const answered = async (entries: readonly Record<string, unknown>[], options: { first?: string; by?: Record<string, string>; also?: string[] } = {}) => {
-      const by: Record<string, string> = options.by ?? { [FABLE]: NEWER, [OPUS]: NEWER }, first = options.first ?? FABLE;
+      const by: Record<string, string> = options.by ?? { [FIRST_CLAUDE]: NEWER, [OPUS]: NEWER }, first = options.first ?? FIRST_CLAUDE;
       // A gateway's last answer to a model name is remembered across the
       // whole company. Keep each alias history local to its own case.
       const t = await seed({ separateCompany: true, bindAgent: false, model: first });
@@ -288,62 +300,62 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const t = await answered(ONE);
       await askedBefore(t, OPUS, NEWER);
       await t.run();
-      expect(models(t)).toEqual([FABLE, FABLE, ASTRA]);
+      expect(models(t)).toEqual([FIRST_CLAUDE, FIRST_CLAUDE, SECOND_GPT]);
       await expectOneConversation(t);
-      expect(await lines(t)).toEqual([`${NEWER_NAME} refused this turn. The work goes on with gpt-6.3-astra. The whole conversation goes along.`]);
+      expect(await lines(t)).toEqual([`${NEWER_NAME} refused this turn. The work goes on with gpt-6.2-sol. The whole conversation goes along.`]);
     }, 120_000);
 
     /** A name that no run of the company asked for before. */
     const unknown = () => `gateway/next-${randomUUID().slice(0, 8)}`;
 
-    it("where nothing is known of the next name, it is asked once, and the entry after it follows", async () => {
-      const next = unknown(), t = await answered([{ from: FABLE, to: next }, { from: next, to: ASTRA }], { by: { [FABLE]: NEWER, [next]: NEWER } });
+    it("where nothing is known of the next name, it is asked once: that was the one change, also when the refusing model answers it", async () => {
+      const next = unknown(), t = await answered([{ from: FIRST_CLAUDE, to: next }, { from: next, to: SECOND_GPT }], { by: { [FIRST_CLAUDE]: NEWER, [next]: NEWER } });
       await t.run();
-      expect(models(t)).toEqual([FABLE, FABLE, next, ASTRA]);
+      await expectHeld(t, [FIRST_CLAUDE, FIRST_CLAUDE, next], new RegExp(`^${NEWER_NAME} refused the task's text \\(.*\\)\\. It went on once under another name, and the same model answered\\.`));
       await expectOneConversation(t);
-      expect((await task(t)).status).not.toBe("blocked");
+      expect(await lines(t)).toHaveLength(1);
     }, 120_000);
 
     it("the list goes by the model that answered, before the name that was asked for", async () => {
-      const t = await answered([{ from: OPUS, to: HAIKU }, { from: `gateway/${NEWER}`, to: ASTRA }], { first: OPUS });
+      const t = await answered([{ from: OPUS, to: HAIKU }, { from: `gateway/${NEWER}`, to: SECOND_GPT }], { first: OPUS });
       await t.run();
-      expect(models(t)).toEqual([OPUS, OPUS, ASTRA]);
+      expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT]);
     }, 120_000);
 
-    it.each([["the first of two names of one provider, answered by another model", FABLE, NEWER, ASTRA], ["the second of them", OPUS, "claude-opus-5-5", ASTRA],
+    it.each([["the first of two names of one provider, answered by another model", FIRST_CLAUDE, NEWER, SECOND_GPT], ["the second of them", OPUS, "claude-opus-5-5", SECOND_GPT],
       ["a name that has no entry", HAIKU, "claude-haiku-5-5", null]] as const)("a list with an entry for each of two names: %s", async (_name, first, answer, next) => {
-      const t = await answered([{ from: FABLE, to: ASTRA }, { from: OPUS, to: ASTRA }], { first, by: { [first]: answer } });
+      const t = await answered([{ from: FIRST_CLAUDE, to: SECOND_GPT }, { from: OPUS, to: SECOND_GPT }], { first, by: { [first]: answer } });
       await t.run();
       if (next) expect(models(t)).toEqual([first, first, next]);
       else await expectHeld(t, [first, first], /names no model after it/);
     }, 120_000);
 
     it("a list that names only the refusing model again: one hold that names one model", async () => {
-      const next = unknown(), t = await answered([{ from: FABLE, to: next }, { from: next, to: FABLE }], { by: { [FABLE]: NEWER, [next]: NEWER } });
+      const next = unknown(), t = await answered([{ from: FIRST_CLAUDE, to: next }, { from: next, to: FIRST_CLAUDE }], { by: { [FIRST_CLAUDE]: NEWER, [next]: NEWER } });
       await t.run();
-      await expectHeld(t, [FABLE, FABLE, next], /^Claude Opus 5\.6 refused the task's text .*names no model after it that has not refused this task\./);
+      await expectHeld(t, [FIRST_CLAUDE, FIRST_CLAUDE, next], /^Claude Opus 5\.6 refused the task's text .*It went on once under another name, and the same model answered\./);
       expect((await task(t)).unblockDescriptor!.action).not.toMatch(/refused it too/);
     }, 120_000);
 
     it.each(["without its counts the last answer to that name on this task", "its own word on the refused turn"])("who refused before any output is known from: %s", async from => {
-      const own = from.startsWith("its own"), t = await answered([{ from: `gateway/${own ? "claude-opus-5-7" : NEWER}`, to: ASTRA }], { first: OPUS });
+      const own = from.startsWith("its own"), t = await answered([{ from: `gateway/${own ? "claude-opus-5-7" : NEWER}`, to: SECOND_GPT }], { first: OPUS });
       t.gate.refusesUncounted = true;
       if (own) refusing(t, [OPUS], { words: DECLINED, answeredBy: "claude-opus-5-7" });
       await t.run();
-      expect(models(t)).toEqual([OPUS, OPUS, ASTRA]);
+      expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT]);
     }, 120_000);
 
     it("a dated name of the asked model is that model", async () => {
       const t = await answered(ONE, { first: OPUS, by: { [OPUS]: "claude-opus-5-5-20260901" } });
       await t.run();
-      expect(models(t)).toEqual([OPUS, OPUS, ASTRA]);
-      expect(await lines(t)).toEqual(["Claude Opus 5.5 refused this turn. The work goes on with gpt-6.3-astra. The whole conversation goes along."]);
+      expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT]);
+      expect(await lines(t)).toEqual(["Claude Opus 5.5 refused this turn. The work goes on with gpt-6.2-sol. The whole conversation goes along."]);
     }, 120_000);
 
     it("two names that two models answer: both have refused, one hold", async () => {
-      const next = unknown(), t = await answered([{ from: FABLE, to: next }, { from: next, to: ASTRA }], { by: { [FABLE]: NEWER, [next]: "claude-opus-5-5" }, also: [next] });
+      const next = unknown(), t = await answered([{ from: FIRST_CLAUDE, to: next }, { from: next, to: SECOND_GPT }], { by: { [FIRST_CLAUDE]: NEWER, [next]: "claude-opus-5-5" }, also: [next] });
       await t.run();
-      await expectHeld(t, [FABLE, FABLE, next], /^Claude Opus 5\.6 refused the task's text .*Claude Opus 5\.5 refused it too/);
+      await expectHeld(t, [FIRST_CLAUDE, FIRST_CLAUDE, next], /^Claude Opus 5\.6 refused the task's text .*Claude Opus 5\.5 refused it too/);
     }, 120_000);
   });
 
@@ -368,7 +380,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
 
   describe("a review of a pull request has a list of its own", () => {
     const GEMINI = "gateway/gemini-neon";
-    const WITH_REVIEWS = [...LIST, { from: SOL, to: GEMINI, review: true }];
+    const WITH_REVIEWS = [...LIST, { from: SOL, to: FIRST_CLAUDE, review: true }];
     /** The task that GitHub's own pull request thread opened. */
     const asReview = async (t: Seeded, thread = "github:example/repository:418") => {
       const applicationId = randomUUID(), connectionId = randomUUID(), endpointId = randomUUID();
@@ -378,7 +390,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.db.insert(chatConversations).values({ companyId: t.companyId, endpointId, issueId: t.issueId, externalConversationId: randomUUID(), externalThreadId: thread, externalLabel: "Pull request" });
     };
     /** A review by an agent that runs from its first turn on a gateway connection, which lists these models. */
-    const NAMES = { sol: "paperclip/gpt-6.1-sol", opus: "paperclip/claude-opus-5-5", gemini: "paperclip/gemini-neon" };
+    const NAMES = { sol: "paperclip/gpt-6.1-sol", opus: "paperclip/claude-opus-5-5", sonnet: "paperclip/claude-sonnet-5-6" };
     const beginOnGateway = async (names: string[]) => {
       const gateway = createServer((_req, res) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ data: names.map(id => ({ id })) })); });
       await new Promise<void>(resolve => gateway.listen(0, "127.0.0.1", resolve));
@@ -387,7 +399,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const connection = await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key", ownership: "personal", name: "Gateway",
         agentIds: [t.agentId], allAgents: false, routing: { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1/`, models: [] } }, "fixture-gateway-key");
       await t.db.update(agents).set({ runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "delegated", ...connection } } }).where(eq(agents.id, t.agentId));
-      await listed(t, [{ from: NAMES.sol, to: NAMES.opus }, { from: NAMES.sol, to: NAMES.gemini, review: true }]);
+      await listed(t, [{ from: NAMES.sol, to: NAMES.opus }, { from: NAMES.sol, to: NAMES.sonnet, review: true }]);
       await asReview(t);
       expectStarted(await t.run(), "fixture-gateway-key");
       t.gate.refuses = launch => model(launch) === NAMES.sol ? FLAGGED : null;
@@ -396,20 +408,20 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     };
 
     it("flagged after some work, it goes to the model for reviews where the connection offers it, in the same conversation", async () => {
-      const t = await beginOnGateway(["gpt-6.1-sol", "claude-opus-5-5", "gemini-neon"]);
+      const t = await beginOnGateway(["gpt-6.1-sol", "claude-opus-5-5", "claude-sonnet-5-6"]);
       await t.run();
-      expect(models(t)).toEqual([NAMES.sol, NAMES.sol, NAMES.gemini]);
+      expect(models(t)).toEqual([NAMES.sol, NAMES.sol, NAMES.sonnet]);
       await expectOneConversation(t);
     }, 120_000);
 
     it("flagged after some work, it stops where the connection does not offer that model, although it offers the next one of other work", async () => {
       const t = await beginOnGateway(["gpt-6.1-sol", "claude-opus-5-5"]);
       await t.run();
-      await expectHeld(t, [NAMES.sol, NAMES.sol], /names gemini-neon for this, but it was not used: the agent's AI connection does not offer it/);
+      await expectHeld(t, [NAMES.sol, NAMES.sol], /names Claude Sonnet 5\.6 for this, but it was not used: the agent's AI connection doesn't offer that model/);
       expect(await choice(t)).toBeNull();
     }, 120_000);
 
-    it.each([["a Claude model at its first refusal", OPUS, [OPUS, OPUS]], ["an OpenAI model at its second flag", SOL, [SOL, SOL, SOL]]] as const)("without a model for reviews it stops, never by the list of other work: %s", async (_name, from, turns) => {
+    it.each([["a Claude model at its first refusal", OPUS, [OPUS, OPUS]], ["an OpenAI model at its first flag", SOL, [SOL, SOL]]] as const)("without a model for reviews it stops, never by the list of other work: %s", async (_name, from, turns) => {
       const t = await begin(from, [from]);
       await asReview(t);
       t.gate.speaksFirst = "I read the first file.";
@@ -418,11 +430,11 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     }, 120_000);
 
     it("the model for reviews refuses too: one hold that names both", async () => {
-      const t = await begin(SOL, [SOL, GEMINI], WITH_REVIEWS);
+      const t = await begin(SOL, [SOL, FIRST_CLAUDE], WITH_REVIEWS);
       await asReview(t);
       t.gate.speaksFirst = "I read the first file.";
       await t.run();
-      await expectHeld(t, [SOL, SOL, GEMINI], /^The model refused this review\. gpt-6\.1-sol refused .*gemini-neon refused it too/);
+      await expectHeld(t, [SOL, SOL, FIRST_CLAUDE], /^The model refused this review\. gpt-6\.1-sol refused .*Claude Sonnet 5\.6 refused it too/);
     }, 120_000);
 
     it("other work never takes an entry for reviews, also not where it is the only one", async () => {
@@ -434,36 +446,38 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await asReview(only, "github:example/repository:issue:419"); // GitHub's thread of an issue is no review.
       await only.run();
       expect(models(only)).toEqual([OPUS, OPUS]);
-      expect(await task(only)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/^The AI provider refused this work\. Write on the task what to change, or choose another model/) } });
+      expect(await task(only)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/^Claude Opus 5\.5 refused the task's text \(.*\)\. Choose another model/) } });
     }, 120_000);
   });
 
   describe("the turn after", () => {
-    it("the conversation stays on the second model; a new conversation starts on the agent's own", async () => {
+    it("the conversation stays on the second model; a new one that a person begins starts on the agent's own", async () => {
       const t = await begin(OPUS, [OPUS]);
       await t.run();
       t.gate.refuses = undefined;
       await t.run();
-      expect(models(t)).toEqual([OPUS, OPUS, ASTRA, ASTRA]);
-      const next = await t.run({ forceFreshSession: true });
+      expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT, SECOND_GPT]);
+      await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+      const next = await t.run();
       expect(next.turn!.how).toBe("opened");
       expect(models(t).at(-1)).toBe(OPUS);
       expect(await choice(t)).toBeNull();
     }, 120_000);
 
-    it("a later turn that the second model refuses holds the task; a new conversation still starts on the agent's own model", async () => {
-      const t = await begin(FABLE, [FABLE]);
+    it("a later turn that the second model refuses holds the task; a new conversation that a person begins still starts on the agent's own model", async () => {
+      const t = await begin(FIRST_CLAUDE, [FIRST_CLAUDE]);
       await t.run();
       refusing(t, [SOL]);
       await t.run();
-      await expectHeld(t, [FABLE, FABLE, SOL, SOL], /It went on once on an OpenAI model\./);
+      await expectHeld(t, [FIRST_CLAUDE, FIRST_CLAUDE, SOL, SOL], /It went on once on gpt-6.1-sol\./);
       t.gate.refuses = undefined;
-      await t.run({ forceFreshSession: true });
-      expect(models(t).at(-1)).toBe(FABLE);
+      await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+      await t.run();
+      expect(models(t).at(-1)).toBe(FIRST_CLAUDE);
       expect(await choice(t)).toBeNull();
     }, 120_000);
 
-    it("a conversation that ends for another reason begins again on the agent's own model too", async () => {
+    it("a conversation that ends for another reason goes on in a new one on the second model, not on the one that refused", async () => {
       const t = await begin(OPUS, [OPUS]);
       await t.run();
       t.gate.refuses = undefined;
@@ -472,19 +486,18 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.db.update(issues).set({ assigneeAdapterOverrides: { ...chosen, adapterConfig: { ...chosen.adapterConfig, timeoutSec: 77 } } }).where(eq(issues.id, t.issueId));
       const next = await t.run();
       expect(next.turn!.how).toBe("opened");
-      expect(models(t).at(-1)).toBe(OPUS);
-      expect(await choice(t)).toMatchObject({ adapterConfig: { timeoutSec: 77 } });
-      expect(await choice(t)).not.toHaveProperty("adapterConfig.model");
+      expect(models(t).at(-1)).toBe(SECOND_GPT);
+      expect(await choice(t)).toMatchObject({ adapterConfig: { timeoutSec: 77, model: SECOND_GPT } });
     }, 120_000);
 
     it("a model chosen in the agent's settings afterwards counts at once, in the same conversation", async () => {
       const t = await begin(OPUS, [OPUS]);
       await t.run();
-      expect(models(t).at(-1)).toBe(ASTRA);
+      expect(models(t).at(-1)).toBe(SECOND_GPT);
       t.gate.refuses = undefined;
-      await t.saveSettings({ model: FABLE });
+      await t.saveSettings({ model: SOL });
       await t.run();
-      expect(models(t).at(-1)).toBe(FABLE);
+      expect(models(t).at(-1)).toBe(SOL);
       await expectOneConversation(t);
     }, 120_000);
 
@@ -493,19 +506,19 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.run();
       const mine = { adapterConfig: { model: OPUS, piRpcThinkingLevel: "low" } };
       await issueService(t.db).update(t.issueId, { assigneeAdapterOverrides: mine, actorUserId: t.owner });
-      await t.run();
-      expect(models(t)).toEqual([OPUS, OPUS, ASTRA, OPUS]);
+      await t.message("Please continue with my choice.");
+      expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT, OPUS]);
       expect(await choice(t)).toEqual(mine);
       expect((await task(t)).status).toBe("blocked");
     }, 120_000);
   });
 
   it.each(["POST", "PATCH", "late", "POST, a hold made by an earlier build", "POST, after an agent took the hold over", "PATCH, after an agent took the hold over with a blocker and cleared it", "POST, after an agent took the hold over with a blocker and words of its own", "late, after an agent took the hold over"])("an agent's comment does not start a conversation again that was refused in mid-turn; a person's does (%s)", async how => {
-    // Nothing is listed: the second flag, after some work, holds the task.
+    // Nothing is listed: the flag, after some work, holds the task.
     const t = await begin(SOL, [SOL], []);
     t.gate.speaksFirst = "I looked at the files.";
     await t.run();
-    expect(models(t)).toEqual([SOL, SOL, SOL]);
+    expect(models(t)).toEqual([SOL, SOL]);
     expect((await task(t)).status).toBe("blocked");
     if (how.includes("earlier build")) {
       // That one ended such a turn in the general reason of a used-up continuation.
@@ -539,7 +552,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     await t.heartbeat.drainActiveRunExecutions();
     await t.heartbeat.resumeQueuedRuns();
     await t.heartbeat.drainActiveRunExecutions();
-    expect(models(t)).toEqual([SOL, SOL, SOL]);
+    expect(models(t)).toEqual([SOL, SOL]);
     expect((await task(t)).status).toBe("blocked");
     if (how.includes("blocker")) {
       // What it waited for ends: that does not start it either, and a person sees it.
@@ -547,14 +560,14 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.heartbeat.reconcileResolvedDependencyWakes({ companyId: t.companyId, blockerIssueId: other, source: "workspace.finalize" });
       await t.heartbeat.resumeQueuedRuns();
       await t.heartbeat.drainActiveRunExecutions();
-      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(models(t)).toEqual([SOL, SOL]);
       expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: how.includes("words") ? { owner: { agentId: peer }, action: "Wait for my part." }
-        : { owner: "board", action: expect.stringMatching(/^What this task waited for is done, but a model refused its text/) } });
+        : { owner: "board", action: expect.stringMatching(/^What this task waited for is done, but gpt-6.1-sol refused its text/) } });
       expect(await cards(t)).toContainEqual(how.includes("words") ? "Needs human attention." : expect.stringMatching(/^What this task waited for is done/));
     }
     t.gate.refuses = undefined;
     await t.message("Please go on.");
-    expect(models(t)).toEqual([SOL, SOL, SOL, SOL]);
+    expect(models(t)).toEqual([SOL, SOL, SOL]);
   }, 120_000);
 
   it("a task that an agent has set to be done, and whose blocker then goes, is held for a person again, with a new card", async () => {
@@ -567,7 +580,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved", payload: { issueId: t.issueId }, requestedByActorType: "agent", requestedByActorId: randomUUID(),
       contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_blockers_resolved" } });
     await t.heartbeat.drainActiveRunExecutions();
-    expect(models(t)).toEqual([SOL, SOL, SOL]);
+    expect(models(t)).toEqual([SOL, SOL]);
     expect((await task(t)).blockedTransitionAt!.getTime()).toBeGreaterThan(first.getTime());
     expect(await cards(t)).toContainEqual(expect.stringMatching(/^What this task waited for is done/));
   }, 120_000);
@@ -590,7 +603,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     refusing(t, [OPUS], SAFEGUARDS);
     t.gate.speaksFirst = "I read the first file.";
     await t.run();
-    await expectHeld(t, [OPUS, OPUS], /^Claude Opus 5\.5 refused the task's text .*Cyber safeguards flagged this message.*Change the text and start a fresh session/);
+    await expectHeld(t, [OPUS, OPUS], /^Claude Opus 5\.5 refused the task's text .*Cyber safeguards flagged this message.*Choose another model for this task/);
     expect(await choice(t)).toBeNull();
   }, 120_000);
 
@@ -645,7 +658,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const t = await refusedAfterCalls();
       t.gate.callsAgain = true;
       await t.run();
-      expect(models(t)).toEqual([OPUS, OPUS, ASTRA]);
+      expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT]);
       expect(t.turns.at(-1)!.message.split(TOLD)).toHaveLength(2);
       expect(t.gate.made).toEqual([...CALLS, ...CALLS]);
       const runs = (await t.runs()).slice(1);
@@ -659,7 +672,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       t.gate.duringTurn = async () => { t.gate.duringTurn = undefined; for (const text of texts) await writes(t, text); };
       await t.run();
       await drain(t);
-      await expectToldOnce(t, [OPUS, OPUS, ASTRA], ...texts);
+      await expectToldOnce(t, [OPUS, OPUS, SECOND_GPT], ...texts);
       await expectOneConversation(t);
     }, 120_000);
 
@@ -668,7 +681,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     const onlyOwnModel = (t: Seeded, agentId: string) => instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: {
       models: LIST as unknown as Extract<Entries, readonly unknown[]>, reviewers: { agents: [agentId] } } } });
     it.each([["a Claude model at its first refusal, before any work", OPUS, undefined, [OPUS, OPUS]], ["a Claude model at its first refusal, after some work", OPUS, "I begin.", [OPUS, OPUS]],
-      ["an OpenAI model at its first flag, before any work", SOL, undefined, [SOL, SOL]], ["an OpenAI model at its second flag, after some work", SOL, "I begin.", [SOL, SOL, SOL]]] as const)(
+      ["an OpenAI model at its first flag, before any work", SOL, undefined, [SOL, SOL]], ["an OpenAI model at its first flag, after some work", SOL, "I begin.", [SOL, SOL]]] as const)(
       "the work of an agent that the list names, without an entry for a review, never goes on on another model, and a message that waited does not start it: %s", async (_name, from, speaksFirst, turns) => {
         const t = await begin(from, [from]);
         await onlyOwnModel(t, t.agentId);
@@ -726,6 +739,11 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
 
     it("the same while the task is in review and nobody has the review: neither the message that waited nor the server's own repair starts it, and it is held", async () => {
       const t = await begin(OPUS, [OPUS]);
+      // Only capped agents record attempts. The setup turn has already finished.
+      await t.db.insert(budgetPolicies).values({ companyId: t.companyId, scopeType: "agent", scopeId: t.agentId,
+        metric: "attempted_runs", windowKind: "rolling_24h", amount: 20 });
+      const attempts = async () => (await t.db.select({ runId: budgetRunAttempts.heartbeatRunId }).from(budgetRunAttempts)
+        .where(and(eq(budgetRunAttempts.companyId, t.companyId), eq(budgetRunAttempts.agentId, t.agentId)))).map(row => row.runId);
       await onlyOwnModel(t, t.agentId);
       await t.db.update(issues).set({ status: "in_review" }).where(eq(issues.id, t.issueId));
       t.gate.duringTurn = async () => { t.gate.duringTurn = undefined; await writes(t, "Please count the mangoes."); };
@@ -733,14 +751,16 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await drain(t);
       await drain(t);
       expect(models(t)).toEqual([OPUS, OPUS]);
-      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: expect.stringMatching(/^This task is in review and nobody has the review, but a model refused its text/) } });
+      expect(await attempts()).toEqual([t.turns[1]!.runId]);
+      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: expect.stringMatching(/^Nobody is reviewing this task, and Claude Opus 5\.5 refused its text, so nothing goes on by itself\./) } });
       t.gate.refuses = undefined;
       await t.message("Here is another text.");
       expect(t.turns.at(-1)!.message).toContain("Please count the mangoes.");
       expect(models(t)).toEqual([OPUS, OPUS, OPUS]);
+      expect((await attempts()).sort()).toEqual(t.turns.slice(1).map(turn => turn.runId).sort());
     }, 120_000);
 
-    it.each([["a Claude model", OPUS, undefined, [OPUS, OPUS, ASTRA]], ["an OpenAI model", SOL, "I begin.", [SOL, SOL, OPUS]]] as const)(
+    it.each([["a Claude model", OPUS, undefined, [OPUS, OPUS, SECOND_GPT]], ["an OpenAI model", SOL, "I begin.", [SOL, SOL, OPUS]]] as const)(
       "the same list, and another agent is the named one: the work goes on, with the message that waited (%s)", async (_name, from, speaksFirst, turns) => {
         const t = await begin(from, [from]);
         const [named] = await t.db.insert(agents).values({ companyId: t.companyId, name: "Tester", role: "engineer", adapterType: "paperclip_runner", adapterConfig: {} }).returning();
@@ -759,24 +779,11 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await cutOff(t);
       await t.message("Please count the mangoes.");
       await drain(t);
-      await expectToldOnce(t, [OPUS, OPUS, ASTRA], "Please count the mangoes.");
+      await expectToldOnce(t, [OPUS, OPUS, SECOND_GPT], "Please count the mangoes.");
       await expectOneConversation(t);
     }, 120_000);
 
-    it.each([["no list", []], ["a list without an entry for it", [{ from: OPUS, to: ASTRA }]]] as const)(
-      "a person's message takes the turn between two flags after some work, and %s: the second is the second, and the task is held", async (_name, entries) => {
-        const t = await begin(SOL, [SOL], entries);
-        t.gate.speaksFirst = "I looked at the files.";
-        await cutOff(t, [SOL, SOL]);
-        await t.message("Please count the mangoes.");
-        // The turn that the first flag was still owed is not taken after it either.
-        await drain(t);
-        expect(models(t)).toEqual([SOL, SOL, SOL]);
-        expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
-        expect((await t.runs()).at(-1)!.resultJson?.finalizationReasonCode).toBe("provider_policy_refusal");
-      }, 120_000);
-
-    it.each([["no list: held at the second flag", [], [SOL, SOL, SOL]], ["the next model refuses too: held for both", [{ from: SOL, to: OPUS }], [SOL, SOL, OPUS]]] as const)(
+    it.each([["the next model refuses too: held for both", [{ from: SOL, to: OPUS }], [SOL, SOL, OPUS]]] as const)(
       "a server had claimed the turn that was owed after the first flag, and ended before it sent it: two servers later do not send it (%s)", async (_name, entries, turns) => {
         const t = await begin(SOL, [SOL, OPUS], entries);
         t.gate.speaksFirst = "I looked at the files.";
@@ -805,7 +812,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.message("Please count the mangoes.");
       await drain(t);
       expect(models(t)).toEqual([SOL, SOL, OPUS]);
-      expect(await lines(t)).toEqual(["OpenAI refused this text. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
+      expect(await lines(t)).toEqual(["gpt-6.1-sol refused this turn. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
       await expectOneConversation(t);
     }, 120_000);
 
@@ -837,18 +844,17 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       return recovered;
     };
 
-    it.each([["the change of model was written before it", OPUS, undefined, [OPUS, OPUS], [ASTRA], "Claude Opus 5.5 refused this turn. The work goes on with gpt-6.3-astra. The whole conversation goes along."],
-      ["the same after OpenAI's flag in the middle of work", SOL, "I looked at the files.", [SOL, SOL], [OPUS], "OpenAI refused this text. The work goes on with Claude Opus 5.5. The whole conversation goes along."],
-      ["it comes between OpenAI's first flag and the second, without an entry", SOL, "I looked at the files.", [SOL, SOL], [SOL], null]] as const)(
+    it.each([["the change of model was written before it", OPUS, undefined, [OPUS, OPUS], [SECOND_GPT], "Claude Opus 5.5 refused this turn. The work goes on with gpt-6.2-sol. The whole conversation goes along."],
+      ["the same after OpenAI's flag in the middle of work", SOL, "I looked at the files.", [SOL, SOL], [OPUS], "gpt-6.1-sol refused this turn. The work goes on with Claude Opus 5.5. The whole conversation goes along."]] as const)(
       "the continuation fails at its start and the server's own recovery makes the next run, %s: at most one change of model, and no model is asked again that the rule does not ask", async (_name, first, speaksFirst, before, after, line) => {
-        const t = await begin(first, [first], line ? LIST : [{ from: OPUS, to: ASTRA }]);
+        const t = await begin(first, [first]);
         t.gate.speaksFirst = speaksFirst;
         const recovered = await failsAtItsStart(t);
         expect(models(t)).toEqual([...before, ...after]);
         expect(t.turns[before.length]!.runId).toBe(recovered.id);
-        expect((await t.runs()).at(-1)!.status).toBe(line ? "succeeded" : "failed");
-        expect(await lines(t)).toEqual(line ? [line] : []);
-        expect((await task(t)).status === "blocked").toBe(line === null);
+        expect((await t.runs()).at(-1)!.status).toBe("succeeded");
+        expect(await lines(t)).toEqual([line]);
+        expect((await task(t)).status).not.toBe("blocked");
         // One conversation: every turn went on in the first one's. The run that failed never had one.
         expect(t.turns.slice(1).every(turn => turn.how === "recovered")).toBe(true);
         expect(new Set((await t.runs()).filter(run => t.turns.some(turn => turn.runId === run.id)).map(run => run.nativeSessionId)).size).toBe(1);
@@ -862,7 +868,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       expect(click.accepted).toBe(true);
       await t.heartbeat.resumeTaskRetry(t.companyId, click.requestId!);
       await drain(t);
-      await expectToldOnce(t, [OPUS, OPUS, ASTRA]);
+      await expectToldOnce(t, [OPUS, OPUS, SECOND_GPT]);
     }, 120_000);
 
     it("the task was held, and a person starts it again: told in that turn, and never again after it worked", async () => {
@@ -945,17 +951,17 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const t = await begin(OPUS, [OPUS]);
       t.gate.calls = Array.from({ length: 31 }, (_, index) => `count_mango_${String(index + 1).padStart(2, "0")}`);
       await t.run();
-      expect(models(t)).toEqual([OPUS, OPUS, ASTRA]);
+      expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT]);
       expect(t.turns.at(-1)!.message).toContain("count_mango_30 (completed), and 1 more: look them up in the conversation before you make any other call. Do not make them again.");
     }, 120_000);
   });
 
-  describe("a fresh session, as the hold tells a person to start one", () => {
+  describe("a fresh session that a person begins", () => {
     const heldWithBlocker = async () => {
       const t = await begin(SOL, [SOL], []), peer = randomUUID(), other = randomUUID();
       t.gate.speaksFirst = "I looked at the files.";
       await t.run();
-      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringContaining("refused this work") } });
+      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringContaining("Choose another model for this task") } });
       await t.db.insert(agents).values({ id: peer, companyId: t.companyId, name: "Peer", role: "engineer", adapterType: "process", status: "idle" });
       await t.db.insert(issues).values({ id: other, companyId: t.companyId, title: "Report", status: "in_progress", assigneeAgentId: peer, responsibleUserId: t.owner });
       await issueService(t.db).update(t.issueId, { status: "blocked", actorAgentId: peer, blockedByIssueIds: [other], unblockDescriptor: null });
@@ -964,7 +970,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     };
     const settle = async (t: Seeded) => { await t.heartbeat.drainActiveRunExecutions(); await t.heartbeat.resumeQueuedRuns(); await t.heartbeat.drainActiveRunExecutions(); };
     const expectStartedAgain = async (t: Seeded) => {
-      expect(models(t)).toEqual([SOL, SOL, SOL, SOL]);
+      expect(models(t)).toEqual([SOL, SOL, SOL]);
       expect(t.turns.at(-1)!.how).toBe("opened");
       expect((await task(t)).status).not.toBe("blocked");
       expect(await cards(t)).not.toContainEqual(expect.stringMatching(/^What this task waited for is done/));
@@ -991,7 +997,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await reset();
       await t.message("Please go on.");
       const turns = models(t).length;
-      expect(turns).toBeGreaterThan(3);
+      expect(turns).toBeGreaterThan(2);
       await issueService(t.db).update(t.issueId, { status: "blocked", actorAgentId: peer, blockedByIssueIds: [other], unblockDescriptor: null });
       await endOfBlocker(t, other, peer);
       expect(models(t)).toHaveLength(turns);
@@ -1014,11 +1020,11 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       t.gate.refuses = undefined;
       expect(await t.heartbeat.dispatchPendingNativeStatusWakeups()).toMatchObject({ scanned: 0 });
       await settle(t);
-      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(models(t)).toEqual([SOL, SOL]);
       expect(await cards(t)).toEqual(held);
     }, 120_000);
 
-    it.each(["in one batch", "one after the other"])("the end of a blocker and the report of a child that is done wait together, %s: neither starts the refused text, and the person's turn has the report", async together => {
+    it.each(["in one batch", "one after the other"])("the end of a blocker and the report of a child that is done wait together, %s: neither starts the refused task, and the turn that a person starts has the report", async together => {
       const { t, peer, other } = await heldWithBlocker(), child = randomUUID(), report = "A violet pond has 789 frogs.";
       t.gate.refuses = undefined;
       await issueService(t.db).update(other, { status: "done", actorAgentId: peer });
@@ -1033,15 +1039,18 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const decision = randomUUID(), done = await saves("issue_children_completed", `${child}:${decision}`, { completedChildIssueId: child, nativeChildCompletionDecisionId: decision,
         childIssueIds: parent.childIssueIds, childIssueSummaries: parent.childIssueSummaries, childIssueSummaryTruncated: false, onboardingCompletion: false });
       await dispatch();
-      expect(models(t), "only a person goes on after a refusal").toEqual([SOL, SOL, SOL]);
-      await t.message("Please go on.");
-      expect(models(t), "one turn, the person's, with the report").toEqual([SOL, SOL, SOL, SOL]);
-      expect(t.turns.at(-1)!.message).toContain(report);
+      expect(models(t), "no turn with the refused text").toEqual([SOL, SOL]);
       const saved = async (id: string) => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0]!;
       expect(await saved(ended)).toMatchObject({ status: "skipped", runId: null });
-      expect((await saved(done)).status, "the report waits for no other turn").not.toBe("deferred_issue_execution");
+      expect(await saved(done)).toMatchObject({ status: "coalesced", runId: null });
+      const waits = () => hasUnstartedChildReport(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId });
+      expect(await waits(), "the report is kept").toBe(true);
+      await t.message("Please go on.");
+      expect(models(t), "one turn").toEqual([SOL, SOL, SOL]);
+      expect(t.turns.at(-1)!.message.split(report), "the report, once").toHaveLength(2);
+      expect(await waits()).toBe(false);
       await dispatch();
-      expect(models(t)).toHaveLength(4);
+      expect(models(t)).toHaveLength(3);
     }, 120_000);
 
     it("the server looks for ended blockers again and again: the end of these is settled once, and that of another one is asked anew", async () => {
@@ -1051,13 +1060,13 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await issueService(t.db).update(other, { status: "done", actorAgentId: peer });
       for (let pass = 0; pass < 4; pass++) await looks();
       expect(await skipped()).toBe(1);
-      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(models(t)).toEqual([SOL, SOL]);
       expect(await cards(t)).toContainEqual(expect.stringMatching(/^What this task waited for is done/));
       // A person began a fresh session. The end that is settled starts nothing, and the next blocker's end does.
       await reset();
       t.gate.refuses = undefined;
       await looks();
-      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(models(t)).toEqual([SOL, SOL]);
       const next = randomUUID();
       await t.db.insert(issues).values({ id: next, companyId: t.companyId, title: "Second report", status: "in_progress", assigneeAgentId: peer, responsibleUserId: t.owner });
       await issueService(t.db).update(t.issueId, { status: "blocked", actorAgentId: peer, blockedByIssueIds: [next], unblockDescriptor: null });
@@ -1078,7 +1087,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       };
       await issueService(t.db).update(t.issueId, { status: "blocked", actorAgentId: peer, blockedByIssueIds: [], unblockDescriptor: { owner: { agentId: peer }, action: "Wait for my part." } });
       await comments();
-      expect(models(t)).toEqual([SOL, SOL, SOL]);
+      expect(models(t)).toEqual([SOL, SOL]);
       await reset();
       t.gate.refuses = undefined;
       await comments();
@@ -1099,7 +1108,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
         expect(await t.pointer(), "the saved conversation").toBeUndefined();
         expect.soft(await policyRefusalBlocksAgentComment(t.db, await task(t)), "an agent's comment is held back").toBe(true);
         await endOfBlocker(t, other, peer, shared);
-        expect(models(t), "no turn with the refused text").toEqual([SOL, SOL, SOL]);
+        expect(models(t), "no turn with the refused text").toEqual([SOL, SOL]);
         expect(await cards(t)).toContainEqual(expect.stringMatching(/^What this task waited for is done/));
         // A person's fresh session has nothing left to clear, and counts all the same.
         expect(await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId })).toMatchObject({ clearedTaskSessions: 0 });
@@ -1116,7 +1125,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
         await t.heartbeat.resetRuntimeSession(peer, { taskKey: t.issueId });
         t.gate.refuses = undefined;
         await endOfBlocker(t, other, peer);
-        expect(models(t)).toHaveLength(lifts ? 4 : 3);
+        expect(models(t)).toHaveLength(lifts ? 3 : 2);
       }, 120_000);
 
     it.each([["before the refusal", "duringTurn", true], ["after it, while the run still saves its files", "duringSave", false]] as const)("a fresh session begun %s", async (_name, at, stands) => {
@@ -1190,14 +1199,14 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     await t.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$begin raise exception 'the server ended'; end $$`));
     await t.db.execute(sql.raw(`create trigger ${name} before insert on agent_wakeup_requests for each row when (NEW.requested_by_actor_id like 'native-status-wake-dispatch:%') execute function ${name}()`));
     try { await t.run(); } finally { await t.db.execute(sql.raw(`drop function if exists ${name}() cascade`)); }
-    await t.saveSettings({ model: FABLE });
+    await t.saveSettings({ model: SOL });
     const server = t.startServer();
     await server.dispatchPendingNativeStatusWakeups();
     await server.resumeQueuedRuns();
     await server.drainActiveRunExecutions();
-    expect(models(t)).toEqual([OPUS, OPUS, ASTRA]);
+    expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT]);
     await t.run();
-    expect(models(t)).toEqual([OPUS, OPUS, ASTRA, FABLE]);
+    expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT, SOL]);
     await expectOneConversation(t);
     expect(await choice(t)).toBeNull();
   }, 120_000);
@@ -1211,12 +1220,12 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
   }, 120_000);
 
   it("an entry without an effort keeps the level of the refused run", async () => {
-    const t = await begin(OPUS, [OPUS], [{ from: OPUS, to: ASTRA }]);
+    const t = await begin(OPUS, [OPUS], [{ from: OPUS, to: SECOND_GPT }]);
     await t.saveSettings({ piRpcThinkingLevel: "medium" });
     await t.run();
-    expect(models(t)).toEqual([OPUS, OPUS, ASTRA]);
+    expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT]);
     expect(t.turns.at(-1)!.program.launch.provider).toMatchObject({ piRpcThinkingLevel: "medium" });
-    expect(patchInstanceGeneralSettingsSchema.safeParse({ modelAfterRefusal: { [t.companyId]: [{ from: OPUS, to: ASTRA }] } }).success).toBe(true);
+    expect(patchInstanceGeneralSettingsSchema.safeParse({ modelAfterRefusal: { [t.companyId]: [{ from: OPUS, to: SECOND_GPT }] } }).success).toBe(true);
   }, 120_000);
 
   it("a chat is left as it is", async () => {

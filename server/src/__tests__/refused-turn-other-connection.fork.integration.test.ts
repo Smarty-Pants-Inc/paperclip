@@ -31,15 +31,15 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     return { key, id: saved.connectionId, binding: { provider, method: "api_key", mode: ownership === "shared" ? "shared" as const : "delegated" as const, ...saved } };
   };
   /** An agent on the company's OpenAI connection, with the company's Anthropic one in the list, after one turn that worked. */
-  const begin = async (options: { from?: "shared" | "personal"; window?: number; used?: number | null } = {}) => {
-    const t = await seed({ bindAgent: false, model: SOL, envKey: KEY });
-    const openai = await connect(t, "openai", options.from ?? "shared"), claude = await connect(t, "anthropic", "shared");
-    await t.db.update(agents).set({ runtimeConfig: { aiConnection: openai.binding } }).where(eq(agents.id, t.agentId));
-    await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: [
+  const begin = async (options: { from?: "shared" | "personal"; window?: number; used?: number | null; /** The other way round. */ claudeFirst?: boolean } = {}) => {
+    const first = options.claudeFirst ? OPUS : SOL, t = await seed({ bindAgent: false, model: first, envKey: KEY });
+    const openai = await connect(t, "openai", options.from ?? "shared"), claude = await connect(t, "anthropic", "shared"), own = options.claudeFirst ? claude : openai;
+    await t.db.update(agents).set({ runtimeConfig: { aiConnection: own.binding } }).where(eq(agents.id, t.agentId));
+    await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: options.claudeFirst ? [{ from: OPUS, to: SOL, effort: "high", connectionId: openai.id, contextWindow: 200_000 }] : [
       { from: SOL, to: OPUS, effort: "high", connectionId: claude.id, contextWindow: options.window ?? 200_000 }, { from: OPUS, to: SONNET }] } });
     t.gate.context = options.used === undefined ? 90_000 : options.used;
-    expectStarted(await t.run(), openai.key);
-    t.gate.refuses = launch => model(launch) === SOL ? FLAGGED : null;
+    expectStarted(await t.run(), own.key);
+    t.gate.refuses = launch => model(launch) === first ? options.claudeFirst ? "Provider declined this request." : FLAGGED : null;
     t.gate.speaksFirst = "I looked at the files."; // The list has an entry: it goes on there at the first flag, also after some work.
     return { t, openai, claude };
   };
@@ -56,7 +56,7 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect(t.turns.at(-1)).toMatchObject({ how: "recovered", value: claude.key });
     expect(await conversation(t)).toHaveLength(1);
     expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(row => row.body))
-      .toContain('OpenAI refused this text. The work goes on with Claude Opus 5.5 over the connection "The anthropic one". The whole conversation goes along.');
+      .toContain('gpt-6.1-sol refused this turn. The work goes on with Claude Opus 5.5 over the connection "The anthropic one". The whole conversation goes along.');
     // The run after it: no other account in its eyes.
     const next = await t.run();
     expect(next.row.status, String(next.row.error)).toBe("succeeded");
@@ -97,43 +97,44 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect(await conversation(t)).toHaveLength(1);
   }, 120_000);
 
-  it("a later refusal of the second model holds the task; a new conversation returns to the agent's own connection", async () => {
-    const { t, openai, claude } = await begin();
-    await t.run();
-    t.gate.refuses = launch => model(launch) === OPUS ? "Provider declined this request." : null;
-    await t.run();
-    expect(models(t)).toEqual([SOL, SOL, OPUS, OPUS]);
-    expect((await task(t)).status).toBe("blocked");
-    expect(t.turns.at(-1)).toMatchObject({ how: "recovered", value: claude.key });
-    expect(await conversation(t)).toHaveLength(1);
-    t.gate.refuses = undefined;
-    const fresh = await t.run({ forceFreshSession: true });
-    expect(fresh.turn).toMatchObject({ how: "opened", value: openai.key });
-    expect(models(t).at(-1)).toBe(SOL);
-  }, 120_000);
+  it.each([["after the first model's refusal a person's fresh session returns to the agent's own", false], ["after a Claude model's refusal a person's fresh session returns to the agent's own", true]] as const)(
+    "a later refusal of the second model holds the task; %s", async (_name, claudeFirst) => {
+      const { t, claude, openai } = await begin({ claudeFirst }), [first, second] = claudeFirst ? [OPUS, SOL] : [SOL, OPUS];
+      await t.run();
+      t.gate.refuses = launch => model(launch) === second ? claudeFirst ? FLAGGED : "Provider declined this request." : null;
+      await t.run();
+      expect(models(t)).toEqual([first, first, second, second]);
+      expect((await task(t)).status).toBe("blocked");
+      expect(await conversation(t)).toHaveLength(1);
+      t.gate.refuses = undefined;
+      await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+      const fresh = await t.run();
+      expect(fresh.turn).toMatchObject({ how: "opened", value: (claudeFirst ? claude : openai).key });
+      expect(models(t).at(-1)).toBe(first);
+      expect(await conversation(t)).toHaveLength(2);
+    }, 120_000);
 
   it("a person's change keeps the rule of before: another account ends the conversation", async () => {
     const { t, openai } = await begin();
     await t.run();
     t.gate.refuses = undefined;
     await issueService(t.db).update(t.issueId, { assigneeAdapterOverrides: { adapterConfig: { model: SOL, piRpcThinkingLevel: "low" } }, actorUserId: t.owner });
-    const next = await t.run();
-    expect(next.turn).toMatchObject({ how: "opened", value: openai.key });
+    const next = await t.message("Please continue with my choice.");
+    expect(next?.turn).toMatchObject({ how: "opened", value: openai.key });
     expect(models(t).at(-1)).toBe(SOL);
     expect(await conversation(t)).toHaveLength(2);
   }, 120_000);
 
-  it("another connection in the agent's settings counts at once, and ends the conversation as before", async () => {
-    const { t } = await begin();
+  it("another OpenAI connection in the agent's settings does not take the task back to OpenAI", async () => {
+    const { t, claude } = await begin();
     await t.run();
     expect(models(t).at(-1)).toBe(OPUS);
     t.gate.refuses = undefined;
     const second = await connect(t, "openai", "shared");
     await t.db.update(agents).set({ runtimeConfig: { aiConnection: second.binding } }).where(eq(agents.id, t.agentId));
-    const next = await t.run();
-    expect(next.turn).toMatchObject({ how: "opened", value: second.key });
-    expect(models(t).at(-1)).toBe(SOL);
-    expect((await task(t)).assigneeAdapterOverrides).toBeNull();
+    for (let turn = 0; turn < 2; turn++) expect((await t.run()).turn).toMatchObject({ value: claude.key });
+    expect(models(t).slice(2)).toEqual([OPUS, OPUS, OPUS]);
+    expect((await task(t)).assigneeAdapterOverrides).toMatchObject({ adapterConfig: { model: OPUS } });
   }, 120_000);
 
   it("a person moves the agent to another connection while the server decides: the decision is made again on what stands then", async () => {
@@ -187,7 +188,7 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
       await list((await connect(t, "anthropic", "shared", elsewhere)).id);
     }
     await t.run();
-    await expectHeld(t, kind === "a connection that was switched off" ? /it was not used: this agent cannot use its AI connection now\./
+    await expectHeld(t, kind === "a connection that was switched off" ? /it was not used: the agent's AI connection can't be used right now\./
       : /it was not used: its AI connection is not one that this company shares\./);
   }, 120_000);
 
@@ -203,9 +204,10 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect(models(t)).toEqual([SOL, SOL, OPUS]);
   }, 120_000);
 
-  it.each([["as on any shared connection", false, "recovered"], ["and a conversation of their own, because the first person has an account of their own too", true, "opened"]] as const)(
-    "another person writes before the next model has begun: the server's step is not taken for them. They get the agent's own model and connection, %s", async (_name, own, how) => {
-    const { t, openai } = await begin(), other = randomUUID(), name = `ends_${randomUUID().replaceAll("-", "")}`;
+  it.each([["the first person has no account of their own", false], ["the first person has one", true]] as const)(
+    "another person writes before the next model has begun: nor does their turn go to OpenAI. It goes on with the listed model and its connection, in a conversation of their own (%s)", async (_name, own) => {
+    // The server moves a conversation to another account only for the person it belongs to (movedByServer).
+    const { t, claude } = await begin(), other = randomUUID(), name = `ends_${randomUUID().replaceAll("-", "")}`;
     await t.db.insert(authUsers).values({ id: other, name: "Other", email: `other-${other.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
     if (own) await connect(t, "openai", "personal");
@@ -221,10 +223,9 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     t.gate.refuses = undefined;
     const theirs = (await t.message("Please go on.", other))!;
     expect(theirs.row.responsibleUserId).toBe(other);
-    expect(theirs.turn).toMatchObject({ how, value: openai.key });
-    expect(await conversation(t)).toHaveLength(own ? 2 : 1);
-    expect(models(t)).toEqual([SOL, SOL, SOL]);
-    expect((await task(t)).assigneeAdapterOverrides).toBeNull();
+    expect(theirs.turn).toMatchObject({ how: "opened", value: claude.key });
+    expect(await conversation(t)).toHaveLength(2);
+    expect(models(t)).toEqual([SOL, SOL, OPUS]);
   }, 120_000);
 
   it("the saved list takes only a connection that the company shares, and the size of its model", async () => {
@@ -256,8 +257,24 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     return { id, give, works };
   };
 
-  it("the task goes to another agent, whose turn is refused, and back: the first agent goes on in its own conversation, with its own model and connection", async () => {
-    const { t, openai, claude } = await begin(), other = await colleague(t);
+  it.each(["task", "agent"])("a model-change pin on the %s prevents reapplying the listed model on handoff", async where => {
+    const { t } = await begin();
+    await t.run();
+    expect(models(t)).toEqual([SOL, SOL, OPUS]);
+    const other = await colleague(t);
+    await other.give(other.id);
+    const pin = { "model-change": "never" };
+    if (where === "task") await t.db.update(issues).set({ kvLabels: pin }).where(eq(issues.id, t.issueId));
+    else await t.db.update(agents).set({ metadata: pin }).where(eq(agents.id, other.id));
+    await other.works(other.id);
+    expect(models(t)).toEqual([SOL, SOL, OPUS]);
+    expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: {
+      owner: "board", action: expect.stringContaining("marked to stay on its model"),
+    } });
+  }, 120_000);
+
+  it("the task goes to another agent, whose turn is refused, and back: the first agent, whom nobody refused, does not take it back to OpenAI either", async () => {
+    const { t, claude } = await begin(), other = await colleague(t);
     await other.give(other.id);
     await other.works(other.id);
     expect(models(t)).toEqual([SOL, SOL, OPUS]);
@@ -265,13 +282,11 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     t.gate.refuses = undefined;
     await other.give(t.agentId);
     await t.message("Please go on.");
-    expect(models(t).at(-1)).toBe(SOL);
-    expect(t.turns.at(-1)).toMatchObject({ how: "recovered", value: openai.key });
-    expect(await conversation(t)).toHaveLength(1); // Its runs alone: the one it had before.
-    expect((await task(t)).assigneeAdapterOverrides).toBeNull();
+    expect(models(t)).toEqual([SOL, SOL, OPUS, OPUS]);
+    expect(t.turns.at(-1)).toMatchObject({ value: claude.key });
   }, 120_000);
 
-  it("both models refused the other agent, and the task goes back: the first agent's own model is asked once, not twice, and no third one", async () => {
+  it("both models refused the other agent, and the task goes back: a person's message starts no turn, and the task asks for a model", async () => {
     const { t } = await begin(), other = await colleague(t);
     t.gate.refuses = launch => model(launch) === SOL ? FLAGGED : model(launch) === OPUS ? "Provider declined this request." : null;
     await other.give(other.id);
@@ -280,8 +295,8 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect((await task(t)).status).toBe("blocked");
     await other.give(t.agentId);
     await t.message("Please go on.");
-    expect(models(t)).toEqual([SOL, SOL, OPUS, SOL]);
-    expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/ refused the task's text.* It went on once on a Claude model\. /) } });
+    expect(models(t)).toEqual([SOL, SOL, OPUS]);
+    expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/^gpt-6.1-sol and Claude Opus 5\.5 both refused this task's text, so .* doesn't start\. Choose another model for this task, then write again to go on\.$/) } });
   }, 120_000);
 
   const usedUp = async (t: Seeded, turn: "first" | "last" | "own", provider: string) => {
@@ -300,9 +315,10 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
       t.gate.refuses = undefined;
       await usedUp(t, limited === "other" ? "last" : "first", limited === "other" ? "anthropic" : "openai");
       if (how === "a fresh session") await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
-      else await t.saveSettings({ model: "paperclip/gpt-6.3-astra" });
+      else await t.saveSettings({ model: "paperclip/gpt-6.2-sol" });
       const before = t.turns.length;
       await t.message("Please go on.");
+      // A person's reset or a known different model returns to the agent's connection.
       expect(t.turns).toHaveLength(before + (limited === "other" ? 1 : 0));
       if (limited === "other") expect(t.turns.at(-1)).toMatchObject({ value: openai.key });
     }, 120_000);
@@ -347,8 +363,8 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
       if (limited === "own") expect(t.turns.at(-1)).toMatchObject({ how: "recovered", value: account.key });
     }, 120_000);
 
-  it.each(["other", "own"] as const)("another person, for whom a new conversation opens on the agent's own connection, waits only for that one (limited: the %s account)", async limited => {
-    const { t, openai } = await begin(), person = randomUUID();
+  it.each(["other", "own"] as const)("another person, for whom a new conversation opens on the listed model's connection, waits only for that one (limited: the %s account)", async limited => {
+    const { t, claude } = await begin(), person = randomUUID();
     await t.run();
     expect(models(t).at(-1)).toBe(OPUS);
     t.gate.refuses = undefined;
@@ -359,8 +375,8 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     const before = t.turns.length;
     await t.message("Please go on.", person);
     const waits = (await t.runs()).map(run => run.errorCode).includes("provider_limit_wait");
-    expect({ turns: t.turns.length - before, waits }).toEqual(limited === "other" ? { turns: 1, waits: false } : { turns: 0, waits: true });
-    if (limited === "other") expect(t.turns.at(-1)).toMatchObject({ how: "opened", value: openai.key });
+    expect({ turns: t.turns.length - before, waits }).toEqual(limited === "own" ? { turns: 1, waits: false } : { turns: 0, waits: true });
+    if (limited === "own") expect(t.turns.at(-1)).toMatchObject({ how: "opened", value: claude.key });
   }, 120_000);
 
   it("a used-up allowance of the agent's own connection does not hold the task that left it", async () => {

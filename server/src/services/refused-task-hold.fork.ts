@@ -1,43 +1,83 @@
 // Fork: a task whose last turn the AI provider refused waits for a person. Every road that could start it by itself
 // asks here, under the task's lock, and keeps what it wanted to say until a person continues the task.
-import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, statusDecisions, type Db, type issues } from "@paperclipai/db";
+import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, type Db, type issues } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON, ISSUE_CHILDREN_COMPLETED_WAKE_REASON } from "./issue-dependency-wakeups.js";
-import { PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
-import { refusedTextStandsForAgents } from "./native-runtime/refused-conversation.fork.js";
+import { lastTurnRefused } from "./native-runtime/native-provider-failure-evidence.js";
 
-type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "conversationAgentId">;
+type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "assigneeAgentId"> &
+  Partial<Pick<typeof issues.$inferSelect, "status" | "conversationAgentId" | "assigneeAdapterOverrides">>;
 
-/** The agent whose turn the provider refused, while that is the last turn this agent finished on the task. */
-async function lastTurnRefusedFor(db: Pick<Db, "select">, companyId: string, issueId: string): Promise<string | null> {
-  const [last] = await db.select({ agentId: heartbeatRuns.agentId, reasonCode: statusDecisions.reasonCode,
-    applicationState: statusDecisions.applicationState,
-    // A later turn that a person started can end without a decision of its own. It has its own recovery.
-    followed: sql<boolean>`exists (select 1 from heartbeat_runs later where later.company_id = ${companyId}
-      and (later.native_issue_id = ${issueId} or later.issue_id = ${issueId}) and later.agent_id = ${heartbeatRuns.agentId}
-      and later.created_at > ${heartbeatRuns.createdAt} and later.started_at is not null and later.finished_at is not null)` })
-    .from(statusDecisions).leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, statusDecisions.runId),
-      eq(heartbeatRuns.companyId, statusDecisions.companyId)))
-    .where(and(eq(statusDecisions.companyId, companyId), eq(statusDecisions.issueId, issueId)))
-    .orderBy(desc(statusDecisions.decisionVersion)).limit(1);
-  return last?.reasonCode === PROVIDER_POLICY_REFUSAL && last.applicationState === "applied" && !last.followed ? last.agentId : null;
+/** The hold follows the task, not its current status or assignee. Losing a session does not release it. */
+export async function refusedTaskAwaitsPerson(db: Pick<Db, "select">, task: Task, wake?: SavedStart): Promise<boolean> {
+  const scope = { companyId: task.companyId, issueId: task.id };
+  const last = await lastTurnRefused(db as Db, scope);
+  if (!last) return false;
+  if (wake && await personRequestedStart(db, task, wake, last)) return false;
+  if (!task.assigneeAgentId) return true;
+  const { freshSessionSince } = await import("./native-runtime/refused-conversation.fork.js");
+  if (await freshSessionSince(db as Db, { ...scope, agentId: task.assigneeAgentId }, last.id)) return false;
+  const { goesToAnotherModel } = await import("./native-runtime/model-after-refusal.fork.js");
+  return !await goesToAnotherModel(db as Db, task);
 }
 
-/** Another model or a fresh session lifts it for agents too: the refused text would not go to the same model again. */
-export async function refusedTaskAwaitsPerson(db: Pick<Db, "select">, task: Task): Promise<boolean> {
-  if (task.status !== "blocked" || task.conversationAgentId || !task.assigneeAgentId) return false;
-  return await lastTurnRefusedFor(db, task.companyId, task.id) === task.assigneeAgentId && await refusedTextStandsForAgents(db as Db, task);
-}
-
-/** Whether a person asked for this start by an act on this task. Finishing another task, or a message scheduled earlier,
- * carries a person's name too and is none. A decision card's answer carries no name, and only a person can give it. */
-export function isPersonsStart(actorType: string | null | undefined, ...reasons: unknown[]): boolean {
-  const byItself: unknown[] = [ISSUE_CHILDREN_COMPLETED_WAKE_REASON, ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+/** Trust the sender of the wake, not a name supplied in its context. An action on a child and an earlier schedule
+ * both carry a user's id without asking for another turn here. */
+export async function isPersonsStart(db: Pick<Db, "select">, task: Pick<Task, "id" | "companyId">,
+  actorType: string | null | undefined, actorId: string | null | undefined, payload: Record<string, unknown> | null | undefined, ...reasons: unknown[]): Promise<boolean> {
+  const automatic: unknown[] = [ISSUE_CHILDREN_COMPLETED_WAKE_REASON, ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
     ISSUE_BLOCKER_STALLED_WAKE_REASON, "scheduled_monitor"];
-  return reasons.includes("decision_decided") || (actorType === "user" && !reasons.some(reason => byItself.includes(reason)));
+  if (reasons.some(reason => automatic.includes(reason))) return false;
+  if (reasons.includes("issue_monitor_due")) return actorType === "user" && payload?.source === "manual";
+  if (actorType === "user") return true;
+  if (actorType !== "system") return false;
+  if (reasons.includes("decision_decided") || (actorId === "agentmail" && reasons.includes("email_received"))) return true;
+  const id = payload?.interactionId;
+  if (typeof id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return false;
+  const [answer] = await db.select({ kind: issueThreadInteractions.kind, user: issueThreadInteractions.resolvedByUserId,
+    status: issueThreadInteractions.status }).from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, task.companyId),
+      eq(issueThreadInteractions.issueId, task.id), eq(issueThreadInteractions.id, id)));
+  return !!answer?.user || (actorId === "connection-reconciliation" && answer?.kind === "connection_intent" && answer.status !== "pending");
+}
+
+/** An answered card can remove the last review path. The saved wake itself isn't a reviewer.
+ * Called under the task lock, both at admission and when the refused turn releases its queue. */
+export async function holdAnsweredReview(db: Db, task: Pick<typeof issues.$inferSelect,
+  "id" | "companyId" | "status" | "conversationAgentId" | "assigneeAgentId" | "blockedTransitionAt">, heldWakeId?: string) {
+  if (task.status !== "in_review" || task.conversationAgentId) return;
+  const { listIssueReviewAttentionMap } = await import("./issue-review-attention.js");
+  // At admission the new answer isn't stored yet. At release it may already
+  // have siblings in the queue. None can cover another while the same hold
+  // applies, but a person's later request (even a merged one) still can.
+  const heldWakeIds = new Set<string>(heldWakeId ? [heldWakeId] : []);
+  if (task.assigneeAgentId) {
+    const w = agentWakeupRequests;
+    const waiting = await db.select({
+      id: w.id, agentId: w.agentId, reason: w.reason, payload: w.payload,
+      requestedByActorId: w.requestedByActorId, requestedByActorType: w.requestedByActorType,
+    }).from(w).where(and(
+      eq(w.companyId, task.companyId), eq(w.agentId, task.assigneeAgentId),
+      sql`${w.payload}->>'issueId' = ${task.id}`,
+      eq(w.status, "deferred_issue_execution"), isNull(w.runId),
+      heldWakeId ? ne(w.id, heldWakeId) : undefined,
+    ));
+    if (waiting.length) {
+      const last = await lastTurnRefused(db, { companyId: task.companyId, issueId: task.id });
+      for (const wake of waiting) {
+        const context = wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined;
+        if (last && !await personRequestedStart(db, task, { ...wake, wakeReason: context?.wakeReason }, last)) {
+          heldWakeIds.add(wake.id);
+        }
+      }
+    }
+  }
+  const review = await listIssueReviewAttentionMap(db, task.companyId, [task], { heldWakeIds });
+  if (review.get(task.id)?.state !== "stalled") return;
+  const { holdRefusedTaskAgain } = await import("./native-runtime/refused-conversation.fork.js");
+  await holdRefusedTaskAgain(db, task, "A card of this task is answered");
 }
 
 /** Keeps a start for the person's turn. A sweep that asks again finds its first request. */
@@ -65,20 +105,48 @@ export async function holdsPersonsMessage(tx: Pick<Db, "select">, companyId: str
   return Boolean(merged);
 }
 
+type SavedStart = Pick<typeof agentWakeupRequests.$inferSelect,
+  "id" | "agentId" | "requestedByActorType" | "requestedByActorId" | "reason" | "payload"> & { wakeReason?: unknown };
+
+/** A queued message is not permission to retry a review that was refused later. Compare each original receipt,
+ * not the last update time of the merged wake. Ordinary messages and chat continuations retain their own rules. */
+export async function personRequestedStart(db: Pick<Db, "select">, task: Pick<Task, "id" | "companyId">, wake: SavedStart,
+  last: Awaited<ReturnType<typeof lastTurnRefused>>): Promise<boolean> {
+  const { refusalTime } = await import("./native-runtime/refused-conversation.fork.js");
+  const after = last?.review ? refusalTime(task.companyId, last.id) : null;
+  const direct = await isPersonsStart(db, task, wake.requestedByActorType, wake.requestedByActorId, wake.payload, wake.reason, wake.wakeReason);
+  if (direct && !after) return true;
+  if (!direct && !await holdsPersonsMessage(db, task.companyId, wake.id)) return false;
+  const w = agentWakeupRequests;
+  const candidates = await db.select({ id: w.id, reason: w.reason, payload: w.payload }).from(w).where(and(
+    eq(w.companyId, task.companyId), eq(w.agentId, wake.agentId),
+    after ? gt(w.requestedAt, after) : undefined,
+    or(direct ? eq(w.id, wake.id) : undefined, and(eq(w.status, "coalesced"), eq(w.requestedByActorType, "user"),
+      sql`${w.payload}->>'coalescedIntoWakeupRequestId' = ${wake.id}`)),
+  ));
+  for (const row of candidates) {
+    if (row.id === wake.id) return true;
+    const context = row.payload?.[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined;
+    if (await isPersonsStart(db, task, "user", null, row.payload, row.reason, context?.wakeReason)) return true;
+  }
+  return false;
+}
+
 /** What finished subtasks and other agents' answers had to say while the task waited goes into the turn a person started.
  * A turn of their own behind it would be dropped when that turn finishes the task. */
 export async function carrySavedStarts(tx: Db, run: { id: string; companyId: string; agentId: string }, issueId: string): Promise<void> {
-  if (await lastTurnRefusedFor(tx, run.companyId, issueId) !== run.agentId) return;
+  const refused = await lastTurnRefused(tx, { companyId: run.companyId, issueId });
+  if (!refused) return;
   const childResults = sql`${agentWakeupRequests.payload}->${DEFERRED_WAKE_CONTEXT_KEY}::text->'childIssueSummaries'`;
   const saved = (await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+      eq(agentWakeupRequests.companyId, run.companyId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-      or(sql`jsonb_typeof(${childResults}) = 'array'`, and(sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
+      or(sql`jsonb_typeof(${childResults}) = 'array'`, sql`${agentWakeupRequests.payload}->>'mutation' = 'tool_task'`, and(sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
         sql`${agentWakeupRequests.payload}->>'interactionId' is not null`, ne(agentWakeupRequests.requestedByActorType, "user"))),
       or(and(eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)),
         // The turn has already taken this one for its comment.
-        and(eq(agentWakeupRequests.status, "coalesced"), eq(agentWakeupRequests.runId, run.id))),
+        and(eq(agentWakeupRequests.status, "coalesced"), inArray(agentWakeupRequests.runId, [run.id, refused.id]))),
     )).orderBy(desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)).for("update"))
     // One that also holds a message keeps its own turn.
     .filter(wake => wake.status === "coalesced" || !queuedCommentIdsFromWakePayload(wake.payload).length);
@@ -88,12 +156,16 @@ export async function carrySavedStarts(tx: Db, run: { id: string; companyId: str
     .map(wake => wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined)
     .find(context => Array.isArray(context?.childIssueSummaries)) ?? ({} as Record<string, unknown>);
   const savedInteractionIds = saved.flatMap(wake => typeof wake.payload?.interactionId === "string" ? [wake.payload.interactionId] : []);
-  const carried = { childIssueIds, childIssueSummaries, childIssueSummaryTruncated,
+  const toolTasks = saved.flatMap(wake => {
+    const ctx = wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined;
+    return ctx?.toolTask ? [ctx.toolTask] : [];
+  });
+  const carried = { ...(toolTasks.length ? { toolTask: toolTasks[0], toolTasks } : {}), childIssueIds, childIssueSummaries, childIssueSummaryTruncated,
     ...(savedInteractionIds.length ? { savedInteractionIds } : {}) };
   await tx.update(heartbeatRuns).set({
     contextSnapshot: sql`${JSON.stringify(carried)}::jsonb || coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)`,
   }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
-  const taken = saved.filter(wake => wake.status === "deferred_issue_execution").map(wake => wake.id), now = new Date();
+  const taken = saved.map(wake => wake.id), now = new Date();
   if (taken.length) await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: run.id, finishedAt: now, updatedAt: now })
     .where(and(eq(agentWakeupRequests.companyId, run.companyId), inArray(agentWakeupRequests.id, taken)));
 }

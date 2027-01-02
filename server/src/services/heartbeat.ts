@@ -1,6 +1,7 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { accountOpenUntilPrepared, modelAfterRefusalForRun, withServersConnection } from "./native-runtime/model-after-refusal.fork.js";
+import { REFUSED_MODEL_REASON } from "./native-runtime/native-provider-failure.js";
 import { harnessCheckoutStatuses } from "./native-runtime/native-tool-call-limit.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
@@ -3288,11 +3289,13 @@ export function heartbeatService(
           agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc")) {
         throw conflict("The chat or its provider changed before Retry could start.");
       }
-      // Fork: a second model that the server chose after a refusal holds for that conversation only, with its connection (model-after-refusal.fork.ts).
-      const serverModel = (newConversation: boolean) => modelAfterRefusalForRun(db, { run, agent, issue: issueContext, newConversation });
+      // Fork: a second model that the server chose after a refusal, with its connection: for how long, and when nothing may start (model-after-refusal.fork.ts).
+      const ownAgent = agent; // Before the server's connection is laid over its own.
+      const serverModel = (newConversation: boolean) => modelAfterRefusalForRun(db, { run, agent: ownAgent, issue: issueContext, newConversation });
       const modelAfterRefusal = await serverModel(context.workspaceSelectionChanged === true || shouldResetTaskSessionForWake(context)
         || (!taskSession && !context.resumeSessionParams));
-      if (modelAfterRefusal?.ended && issueContext) issueContext = { ...issueContext, assigneeAdapterOverrides: modelAfterRefusal.ended.overrides };
+      if (modelAfterRefusal?.held) throw new ConfigurationIncompleteFailure(modelAfterRefusal.held, { configurationIncomplete: { reason: REFUSED_MODEL_REASON, issueId, message: modelAfterRefusal.held } });
+      if (modelAfterRefusal?.settings && issueContext) issueContext = { ...issueContext, assigneeAdapterOverrides: modelAfterRefusal.settings.overrides };
       agent = withServersConnection(agent, modelAfterRefusal?.connection);
       let issueAssigneeOverrides =
         issueContext && issueContext.assigneeAgentId === agent.id

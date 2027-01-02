@@ -52,8 +52,8 @@ import { executionFailureRetryCount, executionRetryAttemptCount } from "../execu
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { wentBackUnheard } from "./last-saved-turn-pin.fork.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
-import { isOpenAiFlagRefusal, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
-import { readRefusedTurn, refusalRuleCovers } from "./model-after-refusal.fork.js";
+import { PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
+import { readRefusedTurn } from "./model-after-refusal.fork.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
@@ -2156,7 +2156,7 @@ export async function finalizeNativeRun(input: {
         ? readNativePlanWait(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId })
         : Promise.resolve(null),
       acceptedOutcome
-        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null, initialPiRefusal: false, piRefusal: null })
+        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null, piRefusal: null })
         : readPersistedNativeFailureEvidence(input.db, run, resultRow.turnId, envelope.terminal as PrpTerminalState),
       !reviewContext
         ? hasPendingNativeChildCompletion(input.db, childCompletionRecipient)
@@ -2192,7 +2192,9 @@ export async function finalizeNativeRun(input: {
         (!planWait || nativeSha256(planWait.result) !== nativeSha256(result))) {
       throw new Error("native_plan_wait_authority_lost");
     }
-    const { providerFailure, turnFailure, providerExplanation, initialPiRefusal, piRefusal } = unwrapSettled(failureEvidenceSettled);
+    const { providerFailure, turnFailure, providerExplanation, piRefusal } = unwrapSettled(failureEvidenceSettled);
+    // Fork: also after some work, and in a chat.
+    const policyRefusal = piRefusal !== null && !reviewContext;
     const ownsProviderFailureDecision =
       (!authoritativeIssue.executionRunId || authoritativeIssue.executionRunId === run.id) &&
       (reviewContext ? nativeReview?.interaction.status === "pending"
@@ -2280,13 +2282,9 @@ export async function finalizeNativeRun(input: {
       await verifiedTurnSignalSequence(input.db, run, resultRow.turnId,
         { eventType: "harness.diagnostic", field: "code", value: "completion_wait_refused" }, capSequence) !== null;
     const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
-    // Fork: a refusal after some work holds the task as one at the first call does. Only OpenAI's flag goes on once there.
-    // A refused review is held where a lost review is asked again (pending-native-review-recovery.ts).
-    const policyRefusal = Boolean(initialPiRefusal || (piRefusal && (failedTurnContinuationUsed || !isOpenAiFlagRefusal(providerExplanation))))
-      && !reviewContext && !isConversation(authoritativeIssue);
     const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
-    // Fork: a refused turn, before or after some work (model-after-refusal.fork.ts).
-    const refusedTurn = piRefusal && !reviewContext && !stopRequested && ownsProviderFailureDecision && terminalState === "failed" && refusalRuleCovers(authoritativeIssue)
+    // Fork: a refused turn of a task or a chat, before or after some work (model-after-refusal.fork.ts).
+    const refusedTurn = piRefusal && !stopRequested && (ownsProviderFailureDecision || reviewContext) && terminalState === "failed"
       ? await readRefusedTurn(input.db, { run, issue: authoritativeIssue, failure: providerExplanation, refusal: piRefusal }) : null;
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
       requiredQualityReviewSatisfied: qualityReview.satisfied,
@@ -2306,7 +2304,7 @@ export async function finalizeNativeRun(input: {
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerPolicyRefused: policyRefusal,
-      refusedTurn,
+      refusedTurn: reviewContext ? null : refusedTurn,
       blockNamesNoPerson: !authoritativeIssue.unblockDescriptor ||
         (typeof authoritativeIssue.unblockDescriptor.owner === "object" && "agentId" in authoritativeIssue.unblockDescriptor.owner),
       providerFailureSuperseded: (providerFailure?.errorCode === "native_provider_overloaded" || policyRefusal) && !ownsProviderFailureDecision,
@@ -2594,7 +2592,7 @@ export async function finalizeNativeRun(input: {
           : undefined,
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
           || decision.reasonCode === PROVIDER_POLICY_REFUSAL
-          // Fork: a refused turn that goes on, on the same model or another, takes the same locked owner check as the refusal.
+          // Fork: a refused turn that goes on takes the same locked owner check as the refusal.
           || (refusedTurn !== null && decision.reasonCode === NATIVE_RUN_FAILED_CONTINUED_REASON)
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
@@ -2681,6 +2679,10 @@ export async function finalizeNativeRun(input: {
         authoritativeDecision: decision.toStatus,
         finalizationPolicyVersion: decision.policyVersion,
         finalizationReasonCode: decision.reasonCode,
+        ...(refusedTurn && !isConversation(authoritativeIssue) ? {
+          afterRefusal: redactNativeResultText(refusedTurn.stop),
+          refusedReview: refusedTurn.review || !!reviewContext,
+        } : {}),
         // Only the locked status transaction can mint this presentation
         // proof. Never carry a runner-provided marker forward.
         externalChatReviewPresentation: record(

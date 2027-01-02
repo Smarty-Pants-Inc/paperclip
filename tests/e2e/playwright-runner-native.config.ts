@@ -29,11 +29,15 @@ if (fixture) {
     `#!/bin/sh\nexec ${quote(fixture)} --state-file ${quote(fixtureDir)}/state-$$.json --call-log ${quote(logPath)} "$@"\n`,
     { mode: 0o755 },
   );
+  // The flow of a refused text runs on Pi, whose driver alone names a refusal. Its program is a fixture too.
+  process.env.PAPERCLIP_REFUSING_PI_FOLDER ??= fixtureDir;
+  fs.writeFileSync(path.join(fixtureDir, "pi"),
+    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(path.resolve(import.meta.dirname, "fixtures/refusing-pi.mjs"))} ${quote(fixtureDir)}\n`, { mode: 0o755 });
 }
 const server = base.webServer as Exclude<typeof base.webServer, unknown[] | undefined>;
 export default defineConfig({
   ...base,
-  testMatch: ["chat-report-reopened.fork.journey.ts", "agent-chat-runner-reply-permalink.fork.journey.ts", "chat-new-session-reason.fork.journey.ts"],
+  testMatch: ["chat-report-reopened.fork.journey.ts", "agent-chat-runner-reply-permalink.fork.journey.ts", "chat-new-session-reason.fork.journey.ts", "refused-task-waits.fork.journey.ts"],
   timeout: 180_000,
   webServer: {
     ...server,
@@ -46,8 +50,9 @@ export default defineConfig({
         // Scope this override and its empty credential home to the test server.
         PAPERCLIP_STOP_CODEX_COMMAND: path.join(fixtureDir, "codex"),
         CODEX_HOME: path.join(fixtureDir, "codex-home"),
+        PAPERCLIP_REFUSING_PI_COMMAND: path.join(fixtureDir, "pi"),
         OPENAI_API_KEY: "composer-stop-fixture-key",
-        NODE_OPTIONS: `${server?.env?.NODE_OPTIONS ?? ""} --import=${path.resolve(import.meta.dirname, "fixtures/composer-stop-codex-loader.mjs")}`,
+        NODE_OPTIONS: `${server?.env?.NODE_OPTIONS ?? ""} --import=${path.resolve(import.meta.dirname, "fixtures/composer-stop-codex-loader.mjs")} --import=${path.resolve(import.meta.dirname, "fixtures/refusing-pi-loader.mjs")}`,
       } : {}),
     },
   },

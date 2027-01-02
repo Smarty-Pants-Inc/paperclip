@@ -21,6 +21,7 @@ import { closeIdleWarmNativeSessionsForRestart, noteFailedProviderStateSave, rea
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import { liveAppsForExecution } from "../../services/native-runtime/live-assigned-mcp-tools.js";
 import { toolAccessService } from "../../services/tool-access.js";
+import { crossProcessServer } from "./cross-process-server.fork.js";
 import { createRemoteMcpToolFixture, createTestToolGatewayService } from "./tool-gateway-service-harness.js";
 import { secretService } from "../../services/secrets.js";
 import { issueService } from "../../services/issues.js";
@@ -52,6 +53,8 @@ export function settingsChangeFixture() {
       whileOpening?: () => Promise<void>;
       /** The next turn is stopped at the tool-call limit: the Runner's notice, and the report the limit asks for. */
       stopsAtToolLimit?: boolean;
+      /** The turn ends well and leaves the task open: it asks a person for a review, or reports that the task waits for this. */
+      leavesOpen?: "review" | { waitsFor: string };
       /** The saved session was selected, and the program cannot open it. */
       losesSession?: boolean;
       /** The provider's own words when it refuses this turn's text before any output, typed as the Pi driver types it. */
@@ -64,6 +67,8 @@ export function settingsChangeFixture() {
       callsAgain?: boolean;
       /** A refusal comes without token counts. */
       refusesUncounted?: boolean;
+      /** The agent of the task ends its turn with work that this other agent is to review. */
+      asksReviewOf?: string;
       /** What the provider says before it refuses. */
       speaksFirst?: string;
       /** How many tokens the conversation has after a turn, as the provider counts it. */
@@ -158,6 +163,21 @@ export function settingsChangeFixture() {
                 completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false, criteria: contract.criteria.map(item => ({ criterionId: item.id,
                   status: "not_satisfied" as const, evidenceRefs: [] })), remainingWork: [{ description: "Finish the notes", blocksCompletion: true }] } } };
             }
+            if (gate.asksReviewOf && gate.asksReviewOf !== execution.binding.agentId) return { terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "needs_review" }, turnId,
+              result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "needs_review", summary: "The report is written.",
+                attentionRequests: [{ kind: "review", summary: "Please review the report.", ownerClass: "agent", targetAgentId: gate.asksReviewOf }],
+                completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision,
+                  criteria: contract.criteria.map(item => ({ criterionId: item.id, status: "satisfied" as const, evidenceRefs: ["event:3"] })) } } };
+            if (gate.leavesOpen === "review") return { terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "needs_review" }, turnId,
+              result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "needs_review", summary: "The report is written.",
+                attentionRequests: [{ kind: "review", summary: "Please review the report.", ownerClass: "human" }],
+                completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision,
+                  criteria: contract.criteria.map(item => ({ criterionId: item.id, status: "satisfied" as const, evidenceRefs: ["event:3"] })) } } };
+            if (gate.leavesOpen) return { terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "blocked" }, turnId, result: { ...CONTROL_PLANE_CONFORMANCE_RESULT,
+              reportedWorkDisposition: "blocked", summary: "I asked a question.", evidence: [], verification: [], attentionRequests: [],
+              blocker: { owner: { kind: "user" as const, name: "Owner" }, scope: "task_wide" as const, reasonCode: "waiting_for_answer", unblockAction: gate.leavesOpen.waitsFor },
+              completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false, criteria: contract.criteria.map(item => ({ criterionId: item.id,
+                status: "not_satisfied" as const, evidenceRefs: [] })), remainingWork: [{ description: "Write the report", blocksCompletion: true }] } } };
             return { terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId, result: { ...CONTROL_PLANE_CONFORMANCE_RESULT,
               completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision,
                 criteria: contract.criteria.map(item => ({ criterionId: item.id, status: "satisfied" as const, evidenceRefs: ["event:3"] })) } } };
@@ -206,8 +226,11 @@ export function settingsChangeFixture() {
     const fake = provider(db, envKey);
     registerAssignedMcpGateway(db, createTestToolGatewayService(db));
     const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: fake.factory, pluginWorkerManager: options.pluginWorkerManager });
+    // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
+    const leave = await crossProcessServer(db, temporary.connectionString, heartbeat);
     cleanups.push(async () => {
       await heartbeat.drainActiveRunExecutions();
+      await leave();
       await closeIdleWarmNativeSessionsForRestart();
       for (const program of fake.programs) program.child.kill();
       await db.$client.end();

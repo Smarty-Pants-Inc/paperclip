@@ -3,7 +3,7 @@ import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
-import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
+import { AFTER_A_REFUSAL, NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
   NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
@@ -335,7 +335,7 @@ export function arbitrateNativeStatus(input: {
   /** Re-derived from the committed runner terminal and pinned execution identity. */
   providerModelRejected?: boolean;
   providerPolicyRefused?: boolean;
-  /** Fork: the turn of a task was refused, before or after some work, and what follows (model-after-refusal.fork.ts). */
+  /** Fork: a turn of a task or a chat was refused, before or after some work, and what follows (model-after-refusal.fork.ts). */
   refusedTurn?: RefusedTurn | null;
   /** Fork: the task is already blocked, but no person is named who has to act. */
   blockNamesNoPerson?: boolean;
@@ -437,23 +437,18 @@ export function arbitrateNativeStatus(input: {
   const heldByOther = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog" || input.priorIssueStatus === "in_review"
     || Boolean(input.governanceGate) || input.hasUnresolvedIssueBlockers || input.hasActivePauseHold;
   const { refusedTurn } = input;
-  // Fork: the task goes on once more, on the listed model.
+  // Fork: the task goes on once, on the listed model.
   if (refusedTurn?.next && input.terminalState === "failed" && !heldByOther) return continueFailedTurn(input, refusedTurn.next);
-  // Fork: a refusal after some work is held for the same reason, when a rule applies to it or the one continuation is used up.
-  const refusedAfterWork = refusedTurn && (refusedTurn.flagged || refusedTurn.next || refusedTurn.stop || input.failedTurnContinuationUsed);
-  if ((input.providerPolicyRefused || refusedAfterWork) && input.terminalState === "failed") {
-    // Never repeat the refused prompt, replace what a person was already asked to do, or take a task out of review.
-    // A block that asks nobody (it waits for a subtask, say) would leave the person untold: only they can go on now.
-    // Fork: a reason that names the models, where there is one.
+  // Fork: also after some work, and in a chat. The reason code is the refusal's own there too, never that of a failed turn.
+  if (input.providerPolicyRefused && input.terminalState === "failed") {
+    // Never repeat the refused prompt, replace an existing block, or take a task out of review.
+    // Fork: a reason that says who declined, where the refusal was read.
     const action = (refusedTurn?.review ? "The model refused this review. " : "")
-      + (refusedTurn?.stop ?? "The AI provider refused this work. Write on the task what to change, or choose another model and then write. The task goes on from there.")
-      // What waited for the turn starts nothing (heldAfterRefusedReview in model-after-refusal.fork.ts), and the person reads it here.
+      + (refusedTurn?.stop ?? `The provider refused the task's text. ${AFTER_A_REFUSAL}`)
+      // What waited for the turn starts nothing (heldAfterRefusal in model-after-refusal.fork.ts), and the person reads it here.
       + (refusedTurn?.review ? " Messages that were written meanwhile were not put to the model. They stay in the task until a person starts it again." : "");
     const preserve = (input.priorIssueStatus === "blocked" && !input.blockNamesNoPerson) || input.priorIssueStatus === "backlog"
       || input.priorIssueStatus === "in_review";
-    // The first flag from OpenAI continues once, like any failed turn, unless something else holds the task. A person's message can
-    // have taken the turn between two flags: the second is still the second.
-    if (refusedTurn?.flagged && !refusedTurn.before.length && !refusedTurn.stop && !input.failedTurnContinuationUsed && !heldByOther) return continueFailedTurn(input);
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: preserve ? "preserve" : "blocked",

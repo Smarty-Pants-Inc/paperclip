@@ -7,6 +7,7 @@ import {
   chatEndpoints,
   chatGitHubConfigurations,
   chatGitHubReviews,
+  issues,
   heartbeatRuns,
   type Db,
 } from "@paperclipai/db";
@@ -349,8 +350,13 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
       eq(chatGitHubReviews.headSha, event.headSha),
     )).orderBy(asc(chatGitHubReviews.createdAt), asc(chatGitHubReviews.id));
     if (reviews.some(review => review.assessment)) return null;
-    for (const issueId of new Set(reviews.map(review => review.issueId)))
+    for (const issueId of new Set(reviews.map(review => review.issueId))) {
       if (await taskBusy(db, endpoint.companyId, issueId)) return null;
+      // The delivery below reuses the original requester's identity. This sweep is not a new request from them.
+      const [task] = await db.select().from(issues).where(and(eq(issues.companyId, endpoint.companyId), eq(issues.id, issueId)));
+      const { refusedTaskAwaitsPerson } = await import("../../refused-task-hold.fork.js");
+      if (task && await refusedTaskAwaitsPerson(db, task)) return null;
+    }
     // A delivery's review request for this head is still on its way.
     if (await otherPathRequestLive(db, endpoint, { ...event, deliveryId: prefix })) return null;
     const latest = reviews.at(-1);

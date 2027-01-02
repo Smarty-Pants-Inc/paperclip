@@ -148,6 +148,32 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     return { reviewsOf, checkActionsOf, sweepLines, sweep, deliveries, deliver, queuedWake, endRunsOf, ageSweepClaims };
   }
 
+  it("does not count a sweep as the requester's permission to retry a refused review", async () => {
+    const f = await sweptFixture();
+    const head = "e".repeat(40), value = pull(83, head);
+    f.setOpen([value]);
+    await f.deliver("synchronize", value);
+    await expect.poll(async () => (await f.reviewsOf(83, head)).length, { timeout: 10_000 }).toBe(1);
+    const issueId = (await f.reviewsOf(83, head))[0]!.issueId;
+    const t0 = Date.now();
+    const refuse = async () => {
+      await f.queuedWake();
+      const waiting = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]))));
+      const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: endpoint!.assignedAgentId!, status: "failed", runtimeMode: "native", driverKind: "pi_rpc", nativeIssueId: issueId, contextSnapshot: { issueId }, startedAt: new Date(), finishedAt: new Date(),
+        resultJson: { finalizationReasonCode: "provider_policy_refusal", providerFailure: { schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request", message: "Provider declined this request.", providerCode: "provider_policy_refusal", retryability: "requires_action" } } }).returning();
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, f.companyId), inArray(heartbeatRuns.status, ["queued"])));
+      await db.update(agentWakeupRequests).set({ status: "completed", runId: run!.id, finishedAt: new Date() }).where(inArray(agentWakeupRequests.id, waiting.map(row => row.id)));
+      await db.update(issues).set({ status: "blocked", unblockDescriptor: { owner: "board", action: "Claude Opus 5.5 refused the task's text." } }).where(eq(issues.id, issueId));
+      return endpoint!.assignedAgentId!;
+    };
+    await refuse();
+    for (let tick = 1; tick <= 3; ++tick) {
+      expect(await f.sweep(t0 + tick * GRACE_MS)).toEqual({ started: 0 });
+    }
+    expect(await f.reviewsOf(83, head)).toHaveLength(1);
+  }, 60_000);
+
   it("starts one review for an eligible head that no delivery reached, with its check queued, and none on the next tick", async () => {
     const f = await sweptFixture();
     const head = "c".repeat(40);

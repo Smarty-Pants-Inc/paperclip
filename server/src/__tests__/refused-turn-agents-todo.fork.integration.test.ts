@@ -14,7 +14,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { settingsChangeFixture, support, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
 const FLAGGED = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
-const SOL = "gateway/gpt-6.1-sol", FABLE = "gateway/claude-fable-5-2", OPUS = "gateway/claude-opus-5-5", ASTRA = "gateway/gpt-6.3-astra";
+const SOL = "gateway/gpt-6.1-sol", GEMINI = "gateway/gemini-neon", OPUS = "gateway/claude-opus-5-5", SECOND_GPT = "gateway/gpt-6.2-sol";
 type Who = "another agent" | "the task's own agent" | "a person";
 
 describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text was refused (fork)", () => {
@@ -24,7 +24,7 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
   const models = (t: Seeded) => t.turns.map(turn => model(turn.program.launch));
   const task = async (t: Seeded) => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
 
-  /** One turn that works, then OpenAI's flag twice, after some work: the task is held. */
+  /** One turn that works, then OpenAI's flag, after some work: the task is held. */
   async function held(list: { from: string; to: string }[] = [], refused = [SOL], first = SOL, output = "I looked at the files.") {
     const t = await seed({ bindAgent: false, model: first });
     await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: list } });
@@ -95,14 +95,14 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
         const answer = await t.patch(who, { status });
         vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "");
         await t.passes();
-        expect.soft(models(t), "no turn with the refused text").toEqual([SOL, SOL, SOL]);
+        expect.soft(models(t), "no turn with the refused text").toEqual([SOL, SOL]);
         expect(answer).toMatchObject(REFUSED);
         expect(await wakes(), "the server's own looks ask for nothing").toBe(asked);
         expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: before.unblockDescriptor, statusVersion: before.statusVersion });
         t.gate.refuses = undefined;
         expect(await t.patch("a person", { status: "todo" })).toMatchObject({ status: 200 });
         await t.passes();
-        expect(models(t)).toEqual([SOL, SOL, SOL, SOL]);
+        expect(models(t)).toEqual([SOL, SOL, SOL]);
         expect(t.turns.at(-1)!.how).toBe("recovered");
       }, 180_000);
   });
@@ -111,7 +111,7 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
     const t = await held();
     const { status, body } = await t.api("the task's own agent").post(`/api/issues/${t.issueId}/checkout`).send({ agentId: t.agentId, expectedStatuses: ["todo", "blocked"] });
     await t.passes();
-    expect.soft(models(t), "no turn with the refused text").toHaveLength(3);
+    expect.soft(models(t), "no turn with the refused text").toHaveLength(2);
     expect({ status, answer: body }).toMatchObject(REFUSED);
     expect((await task(t)).status).toBe("blocked");
   }, 180_000);
@@ -121,7 +121,7 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
     await issueService(t.db).update(t.issueId, { status: between, actorUserId: t.owner });
     const answer = await t.patch("another agent", { status: "todo" });
     await t.passes();
-    expect.soft(models(t), "no turn with the refused text").toHaveLength(3);
+    expect.soft(models(t), "no turn with the refused text").toHaveLength(2);
     expect(answer).toMatchObject(REFUSED);
     expect((await task(t)).status).not.toBe("todo");
   }, 180_000);
@@ -134,17 +134,17 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
     expect((await task(t)).status).toBe("done");
     expect(await t.patch("another agent", { comment: "Mine too.", resume: true })).toMatchObject({ status: 200, answer: { status: "done" } });
     await t.passes();
-    expect(models(t), "no turn with the refused text").toHaveLength(3);
+    expect(models(t), "no turn with the refused text").toHaveLength(2);
   }, 180_000);
 
   it("the task is in review: an agent's comment does not start it, and a person's does", async () => {
     const t = await held();
     await issueService(t.db).update(t.issueId, { status: "in_review", actorUserId: t.owner });
     await t.says({ agentId: t.lead });
-    expect(models(t), "no turn with the refused text").toHaveLength(3);
+    expect(models(t), "no turn with the refused text").toHaveLength(2);
     t.gate.refuses = undefined;
     await t.says({ userId: t.owner });
-    expect(models(t)).toHaveLength(4);
+    expect(models(t)).toHaveLength(3);
   }, 180_000);
 
   it("a comment in the same request is not kept, and the answer says so; the comment alone is, and starts nothing", async () => {
@@ -156,7 +156,7 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
     expect(await t.patch("another agent", { comment: "My part is ready." })).toMatchObject({ status: 200 });
     expect(await written()).toHaveLength(1);
     await t.passes();
-    expect.soft(models(t), "no turn with the refused text").toHaveLength(3);
+    expect.soft(models(t), "no turn with the refused text").toHaveLength(2);
   }, 180_000);
 
   it("a link to another task raises the version of the held task: an agent's comment and its To do still do not start it", async () => {
@@ -178,7 +178,7 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
     const t = await held();
     const answer = await t.patch("another agent", { status: "todo", resultSchemaRef: null });
     await t.passes();
-    expect.soft(models(t), "no turn with the refused text").toHaveLength(3);
+    expect.soft(models(t), "no turn with the refused text").toHaveLength(2);
     expect(answer).toMatchObject(REFUSED);
     expect((await task(t)).status).toBe("blocked");
   }, 180_000);
@@ -196,7 +196,7 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
     });
     expect(await answer.asked).toMatchObject(REFUSED);
     await t.passes();
-    expect.soft(models(t), "no turn with the refused text").toHaveLength(3);
+    expect.soft(models(t), "no turn with the refused text").toHaveLength(2);
     expect((await task(t)).status).toBe("blocked");
   }, 180_000);
 
@@ -208,13 +208,13 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
       await t.passes();
     };
 
-    it("another agent gets the task, in the same request", async () => {
+    it("another agent on a different model gets the task, in the same request", async () => {
       const t = await held(), next = randomUUID();
       const [worker] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
-      await t.db.insert(agents).values({ ...worker!, id: next, name: "Second worker" });
+      await t.db.insert(agents).values({ ...worker!, id: next, name: "Second worker", adapterConfig: { ...worker!.adapterConfig, model: OPUS } });
       await t.writes(next, null);
       await startsBy(t, { assigneeAgentId: next });
-      expect(models(t)).toEqual([SOL, SOL, SOL, SOL]);
+      expect(models(t)).toEqual([SOL, SOL, OPUS]);
       expect(t.turns.at(-1)!.how).toBe("opened");
     }, 180_000);
 
@@ -225,14 +225,14 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
       if (where === "on the task") await issueService(t.db).update(t.issueId, { assigneeAdapterOverrides, actorUserId: t.owner });
       if (!where.endsWith("request")) expect(await policyRefusalBlocksAgentComment(t.db, await task(t))).toBe(false);
       await startsBy(t, where.endsWith("request") ? { assigneeAdapterOverrides } : {});
-      expect(models(t)).toEqual([SOL, SOL, SOL, OPUS]);
+      expect(models(t)).toEqual([SOL, SOL, OPUS]);
     }, 180_000);
 
     it("another model on the task: an agent's comment starts it there", async () => {
       const t = await held();
       await issueService(t.db).update(t.issueId, { assigneeAdapterOverrides: { adapterConfig: { model: OPUS, piRpcThinkingLevel: "high" } }, actorUserId: t.owner });
       await t.says({ agentId: t.lead });
-      expect(models(t)).toEqual([SOL, SOL, SOL, OPUS]);
+      expect(models(t)).toEqual([SOL, SOL, OPUS]);
     }, 180_000);
 
     it("another setting than the model does not", async () => {
@@ -245,7 +245,7 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
       const t = await held();
       await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
       await startsBy(t);
-      expect(models(t)).toEqual([SOL, SOL, SOL, SOL]);
+      expect(models(t)).toEqual([SOL, SOL, SOL]);
       expect(t.turns.at(-1)!.how).toBe("opened");
     }, 180_000);
 
@@ -255,28 +255,48 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
       await t.patch("a person", { status: "todo" });
       await t.passes();
       await issueService(t.db).update(t.issueId, { status: "blocked", actorAgentId: t.lead, unblockDescriptor: { owner: { agentId: t.lead }, action: "Wait for my part." } });
-      expect(models(t)).toHaveLength(4);
+      expect(models(t)).toHaveLength(3);
       await startsBy(t);
-      expect(models(t)).toHaveLength(5);
+      expect(models(t)).toHaveLength(4);
     }, 180_000);
   });
 
+  it("after the same model succeeds, later agent comments start normally", async () => {
+    const t = await held();
+    t.gate.refuses = undefined;
+    expect((await t.patch("a person", { status: "todo" })).status).toBe(200);
+    await t.passes();
+    expect(models(t)).toEqual([SOL, SOL, SOL]);
+    const lastProviderRun = async () => (await t.runs()).find(run => run.id === t.turns.at(-1)?.runId);
+    expect((await lastProviderRun())?.status).toBe("succeeded");
+    for (let n = 0; n < 2; n++) {
+      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+      await t.says({ agentId: t.lead });
+      expect(models(t)).toHaveLength(4 + n);
+      expect((await lastProviderRun())?.status).toBe("succeeded");
+    }
+  }, 180_000);
+
   describe("the server had changed the model, and that one refused too", () => {
-    const LIST = [{ from: OPUS, to: ASTRA }];
+    const LIST = [{ from: OPUS, to: SECOND_GPT }];
     it("the choice of the server stands: the text would go to the same model again", async () => {
-      const t = await held(LIST, [OPUS, ASTRA], OPUS);
-      expect(models(t)).toEqual([OPUS, OPUS, ASTRA]);
+      const t = await held(LIST, [OPUS, SECOND_GPT], OPUS);
+      expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT]);
       expect(await t.patch("another agent", { status: "todo" })).toMatchObject(REFUSED);
       await t.passes();
       expect(models(t)).toHaveLength(3);
     }, 180_000);
 
     it("the agent's settings name a third one, which ends that choice: To do starts the task there", async () => {
-      const t = await held(LIST, [OPUS, ASTRA], OPUS);
-      await t.saveSettings({ model: FABLE });
+      const t = await held(LIST, [OPUS, SECOND_GPT], OPUS);
+      // Another task has already established which model answers this name.
+      const known = await seed({ bindAgent: false, model: GEMINI });
+      known.gate.answers = () => GEMINI.split("/")[1]!;
+      expectStarted(await known.run(), null);
+      await t.saveSettings({ model: GEMINI });
       expect(await t.patch("another agent", { status: "todo" })).toMatchObject({ status: 200 });
       await t.passes();
-      expect(models(t)).toEqual([OPUS, OPUS, ASTRA, FABLE]);
+      expect(models(t)).toEqual([OPUS, OPUS, SECOND_GPT, GEMINI]);
     }, 180_000);
   });
 });

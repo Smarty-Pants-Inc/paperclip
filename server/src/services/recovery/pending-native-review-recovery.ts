@@ -1,5 +1,5 @@
-import { readProviderFailure } from "@paperclipai/shared";
 import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { readProviderFailure } from "@paperclipai/shared";
 import { activityLog, agentWakeupRequests, agents, companies, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { HttpError } from "../../errors.js";
@@ -7,7 +7,8 @@ import { logActivity, publishActivity, type ActivityPublication } from "../activ
 import { enqueueWake } from "../native-runtime/status-decision-committer.js";
 import { nativeReviewRepairKey } from "../deferred-execution-notifications.js";
 import { getNativeReviewAssignment } from "../native-runtime/native-review-participant.js";
-import { isOpenAiFlagRefusal, isPiPolicyRefusal } from "../native-runtime/native-provider-failure.js";
+import { isPiPolicyRefusal, REFUSED_MODEL_REASON } from "../native-runtime/native-provider-failure.js";
+import { reviewerMayStart } from "../native-runtime/model-after-refusal.fork.js";
 
 export const NATIVE_REVIEW_REPAIR_GRACE_MS = 10 * 60 * 1000;
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -20,7 +21,8 @@ export type LostNativeReviewDecision = { kind: "leave" } | { kind: "wait"; until
 /**
  * A pending agent completion review is owed one review turn. This decides whether
  * that turn was lost: every wake and run for the card has ended, none of the runs
- * completed a review turn (a run that failed before or during its turn did not),
+ * completed a review turn (a run that failed before or during its turn did not; a turn
+ * whose text the provider refused did, because the same text would only be refused again),
  * and no person stopped one. A lost turn is repaired once. A reviewer that finished
  * a turn without a verdict used its turn; the task waits for that reviewer or a
  * person, as documented. While a run or an execution lock holds the task nothing is
@@ -39,11 +41,11 @@ export function decideLostNativeReview(input: {
       ["user", "board"].includes(String((run.resultJson as { cancelledByActorType?: unknown } | null)?.cancelledByActorType)))))) {
     return { kind: "leave" };
   }
-  // The provider refused this review by its own rules: only a person asks it again. OpenAI's flag keeps its one more try.
+  // The provider refused this review by its own rules: only a person asks it again.
   // Only the latest run counts: a review that a person asked again and that was then lost is repaired as any other.
   const latest = input.runs.reduce<ReviewRun | null>((last, run) => !last || run.createdAt > last.createdAt ? run : last, null);
   const failure = readProviderFailure((latest?.resultJson as { providerFailure?: unknown } | null | undefined)?.providerFailure);
-  if (isPiPolicyRefusal(failure) && !isOpenAiFlagRefusal(failure)) return { kind: "leave" };
+  if (isPiPolicyRefusal(failure)) return { kind: "leave" };
   if (input.issueExecutionHeld) return { kind: "wait", until: input.now.getTime() + graceMs };
   const until = Math.max(input.interactionCreatedAt.getTime(), ...input.runs.map(run => (run.finishedAt ?? run.createdAt).getTime()),
     ...input.wakes.map(wake => wake.createdAt.getTime())) + graceMs;
@@ -148,6 +150,9 @@ export async function repairLostNativeReviews(db: Db, scope: {
         issueExecutionHeld: Boolean(issue.executionRunId || issue.executionLockedAt || activeIssueRun),
         repairSpent: await nativeReviewRepairSpent(tx, scope, interaction), now });
       if (decided.kind !== "repair") return decided;
+      // Fork: a reviewer whose model may not read the task after a refusal is not woken for it again, until that has changed. The task says why.
+      const barred = runs.some(run => (run.resultJson as { configurationIncomplete?: { reason?: unknown } } | null)?.configurationIncomplete?.reason === REFUSED_MODEL_REASON);
+      if (barred && !await reviewerMayStart(tx, { ...scope, reviewerId })) return { kind: "leave" as const };
       // A deferred wake nothing will release is closed, so the repair is the only wake left for this card.
       const stranded = wakes.filter(wake => wake.status === "deferred_issue_execution").map(wake => wake.id);
       if (stranded.length) await tx.update(agentWakeupRequests).set({ status: "skipped", finishedAt: now, updatedAt: now,

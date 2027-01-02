@@ -403,7 +403,7 @@ describeEmbeddedPostgres("a Pi policy refusal on a task already in review", () =
     console.log(report);
     expect(result.task.status, report).toBe("blocked");
     expect(result.task.unblockDescriptor, report).toMatchObject({ owner: "board" });
-    expect(result.task.unblockDescriptor?.action ?? "", report).toMatch(/^The AI provider refused this work\./);
+    expect(result.task.unblockDescriptor?.action ?? "", report).toMatch(/refused the task's text.*Choose another model for this task/);
     expect(result.decision.reasonCode, report).toBe("provider_policy_refusal");
     expect(result.effects.filter(effect => effect.effectKind === "bind_blocker"), report).toHaveLength(1);
     expect(result.presentation, report).toMatchObject({

@@ -25,7 +25,7 @@ import { settingsChangeFixture, support, toldAbout, type Seeded } from "./helper
 const FLAGGED = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
 const DECLINED = "Provider declined this request.";
 const FIRST = "gateway/gpt-6.1-sol", SECOND = "gateway/claude-opus-5-5", THIRD = "gateway/gpt-6.3-astra", SONNET = "gateway/claude-sonnet-5-5";
-const LINE = "OpenAI refused this text. The work goes on with Claude Opus 5.5. The whole conversation goes along.";
+const LINE = "gpt-6.1-sol refused this turn. The work goes on with Claude Opus 5.5. The whole conversation goes along.";
 
 describe.skipIf(!support.supported)("after a refusal of the text the task goes on on another model (fork)", () => {
   const { seed, expectStarted, expectSameConversation, expectNewConversation } = settingsChangeFixture();
@@ -43,7 +43,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
   const task = async (t: Seeded) => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
   const choice = async (t: Seeded) => (await task(t)).assigneeAdapterOverrides;
   const lines = async (t: Seeded) => (await t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "system"))))
-    .map(comment => comment.body).filter(body => body.includes("refused this text"));
+    .map(comment => comment.body).filter(body => body.includes("refused this turn"));
   const refusing = (t: Seeded, words = FLAGGED, ...which: string[]) => { t.gate.refuses = launch => (which.length ? which : [FIRST]).includes(model(launch)) ? words : null; };
   /** One turn that works, with the list set, then the provider refuses the first model. */
   const begin = async (options: Parameters<typeof seed>[0] = {}, entries?: Parameters<typeof listed>[1]) => {
@@ -52,7 +52,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
     const first = await t.run();
     expectStarted(first, null);
     refusing(t);
-    t.gate.speaksFirst = "I looked at the files."; // Without an entry a first flag after some work goes on once on the same model.
+    t.gate.speaksFirst = "I looked at the files.";
     return { t, first };
   };
   const expectStopped = async (t: Seeded, turns: string[], reason: RegExp) => {
@@ -60,9 +60,9 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
     expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: expect.stringMatching(reason) } });
     expect(await lines(t)).toEqual([]);
   };
-  const TODAY = /^The AI provider refused this work\. Write on the task what to change, or choose another model/;
-  const STEP = "Change the text and start a fresh session, or give the work to another agent.";
-  const PERSONS = /^gpt-6\.1-sol refused the task's text \(.*A person chose the task's model, so it was not changed\. Change the text and start a fresh session/;
+  const DECLINED_BY = /^gpt-6\.1-sol refused the task's text \(".*"\)\. Choose another model for this task/;
+  const STEP = "Choose another model for this task, or an agent on another model, then write again to go on.";
+  const PERSONS = /^gpt-6\.1-sol refused the task's text \(.*A person chose the task's model, so it was not changed\. Choose another model for this task/;
 
   it.each([false, true])("the refusal comes late in a kept conversation: it goes on at once on the other model, in the same conversation (warm: %s)", async warm => {
     const { t, first } = await begin({ warm });
@@ -97,10 +97,10 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
     expect(await t.runs()).toHaveLength(5);
   }, 120_000);
 
-  it("an empty list: the task stops as before", async () => {
+  it("an empty list: the task stops at once", async () => {
     const { t } = await begin({}, []);
     await t.run();
-    await expectStopped(t, [FIRST, FIRST, FIRST], TODAY);
+    await expectStopped(t, [FIRST, FIRST], DECLINED_BY);
     expect(await choice(t)).toBeNull();
   }, 120_000);
 
@@ -110,7 +110,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
     await t.run();
     expect(models(t)).toEqual([FIRST, FIRST, SECOND]);
     expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
-      action: `gpt-6.1-sol refused the task's text ("${FLAGGED}"), and Claude Opus 5.5 refused it too ("${DECLINED}"). It went on once on a Claude model. ${STEP}` } });
+      action: `gpt-6.1-sol refused the task's text ("${FLAGGED}"), and Claude Opus 5.5 refused it too ("${DECLINED}"). It went on once on Claude Opus 5.5. Choose another model for this task, then write again to go on.` } });
     expect((await t.runs()).at(-1)!.resultJson?.finalizationReasonCode).toBe("provider_policy_refusal");
     expect(await lines(t)).toEqual([LINE]);
   }, 120_000);
@@ -195,7 +195,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
       vi.stubEnv("PAPERCLIP_MODEL_POLICY_SHA256", digest);
     };
     const both: [string, string][] = [[FIRST, "openai"], [SECOND, "anthropic"], [THIRD, "openai"]];
-    const why = (text: string) => new RegExp(`^gpt-6\\.1-sol refused the task's text \\(.*The company's list names Claude Opus 5\\.5 for this, but it was not used: ${text}\\. Change the text and start a fresh session`);
+    const why = (text: string) => new RegExp(`^gpt-6\\.1-sol refused the task's text \\(.*The company's list names Claude Opus 5\\.5 for this, but it was not used: ${text}\\. Choose another model for this task`);
 
     it("on another route", async () => {
       const { t } = await begin({}, [{ from: FIRST, to: "elsewhere/claude-opus-5-5", effort: "high" }]);
@@ -207,7 +207,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
       const { t } = await begin();
       await policy(t, false, [[FIRST, "openai"]]);
       await t.run();
-      await expectStopped(t, [FIRST, FIRST], why("the model policy does not allow it at high for this agent"));
+      await expectStopped(t, [FIRST, FIRST], why("the company's rules don't allow that model at high for this agent"));
     }, 120_000);
 
     it("allowed for the agent, but not on the provider of its AI connection", async () => {
@@ -217,7 +217,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
       t.gate.duringTurn = async () => { if (t.turns.length === 2) await t.db.update(agents).set({ runtimeConfig: { aiConnection: {
         provider: "openai", method: "api_key", mode: "shared", connectionId: randomUUID(), grantId: randomUUID() } } }).where(eq(agents.id, t.agentId)); };
       await t.run();
-      await expectStopped(t, [FIRST, FIRST], why("the model policy does not allow it at high for this agent on its openai connection"));
+      await expectStopped(t, [FIRST, FIRST], why("the company's rules don't allow that model at high for this agent on its openai connection"));
     }, 120_000);
 
     /** The refused turns and, for a review, the entry marked for it: the second one of these two. */
@@ -244,10 +244,10 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
       await policy(t, true, both);
       await listed(t, [{ from: FIRST, to: SECOND, effort: "high" }], { agents: [t.agentId] });
       await t.run();
-      await expectStopped(t, [FIRST, FIRST, FIRST], /^The model refused this review\. .*The company's list names no model after it for a review\. Change the text/);
+      await expectStopped(t, [FIRST, FIRST], /^The model refused this review\. .*The company's list names no model after it for a review\. Choose another model/);
       await listed(t, [{ from: FIRST, to: SECOND, effort: "high", review: true }], { agents: [t.agentId] });
       await t.message("Please go on.");
-      expect(models(t).slice(3)).toEqual([FIRST, SECOND]);
+      expect(models(t).slice(2)).toEqual([FIRST, SECOND]);
     }, 120_000);
 
     it("a policy that allows it: the task goes on", async () => {
@@ -263,7 +263,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
       const { t } = await begin({}, []);
       refusing(t, DECLINED);
       await t.run();
-      await expectStopped(t, [FIRST, FIRST, FIRST], TODAY);
+      await expectStopped(t, [FIRST, FIRST], DECLINED_BY);
       const [refused] = (await t.runs()).slice(-1);
       // As a restart leaves a run that was ended before its turn.
       await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, status: "failed", errorCode: "process_lost", runtimeMode: "native", driverKind: "pi_rpc",
@@ -271,19 +271,8 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
         createdAt: new Date(refused!.createdAt.getTime() + 1) });
       await listed(t);
       await t.message("Please go on.");
-      expect(models(t)).toEqual([FIRST, FIRST, FIRST, FIRST, SECOND]);
+      expect(models(t)).toEqual([FIRST, FIRST, FIRST, SECOND]);
       expect(await lines(t)).toEqual([LINE.replace("text.", "text twice.")]);
-    }, 120_000);
-
-    it("a turn with output between two refusals sets it back", async () => {
-      const { t } = await begin({}, [{ from: SECOND, to: FIRST, effort: "high" }]); // No entry for the model that runs.
-      let refused = 0;
-      t.gate.refuses = () => refused++ % 2 === 0 ? FLAGGED : null;
-      await t.run(); // refused, then answered
-      await t.run(); // refused, then answered
-      expect(models(t)).toEqual([FIRST, FIRST, FIRST, FIRST, FIRST]);
-      expect(await choice(t)).toBeNull();
-      expect(await lines(t)).toEqual([]);
     }, 120_000);
   });
 
@@ -325,7 +314,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
       await t.db.delete(activityLog).where(eq(activityLog.actorId, "model-after-refusal"));
       return { t };
     };
-    const REACHED = /^gpt-6\.1-sol refused the task's text \(.*The company's list names Claude Opus 5\.5 for this, but it was not used: today's limit of 2 changes is reached\. Change the text/;
+    const REACHED = /^gpt-6\.1-sol refused the task's text \(.*The company's list names Claude Opus 5\.5 for this, but it was not used: today's limit of 2 changes is reached\. Choose another model/;
 
     it("at the number the task is held, and says so", async () => {
       const { t } = await fresh();

@@ -21,34 +21,6 @@ function boundTurnEvent(row: typeof heartbeatRunEvents.$inferSelect, run: typeof
   return parsed.event;
 }
 
-/** Pi omits an all-zero usage report. A first-call refusal can have just the start,
- * or the start and one complete, zero-output reading. A later unmetered refusal
- * can leave the previous call's reading in place, so also check for work. */
-async function refusedBeforeWork(db: Db, run: typeof heartbeatRuns.$inferSelect, failure: PrpEvent) {
-  const { turnId, sourceInstanceId, sourceSeq } = failure;
-  if (!turnId) return false;
-  const e = heartbeatRunEvents;
-  const [start, reading, more] = await db.select().from(e).where(and(
-    eq(e.companyId, run.companyId), eq(e.runId, run.id), eq(e.sourceInstanceId, sourceInstanceId), lt(e.sourceSeq, sourceSeq),
-    sql`${e.payload}->'prpEvent'->>'turnId' = ${turnId}`,
-    or(inArray(e.eventType, ["turn.started", "usage.reported", "tool.execution.started", "tool.execution.progressed",
-      "tool.execution.completed", "semantic_tool.input", "context.compacted"]),
-      and(inArray(e.eventType, ["item.delta", "item.completed"]),
-        sql`${e.payload}#>>'{prpEvent,payload,kind}' in ('usage', 'agentMessage', 'reasoning', 'commandExecution', 'builtinToolCall', 'dynamicToolCall', 'mcpToolCall')`)),
-  )).orderBy(asc(e.sourceSeq)).limit(3);
-  if (more || !start || boundTurnEvent(start, run, turnId)?.eventType !== "turn.started") return false;
-  if (!reading) return true;
-  const event = boundTurnEvent(reading, run, turnId);
-  if (!event) return false;
-  // Runnerd reports usage directly; the live facade delivers it as a usage item.
-  const report = event.eventType === "usage.reported";
-  if (!report && (event.eventType !== "item.completed" || event.payload.kind !== "usage")) return false;
-  const usage = report ? event.payload : record(event.payload.usage);
-  if ((report ? usage.runDeltaAvailable : usage.runDeltaComplete) !== true) return false;
-  const delta = record(usage.runDelta);
-  return delta.requests === 1 && delta.outputTokens === 0;
-}
-
 async function observePersistedNativeTurnFailure(
   db: Db,
   run: typeof heartbeatRuns.$inferSelect,
@@ -94,13 +66,12 @@ export async function readPersistedNativeProviderFailure(
 
 /** Fork: a typed refusal of the turn's text, with the provider's own category and the model that answered, where the driver
  * passes them on beside the failure. */
-export type PiRefusal = { category: string | null; answeredModel: string | null; beforeWork: boolean };
+export type PiRefusal = { category: string | null; answeredModel: string | null };
 
-async function piRefusalOf(db: Db, run: typeof heartbeatRuns.$inferSelect, observed: Awaited<ReturnType<typeof observeFailedTurn>>, failure: ProviderFailure | null): Promise<PiRefusal | null> {
+function piRefusalOf(run: typeof heartbeatRuns.$inferSelect, observed: Awaited<ReturnType<typeof observeFailedTurn>>, failure: ProviderFailure | null): PiRefusal | null {
   if (!observed || run.driverKind !== "pi_rpc" || !isPiPolicyRefusal(failure)) return null;
   const { refusalCategory: category, responseModel } = record(record(observed.event.payload).error);
-  return { category: typeof category === "string" ? category : null, answeredModel: typeof responseModel === "string" ? responseModel : null,
-    beforeWork: await refusedBeforeWork(db, run, observed.event) };
+  return { category: typeof category === "string" ? category : null, answeredModel: typeof responseModel === "string" ? responseModel : null };
 }
 
 /**
@@ -113,13 +84,11 @@ export async function readPersistedNativeFailureEvidence(
   const [db, run, turnId, terminal] = args;
   const observed = await observePersistedNativeTurnFailure(...args);
   const providerExplanation = observed?.providerFailureForTerminal(turnId, terminal) ?? null;
-  const piRefusal = await piRefusalOf(db, run, observed, providerExplanation);
   return {
     providerFailure: observed?.forTerminal(turnId, terminal) ?? null,
     turnFailure: observed?.unclassifiedTurnFailure(turnId, terminal) ?? null,
     providerExplanation,
-    initialPiRefusal: piRefusal?.beforeWork === true,
-    piRefusal, // Fork: also after some work.
+    piRefusal: piRefusalOf(run, observed, providerExplanation), // Fork: before or after some work.
   };
 }
 
@@ -170,7 +139,7 @@ export async function readRefusedRunsBefore(db: Db, run: typeof heartbeatRuns.$i
     if (candidate.status === "succeeded") break;
     const turnId = await lastFailedTurn(db, candidate);
     const observed = turnId === null ? null : await observeFailedTurn(db, candidate, turnId);
-    const refusal = await piRefusalOf(db, candidate, observed, readProviderFailure(record(record(observed?.event.payload).error).providerFailure));
+    const refusal = piRefusalOf(candidate, observed, readProviderFailure(record(record(observed?.event.payload).error).providerFailure));
     if (refusal) row.push({ run: candidate, refusal });
     if (await hasOutput(db, candidate, refusal ? turnId : null)) break;
   }
@@ -180,13 +149,14 @@ export async function readRefusedRunsBefore(db: Db, run: typeof heartbeatRuns.$i
 type AgentsTask = { companyId: string; issueId: string; agentId: string };
 
 /**
- * Fork: this agent's last turn on the task that did anything, when the provider refused it. Runs that ended with neither a
+ * Fork: the task's last turn (optionally for one agent) on the task that did anything, when the provider refused it. Runs that ended with neither a
  * refusal nor output are passed over, as above. Null when that turn was not refused.
  */
-export async function lastTurnRefused(db: Db, task: AgentsTask) {
+export async function lastTurnRefused(db: Db, task: Omit<AgentsTask, "agentId"> & { agentId?: string }) {
   const ended = and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.nativeIssueId, task.issueId),
-    eq(heartbeatRuns.agentId, task.agentId), eq(heartbeatRuns.runtimeMode, "native"), isNotNull(heartbeatRuns.finishedAt));
-  for await (const run of inSteps((offset, limit) => db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
+    task.agentId ? eq(heartbeatRuns.agentId, task.agentId) : undefined, eq(heartbeatRuns.runtimeMode, "native"), isNotNull(heartbeatRuns.finishedAt));
+  for await (const run of inSteps((offset, limit) => db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+    review: sql<boolean>`${heartbeatRuns.resultJson}->>'refusedReview' = 'true'`,
     nativeSessionId: heartbeatRuns.nativeSessionId, responsibleUserId: heartbeatRuns.responsibleUserId, createdAt: heartbeatRuns.createdAt, failure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'` }).from(heartbeatRuns)
     .where(ended).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).offset(offset).limit(limit))) {
     if (run.status === "succeeded") return null;

@@ -193,17 +193,18 @@ async function runReleaseDrain(
     // anybody knew of the refusal: it stays in the task, and does not ask the refused text again. Anything else, such as the
     // report of a child that is done, goes on waiting for the turn that the person starts.
     if (candidate.agentId === run.agentId && !candidate.authorizedFailedChatRetry &&
-        await ports.transaction.isHeldAfterRefusedReview?.({ companyId: run.companyId, issueId: issue.id, runId: run.id })) {
+        await ports.transaction.isHeldAfterRefusal?.({ companyId: run.companyId, issueId: issue.id, wake: candidate })) {
       const seed = candidate.deferredContextSeed, reasons = [candidate.wakeReason ?? candidate.reason, ...(Array.isArray(seed.wakeReasons) ? seed.wakeReasons : [])];
       // Messages and reports that waited together are one wake.
-      const onlyMessages = candidate.queuedCommentIds.length > 0 && !candidate.preservesIndependentContinuation && !readNonEmptyString(seed.nativeChildCompletionDecisionId)
+      const onlyMessages = candidate.requestedByActorType !== "agent" &&
+        candidate.queuedCommentIds.length > 0 && !candidate.preservesIndependentContinuation && !readNonEmptyString(seed.nativeChildCompletionDecisionId)
         && reasons.every(reason => ["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"].includes(String(reason)));
       if (!onlyMessages) {
         preservedWakeIds.push(candidate.id);
         continue;
       }
       await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
-        reason: "A model refused the text of this review. The message stays in the task until a person starts it again.", now: input.now });
+        reason: "A model refused this text. The message stays in the task until a person starts it again.", now: input.now });
       continue;
     }
 

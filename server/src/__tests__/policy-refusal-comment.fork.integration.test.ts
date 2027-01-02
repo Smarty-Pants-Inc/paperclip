@@ -16,7 +16,6 @@ import { settleUnrecoverableExecutions } from "../services/execution-recovery-re
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
-import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { advanceStoredTime } from "./helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "./helpers/native-restart.js";
 import { piCrashFixture } from "./helpers/pi-crash-continuation-hq.fork.js";
@@ -45,7 +44,8 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     }
     const app = express();
     app.use(express.json(), actorMiddleware(db, { deploymentMode: "authenticated" }));
-    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    // Use the same runner-backed heartbeat for route dispatch and drain, including work scheduled after the HTTP response.
+    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1], { heartbeat: t.heartbeat }));
     app.use(errorHandler);
     const url = `/api/issues/${issueId}`;
     const notes = () => db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
@@ -76,23 +76,16 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
   /** The person writes on the task; everything this starts has ended when it returns. */
   async function personWrites({ t, app, url, wakes }: Held, body: string) {
     const { token } = await boardAuthService(t.db).createNamedBoardApiKey({ companyId: t.companyId, userId: t.owner, name: "Person" });
-    closeProcessRunAdmission();
-    try {
-      await request(app).post(`${url}/comments`).set("Authorization", `Bearer ${token}`).send({ body }).expect(201);
-      await waitForCondition("person's message admitted", async () => (await wakes()).some(wake => wake.requestedByActorType === "user" && wake.runId));
-    } finally { resetProcessRunAdmissionForTests(); }
+    await request(app).post(`${url}/comments`).set("Authorization", `Bearer ${token}`).send({ body }).expect(201);
+    await waitForCondition("person's message admitted", async () => (await wakes()).some(wake => wake.requestedByActorType === "user" && wake.runId));
     return t.drain();
   }
 
   realProcessIt.each(["confirmation", "question"] as const)("keeps an agent's answer for the turn a person starts: %s", async kind => {
     const h = await heldTask("peer");
     const { t, issue, held, sender, actorRun, key, wakes } = h;
-    closeProcessRunAdmission();
-    let card: string;
-    try {
-      card = await answerCard(h, kind, key, actorRun);
-      await t.heartbeat.drainActiveRunExecutions();
-    } finally { resetProcessRunAdmissionForTests(); }
+    const card = await answerCard(h, kind, key, actorRun);
+    await t.heartbeat.drainActiveRunExecutions();
     await waitForCondition("answer saved", async () => (await wakes()).length > 0);
     expect(await t.drain()).toHaveLength(2);
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
@@ -112,13 +105,9 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
 
   realProcessIt.each(["confirmation", "question"] as const)("goes on once when a person answers: %s", async kind => {
     const h = await heldTask("person");
-    closeProcessRunAdmission();
-    let card: string;
-    try {
-      card = await answerCard(h, kind, h.key);
-      await waitForCondition("person's answer admitted", async () => (await h.wakes()).length > 0);
-      await h.t.heartbeat.drainActiveRunExecutions();
-    } finally { resetProcessRunAdmissionForTests(); }
+    const card = await answerCard(h, kind, h.key);
+    await waitForCondition("person's answer admitted", async () => (await h.wakes()).length > 0);
+    await h.t.heartbeat.drainActiveRunExecutions();
     const runs = await h.t.drain();
     expect(runs).toHaveLength(3);
     expect(runs[2]).toMatchObject({ status: "succeeded", errorCode: null, contextSnapshot: { interactionId: card } });
@@ -185,27 +174,22 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     expect(await issue()).toMatchObject({ status: "blocked", statusVersion: held.statusVersion });
     expect((await t.drain()).filter(run => run.id !== actorRun)).toHaveLength(2);
   }, 60_000);
-
   realProcessIt.each(["assignee", "peer", "assignee resume", "peer resume", "PATCH resume", "PATCH peer", "PATCH peer resume", "person", "person resume"])(
     "keeps the note and lets only the person resume: %s", async who => {
       const { t, issue, held, person, patch, sender, actorRun, key, app, url, notes, wakes } = await heldTask(who);
       const { db, owner, heartbeat } = t;
-      // Observe durable admission first. The native fixture dispatches the queued run below.
-      closeProcessRunAdmission();
-      try {
-        const call = (patch ? request(app).patch(url) : request(app).post(`${url}/comments`)).set("Authorization", `Bearer ${key}`);
-        if (!person) call.set("X-Paperclip-Run-Id", actorRun);
-        await call.send({ [patch ? "comment" : "body"]: "Updated report.", ...(who.includes("resume") ? { resume: true } : {}) }).expect(patch ? 200 : 201);
-        const saved = (await notes()).filter(note => note.body === "Updated report.");
-        expect(saved).toMatchObject([person ? { authorUserId: owner } : { authorAgentId: sender, createdByRunId: actorRun }]);
-        if (person) await waitForCondition("person's message admitted", async () => (await wakes()).length > 0);
-        await heartbeat.drainActiveRunExecutions();
-        if (!person) {
-          expect.soft(await issue()).toMatchObject({ status: "blocked", unblockDescriptor: held.unblockDescriptor,
-            lastStatusDecisionId: held.lastStatusDecisionId, statusVersion: held.statusVersion });
-          await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, actorRun));
-        }
-      } finally { resetProcessRunAdmissionForTests(); }
+      const call = (patch ? request(app).patch(url) : request(app).post(`${url}/comments`)).set("Authorization", `Bearer ${key}`);
+      if (!person) call.set("X-Paperclip-Run-Id", actorRun);
+      await call.send({ [patch ? "comment" : "body"]: "Updated report.", ...(who.includes("resume") ? { resume: true } : {}) }).expect(patch ? 200 : 201);
+      const saved = (await notes()).filter(note => note.body === "Updated report.");
+      expect(saved).toMatchObject([person ? { authorUserId: owner } : { authorAgentId: sender, createdByRunId: actorRun }]);
+      if (person) await waitForCondition("person's message admitted", async () => (await wakes()).length > 0);
+      await heartbeat.drainActiveRunExecutions();
+      if (!person) {
+        expect.soft(await issue()).toMatchObject({ status: "blocked", unblockDescriptor: held.unblockDescriptor,
+          lastStatusDecisionId: held.lastStatusDecisionId, statusVersion: held.statusVersion });
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, actorRun));
+      }
       const runs = (await t.drain()).filter(r => r.id !== actorRun);
       expect(await t.opens()).toEqual(["thread/start:-", t.resume, ...(person ? [t.resume] : [])]);
       expect(runs).toHaveLength(person ? 3 : 2);
@@ -235,7 +219,7 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     const t = await task("policy after work", "opening");
     expect((await rounds(t)).map(run => run.status)).toEqual(["succeeded", "failed"]);
     const { held, issue, app, url, key, wakes } = await heldTask("person", t);
-    expect(held.unblockDescriptor).toMatchObject({ action: expect.stringContaining("The AI provider refused") });
+    expect(held.unblockDescriptor).toMatchObject({ action: expect.stringContaining("refused the task's text") });
     // The person's list leads with the reason; a second row of the same task joins that card.
     const cards = await t.cards();
     expect(cards.filter(card => card.id === card.obligationLeadId)).toMatchObject([{ whyNow: held.unblockDescriptor!.action }]);
@@ -248,11 +232,8 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     expect(await issue()).toMatchObject({ status: "blocked", statusVersion: held.statusVersion });
     await writeFile(t.mode, "ok");
     const before = (await wakes()).length;
-    closeProcessRunAdmission();
-    try {
-      await request(app).post(`${url}/comments`).set("Authorization", `Bearer ${key}`).send({ body: "Check the orange ledger" }).expect(201);
-      await waitForCondition("person's message admitted", async () => (await wakes()).length > before);
-    } finally { resetProcessRunAdmissionForTests(); }
+    await request(app).post(`${url}/comments`).set("Authorization", `Bearer ${key}`).send({ body: "Check the orange ledger" }).expect(201);
+    await waitForCondition("person's message admitted", async () => (await wakes()).length > before);
     const runs = await t.drain();
     expect(runs).toHaveLength(3);
     expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.crashed.nativeSessionId });
@@ -261,15 +242,20 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     expect((await readFile(join(t.root, "edited"), "utf8")).trim().split("\n")).toEqual(["0", "0", "1"]);
   }, 120_000);
 
-  realProcessIt.each(["flag after work", "untyped flag after work", "overload after work"] as const)("goes on by itself once: %s", async fault => {
+  realProcessIt.each(["flag after work", "untyped flag after work", "overload after work"] as const)("only non-refusals go on by themselves once: %s", async fault => {
     const t = await task(fault);
     const runs = await rounds(t);
+    if (fault !== "overload after work") {
+      expect(runs.map(run => run.status)).toEqual(["succeeded", "failed"]);
+      expect(await t.status()).toBe("blocked");
+      return;
+    }
     expect(runs.map(run => run.status)).toEqual(["succeeded", "failed", "failed"]);
     expect(runs[2]!.contextSnapshot).toMatchObject({ nativeStatusRetry: { cause: "native_run_failed", sourceRunId: t.crashed.id } });
     expect(await t.status()).toBe("blocked");
   }, 120_000);
 
-  realProcessIt.each([["refused", "Provider declined this request.", 0], ["flagged", "This content was flagged for possible cybersecurity risk.", 1],
+  realProcessIt.each([["refused", "Provider declined this request.", 0], ["flagged", "This content was flagged for possible cybersecurity risk.", 0],
     ["failed", null, 1], ["refused, asked again by a person and then lost", "Provider declined this request.", 1]] as const)("a review that was %s", async (end, message, asked) => {
     const t = await task("policy");
     const { db, companyId, agentId, issueId } = t;
@@ -306,16 +292,22 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
       expect(await t.drain()).toHaveLength(2);
       expect(await t.status()).toBe("blocked");
       expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      await writeFile(t.mode, "ok");
+      const h = await heldTask("person", t);
+      const released = await personWrites(h, "Please go on.");
+      expect(released).toHaveLength(3);
+      expect(released[2], JSON.stringify({ code: released[2]?.errorCode, reason: released[2]?.resultJson?.finalizationReasonCode,
+        wake: released[2]?.contextSnapshot?.wakeReason })).toMatchObject({ status: "succeeded", nativeSessionId: t.crashed.nativeSessionId });
       await issueService(db).update(issueId, { status: "todo", actorUserId: t.owner });
       await wake();
       const runs = await t.drain();
       // Mentions annotate only, even on a runnable task.
       if (reason === "issue_comment_mentioned") {
-        expect(runs).toHaveLength(2);
-        expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
-      } else {
-        expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.crashed.nativeSessionId });
+        expect(runs).toHaveLength(3);
         expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+      } else {
+        expect(runs[3]).toMatchObject({ status: "succeeded", nativeSessionId: t.crashed.nativeSessionId });
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume, t.resume]);
       }
     }, 60_000);
 });

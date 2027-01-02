@@ -61,7 +61,7 @@ import {
 } from "../legacy-execution-recovery.js";
 import { logger } from "../../middleware/logger.js";
 import { REFUSED_TEXT_STANDS_REASON } from "../issue-dependency-wakeups.js";
-import { refusedTextStandsForAgents } from "../native-runtime/refused-conversation.fork.js";
+import { refusedTaskAwaitsPerson } from "../refused-task-hold.fork.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
 import type { Db } from "@paperclipai/db";
@@ -797,12 +797,20 @@ export function createHeartbeatScheduling(
       throw conflict("Issue monitor has no agent target");
     }
     // Fork: a due check of its own accord does not put a refused text to the model again. The check stays due, and is asked again
-    // later and later; a person's press goes on at once.
-    if (input.actorType === "system" && targetAgentId === claimed.assigneeAgentId && (!clearReason || recoveryPolicy === "wake_owner") &&
-        await refusedTextStandsForAgents(db, claimed)) {
-      await releaseIssueMonitorWithDiagnostic(claimed, input, { action: "issue.monitor_deferred", reason: REFUSED_TEXT_STANDS_REASON });
+    // later and later, but never later than its deadline; a person's press goes on at once.
+    const heldByRefusedText = async () => {
+      if (input.actorType !== "system" || targetAgentId !== claimed.assigneeAgentId || !await refusedTaskAwaitsPerson(db, claimed)) return null;
+      await releaseIssueMonitorWithDiagnostic(claimed, input, { action: "issue.monitor_deferred", reason: REFUSED_TEXT_STANDS_REASON,
+        timeoutAt: parseMonitorDate(monitor?.timeoutAt ?? null) });
       return { outcome: "skipped" as const, reason: REFUSED_TEXT_STANDS_REASON };
-    }
+    };
+    // A closed project takes no recovery task, so the owner is woken on the task itself.
+    const clearPolicy = clearReason && recoveryPolicy === "create_recovery_issue"
+      && await closedPlace(db, claimed.companyId, { taskIds: [claimed.id] }) ? "wake_owner" : recoveryPolicy;
+    // A quota check looks at its source first: one that is no longer valid ends it.
+    const held = (clearReason ? clearPolicy === "wake_owner" : monitor?.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME)
+      && await heldByRefusedText();
+    if (held) return held;
     const wakeReason = isProviderQuotaReviewMonitor
       ? EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON
       : input.wakeReason;
@@ -817,16 +825,13 @@ export function createHeartbeatScheduling(
       : {};
 
     if (clearReason) {
-      // A closed project takes no recovery task, so the owner is woken on the task itself.
-      const closed = recoveryPolicy === "create_recovery_issue"
-        && await closedPlace(db, claimed.companyId, { taskIds: [claimed.id] });
       return clearIssueMonitorAndRecover({
         claimed,
         policy,
         scheduledAtIso,
         nextAttemptCount,
         clearReason,
-        recoveryPolicy: closed ? "wake_owner" : recoveryPolicy,
+        recoveryPolicy: clearPolicy,
         monitor,
         now: input.now,
         actorType: input.actorType,
@@ -870,6 +875,8 @@ export function createHeartbeatScheduling(
             "Native execution recovery owns this provider failure; a quota monitor cannot start a replacement.",
           );
         }
+        const heldQuotaCheck = await heldByRefusedText(); // Fork.
+        if (heldQuotaCheck) return heldQuotaCheck;
         if (await legacyExecutionNeedsReconciliationWithEvidence(db, sourceRun)) {
           await terminalizeLegacyExecution({
             db,

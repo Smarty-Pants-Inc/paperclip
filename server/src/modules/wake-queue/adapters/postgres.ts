@@ -72,7 +72,7 @@ import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
 import { isRefusedBeforeItStarted, isSupersededReviewStop, laterStatusHoldsReviewRequests, supersededReviewStopProven } from "../../../services/superseded-review-stop.js";
-import { carrySavedStarts, holdsPersonsMessage, isPersonsStart, refusedTaskAwaitsPerson } from "../../../services/refused-task-hold.fork.js";
+import { carrySavedStarts, holdAnsweredReview, refusedTaskAwaitsPerson } from "../../../services/refused-task-hold.fork.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -921,15 +921,17 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return await handedBackReceiptCurrent(tx, current, agentId, decision) ? null : "not_current";
     },
 
-    async isHeldAfterRefusedReview(input) {
-      const { heldAfterRefusedReview } = await import("../../../services/native-runtime/model-after-refusal.fork.js");
-      return heldAfterRefusedReview(tx as unknown as Db, input);
+    async isHeldAfterRefusal(input) {
+      if (!task || !await refusedTaskAwaitsPerson(tx, task, input.wake)) return false;
+      if (input.wake.payload.mutation === "interaction" || input.wake.deferredContextSeed.interactionId) {
+        await holdAnsweredReview(tx, task, input.wake.id);
+      }
+      return true;
     },
 
     async waitsForPerson(candidate) {
-      if (!task || candidate.agentId !== task.assigneeAgentId || candidate.payload.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION ||
-          isPersonsStart(candidate.requestedByActorType, candidate.reason, candidate.wakeReason)) return false;
-      return await refusedTaskAwaitsPerson(tx, task) && !await holdsPersonsMessage(tx, candidate.companyId, candidate.id);
+      if (!task || candidate.agentId !== task.assigneeAgentId || candidate.payload.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION) return false;
+      return refusedTaskAwaitsPerson(tx, task, candidate);
     },
 
     async recheckSavedStoppedInput({ companyId, issueId, candidate, now }) {

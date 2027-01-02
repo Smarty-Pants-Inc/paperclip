@@ -2,7 +2,7 @@ import { lookedForSaveAgain, savedFilesMissing } from "./remote-workspace-missin
 import { setupWaitCards } from "./setup-wait.fork.js";
 import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
-import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
+import { AFTER_A_REFUSAL, isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL, refusedReason, whyNotOnThisModel } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
@@ -486,12 +486,16 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   const providerFailure = !aiAuthRepaired && (run.status === "failed" || run.status === "scheduled_retry")
     ? readProviderFailure(run.resultJson?.providerFailure) : null;
   if (providerFailure) base.providerFailure = providerFailure;
+  if (!issue.conversationAgentId && isPiPolicyRefusal(providerFailure)) base.afterRefusal = AFTER_A_REFUSAL; // Fork.
   if (["failed", "scheduled_retry"].includes(run.status) && run.errorCode === "workspace_validation_failed"
       && typeof run.error === "string" && run.error.trim()) base.workspaceFailure = { message: run.error };
   if (run.status === "failed" && run.resultJson?.savedCommitsNotRestored === true) base.workspaceFailure = { message: SAVED_COMMITS_NOT_RESTORED_MESSAGE };
   if (!aiAuthRepaired && run.status === "failed" && run.errorCode === "configuration_incomplete") {
     const unavailable = describeUnavailableCompanySecret(run.resultJson?.configurationIncomplete);
     if (unavailable) base.runtimeSecretFailure = unavailable;
+    // Fork: nor does a run start whose agent runs on no model that may read a refused text. The sentence names what helps.
+    const body = whyNotOnThisModel(run.resultJson?.configurationIncomplete);
+    if (body) base.runtimeSecretFailure = { body, nextAction: "" };
   }
   if (run.status === "failed" && (run.errorCode === NATIVE_RUN_PAYLOAD_TOO_LARGE || isNativeRunPayloadTooLarge(run.error))) {
     base.configurationLimitFailure = describeNativeRunConfigurationLimit(run.error);
@@ -773,12 +777,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       || (issue.status === "blocked" && Boolean(issue.unblockDescriptor)),
     actionEvidence: action?.evidence,
   })) return base;
-  if (issue.status === "blocked" && !issue.conversationAgentId && run.status === "failed" && run.runtimeMode === "native" &&
-      run.nativeIssueId === issue.id && run.agentId === issue.assigneeAgentId &&
-      run.resultJson?.finalizationReasonCode === PROVIDER_POLICY_REFUSAL && isPiPolicyRefusal(providerFailure)) {
-    return { ...base, state: "failed", canRetry: false };
+  if (["blocked", "in_review"].includes(issue.status) && !issue.conversationAgentId && run.status === "failed" && run.runtimeMode === "native" &&
+      run.nativeIssueId === issue.id && (run.resultJson?.finalizationReasonCode === PROVIDER_POLICY_REFUSAL ||
+        typeof run.resultJson?.afterRefusal === "string") && isPiPolicyRefusal(providerFailure)) {
+    // Fork: the provider's own words do not say who declined. The task's reason does, and quotes them.
+    const reason = refusedReason(issue.unblockDescriptor?.action)
+      ?? refusedReason(typeof run.resultJson?.afterRefusal === "string" ? run.resultJson.afterRefusal : null);
+    return { ...base, ...(reason ? { providerFailure: { ...providerFailure!, message: reason.said }, afterRefusal: reason.helps } : {}), state: "failed", canRetry: false };
   }
-  return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
+  // Fork: a Retry cannot help where the task waits for a person who names another model.
+  const needsModel = !!refusedReason(base.runtimeSecretFailure?.body);
+  return { ...base, state: "failed", canRetry: !needsModel, ...(projectAccess ? { projectAccess } : {}) };
 }
 
 /** Tasks whose cleanup-gated run still has a live owner settling the gate: a

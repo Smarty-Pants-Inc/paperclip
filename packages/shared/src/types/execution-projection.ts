@@ -158,6 +158,8 @@ export interface TaskInterruptionPresentation {
    * never raw run/provider text. Present only on a failed, retryable projection. */
   failure?: { code: string; title: string; detail: string };
   providerFailure?: import("../provider-failure.generated.js").ProviderFailure;
+  /** Fork: a model refused the task's text (`providerFailure`), and this helps. Absent in a chat. */
+  afterRefusal?: string;
   workspaceFailure?: { message: string };
   runtimeSecretFailure?: { body: string; nextAction: string };
   /**

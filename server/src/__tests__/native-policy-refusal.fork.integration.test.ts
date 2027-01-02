@@ -46,13 +46,14 @@ const flag = "This content was flagged for possible cybersecurity risk.";
 describeEmbeddedPostgres("a provider refused a task turn", () => {
   const fixture = nativeRestartFixture();
   afterEach(() => { vi.unstubAllEnvs(); });
-  const continues = ["flag after output", "ordinary", "overload", "other turn"] as const;
+  const continues = ["ordinary", "overload", "other turn"] as const;
+  // A refusal after some work is held like one before any.
+  const afterWork = ["flag after output", "after output", "second call", "after tool", "after text", "reasoning", "usage report", "incomplete usage"] as const;
   // A first flag never starts work on a task that something else holds, or that another run has taken over.
   const heldFlags = { "flag, blocked": "blocked", "flag, backlog": "backlog", "flag, in review": "in_review",
     "flag, paused": "in_progress", "flag, taken over": "in_progress" } as const;
   const heldNames = Object.keys(heldFlags) as (keyof typeof heldFlags)[];
-  it.each(["policy", "flag", "zero output", "earlier turn", "after output", "second call", "after tool", "after text", "reasoning", "usage report",
-    "incomplete usage", ...continues, "model", "new owner", "board block", "subtask block", "Stop", "flag again", ...heldNames,
+  it.each(["policy", "flag", "zero output", "earlier turn", ...afterWork, ...continues, "model", "new owner", "board block", "subtask block", "Stop", "flag again", ...heldNames,
     "coding refusal", "coding refusal after output", "coding ordinary", "coding human", "coding Claude"] as const)("commits one decision: %s", async scenario => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const { db, issueId, runId, native, preparedProfile } = await fixture.seedRun(randomUUID());
@@ -215,7 +216,7 @@ describeEmbeddedPostgres("a provider refused a task turn", () => {
       expect(decision.reasonCode).toBe("run_failed_partial_evidence_preserved");
       expect(retries).toHaveLength(1);
       expect(task!.status).toBe("in_progress");
-      if (scenario === "flag after output") {
+      if (scenario === "ordinary") {
         expect(retries[0]?.payload).toMatchObject({ retryCause: "native_run_failed" });
         const [blocked] = await db.update(issues).set({ status: "blocked", unblockDescriptor: board }).where(eq(issues.id, issueId)).returning();
         expect(await taskInterruptionPresentation(db, blocked!)).toMatchObject({ canRetry: true });
@@ -244,7 +245,7 @@ describeEmbeddedPostgres("a provider refused a task turn", () => {
     expect(await taskInterruptionPresentation(db, task!)).toMatchObject({ canRetry: false,
       providerFailure: { providerCode: "provider_policy_refusal" } });
     expect.soft(decision.reasonCode).toBe("provider_policy_refusal");
-    expect.soft(task!.unblockDescriptor?.action ?? "").toMatch(/^The AI provider refused this work\. Write on the task what to change.*choose another model/);
+    expect.soft(task!.unblockDescriptor?.action ?? "").toMatch(/(?:provider|model) refused the task.s text.*"\)\. Choose another model .*write again to go on/i);
     expect(task!.unblockDescriptor?.action ?? "").not.toMatch(/retry/i);
     const feed = await attentionService(db).list(companyId, { userId, view: "all" });
     expect(feed.items.filter(item => item.subject.id === issueId && item.sourceKind === "blocker_attention" &&

@@ -170,7 +170,7 @@ export interface WakeQueueTransaction {
     companyId: string; issueId: string; candidate: DeferredWakeCandidate; now: Date;
   }): Promise<DeferredWakeCandidate | "withdrawn" | null>;
   /** Fork: a model refused the text of this run, and that holds a review for a person. */
-  isHeldAfterRefusedReview?(input: { companyId: string; issueId: string; runId: string }): Promise<boolean>;
+  isHeldAfterRefusal?(input: { companyId: string; issueId: string; wake: DeferredWakeCandidate }): Promise<boolean>;
   getPauseHoldFacts(input: {
     companyId: string;
     issueId: string;

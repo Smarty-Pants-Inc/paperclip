@@ -4,7 +4,7 @@ import { readNativeResponsePresentationCandidates } from "./native-runtime/nativ
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
-import { extractIssueReferenceMatches } from "@paperclipai/shared";
+import { extractIssueReferenceMatches, readProviderFailure } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
@@ -12,6 +12,8 @@ import { issueReadSqlCondition } from "./authorization.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
+import { isPiPolicyRefusal } from "./native-runtime/native-provider-failure.js";
+import { lastTurnRefused } from "./native-runtime/native-provider-failure-evidence.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY } from "./native-runtime/first-turn-queued-input.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
@@ -56,12 +58,14 @@ export class ChatCompletionSupersededError extends Error {
  * startup for its model, which waits on the person (choose a model and Retry, or send again). A report woken now would
  * be saved behind that turn without its input, or start on the refused model on top of it, and either takes over its
  * Retry. The report stays in its outbox (HELD_FOR_TURN) until that turn ends (releaseHeldChatCompletionReports).
+ * Fork: so it does while the chat's last turn is one whose text the provider refused: only the person goes on there.
  * Other agents keep the busy queue's ordinary deferral. */
 async function conversationTurnHoldsReport(db: Connection, input: { companyId: string; conversationId: string; agentId: string }) {
   // Only a Pi chat agent's turn can be refused at startup for its model (isPiChatStartupModelRejection).
   const [agent] = await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig }).from(agents)
     .where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
   if (agent?.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc") return false;
+  if (await lastTurnRefused(db as Db, { companyId: input.companyId, issueId: input.conversationId, agentId: input.agentId })) return true;
   // Select-level SQL renders Drizzle columns unqualified, which a correlated subquery would bind to its own table:
   // the outer run is named explicitly.
   const [latest] = await db.select({ run: heartbeatRuns, person: sql<boolean>`"heartbeat_runs"."context_snapshot"->'chatCompletionDeliveryIds' is null
@@ -593,6 +597,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           });
           if (deferred) return;
         }
+        const refused = isPiPolicyRefusal(readProviderFailure(run?.resultJson?.providerFailure));
         const advanced = await db.transaction(async tx => {
 
 
@@ -607,14 +612,15 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           const [latest] = await tx.select({ id: deliveries.id }).from(deliveries).where(sameClaim).for("update");
           if (!latest) return false;
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
-          const updated = await tx.update(deliveries).set({ status: claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
+          // Fork: a report whose own text the provider refused is not sent again. The chat shows that turn.
+          const updated = await tx.update(deliveries).set({ status: refused || claimed.attempts + 1 >= MAX_ATTEMPTS ? "exhausted" : "pending",
             attempts: claimed.attempts + 1, targetRunId: null, nextAttemptAt: new Date(),
             error: run?.error ?? "Completion turn ended without a reply" }).where(sameClaim).returning({ id: deliveries.id });
           return updated.length > 0;
         });
 
 
-        if (advanced && claimed.attempts + 1 < MAX_ATTEMPTS) await deliver(id);
+        if (advanced && !refused && claimed.attempts + 1 < MAX_ATTEMPTS) await deliver(id);
         return;
       }
       const held = { companyId: claimed.companyId, conversationId: row.handoff.conversationId, agentId: row.handoff.agentId };

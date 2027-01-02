@@ -1,8 +1,8 @@
-import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { models as claudeModels } from "@paperclipai/adapter-claude-local";
 import { models as codexModels } from "@paperclipai/adapter-codex-local";
-import { activityLog, agents, chatConversations, connectionGrants, type Db, heartbeatRuns, issueComments, issues, statusDecisions, toolConnections } from "@paperclipai/db";
-import { type AiConnectionBinding, aiConnectionBindingSchema, aiConnectionMetadataSchema, type InstanceGeneralSettings, type ModelAfterRefusalEntry, type ModelAfterRefusalList, type ModelAfterRefusalReviewers, type ProviderFailure, readProviderFailure } from "@paperclipai/shared";
+import { activityLog, agents, agentWakeupRequests, chatConversations, connectionGrants, type Db, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
+import { agentHarnessType, type AiConnectionBinding, aiConnectionBindingSchema, aiConnectionMetadataSchema, type InstanceGeneralSettings, type ModelAfterRefusalEntry, type ModelAfterRefusalList, type ModelAfterRefusalReviewers, type ProviderFailure, readProviderFailure } from "@paperclipai/shared";
 import { HttpError, unprocessable } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -17,32 +17,39 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { issueContextUsage } from "../issue-context-usage.js";
 import { getModelAnswerNames } from "../model-answer-names.fork.js";
 import { stableHash } from "../tool-catalog-hash.js";
-import { isOpenAiFlagRefusal, isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
-import { type PiRefusal, readRefusedRunsBefore } from "./native-provider-failure-evidence.js";
+import { AFTER_A_REFUSAL, AFTER_ANOTHER_REFUSAL, isOpenAiFlagRefusal, isPiPolicyRefusal, OTHER_WORDS } from "./native-provider-failure.js";
+import { lastTurnRefused, type PiRefusal, readRefusedRunsBefore } from "./native-provider-failure-evidence.js";
+import { freshSessionSince, freshSessionBegun, holdRefusedTask } from "./refused-conversation.fork.js";
+import { personRequestedStart } from "../refused-task-hold.fork.js";
+import { redactNativeReplyText } from "../../redaction.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { applyPiChatModelCorrection } from "./pi-chat-model-retry.js";
 import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
 
 /**
- * Fork: after a provider refused a task's turn, the task goes on by itself on another model, in the same conversation. The
- * company's list (general setting `modelAfterRefusal`) names the model that follows a refusing one; an empty list changes nothing.
+ * Fork: after a provider refused a turn, nothing starts by itself on the same model, in a task or in a chat. The task is held, says in one
+ * sentence who declined, and waits for a person. A chat ends its turn the same way, and the next message starts it.
  *
- * A model that the list has an entry for, to one that has not refused the text, gets a refused text no second time: it goes on
- * there at the first refusal, or the task is held. Without such an entry the model that ran decides. A Claude model's refusal holds the
- * task, because it repeats. An OpenAI model's first flag is often a false alarm that the same model passes on the next try: after
- * some work it gets one more turn, and the second flag in a row holds the task. A text that is flagged before any work is not asked
- * again. Any other model has no rule here.
+ * One step is left to the server, for tasks only: the company's list (general setting `modelAfterRefusal`) names the model that follows
+ * a refusing one. The task then goes on there at the first refusal, in the same conversation. An empty list changes no model.
  *
- * The second model is written where a person sees and changes it: the task's own model choice. It holds for the rest of the
- * conversation: a new one, or another model in the agent's settings, ends it (modelAfterRefusalForRun). A choice that a person
- * made is never replaced. When the second model refuses too, the task is held; it never goes to a third.
+ * The second model is written where a person sees and changes it: the task's own model choice. A choice that a person made is never
+ * replaced. When the second model refuses too, the task is held; it never goes to a third.
  *
- * After one refusal the text may go once to another model, of the same provider or of another one, and never back to a model that
- * refused it. So the server changes a task's model once, however many turns have worked since and in whatever conversation. The next
- * refusal holds the task, whichever model it comes from, and an entry that leads to a model which has refused on this task does not act.
+ * The server's choice holds until something else is meant to run the task, and then only a model takes over that has not refused it. So
+ * a new conversation that nobody asked for, a change of the agent's settings, another agent and an agent's own word on the task's model
+ * do not lead back to a model that has refused: the choice stays, and where the agent cannot run on it, nothing starts and the task is
+ * held (modelAfterRefusalForRun). A person who begins a fresh session begins it on the agent's own model.
  *
- * A gateway can answer a name with another model, and two names with one. The model that answered counts, as the provider names
- * it: the list is read by it first and by the asked name second, and a next name that the refusing model answers is passed over.
+ * A later successful turn on a model clears its refusal, not the list's one-change record. The server changes a task's
+ * model once, however many turns have worked since and in whatever conversation, also when
+ * the new name was answered by the model that had refused. The next refusal holds the task, whichever model it comes from, and an entry
+ * that leads to a model which has refused on this task does not act.
+ *
+ * A gateway can answer a name with another model, and two names with one. The model that answered counts, as the provider names it with
+ * its counts or in the refusal itself: the list is read by it first and by the asked name second, and a next name that the refusing
+ * model answers is passed over. An entry says itself that its two models are two. It says nothing of a third one that refused earlier on
+ * this task: where nobody has said yet which model answers one of the two names, two names of one provider count as the same model.
  *
  * Work whose text must stay with its model, such as tests that try to break in to one's own protection, carries a mark on the task or
  * on the agent (KEEPS_ITS_MODEL). The server then changes no model, whatever the list says.
@@ -64,6 +71,8 @@ export type ServerConnection = {
 
 export type ModelAfterRefusal = {
   from: string; to: string; effort: Effort | null;
+  /** Whose model refused. */
+  provider: "claude" | "openai" | null;
   /** The model that refused, by both its names. */
   refused: Asked;
   /** The task's settings this was decided on. The committer compares them under the task's lock. */
@@ -81,13 +90,12 @@ export type ModelAfterRefusal = {
 
 /** What a refused turn asks of the task. */
 export type RefusedTurn = {
-  /** OpenAI's flag after some work. */
-  flagged: boolean;
-  /** The refused runs before it in the row. Without one a first flag goes on once on the same model. */
+  /** The refused runs before it in the row. */
   before: string[];
+  /** The one thing that still goes on by itself: the listed model. */
   next: ModelAfterRefusal | null;
-  /** Why the task is held, for the person or agent who reads it. */
-  stop: string | null;
+  /** Who declined, and why the task is held, for the person or agent who reads it. */
+  stop: string;
   /** A review: its stop says so. */
   review: boolean;
 };
@@ -95,23 +103,30 @@ export type RefusedTurn = {
 type Effort = NonNullable<ModelAfterRefusalEntry["effort"]>;
 const EFFORTS: readonly unknown[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] satisfies Effort[];
 const ACTOR = "model-after-refusal", CHOSEN = "model_after_refusal", ENDED = "model_after_refusal_ended";
+/** The same choice, written again: for another agent, after a change of the agent's settings, or over an agent's word. */
+const KEPT = "model_after_refusal_kept";
 type Run = typeof heartbeatRuns.$inferSelect;
 type Issue = typeof issues.$inferSelect;
 
-/** Tasks only in this version: a chat stays as it is. */
-export const refusalRuleCovers = (issue: Parameters<typeof isConversation>[0]) => !isConversation(issue);
-
 /** A model by the name it was asked for, and by the name it answered to when that is known. Both as route/model. */
 type Asked = { asked: string; answered: string | null };
-const same = (a: Asked, b: Asked) => a.asked === b.asked || (a.answered ?? a.asked) === (b.answered ?? b.asked);
+// A provider may answer an alias, a dated id or a name on another transport. Compare all known identities,
+// including the requested id of one turn against the answer on another.
+const identities = (one: Asked) => [one.asked, one.answered].flatMap(name => name ? [idOf(name)] : []);
+const same = (a: Asked, b: Asked) => identities(a).some(id => identities(b).includes(id));
+const catalog = new Set<string>([...claudeModels, ...codexModels].map(entry => entry.id));
+function canBeSame(a: Asked, b: Asked) {
+  const known = (one: Asked) => !!one.answered || catalog.has(idOf(one.asked));
+  return !(known(a) && known(b)) && (!familyOf(a, null) || !familyOf(b, null) || familyOf(a, null) === familyOf(b, null));
+}
 
 function answeredBy(asked: string, name: string | null): Asked {
   // A provider can add a date to the name of the model that was asked for: that is the same model.
   const id = name?.trim().replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, "");
-  return { asked, answered: id ? `${asked.slice(0, asked.indexOf("/"))}/${id}` : null };
+  return { asked, answered: id ? `${asked.slice(0, asked.indexOf("/"))}/${idOf(id)}` : null };
 }
 
-const idOf = (model: string) => model.slice(model.lastIndexOf("/") + 1);
+const idOf = (model: string) => model.slice(model.lastIndexOf("/") + 1).trim().toLowerCase().replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, "");
 /** Both providers' refusals carry one code, so the model that ran tells them apart. */
 function familyOf({ asked, answered }: Asked, failure: ProviderFailure | null): "claude" | "openai" | null {
   for (const model of answered ? [answered, asked] : [asked]) {
@@ -123,13 +138,14 @@ function familyOf({ asked, answered }: Asked, failure: ProviderFailure | null): 
 
 /** The model's name as the page writes it: the operator's own name for the asked one, then the label of the model lists. */
 function modelName({ asked, answered }: Asked) {
-  const id = (model: string) => model.slice(model.indexOf("/") + 1), answering = id(answered ?? asked);
-  return getModelAnswerNames().find(answer => answer.saved === id(asked))?.shown
-    ?? [...claudeModels, ...codexModels].find(entry => entry.id === answering)?.label ?? answering;
+  const id = idOf, answering = id(answered ?? asked);
+  if (!answering) return "A model";
+  return redactNativeReplyText(getModelAnswerNames().find(answer => answer.saved === id(asked))?.shown
+    ?? [...claudeModels, ...codexModels].find(entry => entry.id === answering)?.label ?? answering);
 }
 
 const reason = (failure: ProviderFailure | null) => {
-  const line = failure?.message.trim().split(/\r?\n/)[0]?.trim() ?? "";
+  const line = redactNativeReplyText(failure?.message ?? "").trim().split(/\r?\n/)[0]?.trim() ?? "";
   return line ? ` ("${Array.from(line).slice(0, 200).join("")}")` : "";
 };
 const providerOf = (run: Run) =>
@@ -139,7 +155,13 @@ const modelOf = (run: Run) => {
   return isQualifiedPiSessionModel(model) ? model : null;
 };
 const launchedModel = sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,provider,model}'`;
-const answeringModel = sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,name}'`;
+/** The model that answered a run, as the refusal itself names it, else as the provider names it with its counts. The run's id is written
+ * out: inside the subquery a bare column name would be the event's own. */
+const answeringModel = sql<string | null>`coalesce(case when ${heartbeatRuns.resultJson}->'providerFailure' is not null then (
+  select refused.payload #>> '{prpEvent,payload,error,responseModel}' from ${heartbeatRunEvents} refused
+  where refused.company_id = "heartbeat_runs"."company_id" and refused.run_id = "heartbeat_runs"."id" and refused.event_type = 'turn.failed' and refused.payload #>> '{prpEvent,sourceKind}' = 'runner'
+  order by refused.seq desc limit 1) end,
+  ${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,name}')`;
 /** How many of the newest runs are looked at for the last answer to a name. A refusal is rare, and the reads stop there. */
 const RECENT_RUNS = 300;
 
@@ -176,15 +198,6 @@ async function isReview(db: Db, issue: Issue, { agents: reviewerIds, taskLabel }
   return thread !== undefined;
 }
 
-/** Whether this run's refusal holds a review for a person. A task that was in review or in the backlog stays there. A message of a person that comes after it starts the task again. */
-export async function heldAfterRefusedReview(db: Db, input: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
-  const [issue] = await db.select({ issue: issues }).from(issues).innerJoin(statusDecisions, and(eq(statusDecisions.issueId, issues.id), eq(statusDecisions.companyId, issues.companyId)))
-    .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId), inArray(issues.status, ["blocked", "in_review", "backlog"]),
-      eq(statusDecisions.runId, input.runId), eq(statusDecisions.reasonCode, PROVIDER_POLICY_REFUSAL))).limit(1);
-  if (!issue) return false;
-  return isReview(db, issue.issue, reviewersOf((await instanceSettingsService(db).getGeneral()).modelAfterRefusal?.[input.companyId]));
-}
-
 /** How many tasks of the company this entry moved in the last 24 hours, by the tasks' own history. */
 export async function changesOfEntry(db: Pick<Db, "select">, companyId: string, entry: ModelAfterRefusal["entry"]): Promise<number> {
   // The literals are those of activity_log_company_issue_created_idx.
@@ -196,54 +209,78 @@ export async function changesOfEntry(db: Pick<Db, "select">, companyId: string, 
   return row!.count;
 }
 
-/** Every model that refused a turn of this task, whoever ran it and in whatever conversation. */
+/** A successful turn ends the refusal of that model, not the others. The list's one change is recorded separately. */
 async function refusedOnTask(db: Db, issue: Pick<Issue, "id" | "companyId">): Promise<Asked[]> {
   const failure = sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`;
-  const runs = await db.select({ asked: launchedModel, name: answeringModel, failure }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
-    eq(heartbeatRuns.nativeIssueId, issue.id), sql`${failure} is not null`));
-  const models = new Map(runs.flatMap(({ asked, name, failure }) => isQualifiedPiSessionModel(asked) && isPiPolicyRefusal(readProviderFailure(failure)) ? [[`${asked} ${name}`, { asked, name }] as const] : []));
-  return Promise.all([...models.values()].map(async ({ asked, name }) => answeredBy(asked, name ?? await lastAnswer(db, issue.companyId, asked, issue.id))));
+  const runs = await db.select({ asked: launchedModel, name: answeringModel, failure, status: heartbeatRuns.status })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
+      or(eq(heartbeatRuns.status, "succeeded"), sql`${failure} is not null`))).orderBy(heartbeatRuns.createdAt, heartbeatRuns.id);
+  // A missing profile is not evidence that the next name is different.
+  const models = new Map<string, Asked>();
+  for (const row of runs) {
+    const asked = row.asked?.trim() ?? "";
+    if (row.status === "succeeded" && asked) {
+      const worked = answeredBy(asked, row.name);
+      for (const [key, previous] of models) {
+        // A gateway may have changed the model behind an alias. Known, different answers override a matching request.
+        if (!previous.asked) continue;
+        const cleared = previous.answered && worked.answered
+          ? idOf(previous.answered) === idOf(worked.answered)
+          : same(previous, worked);
+        if (cleared) models.delete(key);
+      }
+      continue;
+    }
+    if (!isPiPolicyRefusal(readProviderFailure(row.failure))) continue;
+    models.set(`${asked} ${row.name}`, { asked, answered: row.name });
+  }
+  return Promise.all([...models.values()].map(async ({ asked, answered }) =>
+    answeredBy(asked, answered ?? (asked ? await lastAnswer(db, issue.companyId, asked, issue.id) : null))));
 }
 
 /** The server's one change of this task's model: the model that had refused and the next one, as far as the history tells them. */
 type Change = { from: Asked; to: Asked } | "unknown";
-/** That change, or null. A change to a name that the refusing model itself answered was none. */
+/** The entry in the task's history that this change left, or none. */
+const changeOf = (db: Db, issue: Pick<Issue, "id" | "companyId">) => db.select({ details: activityLog.details }).from(activityLog).where(and(
+  eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id), eq(activityLog.action, "issue.updated"),
+  eq(activityLog.actorId, ACTOR), sql`${activityLog.details}->>'source' = ${CHOSEN}`)).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+/** Whether the server has changed this task's model once. It does not take that choice along to another agent when both have refused. */
+export const wasTakenToAnotherModel = async (db: Db, issue: Pick<Issue, "id" | "companyId">) => (await changeOf(db, issue)).length > 0;
+/** That change, or null. It counts whichever model answered the new name. */
 async function changeMade(db: Db, issue: Pick<Issue, "id" | "companyId">, known: readonly Asked[]): Promise<Change | null> {
-  const changes = await db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"),
-    eq(activityLog.entityId, issue.id), eq(activityLog.action, "issue.updated"), eq(activityLog.actorId, ACTOR), sql`${activityLog.details}->>'source' = ${CHOSEN}`));
-  for (const { details } of changes) {
-    const to = parseObject(parseObject(details?.assigneeAdapterOverrides).adapterConfig).model, refused = details?.refused as Asked | undefined;
-    if (typeof to !== "string" || !refused) return "unknown";
-    const model = known.find(one => one.asked === to) ?? answeredBy(to, await lastAnswer(db, issue.companyId, to, issue.id));
-    if (!same(refused, model)) return { from: refused, to: model };
-  }
-  return null;
+  const [change] = await changeOf(db, issue);
+  if (!change) return null;
+  const to = parseObject(parseObject(change.details?.assigneeAdapterOverrides).adapterConfig).model, refused = change.details?.refused as Asked | undefined;
+  if (typeof to !== "string" || !refused) return "unknown";
+  return { from: refused, to: known.find(one => one.asked === to) ?? answeredBy(to, await lastAnswer(db, issue.companyId, to, issue.id)) };
 }
 
 /** That change in one sentence, for the person who reads why the task is held. */
 function wentOn(change: Change): string {
-  const next = change === "unknown" ? null : familyOf(change.to, null);
-  const another = change !== "unknown" && familyOf(change.from, null) === next;
-  return `It went on once on ${next === "claude" ? `${another ? "another" : "a"} Claude model` : next === "openai" ? `${another ? "another" : "an"} OpenAI model` : "another model"}.`;
+  if (change !== "unknown" && same(change.from, change.to)) return "It went on once under another name, and the same model answered.";
+  return change === "unknown" ? "It went on once on another model." : `It went on once on ${modelName(change.to)}.`;
 }
 
 type NextModel = { entry: ModelAfterRefusalEntry; model: Asked };
-/** The next model by the list: the first entry for the refusing model, by the name that answered and then by the asked one, that leads to
- * a model which has not refused this task's text. Whose it is does not matter. A next name that the refusing model itself answers leads
- * to the entries after it. Without one: the models that the entries lead to, which have all refused. */
-async function nextModel(db: Db, companyId: string, list: readonly ModelAfterRefusalEntry[], refusing: Asked, refused: readonly Asked[]): Promise<NextModel | { passed: string[] }> {
-  const seen = new Set<ModelAfterRefusalEntry>(), from = [refusing];
+/** An explicit list entry identifies its pair, never a third name. Known answers take precedence over a row. */
+async function nextModel(db: Db, companyId: string, list: readonly ModelAfterRefusalEntry[], refusing: Asked, refused: readonly Asked[]): Promise<NextModel | { passed: number; why: "untold" | null }> {
+  const seen = new Set<ModelAfterRefusalEntry>(), from = [refusing], earlier = refused.filter(one => !same(one, refusing));
+  let why: "untold" | null = null;
   for (let at = from.shift(); at; at = from.shift()) {
     const { answered, asked } = at;
     for (const entry of [...list.filter(item => item.from === answered), ...list.filter(item => item.from === asked)]) {
       if (seen.has(entry)) continue;
       seen.add(entry);
       const model = answeredBy(entry.to, await lastAnswer(db, companyId, entry.to, null));
-      if (!refused.some(one => same(one, model))) return { entry, model };
+      if (!refused.some(one => same(one, model))) {
+        if (earlier.some(one => !one.asked || canBeSame(one, model) ||
+            ((!one.answered || !model.answered) && familyOf(one, null) === familyOf(model, null)))) why = "untold";
+        else return { entry, model };
+      }
       if (same(refusing, model)) from.push(model);
     }
   }
-  return { passed: [...seen].map(entry => entry.to) };
+  return { passed: seen.size, why };
 }
 
 /** What the log says of an error: its class and code. Its message can hold a provider's or a person's own words. */
@@ -252,7 +289,7 @@ function errorLabels(error: unknown) {
   return { errorClass: error instanceof Error ? error.constructor.name : typeof error, errorCode: code ?? null, ...(error instanceof HttpError ? { errorStatus: error.status } : {}) };
 }
 
-const STEP = "Change the text and start a fresh session, or give the work to another agent.";
+const CHAT_STEP = "Write it in other words, or begin a new conversation.";
 
 /** The model and level that these settings (an agent's, or a task's own) name. */
 const modelChoiceOf = (settings: unknown) => {
@@ -262,7 +299,7 @@ const modelChoiceOf = (settings: unknown) => {
 
 /** Every writer of the task's settings that names them leaves them in the task's history, newest first here. */
 const settingsHistory = (db: Pick<Db, "select">, issue: Pick<Issue, "id" | "companyId">) => db.select({ type: activityLog.actorType, id: activityLog.actorId,
-  details: activityLog.details }).from(activityLog).where(and(
+  at: activityLog.createdAt, details: activityLog.details }).from(activityLog).where(and(
   eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
   inArray(activityLog.action, ["issue.updated", "issue.reassigned"]), sql`${activityLog.details} ? 'assigneeAdapterOverrides'`,
 )).orderBy(desc(activityLog.createdAt), desc(activityLog.id));
@@ -312,17 +349,17 @@ async function noRoom(db: Db, run: Run, contextWindow: number): Promise<string |
 
 type HistoryEntry = Awaited<ReturnType<typeof settingsHistory>>[number];
 /** The server's choice stands: its entry is the last, and the task still names that model. */
-const isServersChoice = (last: HistoryEntry | undefined, overrides: unknown) => last?.type === "system" && last.id === ACTOR && last.details?.source === CHOSEN
+const isServersChoice = (last: HistoryEntry | undefined, overrides: unknown) => last?.type === "system" && last.id === ACTOR && (last.details?.source === CHOSEN || last.details?.source === KEPT)
   && modelChoiceOf(last.details.assigneeAdapterOverrides) === modelChoiceOf(overrides);
 
 const conversationOf = (choice: HistoryEntry) => parseObject(choice.details?.conversation) as { agentId?: string; sessionId?: string | null };
 const connectionOf = (choice: HistoryEntry | undefined) => (choice?.details?.connection ?? null) as ServerConnection | null;
 
 /** Who wrote the task's settings last. Without an entry they are from the task's creation. What cannot be told counts as a person's. */
-async function lastWriter(db: Db, issue: Issue): Promise<"agent" | "server" | "person"> {
+async function lastWriter(db: Db, issue: Pick<Issue, "id" | "companyId" | "assigneeAdapterOverrides"> & Partial<Pick<Issue, "createdByAgentId" | "createdByUserId">>): Promise<"agent" | "server" | "person"> {
   const [last] = await settingsHistory(db, issue).limit(1);
   if (isServersChoice(last, issue.assigneeAdapterOverrides)) return "server";
-  if (last?.type === "system" && last.id === ACTOR && last.details?.source === CHOSEN) return "person";
+  if (last?.type === "system" && last.id === ACTOR && last.details?.source !== ENDED) return "person";
   // An ended choice put back what stood before it: that is its writer's again.
   const [writer] = last?.type === "system" && last.id === ACTOR
     ? (await settingsHistory(db, issue).limit(50)).filter(entry => !(entry.type === "system" && entry.id === ACTOR)) : [last];
@@ -330,53 +367,80 @@ async function lastWriter(db: Db, issue: Issue): Promise<"agent" | "server" | "p
   return issue.createdByAgentId && !issue.createdByUserId ? "agent" : "person";
 }
 
+/** Why this agent may not or cannot run on this model over this connection, or null. */
+async function cannotUse(db: Db, input: { agent: typeof agents.$inferSelect; connection: ServerConnection | null; model: string; effort: Effort | null;
+  overrides: Record<string, unknown>; userId: string | null }): Promise<{ why: string; error: unknown } | null> {
+  const { agent, connection, overrides, userId } = input;
+  if (connection) {
+    try {
+      await aiConnectionService(db).select({ companyId: agent.companyId, agentId: agent.id, userId, adapterType: agent.adapterType,
+        runnerProvider: "pi_rpc", model: input.model, binding: connection.binding });
+    } catch (error) { return { why: "the agent's AI connection can't be used right now", error }; }
+  }
+  const target = withConnection(agent, connection);
+  try {
+    // The same check as for an agent that gives this task to this agent. A policy that cannot be read refuses too.
+    assertAgentTaskModelPolicy(target, overrides, "task_reassign");
+  } catch (error) {
+    const family = error instanceof HttpError ? (error.details as { providerFamily?: unknown } | undefined)?.providerFamily : undefined;
+    return { why: `the company's rules don't allow that model at ${input.effort ? `${input.effort} for this agent` : "this agent's level"}${typeof family === "string" ? ` on its ${family} connection` : ""}`, error };
+  }
+  try { await validatePiGatewayModelSelection(db, target, userId, overrides); }
+  catch (error) { return { why: "the agent's AI connection doesn't offer that model", error }; }
+  return null;
+}
+
 /** Decided before the status decision, from this run's own typed refusal, before or after output. */
-export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; failure: ProviderFailure | null; refusal: PiRefusal }): Promise<RefusedTurn | null> {
+export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; failure: ProviderFailure | null; refusal: PiRefusal }): Promise<RefusedTurn> {
   const { run, issue, failure, refusal } = input;
-  if (!refusalRuleCovers(issue)) return null;
   const from = modelOf(run);
   const refusing = from ? await refusingModel(db, run, refusal) : null;
-  const family = refusing && issue.assigneeAgentId === run.agentId ? familyOf(refusing, failure) : null;
+  const family = refusing ? familyOf(refusing, failure) : null;
   const before = await readRefusedRunsBefore(db, run);
-  const result: RefusedTurn = { flagged: (family === "openai" || isOpenAiFlagRefusal(failure)) && !refusal.beforeWork, before: before.map(row => row.run.id), next: null, stop: null, review: false };
-  const firstFlag = family === "openai" && before.length === 0 && !refusal.beforeWork;
-  // After a first flag in a turn that had done some work nothing is held as long as the list names nobody: it goes on once on the same model.
-  let onceMore = firstFlag;
-  const held = (stop: string) => onceMore ? result : { ...result, stop: `${stop} ${STEP}` };
-  const companyList = (await instanceSettingsService(db).getGeneral()).modelAfterRefusal?.[issue.companyId], entries = modelsOf(companyList);
-  if (issue.assigneeAgentId !== run.agentId) return result;
+  const said = (text: string) => refusing ? `${modelName(refusing)} refused ${text}${reason(failure)}.`
+    : `The provider refused ${text}${refusing ? ` on ${modelName(refusing)}` : ""}${reason(failure)}.`;
+  // This alone holds the task or the chat. Whatever is not known below, nothing goes to the same model again.
+  const result: RefusedTurn = { before: before.map(row => row.run.id), next: null, stop: `${said("the task's text")} ${AFTER_A_REFUSAL}`, review: false };
+  if (isConversation(issue)) return { ...result, stop: `${said("this message")} ${CHAT_STEP}` };
+  const stage = run.contextSnapshot?.wakeReason;
+  if (issue.assigneeAgentId !== run.agentId || stage === "execution_review_requested" || stage === "execution_approval_requested") {
+    const [reviewer] = await db.select({ name: agents.name }).from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, issue.companyId)));
+    const history = await refusedOnTask(db, issue);
+    if (refusing && !history.some(one => same(one, refusing))) history.push(refusing);
+    const both = history.some(one => !same(one, history[0]!));
+    const how = stage === "execution_approval_requested" ? "choose one under Approvers."
+      : stage === "execution_review_requested" ? "choose one under Reviewers." : "write here which one.";
+    result.review = true;
+    result.stop = `${refusalNames(history)} refused this task's text${both ? "" : ` in ${reviewer?.name ?? "the agent"}'s review`}. Give the review to an agent on another model: ${how}`;
+    return result;
+  }
   const [agent] = await db.select().from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
   if (!agent || !isNativePiAgent(agent)) return result;
+  const companyList = (await instanceSettingsService(db).getGeneral()).modelAfterRefusal?.[issue.companyId], entries = modelsOf(companyList);
   const review = await isReview(db, issue, reviewersOf(companyList)), list = entries.filter(entry => (entry.review === true) === review);
   result.review = review;
   if (!from || !refusing) return result;
-  const times = family === "openai" && before.length > 0 ? " twice" : "";
-  const refused = `${modelName(refusing)} refused the task's text${times}${reason(failure)}.`;
-  // Without a list no model changes, but a Claude model that refused after some work is not asked again: its refusal repeats.
-  if (entries.length === 0 || (list.length === 0 && !review)) return family === "claude" && !refusal.beforeWork ? held(refused) : result;
-  if (keepsItsModel(issue, agent)) return family ? held(`${refused} This work is marked to stay on its model.`) : result;
+  const refused = said("the task's text"), held = (stop: string, helps = AFTER_A_REFUSAL): RefusedTurn => ({ ...result, stop: `${stop} ${helps}` });
 
   const earlier = (await Promise.all(before.map(async row => ({ run: row.run, model: await refusingModel(db, row.run, row.refusal) })))).flatMap(({ run, model }) => model ? [{ run, model }] : []);
   const known = [refusing, ...earlier.map(row => row.model)], change = await changeMade(db, issue, known), once = change ? ` ${wentOn(change)}` : "";
+  if (entries.length > 0 && keepsItsModel(issue, agent)) return held(`${refused} This work is marked to stay on its model.`);
   const other = earlier.find(row => !same(row.model, refusing));
   if (other) {
     const first = readProviderFailure(other.run.resultJson?.providerFailure);
-    return held(`${modelName(other.model)} refused the task's text${reason(first)}, and ${modelName(refusing)} refused it too${reason(failure)}.${once}`);
+    return held(`${modelName(other.model)} refused the task's text${reason(first)}, and ${modelName(refusing)} refused it too${reason(failure)}.${once}`, change ? AFTER_ANOTHER_REFUSAL : undefined);
   }
-  if (!family) return result;
   // Anthropic: this one needs another prompt, and another model does not help.
-  // Nor does another turn on the same model: it is held also at a first flag.
-  if (refusal.category === "reasoning_extraction") return { ...result, stop: `${refused} This refusal asks for other words, not another model. ${STEP}` };
-  // One change for one task, also when a turn has worked since, or the choice was ended before the second model could run. After it no
-  // model is asked again, also not by a first flag.
-  if (change) return { ...result, stop: `${refused}${once} ${STEP}` };
+  if (refusal.category === "reasoning_extraction") return held(`${refused} This refusal asks for other words, not another model.`, OTHER_WORDS);
+  // One change for one task, also when a turn has worked since, or the choice was ended before the second model could run.
+  if (change || list.length === 0 && (!review || entries.length === 0)) return held(`${refused}${once}`, change ? AFTER_ANOTHER_REFUSAL : undefined);
   const after = await nextModel(db, run.companyId, list, refusing, [...known, ...await refusedOnTask(db, issue)]);
   if ("passed" in after) {
-    if (after.passed.length) logger.warn({ runId: run.id, issueId: issue.id, agentId: agent.id, from, passed: after.passed }, "The listed models after a refusal have refused this task's text themselves");
-    return held(`${refused} The company's list names no model after it${review ? " for a review" : ""}${after.passed.length ? " that has not refused this task" : ""}.`);
+    // No model's name in the log: the list is the company's own.
+    if (after.passed) logger.warn({ runId: run.id, issueId: issue.id, agentId: agent.id, passed: after.passed, why: after.why }, "The listed models after a refusal have refused this task's text themselves or can be one that did");
+    return held(`${refused} The company's list names no model after it${review ? " for a review" : ""}${after.why ? " that is known to be another one than those that refused this task"
+      : after.passed ? " that has not refused this task" : ""}.`);
   }
-  // From here on the list names who comes next: the same model is not asked a second time, whatever stands in the way.
-  onceMore = false;
   const writer = hasPiTaskModelChoice(issue.assigneeAdapterOverrides) ? await lastWriter(db, issue) : null;
   if (writer === "person") return held(`${refused} A person chose the task's model, so it was not changed.`);
   const { entry, model: next } = after;
@@ -384,47 +448,34 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   const effort = entry.effort ?? (EFFORTS.includes(level) ? level as Effort : null);
   const overrides = applyPiChatModelCorrection(issue.assigneeAdapterOverrides, entry.to, effort);
   // An entry without effect must be seen by who keeps the list: in the log, and beside the reason the task stops for.
+  // By its place in the list, not by name: the list is the company's own.
   const notUsed = (why: string, error?: unknown) => {
-    logger.warn({ runId: run.id, issueId: issue.id, agentId: agent.id, from, to: entry.to, effort, why,
+    logger.warn({ runId: run.id, issueId: issue.id, agentId: agent.id, entry: entries.indexOf(entry) + 1, effort, why,
       ...(error ? errorLabels(error) : {}) }, "The listed model after a refusal is not used");
     return held(`${refused} The company's list names ${modelName(next)} for this, but it was not used: ${why}.`);
   };
   if (entry.perDay && await changesOfEntry(db, run.companyId, entry) >= entry.perDay) return notUsed(`today's limit of ${entry.perDay} ${entry.perDay === 1 ? "change" : "changes"} is reached`);
-  // The connection in force: the one of an earlier choice in this conversation, else the agent's own.
-  const [last] = await settingsHistory(db, issue).limit(1);
-  let connection = isServersChoice(last, issue.assigneeAdapterOverrides) ? connectionOf(last) : null, over = "";
-  const current = connection?.binding ?? aiConnectionBindingSchema.safeParse(parseObject(agent.runtimeConfig).aiConnection).data;
+  let connection: ServerConnection | null = null, over = "";
+  const current = aiConnectionBindingSchema.safeParse(parseObject(agent.runtimeConfig).aiConnection).data;
   if (entry.connectionId && !(current && "connectionId" in current && current.connectionId === entry.connectionId)) {
     if (current?.mode !== "shared") return notUsed("it is on another AI connection, and this agent does not run on one that the company shares");
     const named = await sharedConnection(db, run.companyId, entry.connectionId);
     if (!named) return notUsed("its AI connection is not one that this company shares");
-    connection = { binding: named.binding, heldBy: [...connection?.heldBy ?? [], current.grantId] };
+    connection = { binding: named.binding, heldBy: [current.grantId] };
     over = ` over the connection "${named.name}"`;
-    try {
-      await aiConnectionService(db).select({ companyId: run.companyId, agentId: agent.id, userId: run.responsibleUserId, adapterType: agent.adapterType,
-        runnerProvider: "pi_rpc", model: entry.to, binding: named.binding });
-    } catch (error) { return notUsed("this agent cannot use its AI connection now", error); }
   }
-  const target = withConnection(agent, connection);
   if (!isQualifiedPiSessionModel(entry.to) || !sameModelRoute(from, entry.to)) return notUsed("it is on another route, where the conversation could not go on");
-  try {
-    // The same check as for an agent that gives this task to this agent. A policy that cannot be read refuses too.
-    assertAgentTaskModelPolicy(target, overrides, "task_reassign");
-  } catch (error) {
-    const connection = error instanceof HttpError ? (error.details as { providerFamily?: unknown } | undefined)?.providerFamily : undefined;
-    return notUsed(`the model policy does not allow it at ${effort ?? "the agent's level"} for this agent${typeof connection === "string" ? ` on its ${connection} connection` : ""}`, error);
-  }
-  try { await validatePiGatewayModelSelection(db, target, run.responsibleUserId, overrides); }
-  catch (error) { return notUsed("the agent's AI connection does not offer it", error); }
+  const barred = await cannotUse(db, { agent, connection, model: entry.to, effort, overrides, userId: run.responsibleUserId });
+  if (barred) return notUsed(barred.why, barred.error);
   const full = entry.contextWindow ? await noRoom(db, run, entry.contextWindow) : null;
   if (full) return notUsed(full);
-  const who = family === "openai" ? `OpenAI refused this text${times}.` : `${modelName(refusing)} refused this turn.`;
-  return { ...result, next: { from, to: entry.to, effort, refused: refusing, overridesDigest: stableHash(issue.assigneeAdapterOverrides ?? null), agentChoice: agentChoiceOf(agent),
+  const who = `${modelName(refusing)} refused this turn.`;
+  return { ...result, next: { from, to: entry.to, effort, provider: family, refused: refusing, overridesDigest: stableHash(issue.assigneeAdapterOverrides ?? null), agentChoice: agentChoiceOf(agent),
     connection, conversation: { agentId: run.agentId, sessionId: run.nativeSessionId },
     entry: { from: entry.from, to: entry.to, ...(entry.review ? { review: true } : {}), ...(entry.perDay ? { perDay: entry.perDay } : {}) }, notice: `${who} The work goes on with ${modelName(next)}${over}. The whole conversation goes along.` } };
 }
 
-const history = (issue: Pick<Issue, "id" | "companyId">, runId: string) => ({ companyId: issue.companyId, actorType: "system" as const, actorId: ACTOR,
+const changeActivity = (issue: Pick<Issue, "id" | "companyId">, runId: string) => ({ companyId: issue.companyId, actorType: "system" as const, actorId: ACTOR,
   entityType: "issue", entityId: issue.id, runId });
 
 /** In the status decision's own transaction, with the task locked: the choice, its line and the continuation come together or
@@ -434,7 +485,7 @@ export async function writeModelAfterRefusal(tx: Db, input: { issue: Issue; runI
   overrides: Record<string, unknown>; publications: ActivityPublication[];
 } | null> {
   const { issue, change } = input;
-  if (stableHash(issue.assigneeAdapterOverrides ?? null) !== change.overridesDigest || !issue.assigneeAgentId) return null;
+  if (stableHash(issue.assigneeAdapterOverrides ?? null) !== change.overridesDigest || !issue.assigneeAgentId || await wasTakenToAnotherModel(tx, issue)) return null;
   const [agent] = await tx.select().from(agents).where(and(eq(agents.id, issue.assigneeAgentId), eq(agents.companyId, issue.companyId))).for("share");
   if (!agent || agentChoiceOf(agent) !== change.agentChoice || keepsItsModel(issue, agent)) return null;
   const { perDay, ...entry } = change.entry;
@@ -446,12 +497,9 @@ export async function writeModelAfterRefusal(tx: Db, input: { issue: Issue; runI
   const overrides = applyPiChatModelCorrection(issue.assigneeAdapterOverrides, change.to, change.effort);
   const [comment] = await insertIssueComment(tx, { companyId: issue.companyId, issueId: issue.id, authorType: "system",
     body: change.notice, presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false } });
-  const activity = history(issue, input.runId);
-  // A second choice of the server's in one conversation: the end puts back what stood before the first.
-  const [last] = await settingsHistory(tx, issue).limit(1);
-  const before = isServersChoice(last, issue.assigneeAdapterOverrides) ? last!.details!.before : issue.assigneeAdapterOverrides;
+  const activity = changeActivity(issue, input.runId);
   return { overrides, publications: [
-    (await persistActivity(tx, { ...activity, action: "issue.updated", details: { assigneeAdapterOverrides: overrides, source: CHOSEN, agentChoice: change.agentChoice, before: before ?? null, refused: change.refused, connection: change.connection, conversation: change.conversation, entry,
+    (await persistActivity(tx, { ...activity, action: "issue.updated", details: { assigneeAdapterOverrides: overrides, source: CHOSEN, agentChoice: change.agentChoice, before: issue.assigneeAdapterOverrides ?? null, refused: change.refused, provider: change.provider, connection: change.connection, conversation: change.conversation, entry,
       _previous: { assigneeAdapterOverrides: issue.assigneeAdapterOverrides ?? null } } })).publication,
     (await persistActivity(tx, { ...activity, action: "issue.comment_added", details: { commentId: comment!.id, source: CHOSEN } })).publication,
   ] };
@@ -468,53 +516,262 @@ function withoutServerChoice(overrides: unknown, before: unknown): Issue["assign
   return Object.keys(result).length ? result : null;
 }
 
+type OfTask = Pick<Issue, "id" | "companyId" | "assigneeAgentId" | "assigneeAdapterOverrides">;
+const namedModel = (overrides: unknown) => {
+  const { model } = parseObject(parseObject(overrides).adapterConfig);
+  return typeof model === "string" && model.trim() ? model.trim() : null;
+};
+
+/** Whether a person named the model that stands on the task. The last writer of the task's settings counts, a plug-in's own entry included.
+ * Settings that no entry explains are a person's, but not while an agent's request is asked about (`agentAsks`): then they are what it asks for. */
+async function personNamedModel(db: Db, issue: OfTask, agentAsks: boolean): Promise<boolean> {
+  if (!namedModel(issue.assigneeAdapterOverrides)) return false;
+  const [last] = await db.select({ type: activityLog.actorType, id: activityLog.actorId, at: activityLog.createdAt, details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, issue.companyId),
+    eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id), inArray(activityLog.action, ["issue.updated", "issue.reassigned"]),
+    sql`(${activityLog.details} ? 'assigneeAdapterOverrides' or ${activityLog.details}->'patch' ? 'assigneeAdapterOverrides')`)).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+  if (last && !(last.type === "system" && last.id === ACTOR)) return last.type === "user" || (last.type === "plugin" && last.details?.initiatingActorType === "user");
+  return !agentAsks && !isServersChoice(last, issue.assigneeAdapterOverrides) && await lastWriter(db, issue) === "person";
+}
+
+type Details = NonNullable<HistoryEntry["details"]>;
+/** The server's change of this task's model. Null without one, and when a person has named the task's model since. */
+async function standingChange(db: Db, issue: OfTask, agentAsks = false): Promise<Details | null> {
+  const [change] = await changeOf(db, issue);
+  return change?.details && !await personNamedModel(db, issue, agentAsks) ? change.details : null;
+}
+const refusedBy = (change: Details) => (change.refused ?? null) as Asked | null;
+/** Who refused, for a sentence that a person reads. */
+const whoRefused = (change: Details) => refusedBy(change) ? modelName(refusedBy(change)!) : "A model";
+
+/** The model that this agent runs on with these settings of the task, as far as anybody has said yet which one answers its name. */
+async function modelWith(db: Db, agent: typeof agents.$inferSelect, overrides: unknown): Promise<Asked> {
+  const { model: own } = parseObject(agent.adapterConfig), name = namedModel(overrides) ?? (typeof own === "string" ? own.trim() : "");
+  if (name && isNativePiAgent(agent)) return answeredBy(name, await lastAnswer(db, agent.companyId, name, null));
+  // A program of Claude's that names no model runs on a Claude model, and nobody has said on which.
+  return { asked: ["claude_local", "claude_managed"].includes(agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig))) ? "claude-" : "", answered: null };
+}
+
+/** Check every refusal, not just the one that led to a server choice. */
+async function refusedAs(db: Db, issue: OfTask, model: Asked): Promise<Asked | undefined> {
+  return (await refusedOnTask(db, issue)).find(one => same(one, model) || canBeSame(one, model));
+}
+
+/** What the task's settings are without the server's choice, and that choice while it stands. `personsOwn`: a person's fresh session ended it. */
+async function belowServersChoice(db: Db, issue: OfTask): Promise<{ chosen: HistoryEntry | null; below: Issue["assigneeAdapterOverrides"]; personsOwn: boolean }> {
+  const [last] = await settingsHistory(db, issue).limit(1), overrides = issue.assigneeAdapterOverrides;
+  if (last?.details && isServersChoice(last, overrides)) return { chosen: last, below: withoutServerChoice(overrides, last.details.before), personsOwn: false };
+  return { chosen: null, below: overrides, personsOwn: last?.type === "system" && last.id === ACTOR && last.details?.source === ENDED && last.details.byPerson === true
+    && modelChoiceOf(last.details.assigneeAdapterOverrides) === modelChoiceOf(overrides) };
+}
+
+/** Whether a person began the conversation that this run opens: with a fresh session since the server's choice, or by a start of their own
+ * that asks for one. A conversation that is gone in any other way is the server's doing. */
+async function personBegan(db: Db, run: Run, issueId: string, choice: HistoryEntry): Promise<boolean> {
+  if (await freshSessionBegun(db, { companyId: run.companyId, issueId, agentId: run.agentId }, choice.at)) return true;
+  if (run.contextSnapshot?.forceFreshSession !== true || run.contextSnapshot.taskRetryRequestId || !run.wakeupRequestId) return false;
+  const [wake] = await db.select({ by: agentWakeupRequests.requestedByActorType, source: agentWakeupRequests.source }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId)));
+  return wake?.by === "user" && wake.source === "on_demand";
+}
+
+/** Whether this agent, who does not have the task, may take a turn on it: a review reads the same text, and takes none of the task's
+ * settings. A person who named a model on the task that the server itself may not choose has lifted this too. */
+async function mayReview(db: Db, issue: OfTask, agent: typeof agents.$inferSelect): Promise<Details | null> {
+  const history = await refusedOnTask(db, issue);
+  if (!history.length) return null;
+  const model = await modelWith(db, agent, null);
+  const refused = history.find(one => same(one, model) || canBeSame(one, model));
+  return refused ? { refused } : null;
+}
+/** The same, for the server's own look at reviews that never came. */
+export async function reviewerMayStart(db: Db, input: { companyId: string; issueId: string; reviewerId: string }): Promise<boolean> {
+  const [issue] = await db.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)));
+  const [agent] = await db.select().from(agents).where(and(eq(agents.id, input.reviewerId), eq(agents.companyId, input.companyId)));
+  return !issue || !agent || await mayReview(db, issue, agent) === null;
+}
+/** Says once on the task why this agent's review does not start, and what helps. */
+async function reviewStandsStill(db: Db, issue: OfTask, agent: typeof agents.$inferSelect, change: Details): Promise<string> {
+  const model = await modelWith(db, agent, null), refusing = await refusedAs(db, issue, model) ?? refusedBy(change);
+  const body = `${refusing ? modelName(refusing) : "A model"} refused this task's text. ${agent.name} runs on that model, or on one that may be the same, so the review doesn't start. Give the review to an agent on another model: write here which one.`;
+  await db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
+    const [said] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+      eq(issueComments.authorType, "system"), eq(issueComments.body, body))).limit(1);
+    if (!said) await insertIssueComment(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, authorType: "system", body,
+      presentation: { kind: "system_notice", tone: "warning", detailsDefaultOpen: false } });
+  });
+  return body;
+}
+
+function refusalNames(history: Asked[]) {
+  const first = history[0];
+  if (!first) return "a model";
+  const second = history.find(one => !same(first, one));
+  return second ? `${modelName(first)} and ${modelName(second)} both` : modelName(first);
+}
+
+export async function refusalReminder(db: Db, issue: Pick<Issue, "companyId" | "id">, why: string) {
+  const history = await refusedOnTask(db, issue);
+  const who = refusalNames(history);
+  const [last] = await db.select({ stop: sql<string>`${heartbeatRuns.resultJson}->>'afterRefusal'` }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
+      sql`${heartbeatRuns.resultJson} ? 'afterRefusal'`)).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  const end = last?.stop?.endsWith(OTHER_WORDS) ? OTHER_WORDS : await wasTakenToAnotherModel(db, issue) ? AFTER_ANOTHER_REFUSAL : AFTER_A_REFUSAL;
+  return why === "Nobody is reviewing this task"
+    ? `${why}, and ${who} refused its text, so nothing goes on by itself. ${end}`
+    : `${why}, but ${who} refused its text, and no turn has worked since. ${end}`;
+}
+
+async function personRequestedRun(db: Db, issue: OfTask, run: Run, last: Awaited<ReturnType<typeof lastTurnRefused>>) {
+  if (!run.wakeupRequestId) return false;
+  const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, run.wakeupRequestId),
+    eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, run.agentId)));
+  return !!wake && personRequestedStart(db, issue, { ...wake, wakeReason: run.contextSnapshot?.wakeReason }, last);
+}
+
+export type ModelForRun = {
+  /** What the task's settings are from now on, where this start changed them. */
+  settings?: { overrides: Issue["assigneeAdapterOverrides"] };
+  /** The server's choice has ended with it: the run goes on on the agent's own model. */
+  ended?: true;
+  connection?: ServerConnection | null;
+  /** This run may not start, and this is what a person reads. The task says so itself already. */
+  held?: string;
+};
+
 /**
- * At the start of a run: the server's choice of a second model holds only for the conversation it was made in, and only while
- * the agent's own settings name what they named then. Otherwise what stood on the task before it is put back (`ended`). While
- * it holds, the run uses its connection. Undefined when the server chose nothing. The continuation that the choice was made
- * for, and a run that is taken up again after a restart, never end it.
+ * At the start of a run: which model the task runs on after a refusal. The server's choice of a second model holds in the conversation it
+ * was made in, while the agent's own settings name what they named then. The continuation that the choice was made for, and a run that is
+ * taken up again after a restart, never end it.
+ *
+ * Otherwise what stood on the task before it is put back (`ended`), if the task may start on that by itself, or if a person
+ * began the conversation. If not, the server's choice stays, and is written again for other settings, for another agent and over an agent's
+ * word on the task's model. Where this agent cannot run on it, nothing starts and the task is held. It is held, too, where the chosen model
+ * has refused as well, unless the task still names that model for the agent it was chosen for: a person who writes there reads whom they
+ * ask. While the choice holds, the run uses its connection. Undefined when the server chose nothing.
  */
 export async function modelAfterRefusalForRun(db: Db, input: { run: Run; agent: typeof agents.$inferSelect;
-  issue: Pick<Issue, "id" | "assigneeAgentId" | "assigneeAdapterOverrides"> | null; newConversation: boolean }): Promise<{
-  ended?: { overrides: Issue["assigneeAdapterOverrides"] }; connection?: ServerConnection | null } | undefined> {
+  issue: Pick<Issue, "id" | "assigneeAgentId" | "assigneeAdapterOverrides"> | null; newConversation: boolean }): Promise<ModelForRun | undefined> {
   const { run, agent } = input;
   const issue = input.issue && { ...input.issue, companyId: agent.companyId };
-  if (!issue || issue.assigneeAgentId !== agent.id || !isNativePiAgent(agent) || !hasPiTaskModelChoice(issue.assigneeAdapterOverrides)) return undefined;
-  const [choice] = await settingsHistory(db, issue).limit(1);
-  if (!choice?.details || !isServersChoice(choice, issue.assigneeAdapterOverrides)) return undefined;
-  const holds = { connection: connectionOf(choice) };
-  // The task came to another agent: that one's conversation was never refused, and it runs on its own model.
-  if (conversationOf(choice).agentId === agent.id && (!input.newConversation && choice.details.agentChoice === agentChoiceOf(agent)
-    || parseObject(run.runnerProfileJson).nativeExecutionInput || await isFailedTurnContinuationRun(db, run, issue.id))) return holds;
+  if (!issue) return undefined;
+  const history = await refusedOnTask(db, issue);
+  if (!history.length) return undefined;
+  const reviewing = issue.assigneeAgentId !== agent.id;
+  const model = await modelWith(db, agent, reviewing ? null : issue.assigneeAdapterOverrides);
+  const previous = history.find(one => same(one, model) || canBeSame(one, model));
+  if (reviewing) {
+    if (!previous) return undefined;
+    return { held: await reviewStandsStill(db, issue, agent, { refused: previous }) };
+  }
+  const { chosen, below, personsOwn } = await belowServersChoice(db, issue);
+  const own = chosen && isNativePiAgent(agent) && conversationOf(chosen).agentId === agent.id ? chosen : null;
+  const holds = own ? { connection: connectionOf(own) } : undefined;
+  const change = await standingChange(db, issue);
+  const first = history[0]!;
+  const both = history.some(one => !same(first, one));
+  const last = await lastTurnRefused(db, { companyId: issue.companyId, issueId: issue.id });
+  const person = await personRequestedRun(db, issue, run, last);
+  const reset = last && await freshSessionSince(db, { companyId: issue.companyId, issueId: issue.id, agentId: agent.id }, last.id);
+  const byPerson = !!reset || (personsOwn && !last && person) || !!(chosen && input.newConversation && await personBegan(db, run, issue.id, chosen));
+  if (!change) {
+    if (!previous || byPerson || (person && (!both || await personNamedModel(db, issue, false)))) return undefined;
+    const message = both
+      ? `${refusalNames(history)} refused this task's text, so ${agent.name} doesn't start. ${AFTER_ANOTHER_REFUSAL}`
+      : `${modelName(previous)} refused this task's text. ${agent.name} runs on that model, or on one that may be the same, so ${agent.name} doesn't start. ${AFTER_A_REFUSAL}`;
+    const [current] = await db.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
+    if (current && current.status !== "in_review" && !isConversation(current)) await holdRefusedTask(db, current, message);
+    return { held: message };
+  }
+  const stands = own?.details?.agentChoice === agentChoiceOf(agent);
+  const listed = !history.some(one => !one.asked || same(one, model));
+  if (holds && listed && (await isFailedTurnContinuationRun(db, run, issue.id) || (stands && !input.newConversation))) return holds;
+  if (!byPerson && await refusedAs(db, issue, await modelWith(db, agent, below))) {
+    if (holds && stands && (listed || person && both)) return holds;
+    return keepsServersChoice(db, { run, agent, issue, change, below, named: false });
+  }
+  if (!chosen) return undefined;
   const ended = await db.transaction(async tx => {
     const [current] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
     const [last] = await settingsHistory(tx as unknown as Db, issue).limit(1);
-    // Somebody was faster: what the task says now counts.
-    if (!current || !last?.details || !isServersChoice(last, current.assigneeAdapterOverrides)) return { overrides: current?.assigneeAdapterOverrides ?? null };
+    // Somebody was faster: what the task says now is judged again.
+    if (!current || !last?.details || !isServersChoice(last, current.assigneeAdapterOverrides)) return { overrides: current?.assigneeAdapterOverrides ?? null, again: current };
     const overrides = withoutServerChoice(current.assigneeAdapterOverrides, last.details.before);
-    await tx.update(issues).set({ assigneeAdapterOverrides: overrides, updatedAt: new Date() }).where(eq(issues.id, issue.id));
-    const { publication } = await persistActivity(tx as unknown as Db, { ...history(issue, run.id), action: "issue.updated", details: { assigneeAdapterOverrides: overrides,
-      source: ENDED, _previous: { assigneeAdapterOverrides: current.assigneeAdapterOverrides ?? null } } });
+    await tx.update(issues).set({ assigneeAdapterOverrides: overrides, updatedAt: new Date() })
+      .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+    const { publication } = await persistActivity(tx as unknown as Db, { ...changeActivity(issue, run.id), action: "issue.updated", details: { assigneeAdapterOverrides: overrides,
+      source: ENDED, byPerson, _previous: { assigneeAdapterOverrides: current.assigneeAdapterOverrides ?? null } } });
     return { overrides, publication };
   });
+  if (ended.again) return { settings: { overrides: ended.overrides }, ended: true, ...await modelAfterRefusalForRun(db, { ...input, issue: ended.again }) };
   if (ended.publication) publishActivity(ended.publication);
-  return { ended: { overrides: ended.overrides } };
+  return { settings: { overrides: ended.overrides }, ended: true };
+}
+
+/** The server's choice, written again for this agent with its settings of now. Where it cannot run there, the task is held instead. `named`: the
+ * task names the choice for this agent now. */
+async function keepsServersChoice(db: Db, input: { run: Run; agent: typeof agents.$inferSelect; issue: OfTask; change: Details; below: unknown; named: boolean }): Promise<ModelForRun> {
+  const { run, agent, issue, change, below, named } = input;
+  const { model: chosen, piRpcThinkingLevel: level } = parseObject(parseObject(change.assigneeAdapterOverrides).adapterConfig), model = String(chosen);
+  const effort = EFFORTS.includes(level) ? level as Effort : null, connection = (change.connection ?? null) as ServerConnection | null;
+  const next = answeredBy(model, await lastAnswer(db, issue.companyId, model, null)), overrides = applyPiChatModelCorrection(below, model, effort);
+  const name = modelName(next);
+  const barred = !isNativePiAgent(agent) ? { why: "it always runs on its own model", error: undefined }
+      : await cannotUse(db, { agent, connection, model, effort, overrides, userId: run.responsibleUserId });
+  // By name or by who answered: an entry of the list says itself that its two models are two.
+  const both = !named && (await refusedOnTask(db, issue)).some(one => !one.asked || same(one, next)), first = whoRefused(change);
+  const held = both ? `${first === name ? name : `${first} and ${name} both`} refused this task's text, so ${agent.name} doesn't start. ${AFTER_ANOTHER_REFUSAL}`
+    : barred ? `${whoRefused(change)} refused this task's text, so ${name} works on it now. ${agent.name} can't run ${name}: ${barred.why}. `
+    + `Give the work to an agent that can, or choose the task's model yourself.` : null;
+  if (barred && !both) logger.warn({ runId: run.id, issueId: issue.id, agentId: agent.id, effort, why: barred.why, ...(barred.error ? errorLabels(barred.error) : {}) },
+    "A refused task cannot go on on the model that the server chose for it");
+  const written = await db.transaction(async tx => {
+    const [current] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
+    if (!current) return {};
+    // Somebody was faster: what the task says now is judged again.
+    if (current.assigneeAgentId !== issue.assigneeAgentId || stableHash(current.assigneeAdapterOverrides ?? null) !== stableHash(issue.assigneeAdapterOverrides ?? null)) return { again: current };
+    // The choice was made for a different time or agent. Recheck both pins and the agent used for the
+    // connection and policy checks while the task and the recipient's configuration are locked.
+    const [recipient] = await tx.select().from(agents).where(and(eq(agents.companyId, issue.companyId),
+      eq(agents.id, agent.id))).for("share");
+    const stop = !recipient || recipient.adapterType !== agent.adapterType || agentChoiceOf(recipient) !== agentChoiceOf(agent)
+      ? `${first} refused this task's text. The agent's settings changed. ${AFTER_A_REFUSAL}`
+      : keepsItsModel(current, recipient)
+        ? `${first} refused this task's text. This work is marked to stay on its model. ${AFTER_A_REFUSAL}`
+        : held;
+    if (stop !== null) {
+      await holdRefusedTask(tx as unknown as Db, current, stop);
+      return { stop };
+    }
+    await tx.update(issues).set({ assigneeAdapterOverrides: overrides, updatedAt: new Date() })
+      .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+    await insertIssueComment(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, authorType: "system",
+      body: `${whoRefused(change)} refused this task's text before. The work stays on ${name}.`, presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false } });
+    return { publication: (await persistActivity(tx as unknown as Db, { ...changeActivity(issue, run.id), action: "issue.updated", details: { ...change, assigneeAdapterOverrides: overrides, source: KEPT,
+      agentChoice: agentChoiceOf(agent), before: below ?? null, conversation: { agentId: agent.id, sessionId: null }, _previous: { assigneeAdapterOverrides: issue.assigneeAdapterOverrides ?? null } } })).publication };
+  });
+  if (written.again) return { settings: { overrides: written.again.assigneeAdapterOverrides }, ...await modelAfterRefusalForRun(db, { run, agent, issue: written.again, newConversation: true }) };
+  if (written.publication) publishActivity(written.publication);
+  return written.stop ? { held: written.stop } : { settings: { overrides }, connection };
 }
 
 /** Whether the next turn of the task runs on another model than the one that refused it: by the task's own choice, else by the agent's
  * settings. The server's choice counts only while it holds (modelAfterRefusalForRun). What cannot be told counts as the same model. */
-export async function goesToAnotherModel(db: Db, issue: Pick<Issue, "id" | "companyId" | "assigneeAgentId"> & Partial<Pick<Issue, "assigneeAdapterOverrides">>, refusedRunId: string): Promise<boolean> {
+export async function goesToAnotherModel(db: Db, issue: Pick<Issue, "id" | "companyId" | "assigneeAgentId"> & Partial<Pick<Issue, "assigneeAdapterOverrides">>): Promise<boolean> {
   const [agent] = await db.select().from(agents).where(and(eq(agents.id, issue.assigneeAgentId!), eq(agents.companyId, issue.companyId)));
-  const [run] = await db.select({ model: launchedModel }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, refusedRunId), eq(heartbeatRuns.companyId, issue.companyId)));
-  if (!agent || !run?.model) return false;
-  if (!isNativePiAgent(agent)) return true;
+  if (!agent) return false;
   const overrides = issue.assigneeAdapterOverrides !== undefined ? issue.assigneeAdapterOverrides
-    : (await db.select({ overrides: issues.assigneeAdapterOverrides }).from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))))[0]?.overrides;
-  const [choice] = await settingsHistory(db, issue).limit(1);
-  const ended = isServersChoice(choice, overrides) && (conversationOf(choice!).agentId !== agent.id || choice!.details?.agentChoice !== agentChoiceOf(agent));
-  const chosen = parseObject(parseObject(ended ? withoutServerChoice(overrides, choice!.details!.before) : overrides).adapterConfig).model;
-  const next = [chosen, agent.adapterConfig.model].map(model => typeof model === "string" ? model.trim() : model).find(isQualifiedPiSessionModel);
-  return next !== undefined && next !== run.model;
+    : (await db.select({ overrides: issues.assigneeAdapterOverrides }).from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))))[0]?.overrides ?? null;
+  const task = { ...issue, assigneeAdapterOverrides: overrides };
+  const { chosen, below } = await belowServersChoice(db, task);
+  const unchanged = chosen && conversationOf(chosen).agentId === agent.id && chosen.details?.agentChoice === agentChoiceOf(agent);
+  // Dispatch drops a stale server override when the recipient can use a different model of its own.
+  const model = await modelWith(db, agent, unchanged ? overrides : below);
+  const history = await refusedOnTask(db, issue);
+  if (!history.length || history.some(one => !one.asked || same(one, model))) return false;
+  const [change] = await changeOf(db, issue);
+  if (change?.details && namedModel(change.details.assigneeAdapterOverrides) === model.asked) return true;
+  return !history.some(one => canBeSame(one, model));
 }
 
 /**
@@ -526,9 +783,11 @@ export async function accountOpenUntilPrepared(db: Db, run: Run, agent: typeof a
   const issueId = run.issueId ?? run.nativeIssueId ?? parseObject(run.contextSnapshot).issueId;
   if (typeof issueId !== "string" || !isNativePiAgent(agent)) return false;
   const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId), eq(issues.assigneeAgentId, agent.id)));
-  if (!issue || !hasPiTaskModelChoice(issue.assigneeAdapterOverrides)) return false;
-  const [choice] = await settingsHistory(db, issue).limit(1);
-  return isServersChoice(choice, issue.assigneeAdapterOverrides) && connectionOf(choice) !== null;
+  if (!issue) return false;
+  const { chosen } = await belowServersChoice(db, issue);
+  if (chosen) return connectionOf(chosen) !== null;
+  // The server's choice, and its connection, can come back at this start.
+  return Boolean((await standingChange(db, issue))?.connection);
 }
 
 export { withConnection as withServersConnection };

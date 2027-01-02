@@ -26,9 +26,30 @@ export function isPiPolicyRefusal(untyped: ProviderFailure | null | undefined): 
     failure.category === "invalid_request" && failure.retryability === "requires_action";
 }
 
-/** OpenAI's flag is often a false alarm that the same model passes on the next try; other refusals repeat. */
+/** OpenAI's own words for a flagged text. They tell whose refusal it is where the model's name does not. */
 export function isOpenAiFlagRefusal(failure: ProviderFailure | null | undefined): boolean {
   return isPiPolicyRefusal(failure) && OPENAI_FLAG.test(failure?.message ?? "");
+}
+
+/** Fork: what helps a task whose text a model refused. It ends the task's reason, on its page and on the person's card alike. */
+export const AFTER_A_REFUSAL = "Choose another model for this task, or an agent on another model, then write again to go on.";
+/** Fork: the same once the list has changed the task's model, because the task does not take that choice along to another agent then. */
+export const AFTER_ANOTHER_REFUSAL = "Choose another model for this task, then write again to go on.";
+/** Fork: the same where the provider asks for other words, and another model does not help. */
+export const OTHER_WORDS = "Make a new task and write it differently.";
+
+/** Fork: a held task's reason in two parts: what a model refused, and what helps. Null for a task that is blocked for something else. */
+export function refusedReason(reason: string | null | undefined): { said: string; helps: string } | null {
+  const at = Math.max(...[AFTER_A_REFUSAL, AFTER_ANOTHER_REFUSAL, OTHER_WORDS, "Give the review to an agent on another model:"].map(words => reason?.lastIndexOf(` ${words}`) ?? -1));
+  return at > 0 ? { said: reason!.slice(0, at), helps: reason!.slice(at + 1) } : null;
+}
+
+/** Fork: beside a run that did not start because its agent does not run on a model that may read the refused task. */
+export const REFUSED_MODEL_REASON = "model_after_refusal";
+/** Why such a run did not start and what helps, for the task's page. Null for any other run. */
+export function whyNotOnThisModel(configurationIncomplete: unknown): string | null {
+  const { reason, message } = record(configurationIncomplete);
+  return reason === REFUSED_MODEL_REASON && typeof message === "string" && message ? message : null;
 }
 
 // Shared by every provider whose selected model is rejected, so it names no specific connection.
