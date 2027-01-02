@@ -92,7 +92,8 @@ for (const [screen, viewport] of Object.entries({
     expect(invite.status()).toBe(201);
     const { invitePath } = await invite.json();
     await context.clearCookies();
-    await page.goto(invitePath);
+    // Keep the invitation URL out of the browser step title.
+    await page.evaluate((path) => window.location.assign(path), invitePath);
     await page.getByLabel("Name", { exact: true }).fill("Invited member");
     await page.getByLabel("Email", { exact: true }).fill(newcomer);
     const localPassword = randomUUID();
@@ -110,16 +111,21 @@ for (const [screen, viewport] of Object.entries({
       // An invitation-aware installation must return an actual account.
       expect(signup.status()).toBe(200);
       const invitedId = (await signup.json()).user.id;
-      await expect(page.getByRole("button", { name: "Accept invite" })).toBeVisible();
+      // A plain human invitation is accepted automatically after sign-up.
+      await expect(page).not.toHaveURL(/\/(invite|auth)(\/|\?|$)/);
+      expect(await currentUser()).toBe(invitedId);
+      expect(await company()).toBe(companyId);
       await context.clearCookies();
       await page.goto("/auth");
       selected = newcomer;
       await google.click();
+      await expect(connect).toBeVisible();
       await page.getByLabel("Email").fill(newcomer);
       await page.getByLabel("Password").fill(localPassword);
       await connect.click();
       await expect(page).not.toHaveURL(/\/auth(\?|$)/);
       expect(await currentUser()).toBe(invitedId);
+      expect(await company()).toBe(companyId);
     }
   });
 }
