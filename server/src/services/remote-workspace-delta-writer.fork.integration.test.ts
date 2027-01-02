@@ -116,16 +116,51 @@ describe("a save that keeps only what has changed", () => {
     await opens(work);
   }, 120_000);
 
-  /** Opens one save as a server that has just started does, puts it into a folder and returns what is in it. */
-  async function opened(id: string) {
+  /** Opens one save as a server that has just started does, and puts it into a folder. */
+  async function placed(id: string) {
     const { companyId, executionWorkspaceId: workspaceId } = await save(id), archivePath = path.join(boxes.directory, `${randomUUID()}.pcws`), targetDir = path.join(boxes.directory, randomUUID());
     const reference = (await getWorkspaceSnapshot(db, { companyId, workspaceId, snapshotId: id }))!;
     await loadWorkspaceSnapshotArchive({ storage: boxes.server(), reference, targetPath: archivePath });
     await restoreRemoteWorkspaceArchive({ archivePath, targetDir, expectedManifestDigest: reference.manifestDigest });
-    return tree(targetDir);
+    return targetDir;
   }
+  const opened = async (id: string) => tree(await placed(id));
   const current = async (work: Pick<Work, "workspace">) => readRemoteWorkspaceAuthority((await work.workspace()).metadata)!;
   const keysBeside = (work: Work) => `${work.companyId}/workspace-snapshots-beside/`;
+
+  /**
+   * A clone that lacks objects of its repository, as a sandbox makes it: only the files it has needed so far (filtered), or only the newest
+   * commit (shallow). It has a commit of its own, and nobody can fetch what it lacks: its repository is out of reach.
+   */
+  async function partClone(work: Work, kind: "filtered" | "shallow", sparse = false) {
+    const source = path.join(boxes.directory, randomUUID()), to = path.join(work.root, "clone"); await fs.mkdir(source); await git(source, "init", "-q", "-b", "main");
+    for (let round = 0; round < 3; round++) {
+      for (const file of ["kept/a", "left/b", "left/deep/c"]) { await fs.mkdir(path.dirname(path.join(source, file)), { recursive: true }); await fs.writeFile(path.join(source, file), `${file} ${round}\n`.repeat(50)); }
+      await git(source, "add", "."); await git(source, "commit", "-qm", `Round ${round}`);
+    }
+    for (const allow of ["allowFilter", "allowAnySHA1InWant"]) await git(source, "config", `uploadpack.${allow}`, "true");
+    await git(boxes.directory, "clone", "-q", ...(sparse ? ["--sparse"] : []), kind === "filtered" ? "--filter=blob:none" : "--depth=1", `file://${source}`, to);
+    if (sparse) await git(to, "sparse-checkout", "set", "--cone", "--sparse-index", "kept");
+    await fs.writeFile(path.join(to, "kept/own"), "own work\n"); await git(to, "add", "kept/own"); await git(to, "commit", "-qm", "Own work");
+    await git(to, "remote", "set-url", "origin", "https://example.invalid/team/repository.git");
+    return to;
+  }
+  /** What Git says about a clone, and every object that it has. */
+  const gitSees = (root: string) => Promise.all([["status", "--porcelain=v2"], ["ls-files", "--stage"], ["show-ref", "--dereference"], ["log", "--format=%H"], ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]]
+    .map(command => git(root, "--no-optional-locks", ...command)));
+
+  it.each([["filtered", false], ["filtered", true], ["shallow", false], ["shallow", true]] as const)("holds a clone that lacks objects of its repository exactly as a whole save does (%s, sparse: %s)", async (kind, sparse) => {
+    const work = await wholeSaved(); let clone = "";
+    expect(await turn(work, async () => { clone = await partClone(work, kind, sparse); })).toMatchObject(small(work.base.id));
+    expect((await turn(work, async () => undefined)).unchanged).toBe(true);
+    const second = await turn(work, async () => { await fs.writeFile(path.join(clone, "kept/a"), "changed\n"); await git(clone, "commit", "-qam", "More of it"); });
+    expect(second).toMatchObject(small(work.base.id));
+    const now = await gitSees(clone), folder = await tree(work.root);
+    // The same folder once more, whole.
+    setting(work.companyId, "off"); const whole = await turn(work, async () => undefined);
+    expect(whole).toMatchObject({ ...WHOLE, manifestDigest: second.manifestDigest });
+    for (const { id } of [second, whole]) { const there = await placed(id); expect(await tree(there)).toEqual(folder); expect(await gitSees(path.join(there, "clone"))).toEqual(now); }
+  }, 180_000);
 
   it("writes nothing when nothing has changed, and that doesn't use up a place on the base", async () => {
     const work = await wholeSaved("on", { [`${SETTING}_MAX_SAVES`]: "2" });
@@ -709,6 +744,12 @@ describe("a save that keeps only what has changed", () => {
         expect(without(await save(first.id))).toEqual(without(first));
         await opens(work);
       }, 240_000);
+
+      it.each(["filtered", "shallow"] as const)("and calls the two equal with a clone that lacks objects of its repository (%s)", async kind => {
+        const work = await wholeSaved("beside"); compares(); let clone = "";
+        const first = await turn(work, async () => { clone = await partClone(work, kind); }), second = await turn(work, async () => { await fs.writeFile(path.join(clone, "kept/a"), "changed\n"); await git(clone, "commit", "-qam", "More of it"); });
+        for (const row of [first, second]) { expect(beside(row)).toBeDefined(); expect(await compared(row.id)).toMatchObject({ result: "equal" }); }
+      }, 180_000);
 
       it.each<[string, object, (work: Work, row: Awaited<ReturnType<typeof turn>>) => Promise<unknown>]>([
         ["the delta is damaged", { result: "different", reason: "delta" }, async (work, row) => flipped(work, beside(row)!.objectKey, -40)],
