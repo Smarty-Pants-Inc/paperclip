@@ -4,10 +4,13 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
-import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
+import { nativeEffectiveTerminal, nativeSuccessfulTerminalCondition } from "./native-accepted-outcome.js";
 import { writeModelAfterRefusal } from "./model-after-refusal.fork.js";
+import { hasNewerIssueRun } from "./native-run-ownership.js";
+import { recoveredExecutionFailureMetadata } from "./native-run-projection.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
+import { appendNativeProviderFailureLine, nativeProviderFailureLineFromText } from "./native-provider-failure-line.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
@@ -16,6 +19,7 @@ import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
 import { withoutLeftNativeReviewers } from "./native-review-round.js";
 import { planNativePersonReview } from "./native-review-person.js";
+import { CODING_PROVIDER_HANDOFF, codingRefusalHandoff } from "../heartbeat/coding-provider-choice.js";
 import { retireNativeStatusRetriesContinuedBy, withoutStoppedRunRetry } from "./native-status-retry-supersession.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
@@ -25,7 +29,7 @@ import { isNativeWorkspaceFinalizationDeferral } from "./native-workspace-finali
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 import { lockCurrentNativeCompletionContract } from "./completion-contracts.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
-import { readPreservedNativeResultFinalization, type PreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
+import { readPreservedNativeResultFinalization, stoppedByCompanyOnly, type PreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyAutomaticCompletionReviews } from "../automatic-completion-review-notifications.js";
@@ -39,7 +43,7 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
 import { computeMaterializedIssueSchemaBlocks } from "../issue-structured-fields.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
-import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
+import { lockNativeGovernanceSources, nativeInteractionResponsePath, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
@@ -110,7 +114,7 @@ import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../issue-dependency-wakeups.js";
+import { buildIssueBlockersResolvedWakeIdempotencyKey, childCompletionSummaryFields } from "../issue-dependency-wakeups.js";
 import {
   persistActivity,
   publishActivity,
@@ -687,6 +691,10 @@ function maskedEffect(effect: NativeStatusEffect): NativeStatusEffect {
 }
 
 
+function finalizationErrorFingerprint(runId: string, decisionId: string, cause: string) {
+  return nativeSha256({ runId, decisionId, cause });
+}
+
 async function materializeDecisionEffect(input: {
   tx: Db;
   companyId: string;
@@ -835,8 +843,12 @@ async function materializeDecisionEffect(input: {
       companyId: input.companyId,
       issueId: input.issue.id,
       agentId: effect.agentId,
-      reason: "issue_status_changed",
+      // A new assignee has a new session, not a replay of the previous owner's turn.
+      reason: effect.reason === CODING_PROVIDER_HANDOFF ? "issue_assigned" : "issue_status_changed",
       idempotencyKey: `native-status:${input.decisionId}:notify-owner`,
+      ...(effect.reason === CODING_PROVIDER_HANDOFF ? { contextSnapshot: {
+        forceFreshSession: true, codingProviderHandoff: input.runId,
+      } } : {}),
       payload: {
         nativeDecisionId: input.decisionId,
         notificationReason: effect.reason,
@@ -1018,6 +1030,13 @@ async function materializeDecisionEffect(input: {
         eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, effect.agentId), eq(heartbeatRuns.nativeIssueId, input.issue.id),
       )).limit(1);
+      // A finished task's report is tried again by its own delivery, which tells that turn what to report. A second
+      // try from here would not be told.
+      if (run?.contextSnapshot?.wakeReason === "chat_task_completed" && Array.isArray(run.contextSnapshot.chatCompletionDeliveryIds) &&
+          run.contextSnapshot.chatCompletionDeliveryIds.length > 0) {
+        return { effectKind: effect.kind, targetType: "agent_wakeup_request", targetId: null, deliveryState: "skipped" as const,
+          payload: { cause: effect.cause, summary: effect.summary } };
+      }
       if (run && executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0) capAccounting = executionRetryAccounting(run);
       if (run?.nativeSessionId && run.runnerInstanceId) {
         // PaperclipControlPlanePort commits these only after validating the
@@ -1059,7 +1078,14 @@ async function materializeDecisionEffect(input: {
           .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
         // Project one diagnostic line, not a stored stderr/stack tail. Reapply
         // redaction because not every writer of run.error is PRP ingestion.
-        const reason = currentRunFailureText(run)?.trim() || failure?.message?.trim();
+        const rawReason = currentRunFailureText(run)?.trim() || failure?.message?.trim();
+        // Fork: when the Runner's stderr named the provider failure, the
+        // continuation carries the same bounded line even if the failed turn
+        // recorded only "Native session failed".
+        const providerFailureLine = typeof record(run?.resultJson).nativeProviderFailureLine === "string"
+          ? nativeProviderFailureLineFromText(record(run?.resultJson).nativeProviderFailureLine as string) : null;
+        const reason = providerFailureLine && (!rawReason || rawReason === "Native session failed")
+          ? appendNativeProviderFailureLine(rawReason ?? "Native session failed", providerFailureLine) : rawReason;
         retrySummary = reason ? Array.from(redactSensitiveText(reason).split(/\r?\n/)[0]!.trim()).slice(0, 1_500).join("")
           || "The failure reason was not recorded." : "The failure reason was not recorded.";
       } else retrySummary = "The failure reason was not recorded.";
@@ -1108,11 +1134,7 @@ async function materializeDecisionEffect(input: {
       ownerType: "agent",
       ownerAgentId: effect.agentId,
       cause: effect.cause,
-      fingerprint: nativeSha256({
-        runId: input.runId,
-        decisionId: input.decisionId,
-        cause: effect.cause,
-      }),
+      fingerprint: finalizationErrorFingerprint(input.runId, input.decisionId, effect.cause),
       evidence: { runId: input.runId, decisionId: input.decisionId },
       nextAction: effect.nextAction,
       wakePolicy: null,
@@ -1895,11 +1917,13 @@ export async function commitNativeStatusDecision(input: {
   supersededExternalReviewRequests?: { agentId: string; resultId: string; interactionIds: string[] };
   requireExternalChatResponseWaitAuthorization?: { agentId: string; completionContinuationKey?: string };
   requirePreservedResultFinalization?: PreservedNativeResultFinalization;
+  companyStoppedResultId?: string;
   requirePlanWaitSource?: NativePlanWaitSource;
   requireMonitorWait?: { agentId: string; nextCheckAt: string };
   requireMonitorDelivery?: NativeMonitorDelivery;
   requirePreservedMonitorWait?: NativePreservedMonitorWait;
   requireSupersededMonitorWait?: NativeSupersededMonitorWait;
+  requireInteractionResponse?: { id: string; path: "queued" | "taken" | null };
   requirePendingCapQuestionId?: string;
   requireNoPendingChildCompletion?: NativeChildCompletionRecipient;
   requireReassessmentSource?: {
@@ -1910,6 +1934,7 @@ export async function commitNativeStatusDecision(input: {
   requireProviderFailureOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null;
     /** Fork: a person's Stop replaced the tool-call-limit continuation, whose own reason asks for this check. */
     noQueuedChatRequest?: boolean };
+  codingTurnRefused?: boolean;
   requireBoardResponseWaitSource?: NativeBoardResponseWaitSource;
   requireBoardResponseWaitOrigin?: NativeBoardResponseWaitOrigin;
   /** Several servers: the finalizer token that decides, and the run's Stop the decision was built on. */
@@ -2123,6 +2148,17 @@ export async function commitNativeStatusDecision(input: {
     ) {
       throw new NativeStatusRaceError();
     }
+    // The card can close, or its wake be promoted or cancelled, without a task status change.
+    if (input.requireInteractionResponse) {
+      const { id, path } = input.requireInteractionResponse;
+      try {
+        if (await nativeInteractionResponsePath(tx as unknown as Db, issue, input.runId, id, true) !== path)
+          throw new NativeStatusRaceError();
+      } catch (error) {
+        if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
+        throw error;
+      }
+    }
     const unblockOwner = input.decision.unblockDescriptor?.owner;
     const assessedUserId = unblockOwner && typeof unblockOwner === "object" && "userId" in unblockOwner
       ? unblockOwner.userId : null;
@@ -2270,11 +2306,17 @@ export async function commitNativeStatusDecision(input: {
     }
     if (reasonCode === "scheduled_monitor_preserved") {
       const expected = input.requirePreservedMonitorWait;
+      const restore = input.requirePreservedResultFinalization?.monitorRestoreStatus;
+      if (restore) {
+        // A prerequisite can reopen after arbitration, even on the way back to In review.
+        const readiness = await issueService(tx as unknown as Db).getDependencyReadiness(input.issueId, tx, { lockSources: true });
+        if (readiness.unresolvedBlockerCount) throw new NativeStatusRaceError();
+      }
       const actual = expected ? await readNativePreservedMonitorWait(tx as unknown as Db, {
         companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: expected.agentId,
-      }, issue) : null;
+      }, issue, restore) : null;
       if (!expected || !actual || actual.nextCheckAt !== expected.nextCheckAt || actual.resultId !== expected.resultId ||
-          input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
+          input.decision.statusAction !== (restore ?? "preserve") || input.decision.toStatus !== (restore ?? issue.status) ||
           input.decision.effects.length !== 0 || await pendingNativeGovernance({ db: tx as unknown as Db,
             companyId: input.companyId, issueId: input.issueId, runId: input.runId, executionState: record(issue.executionState),
           })) throw new NativeStatusRaceError();
@@ -2353,7 +2395,8 @@ export async function commitNativeStatusDecision(input: {
     if (input.requirePreservedResultFinalization) {
       let current;
       try {
-        current = await readPreservedNativeResultFinalization(tx as unknown as Db, input.requirePreservedResultFinalization, true);
+        current = await readPreservedNativeResultFinalization(tx as unknown as Db, input.requirePreservedResultFinalization,
+          true, !!input.requirePreservedResultFinalization.monitorRestoreStatus);
       } catch (error) {
         if (isExternalChatWaitAuthorizationContention(error)) throw new NativeStatusRaceError();
         throw error;
@@ -2522,6 +2565,18 @@ export async function commitNativeStatusDecision(input: {
       reasonCode = review.decision.reasonCode ?? reasonCode;
     }
     input = { ...input, decision: await withoutStoppedRunRetry(tx as unknown as Db, input) };
+    // Replace only an ordinary refusal hold or a still-authorized same-provider retry. Record the
+    // handoff, release and new owner's wake in the same decision so restart cannot repeat it.
+    const handoff = input.codingTurnRefused && (
+      (reasonCode === PROVIDER_POLICY_REFUSAL && input.decision.statusAction === "blocked") ||
+      (reasonCode === "run_failed_partial_evidence_preserved" && input.decision.effects.some(effect => effect.kind === "schedule_retry"))
+    ) ? await codingRefusalHandoff(tx as unknown as Db, input.runId, issue) : null;
+    if (handoff) {
+      reasonCode = CODING_PROVIDER_HANDOFF;
+      input = { ...input, decision: { ...input.decision, statusAction: "in_progress", toStatus: "in_progress",
+        reasonCode, unblockDescriptor: null, effects: [{ kind: "release_checkout" },
+          { kind: "notify_owner", agentId: handoff.assigneeAgentId, reason: reasonCode }] } };
+    }
     let externalChatReviewPresentation = null;
     if (
       reasonCode === "governed_response_waiting" &&
@@ -2550,12 +2605,39 @@ export async function commitNativeStatusDecision(input: {
         throw error;
       }
     }
+    // A live save and a recovery both reach this commit. Only here, with the
+    // task still locked, can a completed turn supersede the company's Stop.
+    // Keep the cancellation receipts; ordinary projection and presentation
+    // can then finish the run even if this server dies just after the commit.
+    let finishStoppedTurn = false;
+    if (input.companyStoppedResultId && input.companyStoppedResultId === coordinator.resultId
+      && issue.status !== "cancelled" && issue.status !== "done" && issue.assigneeAgentId === originRun?.agentId
+      && !issue.assigneeUserId && !heldByAnotherRun(issue, input.runId) && (!issue.checkoutRunId || issue.checkoutRunId === input.runId)) {
+      const [saved] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+        nativeIssueId: heartbeatRuns.nativeIssueId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
+        resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, input.companyStoppedResultId),
+          eq(nativeRunResults.companyId, input.companyId), eq(nativeRunResults.runId, input.runId),
+          eq(nativeRunResults.issueId, input.issueId), eq(nativeRunResults.completionContractId, heartbeatRuns.completionContractId),
+          eq(nativeRunResults.schemaStatus, "accepted"), nativeSuccessfulTerminalCondition(nativeRunResults.resultJson)))
+        .innerJoin(workspaceOperations, and(eq(workspaceOperations.companyId, input.companyId),
+          eq(workspaceOperations.issueId, input.issueId), eq(workspaceOperations.heartbeatRunId, input.runId),
+          eq(workspaceOperations.phase, "workspace_finalize"), eq(workspaceOperations.status, "succeeded")))
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+          eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.runtimeMode, "native")))
+        .limit(1).for("update", { of: heartbeatRuns });
+      finishStoppedTurn = !!saved && stoppedByCompanyOnly(saved) && !await hasNewerIssueRun(tx as unknown as Db, input);
+    }
     const recordCoordinatorDecision = async (decisionId: string) => {
       const finalizationError = input.decision.effects.find(
         effect => effect.kind === "record_finalization_error",
       );
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, input.companyId);
       await notifyNativeFinalizationWork(tx, input);
+      if (finishStoppedTurn && !finalizationError) await tx.update(heartbeatRuns).set({
+        status: "succeeded", error: null, errorCode: null, updatedAt: new Date(),
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${recoveredExecutionFailureMetadata()}`,
+      }).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "cancelled")));
       await tx
         .update(nativeRunFinalizations)
         .set({
@@ -2826,6 +2908,7 @@ export async function commitNativeStatusDecision(input: {
         input.issueId,
         {
           ...(reviewStage?.kind === "starts" ? reviewStage.patch : {}),
+          ...handoff,
           ...(materializedSchemaBlocks !== null
             ? { schemaBlocks: materializedSchemaBlocks }
             : {}),
@@ -2964,9 +3047,7 @@ export async function commitNativeStatusDecision(input: {
                 completedChildIssueId: input.issueId,
                 ...childCompletionDelivery,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               }
             : null;
         const wakeId = await enqueueWake({
@@ -3025,17 +3106,13 @@ export async function commitNativeStatusDecision(input: {
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
             childIssueIds: parent.childIssueIds,
-            childIssueSummaries: parent.childIssueSummaries,
-            onboardingCompletion: parent.onboardingCompletion,
-            childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+            ...childCompletionSummaryFields(parent),
           },
           contextSnapshot: {
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
             childIssueIds: parent.childIssueIds,
-            childIssueSummaries: parent.childIssueSummaries,
-            onboardingCompletion: parent.onboardingCompletion,
-            childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+            ...childCompletionSummaryFields(parent),
           },
         });
         const reportDenial = await refusedWakePolicy(tx as unknown as Db, input.companyId, wakeId);
@@ -3048,11 +3125,7 @@ export async function commitNativeStatusDecision(input: {
             parentIssueId: parent.id,
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
-            ...(reportDenial ? { interactionPermissionDenials: { assignment: reportDenial } } : {
-              childIssueSummaries: parent.childIssueSummaries,
-              onboardingCompletion: parent.onboardingCompletion,
-              childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
-            }),
+            ...(reportDenial ? { interactionPermissionDenials: { assignment: reportDenial } } : childCompletionSummaryFields(parent)),
           },
         });
       }
@@ -3100,6 +3173,15 @@ export async function commitNativeStatusDecision(input: {
       })
       .where(eq(statusDecisions.id, decisionRow.id));
     await recordCoordinatorDecision(decisionRow.id);
+    if (input.requireInteractionResponse?.path && coordinator.decisionId) {
+      // A previous attempt saw the answer but not its wake. Retire only that decision's repair notice.
+      const cause = "completion_evidence_incomplete";
+      await issueRecoveryActionService(tx as unknown as Db).resolveActiveForIssue({
+        companyId: input.companyId, sourceIssueId: input.issueId, kind: "active_run_watchdog", cause,
+        fingerprint: finalizationErrorFingerprint(input.runId, coordinator.decisionId, cause),
+        status: "resolved", outcome: "restored", resolutionNote: "The card response continues this task.",
+      });
+    }
     if (externalChatReviewPresentation && input.reviewResponsePresentation) {
       await restoreNativeChatReviewPresentationInTransaction(
         tx as unknown as Db,

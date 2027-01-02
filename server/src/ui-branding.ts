@@ -2,6 +2,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseBuildCommit, readBuildCommit } from "./build-commit.js";
+import { getHiddenSettings } from "./services/settings-visibility.js";
 
 const FAVICON_BLOCK_START = "<!-- PAPERCLIP_FAVICON_START -->";
 const FAVICON_BLOCK_END = "<!-- PAPERCLIP_FAVICON_END -->";
@@ -251,6 +252,13 @@ export function renderBuildCommitMeta(commit: string | null): string {
   return commit ? `<meta name="paperclip-build-commit" content="${escapeHtmlAttribute(commit)}" />` : "";
 }
 
+// These two choices must be known before first paint and stay fixed until navigation.
+function renderMenuSettings(env: NodeJS.ProcessEnv): string {
+  const hidden = getHiddenSettings(env);
+  const keys = ["navigation.advanced", "routines.addWebhook"].filter(key => hidden.has(key));
+  return keys.length ? `<meta name="paperclip-hidden-menus" content="${keys.join(" ")}" />` : "";
+}
+
 export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.env): string {
   const branding = getWorktreeUiBranding(env);
   const withFavicon = replaceMarkedBlock(html, FAVICON_BLOCK_START, FAVICON_BLOCK_END, renderFaviconLinks(branding));
@@ -258,7 +266,7 @@ export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.e
     withFavicon,
     RUNTIME_BRANDING_BLOCK_START,
     RUNTIME_BRANDING_BLOCK_END,
-    [renderRuntimeBrandingMeta(branding), renderBuildCommitMeta(pageBuildCommit(env))].filter(Boolean).join("\n"),
+    [renderRuntimeBrandingMeta(branding), renderBuildCommitMeta(pageBuildCommit(env)), renderMenuSettings(env)].filter(Boolean).join("\n"),
   );
 }
 
@@ -277,7 +285,7 @@ function readPage(html: string) {
   const start = dom.nodeLocation(document.documentElement)?.startOffset; // none: the page has no <html> tag to mark
   dom.window.close();
   const ids = start === undefined ? [] : list.split(",").map((entry) => entry.split(":")[0]!.trim()).filter((id) => UI_THEME_ID.test(id));
-  const offer = ` data-ui-themes="${list.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`;
+  const offer = ` data-ui-themes="${list.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"` + (isTruthyEnvValue(process.env.PAPERCLIP_UI_FLOAT) ? " data-ui-float" : "");
   const skipped = html.length - source.length;
   return (lastParsedPage = { html, ids, offer, at: skipped + (start ?? 0) + "<html".length, tagAt: skipped + tagStart });
 }

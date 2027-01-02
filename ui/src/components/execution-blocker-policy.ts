@@ -23,11 +23,15 @@ const STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON = "stopped_accepted_confirmatio
 const isStoppedAcceptedConfirmation = (presentation: TaskInterruptionPresentation | null | undefined) =>
   presentation?.canRetry === true && presentation.retryWait?.reason === STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON;
 
+export const isStoppedContinuationWait = (presentation: TaskInterruptionPresentation | null | undefined) =>
+  presentation?.stoppedContinuation != null && presentation.state === "waiting_for_user" && presentation.responsibility === "user"
+    && !presentation.userAction && presentation.canRetry === true;
+
 /** The page notice and the inline Retry both ask this: a person's own Stop is never a Retry unless the server
  * explicitly offers Retry for a stranded accepted confirmation card, and the server refuses a Retry of a run whose
  * agent no longer has the task. */
 export function isObservedRunRefused(presentation: TaskInterruptionPresentation | null | undefined, run: ObservedRun, assigneeAgentId?: string | null) {
-  return (!isStoppedAcceptedConfirmation(presentation) && isObservedPersonStop(presentation, run))
+  return (!isStoppedAcceptedConfirmation(presentation) && !isStoppedContinuationWait(presentation) && isObservedPersonStop(presentation, run))
     || !!run?.agentId && !!assigneeAgentId && run.agentId !== assigneeAgentId;
 }
 
@@ -54,5 +58,11 @@ export function isConversationRecovery(presentation: TaskInterruptionPresentatio
     && (presentation.state !== "working" || Boolean(presentation.recoveryStep)
       || ["failed", "cancelled", "timed_out", "interrupted", "scheduled_retry"].includes(observedStatus ?? ""));
 }
+
+/** A wait for a computer is not a failure to recover from. The server's sentence for it names the sandbox provider. */
+export const isComputerWait = (presentation?: TaskInterruptionPresentation | null) =>
+  presentation?.retryWait?.reason === "environment_provider_wait";
+export const retryWaitText = (presentation: TaskInterruptionPresentation) => isComputerWait(presentation)
+  ? "Waiting for a computer. The agent starts automatically as soon as there is one." : presentation.retryWait!.message;
 
 export { isObservedPersonStop, isStoppedAcceptedConfirmation };

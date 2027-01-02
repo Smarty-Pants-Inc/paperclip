@@ -528,7 +528,7 @@ export function shouldRefreshStarPromptDone(
  * Patch an agent's status directly into the cached company roster so frequent
  * `agent.status` socket events do not refetch the entire `/agents` list.
  * Returns false (triggering a fallback invalidation) when the roster is not
- * cached yet or the agent is unknown.
+ * cached yet, the agent is unknown, or we need fresh lifecycle holds.
  */
 export function applyAgentStatusToList(
   queryClient: QueryClient,
@@ -544,6 +544,8 @@ export function applyAgentStatusToList(
   const index = existing.findIndex((agent) => agent.id === agentId);
   if (index === -1) return false;
   const current = existing[index]!;
+  // Even paused -> paused can change the holds behind the sidebar's Pause/Resume action.
+  if (status === "paused" || current.status === "paused") return false;
   if (current.status === status) return true;
   const next = existing.slice();
   next[index] = { ...current, status: status as Agent["status"] };
@@ -988,7 +990,9 @@ export function shouldReconcileOnInitialHealthyOpen(
   if (query.state.fetchStatus === "fetching") {
     return startsWithQueryKey(queryKey, ["issues", "interactions"]) ||
       startsWithQueryKey(queryKey, ["issues", "queued-comments"]) ||
-      startsWithQueryKey(queryKey, ["email-thread"]);
+      startsWithQueryKey(queryKey, ["email-thread"]) ||
+      // The redirect home asks once more when its question is marked (useOwnAgentHome).
+      (queryKey[0] === "primary-agent" && queryKey[1] === companyId && queryKey[3] === "home");
   }
   const updatedAt = query.state.dataUpdatedAt;
   if (

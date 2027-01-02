@@ -11,6 +11,7 @@ import {
 import { cn } from "@/lib/utils";
 import { usePaneWidthReset } from "@/hooks/usePaneWidthReset";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { useFloatColumn } from "@/float/column";
 
 const DEFAULT_SIDEBAR_WIDTH = 240;
 const MIN_SIDEBAR_WIDTH = 208;
@@ -79,6 +80,7 @@ export function SidebarShell({
 
   const canResize = resizable && open;
   const sidebarStyle = useMemo(() => ({ width: open ? `${width}px` : "0px" }), [open, width]);
+  useFloatColumn(storageKey, open ? width : 0);
 
   const commitWidth = useCallback(
     (nextWidth: number, animate = false) => {

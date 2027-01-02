@@ -1,6 +1,6 @@
 ---
-description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, and the instance-admin server metrics snapshot; these grant no authority, and a new exception must be added to this list.
-globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts"
+description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, the instance-admin server metrics snapshot, the single company holding shared run slot grants, and the right to write Smarts drafts; a new exception must be added to this list.
+globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts,server/src/routes/instance-settings.ts,server/src/routes/agent-permission-grants.ts,packages/db/src/schema/smarts.ts,server/src/smarts/service/write-right.ts"
 alwaysApply: false
 ---
 
@@ -36,6 +36,13 @@ company scope here.
   an instance admin can read it, it is off unless `PAPERCLIP_SERVER_METRICS` is
   set, and it returns numbers and a build revision only: no SQL, names, IDs or
   hostnames. It persists nothing and changes nothing.
+
+- **Model run slots** limit a shared instance queue. An instance admin may delegate only those settings to agents of one company at a time. Each agent needs its own company-scoped `run_slots:manage` grant with `instanceWide: true`. The admin grant path checks for another company holding grants without revealing it. Calls still check the agent's company, active membership and trust, and record changes in its company. This grants no access to another company's data or other General settings.
+- **The right to write Smarts drafts** (`smart_writer`) is one row for the whole
+  server: which process may save drafts just now, until when, and a rising
+  number. One process writes the drafts of every company, so company scope does
+  not fit. It holds a random process id and no company, document or user data.
+  Whether a person may write a document is asked for each document, by its task.
 
 ## Requirements
 

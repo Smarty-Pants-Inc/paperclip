@@ -15,6 +15,8 @@ export function insertIssueComment(
     await notifyIssueRecovery(tx, { companyId: input.companyId,
       issueId: typeof input.issueId === "string" ? input.issueId : undefined });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${input.companyId}`);
+    // Fork: also for a connected channel, whose sender need not be a signed-in person.
+    if (!input.authorAgentId) await notifyDeliveryWork(tx, DELIVERY_QUEUES.personMessages);
     return tx.insert(issueComments).values(input).returning();
   });
 }

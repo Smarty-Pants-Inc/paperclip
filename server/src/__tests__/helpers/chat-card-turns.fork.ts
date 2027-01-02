@@ -158,6 +158,8 @@ export function chatCardTurns() {
           }),
         };
         const playing = (async () => {
+          // As the Runner records what it hands to the model. It is read before a person's answer is put into the turn.
+          emit("turn.submitted", { text });
           emit("turn.started", {});
           await item({ kind: "userMessage", content: [] }, `${turnId}:input:opening`);
           await script(turn);

@@ -11,6 +11,7 @@ import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useFastResponsesEnabled } from "../hooks/useFastResponsesEnabled";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { PromptInjectionPreventionSettingsSection } from "../components/prompt-injection-prevention/PromptInjectionPreventionSettings";
+import { savedShortMenus } from "@/lib/short-menus-memory";
 
 export function CompanyConnections() {
   const { selectedCompany, selectedCompanyId } = useCompany();
@@ -72,7 +73,7 @@ export function CompanyConnections() {
     <div className="max-w-6xl space-y-8">
       <div className="flex items-center gap-2">
         <Link2 className="h-5 w-5 text-muted-foreground" />
-        <h1 className="text-lg font-semibold">Connections</h1>
+        <h1 className="text-lg font-semibold">{savedShortMenus() ? "Models and checks" : "Connections"}</h1>
       </div>
       <DecisionModelSettingsSection key={selectedCompanyId} companyId={selectedCompanyId} />
       <div className="max-w-2xl border-t border-border pt-8">

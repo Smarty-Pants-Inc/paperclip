@@ -1,3 +1,4 @@
+import { ANSWER_COMES_NEXT } from "./answers-not-brought.fork.js";
 import { providerInputRedactor } from "./provider-input-redaction.js";
 import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
@@ -536,6 +537,9 @@ async function project(tx: Store, row: DeliveryRow, agentId: string | null) {
     triggerDetail: "system", reason: "issue_commented", idempotencyKey: `question-response:${row.interactionId}` });
 }
 
+/** Fork: for the answers whose own start fell (fallen-card-answer.fork.ts). */
+export const custodyParts = { cardScope, inCurrentConversationGeneration, nextGeneration, project };
+
 /** The run's provider has not accepted a turn: an answer that run's fallback carried is not yet with the agent. */
 const notAcceptedBy = (target: Target) => sql`not exists (select 1 from ${heartbeatRunEvents}
   where ${heartbeatRunEvents.companyId} = ${target.companyId} and ${heartbeatRunEvents.runId} = ${target.runId}
@@ -1046,12 +1050,16 @@ async function accept(tx: Store, event: Evidence) {
       : opening.branch === "resume"
         ? (typeof run?.preparedContinuation !== "string" || opening.prompt.startsWith(run.preparedContinuation))
         : false;
+    // Not by a turn that was told to leave an answer to the next one (answersOnTheWay): then that next one has to come.
+    // The answer that this run was started for isn't the one to leave, whatever the note says of another: it's brought here.
+    const ownAnswer = opening.prompt.includes(ANSWER_COMES_NEXT) ? sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${event.companyId}
+      and ${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${delivery.interactionId}::text and ${agentWakeupRequests.runId} = ${event.runId})` : undefined;
     if (witnessIds.length && run?.issueId && isUuidLike(run.issueId) && preparedMatches) {
       const carried = await tx.select({ row: delivery, card: issueThreadInteractions }).from(delivery)
         .innerJoin(issueThreadInteractions, cardScope).where(and(
           eq(delivery.companyId, event.companyId), eq(delivery.issueId, run.issueId),
           isNull(delivery.heldAt), inArray(delivery.status, ["pending", "delivering", "fallback_queued"]),
-          inArray(delivery.interactionId, witnessIds),
+          inArray(delivery.interactionId, witnessIds), ownAnswer,
           eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered")))
         .orderBy(delivery.id).for("update", { of: delivery });
       for (const { row, card } of carried) {

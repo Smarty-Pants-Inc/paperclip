@@ -8,7 +8,8 @@ import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-h
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
-import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
+import { ensureModelSelectionFailureNotice, isModelSelectionFailureCode } from "../model-selection-failure.js";
+import { ANTIGRAVITY_MODEL_NOT_GEMINI } from "../native-runtime/provider-profile.js";
 import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
 import { readRunFailureStage } from "../run-failure-stage.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
@@ -22,6 +23,7 @@ import { notifyExternalAgentSettlement } from "../../modules/external-agents/ind
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -29,7 +31,7 @@ import { boundRunIssueId } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { savedFilesMissing } from "../remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
+import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, sandboxResumeAccessDenied } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE } from "../plugin-runner-task-cleanup-pending-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
@@ -66,7 +68,7 @@ import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
-import { continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
+import { companyResumeGraceUntil, continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -99,6 +101,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  ne,
   not,
   notExists,
   notInArray,
@@ -148,11 +151,11 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
-import { personStopOutcome } from "../person-stop-result.js";
+import { personStopOutcome, stoppedFailedStart } from "../person-stop-result.js";
 import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitOf, setupWaitText } from "../setup-wait.fork.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
-import { isGovernancePauseStop } from "../governance-pause-stop.js";
+import { isCompanyEmergencyStop, isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -167,7 +170,7 @@ import { logger } from "../../middleware/logger.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
+import { nativePreparationHeldByPeerUntil, nativePreparationRetryAt, selectUnreleasedNativePreparation } from "../native-runtime/native-preparation-owner.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -240,7 +243,9 @@ import {
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
   buildWaitingForSetupNoticeSeed,
+  NO_RUNNING_EXECUTION_NOTICE_TITLE,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+  SANDBOX_ACCESS_FAILURE,
   type StrandedRecoveryEscalationNotice,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
@@ -252,7 +257,7 @@ import { withRecoveryContext } from "./status-only-context.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
-import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { companyDefersStranding, isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import {
   deliverPendingRecoveryWakesForKinds,
   REHOME_RECOVERY_WAKE,
@@ -302,6 +307,10 @@ function supportsPreparedStatements(db: Db): boolean {
   return typeof db === "object" && db !== null && typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
 }
 
+// A check that its agent settled from another turn never started. It says nothing
+// about the task's last turn, so recovery judges the task by the run before it.
+const notSettledCheck = sql`${heartbeatRuns.errorCode} is distinct from 'issue_monitor_settled'`;
+
 const latestIssueRunStatement = preparedStatement((db: Db) =>
   db
     .select(issueRunColumns)
@@ -310,6 +319,7 @@ const latestIssueRunStatement = preparedStatement((db: Db) =>
       and(
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+        notSettledCheck,
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -345,6 +355,7 @@ const latestIssueRunForAgentStatement = preparedStatement((db: Db) =>
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         eq(heartbeatRuns.agentId, sql.placeholder("agentId")),
         sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+        notSettledCheck,
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -373,6 +384,7 @@ const latestIssueRunSinceStatement = preparedStatement((db: Db) =>
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         eq(heartbeatRuns.agentId, sql.placeholder("agentId")),
         sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+        notSettledCheck,
         or(
           gte(heartbeatRuns.createdAt, columnPlaceholder("since", heartbeatRuns.createdAt)),
           gte(heartbeatRuns.finishedAt, columnPlaceholder("since", heartbeatRuns.finishedAt)),
@@ -967,6 +979,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "project_access_denied",
   "configuration_incomplete",
   "pi_model_provider_required",
+  ANTIGRAVITY_MODEL_NOT_GEMINI,
   "native_provider_model_rejected",
   // Fork: every automatic attempt would meet the same refusal.
   "native_turn_start_refused",
@@ -1301,6 +1314,12 @@ function isStrandedIssueRecoveryIssue(
   return isStrandedIssueRecoveryOriginKind(issue.originKind);
 }
 
+function startCancelledByCompanyStop(run: LatestIssueRun): boolean {
+  if (!run || run.startedAt || run.status !== "cancelled") return false;
+  const result = parseObject(run.resultJson);
+  return isCompanyEmergencyStop({ ...run, resultJson: parseObject(result.pauseStopEvidence ?? result) });
+}
+
 function isManualPauseStop(latestRun: NonNullable<LatestIssueRun>): boolean {
   const evidence = parseObject(parseObject(latestRun.resultJson).pauseStopEvidence);
   const holds = parseObject(evidence.pauseStop).holds;
@@ -1335,6 +1354,8 @@ function isOperatorCancelledRun(
     personStopOutcome(latestRun.resultJson) === "confirmed"
   )
     return true;
+  // Fork: so is one that ended the next try of a start that had failed.
+  if (latestRun?.agentId === currentAgentId && stoppedFailedStart(latestRun)) return true;
   if (!latestRun || latestRun.status !== "cancelled") return false;
   if (latestRun.errorCode === "operator_interrupted") return true;
   const result = parseObject(latestRun.resultJson);
@@ -1412,6 +1433,8 @@ export type StrandedRecoveryOutcome = {
   /** Stop won the scheduler's locked recheck after the sweep read the run. */
   personStopped?: boolean;
   workspaceWaitChanged?: boolean;
+  /** Fork: the look read the run as failed, and its saved result has settled since. */
+  settledSinceRead?: boolean;
   /** The person's original Retry or message no longer authorizes this run's
    * continuation (for example the task or its message changed since). */
   continuationRefused?: boolean;
@@ -1459,6 +1482,7 @@ export function recoveryService(
     /** Starts a saved-work recovery the recovery queue has not reached in time. */
     startSavedWorkRecovery?: AssignedWorkDeps["startSavedWorkRecovery"];
     cancelStalledQueuedRun?: AssignedWorkDeps["cancelStalledQueuedRun"];
+    withdrawRun?: AssignedWorkDeps["withdrawRun"];
     beforeOrphanedRunTerminalWrite?: (runId: string) => Promise<void>;
     beforeStaleLockClear?: (issueId: string) => Promise<void>;
     afterStrandedLatestRunRead?: (input: { issueId: string; runId: string | null }) => Promise<void>;
@@ -1524,6 +1548,7 @@ export function recoveryService(
         and(
           eq(heartbeatRuns.companyId, companyId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          notSettledCheck,
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -1549,6 +1574,7 @@ export function recoveryService(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          notSettledCheck,
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -2604,6 +2630,7 @@ export function recoveryService(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          notSettledCheck,
           or(
             gte(heartbeatRuns.createdAt, since),
             gte(heartbeatRuns.finishedAt, since),
@@ -2673,6 +2700,8 @@ export function recoveryService(
     workspaceWait?: StrandedWorkspaceRetry;
     reviewAssigneeId?: string | null;
     latestRunSeenId?: string;
+    /** Fork: the caller starts a turn because it read this run as failed. */
+    afterFailure?: boolean;
     extraContext?: Record<string, unknown>;
     /**
      * Out-parameter: set `retryExhausted` when no successor was queued
@@ -2718,6 +2747,10 @@ export function recoveryService(
             : input.latestRunSeenId ? await deps.scheduleRecoveryRetry(predecessor.id, scheduling, undefined, input.latestRunSeenId)
             : await deps.scheduleRecoveryRetry(predecessor.id, scheduling);
           if (retry) return retry;
+          if (scheduling.personStopped) {
+            if (input.outcome) input.outcome.personStopped = true;
+            return null;
+          }
           if (input.outcome && scheduling.continuationRefused) input.outcome.continuationRefused = true;
           // A spent budget is the one "no retry" the sweeper must not wait
           // out: nothing else will ever queue a successor for this run, so
@@ -2729,6 +2762,12 @@ export function recoveryService(
           }
           return null;
         }
+        return null;
+      }
+      // Fork: a recovered result opens its task first and sets its run from failed to succeeded a moment later. Whoever read
+      // the run in between saw an open task without a run. There is no failure to go on from: the result says what comes next.
+      if (input.afterFailure && predecessor?.status === "succeeded") {
+        if (input.outcome) input.outcome.settledSinceRead = true;
         return null;
       }
     }
@@ -3359,6 +3398,7 @@ export function recoveryService(
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
         : setupWait ? setupWaitText(setupWaitCard(setupWait))
+        : sandboxResumeAccessDenied(input.latestRun) ? SANDBOX_ACCESS_FAILURE.detail
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -3576,6 +3616,7 @@ export function recoveryService(
     postCommitActions: IssuePostCommitAction[];
   }) {
     const database = transaction?.tx ?? db;
+    if (!transaction && await companyDefersStranding(database, input.issue)) return null;
     const mutationIssuesSvc = transaction ? issueService(database as Db) : issuesSvc;
     const updated = await mutationIssuesSvc.update(input.issue.id, {
       status: "blocked",
@@ -4348,6 +4389,7 @@ export function recoveryService(
           outcome: "restored",
           resolutionNote: SOURCE_TERMINAL_RESOLUTION,
           sourceTerminal: true,
+          unlessRescued: true,
         });
         if (resolved) {
           result.resolved += 1;
@@ -4425,6 +4467,7 @@ export function recoveryService(
             : healthyChildren.length > 0
               ? "durable_path_restored:healthy_child"
               : "new_source_execution_path",
+          unlessRescued: true,
         });
         if (resolved) {
           result.resolved += 1;
@@ -4781,6 +4824,7 @@ export function recoveryService(
     const currentState = await collectDispositionRepairSourceState(db, { issue: current });
     if (currentState.hasActiveExecutionPath || currentState.hasDurableWaitingPath) return "skipped";
     if (!episode && currentState.fingerprint !== state.fingerprint) return "skipped";
+    if (await companyDefersStranding(db, current)) return "skipped";
     const runAttempt =
       previousAttempt?.fingerprint === state.fingerprint
         ? previousAttempt.attempt
@@ -4900,6 +4944,10 @@ export function recoveryService(
         eq(issues.id, input.issue.id),
       )).for("update").limit(1).then((rows) => rows[0] ?? null);
       if (!current || !sameStrandedIssue(current, input.issue)) return null;
+      // Fork: a person's Stop can reach the failed start after recovery read it. The task then waits for that person.
+      const [failed] = input.latestRun ? await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, input.latestRun.id))) : [];
+      if (stoppedFailedStart(failed)) return null;
       if (input.workspaceWait && !await input.workspaceWait.stillNeeded(tx as unknown as Db)) return null;
 
       if (input.latestRun && await projectGitAuthorizationService(tx as unknown as Db).hasAcceptedPreparationAuthorization(
@@ -4916,6 +4964,12 @@ export function recoveryService(
         )).limit(1);
         if (restored) return null;
       }
+
+      if (await companyDefersStranding(tx, current)) return null;
+      if (startCancelledByCompanyStop(input.latestRun) && (
+        (current.monitorNextCheckAt && current.monitorNextCheckAt.getTime() > Date.now()) ||
+        await hasActiveExecutionPath(current.companyId, current.id, null, undefined, tx as unknown as Db)
+      )) return null;
 
       // Allocating a run event changes the waiter's xmin. Do it after the
       // version check, but commit its receipt atomically with the handoff.
@@ -5118,6 +5172,7 @@ export function recoveryService(
             errorCode: input.latestRun.errorCode,
             resultJson: parseObject(input.latestRun.resultJson),
             ...failureStage,
+            error: input.latestRun.error,
             errorSummary: summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
             savedFilesMissing: savedFilesMissing(input.latestRun.error),
           }
@@ -5173,8 +5228,10 @@ export function recoveryService(
             },
             tx,
           );
+        // A committed start contradicts the generic Retry note, not a more specific failure that replaced it.
         // Fork: the next try of the same wait renews its notice instead of adding one.
-        } else if (!(setupWait && await renewWaitingNotice(tx, input.issue, input.latestRun!, escalationNotice))) {
+        } else if ((!deliveryOwned || escalationNotice.presentation.title !== NO_RUNNING_EXECUTION_NOTICE_TITLE)
+          && !(setupWait && await renewWaitingNotice(tx, input.issue, input.latestRun!, escalationNotice))) {
           await transactionIssuesSvc.addComment(
             input.issue.id,
             escalationNotice.body,
@@ -5432,6 +5489,20 @@ export function recoveryService(
     );
   }
 
+  // Discover these ids with the candidate, not in a separate scan of every company's interruptions
+  // per task. The company and context key are exactly those used by getLatestIssueRun below; the
+  // typed issue_id may be absent or different. Don't share a stale negative across task checks.
+  const shutdownRetryIds = sql<string[]>`case when ${issues.status} = 'in_progress'
+    and ${issues.assigneeAgentId} is not null and ${issues.executionRunId} is null
+    and ${issues.conversationAgentId} is null and ${issues.originKind} is distinct from 'chat_channel'
+    then array(select h.id from heartbeat_runs h
+      where h.company_id = issues.company_id and h.context_snapshot->>'issueId' = issues.id::text
+        and h.status = 'interrupted' and h.error_code = 'server_shutdown_interrupted' and h.runtime_mode = 'legacy'
+        and h.result_json#>>'{executionRecovery,kind}' = 'bootstrap'
+        and h.result_json#>>'{executionRecovery,providerWorkStarted}' = 'false'
+        and jsonb_typeof(h.context_snapshot->'explicitUserContinuation') = 'object')
+    else '{}'::uuid[] end`;
+
   /**
    * A person's Retry or message admitted a legacy run that a graceful shutdown
    * (an upgrade) then stopped before provider work. That person already
@@ -5442,26 +5513,16 @@ export function recoveryService(
    * A refusal escalates the task once with a working Retry.
    */
   async function resumeShutdownStoppedRetryPreparations(
-    candidates: RecoveryIssue[],
+    candidates: (RecoveryIssue & { shutdownRetryIds: string[] })[],
     result: { continuationRequeued: number; escalated: number; issueIds: string[] },
     onDeferredDeadline?: (at: number) => void,
   ) {
     const handled = new Set<string>();
-    const waiting = candidates.filter(issue => issue.status === "in_progress" && issue.assigneeAgentId
-      && !issue.executionRunId && !issue.conversationAgentId && issue.originKind !== "chat_channel");
-    if (!waiting.length) return handled;
-    const stopped = await db.select({ id: heartbeatRuns.id, issueId: heartbeatRuns.issueId,
-      contextIssueId: sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'` }).from(heartbeatRuns).where(and(
-      inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, waiting.map(issue => issue.id)),
-      eq(heartbeatRuns.status, "interrupted"), eq(heartbeatRuns.errorCode, "server_shutdown_interrupted"),
-      eq(heartbeatRuns.runtimeMode, "legacy"),
-      sql`${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'bootstrap'`,
-      sql`${heartbeatRuns.resultJson}#>>'{executionRecovery,providerWorkStarted}' = 'false'`,
-      sql`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'explicitUserContinuation') = 'object'`,
-    ));
+    const stopped = candidates.flatMap(issue => issue.shutdownRetryIds.map(id => ({ id, issue })));
     for (const run of stopped) {
-      const issue = waiting.find(row => row.id === run.contextIssueId);
-      if (!issue?.assigneeAgentId || handled.has(issue.id)) continue;
+      const { issue } = run;
+      if (!issue.assigneeAgentId || handled.has(issue.id)) continue;
+      if (await companyDefersStranding(db, issue, onDeferredDeadline)) continue;
       const latestRun = await getLatestIssueRun(issue.companyId, issue.id);
       if (latestRun?.id !== run.id || latestRun.agentId !== issue.assigneeAgentId) continue;
       const agent = await getAgent(issue.assigneeAgentId);
@@ -5581,7 +5642,7 @@ export function recoveryService(
     succeededInProgressMaxAttempts?: number;
   }) {
     const candidates = await db
-      .select(recoveryIssueFields)
+      .select({ ...recoveryIssueFields, shutdownRetryIds })
       .from(issues)
       .where(
         and(
@@ -5636,6 +5697,9 @@ export function recoveryService(
     const candidateIssueIds = candidates.map((issue) => issue.id);
     const unfinishedGoalBindings = new Set<string>();
     if (candidateIssueIds.length > 0) {
+      // The session index begins with the company, so name the candidates' companies. A binding is looked up below
+      // by the task's own company, so another company's row never counted.
+      const candidateCompanyIds = [...new Set(candidates.map((issue) => issue.companyId))];
       const pausedGoals = await db
         .select({
           companyId: agentTaskSessions.companyId,
@@ -5645,6 +5709,7 @@ export function recoveryService(
         .from(agentTaskSessions)
         .where(
           and(
+            inArray(agentTaskSessions.companyId, candidateCompanyIds),
             inArray(agentTaskSessions.taskKey, candidateIssueIds),
             sql`${agentTaskSessions.goalStatus} is not null`,
             sql`${agentTaskSessions.goalStatus} <> 'complete'`,
@@ -5682,13 +5747,14 @@ export function recoveryService(
       }
       if (issue.conversationAgentId) {
         const lastRun = await getLatestIssueRun(issue.companyId, issue.id);
-        if (lastRun?.errorCode === "pi_model_provider_required") {
+        const selectionFailed = lastRun && isModelSelectionFailureCode(lastRun.errorCode);
+        if (selectionFailed) {
           // Also runs for an already parked turn: a previous notice insert may
           // have failed after terminal commit, or the executor may have died.
-          await ensurePiModelSelectionFailureNotice(db, { ...lastRun, companyId: issue.companyId }, issuesSvc.addComment)
-            .catch((err) => logger.warn({ err, runId: lastRun.id }, "Pi selection notice repair deferred"));
+          await ensureModelSelectionFailureNotice(db, { ...lastRun, companyId: issue.companyId }, issuesSvc.addComment)
+            .catch((err) => logger.warn({ err, runId: lastRun.id }, "Model selection notice repair deferred"));
         }
-        if (lastRun?.status === "succeeded" || lastRun?.errorCode === "pi_model_provider_required") {
+        if (lastRun?.status === "succeeded" || selectionFailed) {
           // No card-wait line here: this sweep can settle a succeeded run before its final prose is presented
           // (run-completion.ts). Only the run-end callers, after the reply is settled, ask for it.
           if (await settleConversationTurnForRun(db, issue.companyId, lastRun.id)) {
@@ -5743,7 +5809,30 @@ export function recoveryService(
       const stranded = await workspaceRecoverySource(issue, latestRunSeen);
       if (stranded.stopped) { result.skipped += 1; continue; }
       let latestRun = stranded.latest;
+      // Shutdown can commit after the candidate read. Give a newly eligible Retry
+      // to the next sweep before generic escalation can block the task in place.
+      if (latestRun?.status === "interrupted" && latestRun.errorCode === "server_shutdown_interrupted"
+        && !issue.shutdownRetryIds.includes(latestRun.id)) {
+        const [current] = await db.select({ shutdownRetryIds }).from(issues).where(and(
+          eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
+        ));
+        if (current?.shutdownRetryIds.includes(latestRun.id)) {
+          opts?.onDeferredDeadline?.(Date.now());
+          result.skipped += 1;
+          continue;
+        }
+      }
       await deps.afterStrandedLatestRunRead?.({ issueId: issue.id, runId: latestRun?.id ?? null });
+      const resumeUntil = companyResumeGraceUntil(company?.lastResumedAt, issue.createdAt);
+      if (Date.now() < resumeUntil) {
+        opts?.onDeferredDeadline?.(resumeUntil);
+        // Saved messages have their own delivery path. An unstarted task, such as a due
+        // check, needs this pass's ordinary bounded retry. Neither may escalate yet.
+        if (issue.status === "in_review" || !startCancelledByCompanyStop(latestRun)) {
+          result.skipped += 1;
+          continue;
+        }
+      }
       // The run's own executor still settles it: it schedules the bounded retry
       // and releases the claim itself. Escalating in that window clears the
       // claim the retry needs. Re-check once its controller lease lapses.
@@ -5756,10 +5845,10 @@ export function recoveryService(
       }
       // Repair the run-keyed notice before excluding this non-retryable run.
       // Conversations already repaired above, before the waiting-state skip.
-      if (latestRun?.errorCode === "pi_model_provider_required") {
+      if (latestRun && isModelSelectionFailureCode(latestRun.errorCode)) {
         if (!issue.conversationAgentId) {
-          await ensurePiModelSelectionFailureNotice(db, { ...latestRun, companyId: issue.companyId }, issuesSvc.addComment)
-            .catch((err) => logger.warn({ err, runId: latestRun?.id }, "Pi selection notice repair deferred"));
+          await ensureModelSelectionFailureNotice(db, { ...latestRun, companyId: issue.companyId }, issuesSvc.addComment)
+            .catch((err) => logger.warn({ err, runId: latestRun?.id }, "Model selection notice repair deferred"));
         }
         result.skipped += 1;
         continue;
@@ -6045,6 +6134,9 @@ export function recoveryService(
             ),
           );
         if (source && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
+          // A direct cancellation can lack the executor's before-start proof. Never
+          // infer that proof, or open an incident while Resume is still settling.
+          if (await companyDefersStranding(db, issue, opts?.onDeferredDeadline)) { result.skipped += 1; continue; }
           await terminalizeLegacyExecution({
             db,
             run: source,
@@ -7219,12 +7311,18 @@ export function recoveryService(
         source: "issue.continuation_recovery",
         workspaceWait: withheld,
         retryOfRunId: latestRun?.id ?? issue.checkoutRunId ?? null,
+        afterFailure: isUnsuccessfulTerminalIssueRun(latestRun),
         outcome: recoveryOutcome,
       });
       if (queued) {
         result.continuationRequeued += 1;
         result.issueIds.push(issue.id);
+      } else if (recoveryOutcome.settledSinceRead) {
+        // Look again at once, now at the settled result.
+        opts?.onDeferredDeadline?.(Date.now());
+        result.skipped += 1;
       } else if (
+        !recoveryOutcome.personStopped &&
         (recoveryOutcome.retryExhausted || recoveryOutcome.continuationRefused || preparationRetry) &&
         !assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId) &&
         !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
@@ -7808,7 +7906,8 @@ export function recoveryService(
     }
 
     const protectPreparation = crossProcessWorkEnabled() && run.runtimeMode === "native";
-    const preparationDeadline = protectPreparation ? await nativePreparationRetryAt(db, run) : null;
+    const preparationDeadline = protectPreparation ? await nativePreparationRetryAt(db, run)
+      : issueTerminalStatus ? null : await nativePreparationHeldByPeerUntil(db, run);
     if (preparationDeadline) {
       options?.onDeferredDeadline?.(preparationDeadline.getTime());
       return { terminalized: false, status: run.status };
@@ -7861,6 +7960,12 @@ export function recoveryService(
                       eq(nativeRunFinalizations.phase, "retryable_failure"),
                       and(eq(nativeRunFinalizations.phase, "observed"), gt(nativeRunFinalizations.attempt, 0)),
                     ),
+                  ),
+                  // Fork: another server has claimed the run, and its process is not recorded yet.
+                  and(
+                    ne(nativeRunFinalizations.controllerBootId, legacyControllerBootId),
+                    isNotNull(nativeRunFinalizations.leaseOwner),
+                    sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`,
                   ),
                 ),
               )))
@@ -8188,13 +8293,16 @@ export function recoveryService(
 
       await deps.beforeStaleLockClear?.(issue.id);
       const updated = await db.transaction(async tx => {
-        const [locked] = await tx.select({ id: issues.id, checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+        const [locked] = await tx.select({ id: issues.id, checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
+          monitorNextCheckAt: issues.monitorNextCheckAt })
           .from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
         if (!locked || locked.checkoutRunId !== issue.checkoutRunId || locked.executionRunId !== issue.executionRunId) return null;
         for (const runId of new Set([locked.checkoutRunId, locked.executionRunId])) {
           if (runId && await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
             { companyId: issue.companyId, runId, issueId: issue.id })) return null;
         }
+        // An overdue monitor may have no timer armed until this execution lock goes away.
+        if (locked.executionRunId && locked.monitorNextCheckAt) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
         await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
         const cleared = await tx
@@ -8294,6 +8402,7 @@ export function recoveryService(
     settleLostRunProcess: deps.settleLostRunProcess,
     startSavedWorkRecovery: deps.startSavedWorkRecovery,
     cancelStalledQueuedRun: deps.cancelStalledQueuedRun,
+    withdrawRun: deps.withdrawRun,
   });
 
   return {

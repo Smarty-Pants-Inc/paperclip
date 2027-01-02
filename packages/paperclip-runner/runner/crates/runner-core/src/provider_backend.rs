@@ -4332,14 +4332,20 @@ impl CodexCommandExecutor {
     }
 
     fn retain_completed_accounting_tail(&mut self) -> Result<(), DurableRunnerError> {
+        self.retain_accounting_tail(false)
+    }
+
+    fn retain_accounting_tail(&mut self, attaching: bool) -> Result<(), DurableRunnerError> {
         let (tail, result) = self
             .provider
             .as_mut()
-            .map(CodexProvider::drain_completed_turn_tail_for_warm_attachment)
+            .map(|provider| provider.drain_completed_turn_tail(attaching))
             .unwrap_or_else(|| (Vec::new(), Ok(())));
         // Fork: late reports about a finished turn that keep coming are no fault of the conversation. What was read is kept,
-        // the rest arrives with the ordinary reads, and a diagnostic says so. Anything unsafe in the tail still fails closed.
-        if result.is_err()
+        // the rest arrives with the ordinary reads, and a diagnostic says so. At attach, however, failure to
+        // reach silence must prevent authority rotation even if all frames so far were harmless.
+        if !attaching
+            && result.is_err()
             && self
                 .provider
                 .as_ref()
@@ -4385,7 +4391,7 @@ impl CodexCommandExecutor {
         payload: &Value,
         persist_cold_prepared: bool,
     ) -> Result<Vec<ToolResult>, DurableRunnerError> {
-        self.retain_completed_accounting_tail()?;
+        self.retain_accounting_tail(true)?;
         let mut next_state = self
             .state
             .clone()

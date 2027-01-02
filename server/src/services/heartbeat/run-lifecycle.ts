@@ -1,9 +1,13 @@
+import { ANTIGRAVITY_MODEL_NOT_GEMINI } from "../native-runtime/provider-profile.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
 import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-refusal.js";
+import { WORKSPACE_SAVE_EVENT_TYPE } from "../native-runtime/workspace-save-event.fork.js";
 import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE } from "../workspace-recovery-codes.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
+import { restoreClosedStopPromotion } from "../saved-receipt-authority.js";
+import { noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -19,7 +23,7 @@ import { notifyNativeRunProjection } from "../native-run-projection-notification
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
 import { answerCustody, wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
-import { personStopHoldsRunEndRecovery, preservePersonStopResultSql } from "../person-stop-result.js";
+import { personStopHoldsRunEndRecovery, preservePersonStopResultSql, stoppedFailedStart } from "../person-stop-result.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -312,10 +316,12 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "lifecycle",
   "adapter.invoke",
   "error",
+  WORKSPACE_SAVE_EVENT_TYPE,
 ];
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "pi_model_provider_required",
+  ANTIGRAVITY_MODEL_NOT_GEMINI,
   "project_access_denied",
   "permission_denied",
   "github_repo_not_accessible",
@@ -786,7 +792,7 @@ export function runEndResultSql(status: string, incoming: SQL, setupFailure = fa
       select coalesce(jsonb_object_agg(stop_field.key, stop_field.value), '{}'::jsonb)
       from jsonb_each(${heartbeatRuns.resultJson}) as stop_field(key, value)
       where stop_field.key in ('nativeCancellation', 'executionCancellation', 'startupCancellation',
-        'cancellation', 'cancelledByActorType', 'cancelledByUserId', 'reassignmentStopRequested')
+        'cancellation', 'cancelledByActorType', 'cancelledByUserId', 'stoppedInChatByUserId', 'stoppedInChatAt', 'reassignmentStopRequested')
     ) else '{}'::jsonb end`;
 }
 
@@ -1013,6 +1019,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       input.issueId,
     );
     if (!interaction || !input.issueId) return null;
+    // Fork: a person's Stop on the failed start came first: the task waits for them.
+    if (stoppedFailedStart((await db.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.run.companyId), eq(heartbeatRuns.id, input.run.id))))[0])) return null;
 
     const issue = await db
       .select()
@@ -1192,6 +1201,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (previous && isHeartbeatRunTerminalStatus(status))
         await notifyRetainedNativeSessionCleanup(tx, { companyId: previous.companyId, runId: previous.id });
       if (isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
+      // A binding the company policy holds until this agent's kept conversations end is checked again at its run end.
+      if (previous && isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.secretProposalExpiry, previous.companyId);
       const runIssueId = previous ? previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) : null;
       if (previous && isHeartbeatRunTerminalStatus(status) && runIssueId) await notifyTerminalWorkspaceWork(tx, `issue:${runIssueId}`);
       await notifyExecutionRunWork(tx, previous ? { companyId: previous.companyId, runId: previous.id,
@@ -1203,6 +1214,14 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
           contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
       const updated = await write(tx);
+      if (updated?.errorCode === "continuation_task_ownership_changed" && await restoreClosedStopPromotion(tx, updated, new Date())) {
+        updated.resultJson = { ...updated.resultJson, savedReceiptReturned: true };
+        await tx.update(heartbeatRuns).set({ resultJson: updated.resultJson })
+          .where(and(eq(heartbeatRuns.companyId, updated.companyId), eq(heartbeatRuns.id, updated.id)));
+      }
+      if (updated?.resultJson?.queuedSteeringAcknowledgements && isHeartbeatRunTerminalStatus(status)) {
+        await noteSteeredWakeRelease(tx, { companyId: updated.companyId, runId: updated.id });
+      }
       if (updated && isHeartbeatRunTerminalStatus(updated.status)) await answerCustody.release(tx, updated);
       return updated;
     });
@@ -1320,6 +1339,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
        * (`lockNativeExecutionLeaseForReacquire`), so exactly one side wins.
        */
       onlyWhileNativeLeaseLapsed?: true;
+      /** Settle the wake only if this queued cancellation wins, before releasing the transaction. */
+      onQueuedCancellation?: (tx: Db, cancelled: HeartbeatRun) => Promise<void>;
+      /** Fork: asked first, in the transaction of the write and before it locks the run. On false nothing is written. */
+      stillDue?: (tx: Db) => Promise<boolean>;
       rowFenceAttempts?: number;
     },
   ) {
@@ -1414,6 +1437,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const rowFence = previous && (status === "cancelled" || status === "interrupted") && patch?.resultJson !== undefined
       ? sql`${runResultHashSql} = ${previous.resultHash}` : undefined;
     const write = () => writeRunStatus(status, previousStatus, async writer => {
+      if (options?.stillDue && !await options.stillDue(writer)) return null;
       if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),
@@ -1426,8 +1450,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             eq(nativeRunFinalizations.companyId, previousStatus.companyId)))
           .for("update");
       }
-      return previousStatus && legacyTerminalization
-        ? terminalizeLegacyExecution({
+      const changed = previousStatus && legacyTerminalization
+        ? await terminalizeLegacyExecution({
             db: writer,
             run: previousStatus,
             status,
@@ -1442,7 +1466,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               ...(unstartedCancelCondition ? [unstartedCancelCondition] : []),
             ],
           })
-        : writer
+        : await writer
             .update(heartbeatRuns)
             .set({
               status,
@@ -1490,6 +1514,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
               throw error;
             });
+      if (changed && status === "cancelled" && previousStatus?.status === "queued") {
+        await options?.onQueuedCancellation?.(writer, changed);
+      }
+      return changed;
     });
     // Legacy terminalization takes the task row under a short lock_timeout so
     // it never queues behind a slow task writer. Losing that race rolls back
@@ -2980,6 +3008,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     run: typeof heartbeatRuns.$inferSelect,
     agent: typeof agents.$inferSelect,
     presentationDecision?: RunPresentationDecision | null,
+    /** Fork: this turn ended waiting, so it needs no comment: the agent is never started again to write one. */
+    commentOptional = false,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     // The explicit receipt admitted one turn. A prose-only follow-up cannot
@@ -3089,7 +3119,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     // prose-only retry here can seize the issue execution lock before the
     // authoritative continuation is materialized, replacing real recovery
     // with a cheap status-only turn.
-    if (run.status !== "succeeded") {
+    if (run.status !== "succeeded" || commentOptional) {
       await patchRunIssueCommentStatus(run.id, {
         issueCommentStatus: "not_applicable",
         issueCommentSatisfiedByCommentId: null,

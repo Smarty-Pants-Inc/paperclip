@@ -10,10 +10,14 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { Card } from "@/components/ui/card";
 import { companyDirectoryQueryOptions, useAccountIdentity } from "@/api/companies-query";
 import { useToast } from "@/context/ToastContext";
+import { useShortMenus } from "@/hooks/useShortMenus";
+import { SERVER_PATH } from "@/lib/settings-short";
+import { cn } from "@/lib/utils";
 import { queryKeys } from "@/lib/queryKeys";
 
 export function InstanceAccess() {
   const { userId: accountUserId, settled: accountSettled } = useAccountIdentity();
+  const { short } = useShortMenus();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
   const queryClient = useQueryClient();
@@ -24,10 +28,10 @@ export function InstanceAccess() {
   useEffect(() => {
     setBreadcrumbs([
       { label: "Settings", href: "/company/settings" },
-      { label: "Instance settings", href: "/company/settings/instance/general" },
+      short ? { label: "Server", href: SERVER_PATH } : { label: "Instance settings", href: "/company/settings/instance/general" },
       { label: "Access" },
     ]);
-  }, [setBreadcrumbs]);
+  }, [setBreadcrumbs, short]);
 
   const usersQuery = useQuery({
     queryKey: queryKeys.access.adminUsers(search),
@@ -144,7 +148,7 @@ export function InstanceAccess() {
         </p>
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-(--gtc-34)">
+      <div className={cn("grid gap-6 lg:grid-cols-(--gtc-34)", short && "grid-cols-1 wrap-anywhere")}>
         <Card className="block space-y-4 p-4">
           <label className="block space-y-2 text-sm">
             <span className="font-medium">Search users</span>

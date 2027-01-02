@@ -195,6 +195,7 @@ export const createRunnerdCodexTransport: (
   options?: import("@paperclipai/paperclip-runner").RunnerdCodexTransportOptions,
 ) => import("@paperclipai/paperclip-runner").RunnerdCodexTransport =
   runner.createRunnerdCodexTransport;
+export const isResumeProbeCommand = runner.isResumeProbeCommand;
 export const defaultCapabilityRunnerdBinary =
   runner.defaultCapabilityRunnerdBinary;
 export const defaultCapabilityRunnerdBinaryAsync =

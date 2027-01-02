@@ -80,6 +80,7 @@ const FIXED = [
   "server/src/services/workspace-compaction.ts",
   "server/src/services/workspace-instance-cleanup.ts",
   "server/src/version.ts",
+  "server/src/smarts/supervisor.ts",
 ];
 const ELSEWHERE = [
   "packages/adapter-utils/src/github-launcher.ts",

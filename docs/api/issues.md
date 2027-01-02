@@ -195,6 +195,8 @@ Structured coordination update rules:
 
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.
 
+**One-time handovers:** An agent acting for an active company member can give another person's main agent a new task (including a child or an accepted plan's task), or reassign a task that already has that member as its responsible person. The assignment runs for the requesting member. This does not authorize a recurring assignment or a direct wake. Run settings other than the model and the reasoning level stay with the main agent's owner.
+
 **Responsible user transfer on assignment:** When a human board user assigns an unassigned non-closed task (`assigneeAgentId: null` and `assigneeUserId: null`, status other than `done` or `cancelled`) to an agent, `responsibleUserId` transfers to that acting user so agent runs execute under their credentials and approval authority. `createdByUserId` is unchanged, `changes.responsibleUserId` records the transfer, and on agent-created private tasks the previous responsible user keeps an explicit read grant. Existing `responsibleUserId` is preserved when reassigning an already-assigned task, assigning to a human, updating a closed task without reopening, running agent/system/workflow-controlled assignments, or updating direct agent chats and personal dashboard conversations.
 
 When updating `executionPolicy`, you can also send `expectedExecutionPolicy` with the complete policy object from your last task read (or `null` if no policy exists). The server compares this snapshot under the task row lock. If the policy has changed, the update returns `409` with code `execution_policy_changed`. Read the task again before retrying. Snapshot-guarded requests must contain only `executionPolicy` and `expectedExecutionPolicy`. They cannot change task status or ownership, including through a policy transition. Mixed requests return `422` before execution-control side effects. Omit this field to retain the existing update behavior.
@@ -316,6 +318,11 @@ An agent that may change the task can delete it only while none of these is on i
 
 ## Retry a Stopped Task (Board, or an Agent with a Retry Grant)
 
+Before offering the press, read the individual task. If present, show
+`interruption.retryConversation.message` alongside Retry for its
+`observedRunId`. This is a reader-specific warning, not a session guarantee
+or a field to send back. Task lists do not include the preview.
+
 ```
 POST /api/issues/{issueId}/retry
 {
@@ -340,7 +347,7 @@ An agent can call this endpoint only when a board user granted it `tasks:retry` 
 - use an unscoped key. A skill-test or task-bridge key gives `403`.
 - be on a task that the agent itself can read and that its own trust limits and company policy let it change. Only the rule about the task's assignee does not apply.
 
-The Retry then runs as the user who granted it, with that user's access and Retry checks. Chat tasks give `403`. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
+The Retry then runs as the user who granted it, with that user's access and Retry checks. An agent's own chat with a person gives `403`. A task from a connected chat (Slack, GitHub) does not. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
 
 ## Check Now
 
@@ -511,6 +518,13 @@ Users can resolve all interactions. Under `anyone`, an eligible in-company agent
 Resolving a card records the response only. Suggested-task creation, plan continuation, tool/provider calls, deployments, spend, hiring, secrets, and every other downstream effect must run their own authorization and approval checks.
 
 The creator agent or a user may withdraw a pending interaction. Withdrawal records an optional reason, expires the interaction, and prevents later resolution. Low-trust and task-watchdog agent runs cannot withdraw interactions.
+
+When an agent withdraws a card and the task stays `in_review` with nothing open to answer, the response can start with a `guidance` string. Withdrawal does not change the task's status. The field is absent for a user, in a chat, outside review, or while another card, decision, approval, reviewer, external response or recovery is pending. It is also absent while a wake waits for its turn on the task, such as a person's comment or a wake caused by the withdrawal. The wake that the withdrawing run itself has claimed does not count. `POST /api/decisions/{id}/cancel` uses the same rules for the decision's origin task.
+
+- **From another task's run:** There is no guidance if the task has another active run. A monitor alone does not suppress guidance. If finished, PATCH `/api/issues/{id}` with status `done`. To continue, make **two calls**: first PATCH the status to `in_progress`, then post a comment with `resume: true` to run now. To run later, the assignee can instead follow that PATCH with `set_task_monitor` with that task's id.
+- **From the task's own native run:** Finish with `paperclip_finish` instead of a status PATCH. If waiting, set a monitor and finish as `yielded` with continuation `monitor`. A monitor already scheduled suppresses guidance.
+
+If the question moved to a card on another task, block this task on that one instead of marking it done: use status `blocked` with the other task's id in `blockedByIssueIds`, or `set_dependencies` then `paperclip_block` from the task's own run. Both replace the whole list, so name every task that this one already waits for, too.
 
 ## Documents
 

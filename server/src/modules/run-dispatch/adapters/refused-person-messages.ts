@@ -46,7 +46,7 @@ export async function saveRefusedPersonMessages(tx: Db, run: HeartbeatRun, issue
     const [comment] = await tx.select().from(issueComments).where(and(
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, commentId),
       isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId)));
-    if (!comment?.body.trim() || comment.createdAt.getTime() <= stoppedAt) continue;
+    if (!comment?.body.trim() || (comment.createdAt.getTime() <= stoppedAt && payload.promotedAfterPersonStopRunId !== heldRunId)) continue;
     if (receipt.idempotencyKey?.startsWith("chat-inbound:")) {
       const [source] = await tx.select({ id: chatActions.id }).from(chatActions).where(and(
         eq(chatActions.companyId, run.companyId), eq(chatActions.id, receipt.id), eq(chatActions.kind, "inbound_wakeup"),

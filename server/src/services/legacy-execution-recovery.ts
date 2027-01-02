@@ -49,6 +49,7 @@ import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { recordLegacyShutdownBeforeDispatch, SERVER_SHUTDOWN_INTERRUPTED_CODE } from "./legacy-shutdown-before-dispatch.js";
 import { adoptSystemRecovery } from "./system-recovery.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
+import { stoppedFailedStart } from "./person-stop-result.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export const UNRESTORED_FILES_NEXT_ACTION = "The task's saved files could not be put back after the run stopped. "
@@ -125,10 +126,26 @@ export function legacyExecutionNeedsReconciliation(
   if (normalizeMaxTurnStopReason(run.resultJson?.stopReason) ?? normalizeMaxTurnStopReason(run.errorCode)) return false;
   const evidence = run.resultJson?.executionRecovery as
     Record<string, unknown> | undefined;
+  const stop = run.resultJson?.executionCancellation as Record<string, unknown> | undefined;
   if (run.status === "cancelled" && evidence?.kind === "interrupted"
       && evidence.providerStopped === true && evidence.sessionPreserved === true
-      && evidence.actionOutcomes === "settled"
-      && (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state === "acknowledged") return false;
+      && evidence.actionOutcomes === "settled" && stop?.state === "acknowledged") return false;
+  // The hand-over asks for a new assignment, not a replay. The caller supplies
+  // the intent before stopping the process; only its acknowledgement proves it stopped.
+  if (run.runtimeMode === "legacy" && run.status === "cancelled" && run.errorCode === "issue_reassigned"
+      && run.resultJson?.reassignmentStopConfirmed === true && stop?.state === "acknowledged" && stop.forced !== true
+      // A person who presses Stop while the hand-over waits for the process keeps the task held.
+      && run.resultJson.cancelledByActorType == null && run.resultJson.cancelledByUserId == null && run.resultJson.personStop == null
+      && evidence === undefined && !hasWorkspaceRestoreFailure(run.resultJson) && !run.resultJson.workspaceRestoreRecovery
+      && run.resultJson.acpToolInventoryComplete !== false && (run.resultJson.acpPendingToolCount ?? 0) === 0) {
+    const cancellation = readRunCancellation(run.resultJson);
+    if (cancellation?.source === "control_plane" && cancellation.expected && cancellation.initiator.type === "system") return false;
+  }
+  // Fork: a person's Stop ended this try before it did any work, or the try after its failed start. How many tries failed before that
+  // says nothing about this one: it is proven that its turn never began.
+  if (evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false && (stoppedFailedStart(run)
+      || run.status === "cancelled" && run.resultJson?.cancelledByActorType === "user"
+      && stop?.state === "acknowledged")) return false;
   // Waiting for a subscription or workspace precedes provider execution. It is
   // a resource wait, not a failed provider attempt or permission to replay work.
   if (isPreDispatchResourceWait(run)) return false;

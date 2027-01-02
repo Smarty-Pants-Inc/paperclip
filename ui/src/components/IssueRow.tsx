@@ -55,6 +55,8 @@ export interface IssueRowProps {
   statusSlot?: ReactNode;
   /** Stable metadata slot before the task's optional collection columns. */
   metadata?: ReactNode;
+  /** Keep longer status text with the title, outside the fixed, desktop-only metadata cell. */
+  metadataWithTitle?: boolean;
   /** Stable interactive action slot before the identifier and timestamp columns. */
   actions?: ReactNode;
   /** Controls the canonical trailing identifier without affecting legacy layouts. */
@@ -102,6 +104,8 @@ export type IssueRowArchiveAction = {
   archived: boolean;
   disabled?: boolean;
   onClick: () => void;
+  /** Like onClick, and answers whether the server took it; nothing while the same change is on its way. */
+  submit: () => Promise<boolean | undefined>;
 };
 
 export function InboxArchiveButton({
@@ -161,6 +165,7 @@ export function IssueRow({
   leadingControl,
   statusSlot,
   metadata,
+  metadataWithTitle = false,
   actions,
   showIdentifier = true,
   mobileLeading,
@@ -337,7 +342,7 @@ export function IssueRow({
             selected ? "bg-accent/50 hover:bg-accent/50" : "hover:bg-accent/50",
             checklistCurrentStep && "bg-primary/5",
             refreshed && "task-row-refreshed",
-            stableLayout && !refreshed && "task-row-stable",
+            stableLayout && !refreshed && !metadataWithTitle && "task-row-stable",
             className,
           )}
         >
@@ -424,6 +429,7 @@ export function IssueRow({
                 </span>
               ) : null}
             </span>
+            {metadataWithTitle ? metadata : null}
             {checklistDependencyChips ? (
               <span className="flex flex-wrap gap-1">{checklistDependencyChips}</span>
             ) : null}
@@ -449,7 +455,7 @@ export function IssueRow({
                 ) : externalObjectSummary ? (
                   <ExternalObjectStatusSummary summary={externalObjectSummary} compact />
                 ) : null}
-                {metadata ? <span data-slot="task-row-metadata" data-marquee-cell={refreshed ? "metadata" : undefined} className="min-w-0">{refreshed ? <CellMarquee cell="metadata">{metadata}</CellMarquee> : metadata}</span> : null}
+                {metadata && !metadataWithTitle ? <span data-slot="task-row-metadata" data-marquee-cell={refreshed ? "metadata" : undefined} className="min-w-0">{refreshed ? <CellMarquee cell="metadata">{metadata}</CellMarquee> : metadata}</span> : null}
                 {desktopTrailing}
                 {actions ? <span data-slot="task-row-actions" className="flex shrink-0 items-center gap-1">{actions}</span> : null}
                 {onArchive ? <InboxArchiveButton onArchive={onArchive} disabled={archiveDisabled} compact /> : null}
@@ -637,7 +643,7 @@ export function IssueRow({
   );
 }
 
-function renderRecoveryChip(
+export function renderRecoveryChip(
   action: IssueRecoveryAction,
   selected: boolean,
   liveness: RecoveryLivenessContext,

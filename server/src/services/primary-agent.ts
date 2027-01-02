@@ -6,6 +6,7 @@ import { persistActivity, publishActivity } from "./activity-log.js";
 import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
 import { resourceMembershipService } from "./resource-memberships.js";
 import { endPrimaryAgentLinksFor } from "./primary-agent-links.js";
+import { lockTasksWithOtherSettings, settingsForNewMainAgent } from "./main-agent-task-settings.fork.js";
 
 const preferenceWhere = (companyId: string, userId: string) => and(
   eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
@@ -22,6 +23,8 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
     set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
     setWhere: options?.explicitIfEmpty ? isNull(userCompanyPreferences.primaryAgentId) : eq(userCompanyPreferences.primaryAgentInitialized, false),
   }).returning();
+  // A saved draft can hold tasks before its hire is finished. The hire has locked them before the agent.
+  if (row) await settingsForNewMainAgent(db, companyId, agentId);
   if (row) await persistActivity(db, {
     companyId, actorType: "user", actorId: userId, action: "primary_agent.initialized",
     entityType: "user_preference", entityId: userId,
@@ -158,6 +161,7 @@ export function primaryAgentService(db: Db) {
     async setForPerson(companyId: string, userId: string, agentId: string, adminUserId: string, options: { whileCurrent?: string | null } = {}) {
       const result = await db.transaction(async tx => {
         const txDb = tx as unknown as Db;
+        await lockTasksWithOtherSettings(txDb, companyId, agentId);
         const [agent] = await tx.select().from(agents)
           .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
         if (!agent) throw notFound("Agent not found");
@@ -191,6 +195,7 @@ export function primaryAgentService(db: Db) {
           target: [userCompanyPreferences.companyId, userCompanyPreferences.userId],
           set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
         });
+        if (locked?.primaryAgentId !== agentId) await settingsForNewMainAgent(txDb, companyId, agentId);
         // The person's links bound to their previous agent end; the same agent again changes nothing.
         await endPrimaryAgentLinksFor(txDb, companyId, userId, "primary_agent_replaced");
         const { publication } = await persistActivity(txDb, {
@@ -211,6 +216,7 @@ export function primaryAgentService(db: Db) {
     async set(companyId: string, userId: string, agentId: string, actor: Express.Request["actor"], options: { whileCurrent?: string | null; exclusive?: boolean } = {}) {
       const result = await db.transaction(async tx => {
         const txDb = tx as unknown as Db;
+        await lockTasksWithOtherSettings(txDb, companyId, agentId);
         // Same lock order as leave/termination: agent, then preference. A racing
         // lifecycle change cannot leave a newly crowned unavailable agent.
         const [agent] = await tx.select().from(agents)
@@ -237,6 +243,7 @@ export function primaryAgentService(db: Db) {
           target: [userCompanyPreferences.companyId, userCompanyPreferences.userId],
           set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
         });
+        if (locked?.primaryAgentId !== agentId) await settingsForNewMainAgent(txDb, companyId, agentId);
         await endPrimaryAgentLinksFor(txDb, companyId, userId, "primary_agent_replaced");
         const { publication } = await persistActivity(txDb, {
           companyId, actorType: "user", actorId: userId, action: "primary_agent.updated",

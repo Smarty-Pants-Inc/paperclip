@@ -43,6 +43,11 @@ export interface AppendHeartbeatRunEventInput {
     sourceSeq: number;
     protocolSchemaVersion: number;
     canonicalPayload: Record<string, unknown>;
+    /**
+     * The same event in the form an earlier build stored it. A replay of an event which that build stored is that
+     * event, not a conflict. Read only when the hashes differ.
+     */
+    earlierPayload?: () => Record<string, unknown>;
   };
   /**
    * Run columns to change in the same UPDATE that reserves the sequence. A
@@ -578,12 +583,13 @@ async function appendNewNativeSourceEvents(
     new Date().toISOString(), eventIds, rows];
   // An owned statement that matches no row returns null; the transaction path then finds out why.
   const owner = first.owner ? [first.owner.authorityRunId, first.owner.bootId, String(first.owner.generation)] : [];
+  const notice = progressWake ? chatNativeProgressCommitNotification(db) : null;
   let inserted: Record<string, unknown>[];
   try {
     recordDatabaseStatement();
     inserted = progressWake
       ? await db.$client.unsafe<Record<string, unknown>[]>(first.owner ? APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_OWNED_SQL
-        : APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters, chatNativeProgressCommitNotification(db), DATABASE_WORK_CHANNEL,
+        : APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters, notice, DATABASE_WORK_CHANNEL,
         ...owner])
       : await db.$client.unsafe<Record<string, unknown>[]>(first.owner ? APPEND_NEW_NATIVE_SOURCE_EVENTS_OWNED_SQL
         : APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL, [...parameters, ...owner]);
@@ -595,7 +601,7 @@ async function appendNewNativeSourceEvents(
   if (inserted.length !== inputs.length) throw new Error("heartbeat_run_event_not_persisted");
   const woken = inserted[0]!;
   if (progressWake && woken.wake_runtime_mode === "native" && typeof woken.wake_issue_id === "string") {
-    publishChatNativeProgressSettled(db, { companyId: first.companyId, issueId: woken.wake_issue_id });
+    publishChatNativeProgressSettled(db, { companyId: first.companyId, issueId: woken.wake_issue_id }, notice !== null);
   }
   const bySourceSeq = new Map(inserted.map(raw => [Number(raw.source_seq), decodeRunEventRow(raw)]));
   return inputs.map(input => ({
@@ -670,6 +676,8 @@ async function appendNativeSourceEvent(
   if (wakes.recovery) await notifyLiveRunRecovery(tx, input);
 
   const sourceHash = nativeSha256(source.canonicalPayload);
+  const sameEvent = (stored: string | null) => stored === sourceHash
+    || (source.earlierPayload !== undefined && stored === nativeSha256(source.earlierPayload()));
   const native = run.runtime_mode === "native";
   const reassessment = wakes.reassessment && native, progress = wakes.progress && native && run.issue_id;
   const response = wakes.response && native;
@@ -683,7 +691,7 @@ async function appendNativeSourceEvent(
         from (select * from heartbeat_run_events where ${replayed} limit 1) existing`);
     if (existing) {
       const row = decodeRunEventRow(existing);
-      if (row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
+      if (!sameEvent(row.sourcePayloadSha256)) throw new HeartbeatRunEventConflictError();
       return { row, disposition: "duplicate", highestContiguousSourceSeq: Number(existing.contiguous_end) };
     }
     if (reassessment) await notifyNativeStatusReassessment(tx, { companyId: run.company_id, runId: input.runId });
@@ -745,7 +753,7 @@ async function appendNativeSourceEvent(
   if (!result) throw new Error("heartbeat_run_event_not_persisted");
   const row = decodeRunEventRow(result);
   const appended = result.appended === true;
-  if (!appended && row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
+  if (!appended && !sameEvent(row.sourcePayloadSha256)) throw new HeartbeatRunEventConflictError();
   return { row, disposition: appended ? "committed" : "duplicate", highestContiguousSourceSeq: Number(result.contiguous_end) };
 }
 

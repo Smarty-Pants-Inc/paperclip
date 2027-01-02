@@ -1,7 +1,9 @@
+import { availableMonitor } from "./monitor-offers.js";
 import { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQLWrapper } from "drizzle-orm";
 import type { HeartbeatQueueDependencies } from "./queue.js";
-import { reservedPlaceFreeSql, reservedRunSql, serverRunLimit } from "./run-slot-admission.js";
+import { modelLimitedRunsSql, reservedPlaceFreeSql, reservedRunSql, serverRunLimit } from "./run-slot-admission.js";
+import { runSlotShare } from "./run-slot-settings.js";
 
 export const QUEUED_RUN_STALLED_CODE = "queued_run_stalled";
 export const QUEUED_RUN_STALLED_MESSAGE =
@@ -14,12 +16,12 @@ type StalledRunLifecycle = Pick<HeartbeatQueueDependencies,
 // does not hold (a reserved run: reservedRunSql) can be passed over. The same clause guards detection and cancellation.
 // Fork: nor does the limit hold a run whose agent has a free reserved place (reservedPlaceFreeSql).
 export function stalledRunServerLimitClause(runId: SQLWrapper) {
-  return serverRunLimit() === null ? sql.empty()
-    : sql` and ${runId} in (select ${heartbeatRuns.id} from ${heartbeatRuns} where ${reservedRunSql()} or ${reservedPlaceFreeSql()})`;
+  if (serverRunLimit() !== null) return sql` and ${runId} in (select ${heartbeatRuns.id} from ${heartbeatRuns} where ${reservedRunSql()} or ${reservedPlaceFreeSql()})`;
+  return runSlotShare() === null ? sql.empty() : sql` and ${runId} not in (${modelLimitedRunsSql()})`;
 }
 
 export function stalledRunUnchangedCondition(fence: { version: string; attachedWakes: number }) {
-  return sql`"heartbeat_runs".xmin::text = ${fence.version}
+  return sql`${availableMonitor} and "heartbeat_runs".xmin::text = ${fence.version}
     and (select count(*)::int from agent_wakeup_requests attached where attached.company_id = "heartbeat_runs".company_id
       and (attached.run_id = "heartbeat_runs".id or attached.id = "heartbeat_runs".wakeup_request_id)) = ${fence.attachedWakes}${stalledRunServerLimitClause(sql`"heartbeat_runs".id`)}`;
 }

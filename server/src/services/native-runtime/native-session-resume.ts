@@ -24,13 +24,14 @@ import {
 import { nativeSha256 } from "./canonical.js";
 import { sameModelRoute } from "../heartbeat/model-route.fork.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
-import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { conversationsGoBack, readLastSavedTurnPin, runsPassedOver } from "./last-saved-turn-pin.fork.js";
 import { archiveWorkAt, lastClaimAt, lastWorkedAt } from "./native-run-order.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { notUnreadStart } from "./unread-saved-conversation.fork.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { fellOpeningConversation } from "./fallen-start.fork.js";
+import { goesOnForCalledOffStart } from "./called-off-start.fork.js";
 import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
@@ -40,6 +41,7 @@ import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { claimedOnlyForRetry } from "./same-run-resume-disposition.js";
 
 export type NativeToolExecutionTargetKind = "local" | "remote";
 
@@ -448,6 +450,7 @@ export async function nativeSessionProviderEvidence(
 
 // Fork: transient selection authority, not a field a stored run can supply.
 const keptForSuccessor = Symbol("keptForSuccessor");
+const retriedOpening = Symbol("retriedOpening");
 
 type NativeSessionResumeSelection = {
   companyId: string;
@@ -478,13 +481,38 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   // Fork: this run goes on from the last saved turn. The turns behind it are neither resumed from nor searched again.
   const back = input.currentRunId ? await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId }) : null;
   if (back) {
-    const saved = await selectNativeSessionResumeBarrier(db, input, back.missingRunIds);
-    return saved?.id === back.savedRunId ? saved : null;
+    // An unconfirmed submission can only go back to its own preceding save. Recheck late work and the
+    // task pointer both at admission and when the controller asks for the journal.
+    if (back.sandbox === "unconfirmed") {
+      if (!input.currentRunId || !back.retry || back.retry.failedRunId !== back.lostRunId
+        || back.missingRunIds.length !== 1 || back.missingRunIds[0] !== back.lostRunId || back.openingRunIds?.length) return null;
+      const { savedBeforeRefusal } = await import("./last-saved-turn.fork.js");
+      const proof = await savedBeforeRefusal(db, { ...input, sessionId: input.normalizedSessionId, runId: input.currentRunId });
+      if (!proof?.submittedAt || proof.failedRunId !== back.lostRunId || proof.savedRunId !== back.savedRunId
+        || proof.manifestSha256 !== back.retry.manifestSha256) return null;
+    }
+    const saved = await selectNativeSessionResumeBarrier(db, input, runsPassedOver(back));
+    if (!saved || saved.id !== back.savedRunId || back.sandbox === "unconfirmed" && saved.supersededByFreshContinuation) return null;
+    return back.retry && back.sandbox !== "unconfirmed" ? { ...saved, [retriedOpening]: back.retry.failedRunId } : saved;
   }
-  const barrier = await selectNativeSessionResumeBarrier(db, input, input.passOver ?? []);
+  const barrier = await selectNativeSessionResumeBarrier(db, input, input.passOver ?? [], { inspectRefusal: true });
+  // An exact crash delivery can fail before it even has a checkpoint. Its process fields alone
+  // must neither hide the writer nor authorize a second delivery of the crash retry.
+  if (input.currentRunId && !input.passOver?.length && barrier?.status === "failed" && barrier.runnerProfileJson.driverKind === "pi_rpc"
+    && (barrier.runnerProfileJson.sessionCheckpoint == null || barrier.errorCode === "native_checkpoint_resume_refused")) {
+    const { savedBeforeRefusal } = await import("./last-saved-turn.fork.js");
+    const proof = await savedBeforeRefusal(db, { ...input, sessionId: input.normalizedSessionId, runId: input.currentRunId });
+    if (proof?.submittedAt === null && proof.failedRunId === barrier.id) {
+      const writer = await selectNativeSessionResumeBarrier(db, input, [barrier.id]);
+      if (writer?.id === proof.savedRunId && !writer.supersededByFreshContinuation) return writer;
+    }
+    if (!input.includeProgressBarrier && barrier.runnerProfileJson.sessionCheckpoint == null) return null;
+  }
   // Fork: only this decision's successor may use the pin. An upload
   // failure is never a source; require the exact writer immediately behind it.
   if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
+    // Fork: nor is there a successor once the server's own start was called off. The next run of the same person takes its place.
+    if (await goesOnForCalledOffStart(db, { ...input, runId: barrier.id }, input.currentRunId)) return { ...barrier, [keptForSuccessor]: input.currentRunId };
     const pin = await readKeptRestart(db, input, barrier);
     if (pin && !pin.stage) return { ...barrier, [keptForSuccessor]: input.currentRunId };
     if (pin?.stage) {
@@ -521,6 +549,11 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
       (checkpoint.cursor == null || isDeepStrictEqual(checkpoint.cursor, source.cursor));
   });
   return inherited ? selected : barrier;
+}
+
+/** Fork: the newest run of this session but these. The caller proves of each of them that it says nothing more than the run before it. */
+export function findNativeSessionRunBefore(db: Db, input: NativeSessionResumeSelection, runIds: string[]) {
+  return selectNativeSessionResumeBarrier(db, input, runIds);
 }
 
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
@@ -653,6 +686,8 @@ export async function nativeRunHasNoProviderWork(db: Db,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
     controllerPid: nativeRunFinalizations.controllerPid,
+    attempt: nativeRunFinalizations.attempt, recoveryHistory: nativeRunFinalizations.recoveryHistory,
+    controllerBootId: nativeRunFinalizations.controllerBootId, controllerGeneration: nativeRunFinalizations.controllerGeneration,
     processStart: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
       where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
         and ${heartbeatRunEvents.eventType} in (${sql.join(OWN_PROCESS_START_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}))`,
@@ -693,7 +728,9 @@ export async function nativeRunHasNoProviderWork(db: Db,
         evidence.processPid !== null || evidence.processGroupId !== null || evidence.processStartedAt !== null)) return false;
   }
   const noProviderWork = (options.allowProcessStartup || (evidence.processPid === null && evidence.processGroupId === null &&
-    evidence.processStartedAt === null && evidence.leaseOwner === null && evidence.controllerPid === null && !evidence.processStart)) &&
+    evidence.processStartedAt === null && evidence.leaseOwner === null &&
+    // Fork: the server's own retry names its controller before it is prepared. That is no executor's claim.
+    (evidence.controllerPid === null || claimedOnlyForRetry(evidence)) && !evidence.processStart)) &&
     (options.allowDispatchHandoff || evidence.dispatchHandedOffAt == null) &&
     record(evidence.profile?.nativeControllerRecovery).schema !== "paperclip.native-controller-recovery.v1" &&
     checkpoint.activeTurnId == null &&
@@ -713,7 +750,8 @@ export async function nativeRunHasNoProviderWork(db: Db,
 
 const consumer = alias(heartbeatRuns, "resume_consumer");
 
-async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[]) {
+async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[],
+  { inspectRefusal = false }: { inspectRefusal?: boolean } = {}) {
   const scope = and(
     input.currentRunId ? ne(heartbeatRuns.id, input.currentRunId) : undefined,
     eq(heartbeatRuns.companyId, input.companyId),
@@ -735,6 +773,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       runtimeMode: heartbeatRuns.runtimeMode,
       status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode,
+      driverKind: heartbeatRuns.driverKind,
       sessionIdAfter: heartbeatRuns.sessionIdAfter,
       createdAt: heartbeatRuns.createdAt,
       processPid: heartbeatRuns.processPid,
@@ -765,7 +804,9 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         .where(and(
           eq(heartbeatRunEvents.companyId, input.companyId),
           eq(heartbeatRunEvents.runId, candidates.id),
-          inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
+          or(inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
+            and(eq(candidates.driverKind, "pi_rpc"), sql`${heartbeatRunEvents.eventType} ~ '^(turn|tool|semantic_tool|item)[.]'`,
+              conversationsGoBack() ? undefined : ne(heartbeatRunEvents.eventType, "turn.submitted"))),
         ))),
     ))));
   // Fork: a run that has not ended has no last save yet. The newest-made one still stands in the way, whenever it last worked,
@@ -865,7 +906,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       ...(input.includeProgressBarrier ? [] : [
         eq(barrier.runtimeMode, "native"),
         inArray(barrier.status, terminalStatuses),
-        eq(barrier.hasCheckpoint, true),
+        or(eq(barrier.hasCheckpoint, true), inspectRefusal && input.currentRunId ? and(eq(barrier.status, "failed"), eq(barrier.driverKind, "pi_rpc")) : undefined),
         peerAllows,
         or(madeInTime, startsNow && and(isNotNull(barrier.workedAt), startsNow)),
       ]),
@@ -1104,6 +1145,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   allowPiInstructionChange?: boolean;
   /** Fork: the keep rule kept this exact saved task session (conversation-keep-rule.fork.ts): any change of settings. */
   allowPiSettingsChange?: boolean;
+  antigravitySourceRunId?: string;
   /** The fingerprint verified the prior guidance and app selection of this task session. */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
@@ -1140,6 +1182,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
         piLegacyMcpDigest: input.piLegacyMcpDigest,
+        antigravitySourceRunId: input.antigravitySourceRunId,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
@@ -1162,6 +1205,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         previousRun: input.previousRun,
         currentExecution: execution,
         piLegacyMcpDigest: input.piLegacyMcpDigest,
+        antigravitySourceRunId: input.antigravitySourceRunId,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
@@ -1220,7 +1264,7 @@ export function nativeRuntimeContextsMatch(
 /**
  * smarty-dev#25608: a Pi launch, a resumed session included, reads its selected
  * skills from a fresh lease (--skill) and lists them at startup. A new saved
- * version of the same selected skills therefore reaches a resumed Pi session.
+ * version or an added selected skill therefore reaches a resumed Pi session.
  * Key, runtime name and every other runtime-context input must still match;
  * unversioned skills keep their exact bundle. Only a cold resume may use this:
  * a live warm process still holds its admitted lease and is never reattached.
@@ -1236,26 +1280,25 @@ export function piSkillVersionsOnlyChanged(
   }) === current.aggregateDigest;
 }
 
-/** The saved skills with the current version of each one whose version changed; null when anything else about the skills differs. */
+/** Every prior key and runtime name must survive. Only selected, versioned skills can be added. */
 function replayedSkillVersions(previous: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot) {
-  if (previous.skills.length !== current.skills.length) return null;
   const currentByKey = new Map(current.skills.map(skill => [skill.key, skill]));
+  if (currentByKey.size !== current.skills.length) return null;
   let changed = false;
-  const skills: NativeRuntimeContextSnapshot["skills"] = [];
   for (const skill of previous.skills) {
     const next = currentByKey.get(skill.key);
-    if (!next || next.runtimeName !== skill.runtimeName || (skill.versionId === null) !== (next.versionId === null)) return null;
-    if (skill.versionId === null) { skills.push(skill); continue; }
-    // An unchanged immutable version must keep its exact bytes.
+    if (!next || next.runtimeName !== skill.runtimeName) return null;
+    currentByKey.delete(skill.key);
     if (next.versionId === skill.versionId) {
       if (next.bundle.digest !== skill.bundle.digest) return null;
-      skills.push(skill);
-      continue;
+    } else {
+      if (!skill.versionId || !next.versionId) return null;
+      changed = true;
     }
-    changed = true;
-    skills.push(next);
   }
-  return { changed, skills };
+  // Automatic app and connector files need their own authorization.
+  for (const added of currentByKey.values()) if (!added.versionId) return null;
+  return { changed: changed || currentByKey.size > 0, skills: current.skills };
 }
 
 /**
@@ -1411,13 +1454,26 @@ export function piLiveAppComparison(previous: NativeExecutionInput, current: Nat
 }
 
 function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput,
-  options: PiReplayAuthority & { allowPiSettingsChange?: boolean; allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>; vetoPiPromptComposition?: boolean; piLegacyMcpDigest?: string }): boolean {
+  options: PiReplayAuthority & { antigravitySourceRunId?: string; allowPiSettingsChange?: boolean; allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>; vetoPiPromptComposition?: boolean; piLegacyMcpDigest?: string }): boolean {
   const { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange, allowPiConnectionNotice } = options;
   if (!options.vetoPiPromptComposition) previous = piLiveAppComparison(previous, current, options);
   // A Pi prompt, skill or notice exception cannot authorize stale app declarations.
   if (usesLiveApps(previous) !== usesLiveApps(current) || (usesLiveApps(current) && !toolRefreshOnResume)) return false;
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
+  if (previous.provider.kind === "acpx" && previous.provider.agent === "antigravity"
+      && current.provider.kind === "acpx" && current.provider.agent === "antigravity"
+      && previous.binding.runId === options.antigravitySourceRunId && previous.binding.runId !== current.binding.runId) {
+    const saved = previous.runtimeContext, next = current.runtimeContext;
+    const replay = replayedSkillVersions(saved, next);
+    if (!replay || !isDeepStrictEqual(saved.prompt, next.prompt)) return false;
+    const { connectionInstructions: _notes, ...rest } = saved;
+    return canonicalNativeRuntimeContextDigest({
+      ...rest, instructions: next.instructions, skills: replay.skills,
+      ...(next.connectionInstructions ? { connectionInstructions: next.connectionInstructions } : {}),
+      ...(toolRefreshOnResume ? { mcp: next.mcp } : {}),
+    }) === next.aggregateDigest;
+  }
   if (!pi) return nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume);
   if (options.allowPiSettingsChange === true && !options.vetoPiPromptComposition && previous.binding.runId !== current.binding.runId
     && piSettingsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume)) return true;
@@ -1431,6 +1487,16 @@ function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: Nat
     ? piConnectionNoticeMoved(previous.runtimeContext, current.runtimeContext, allowPiConnectionNotice) : null;
   return moved !== null && matches({ ...previous, runtimeContext: moved } as typeof previous);
 }
+
+/** Fork: for the page before a Retry. What rebindNativeSessionCheckpoint refuses by the saved run alone, whatever comes next. */
+export function savedPiRunIsRefused(run: { errorCode: string | null; workMode: string | null; tools: unknown; unsaved: unknown }, nextWorkMode: string): boolean {
+  return REFUSED_SOURCE_CODES.has(run.errorCode ?? "") || isNativeProviderStateUnsaved({ [NATIVE_PROVIDER_STATE_UNSAVED_KEY]: run.unsaved })
+    || (run.workMode !== nextWorkMode && !(PLAN_AND_WORK.has(run.workMode ?? "") && PLAN_AND_WORK.has(nextWorkMode)))
+    || !(["local", "remote"] as const).some(executionTargetKind => resolveValidLockedToolContractFingerprint({
+      executionTargetKind, providerKind: "pi_rpc", lockedFingerprint: run.tools }));
+}
+const REFUSED_SOURCE_CODES: ReadonlySet<string> = new Set([NATIVE_PROVIDER_STATE_INCOMPATIBLE, NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
+  NATIVE_PROVIDER_TERMINAL_FAILED, GITHUB_REVIEW_SUPERSEDED, NATIVE_RESTART_RECOVERY_BLOCKED]);
 
 const PLAN_AND_WORK: ReadonlySet<string> = new Set(["standard", "planning"]);
 
@@ -1461,6 +1527,7 @@ export function rebindNativeSessionCheckpoint(input: {
     errorCode?: string | null;
     supersededByFreshContinuation?: boolean;
     [keptForSuccessor]?: string;
+    [retriedOpening]?: string;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -1475,6 +1542,7 @@ export function rebindNativeSessionCheckpoint(input: {
   allowPiInstructionChange?: boolean;
   /** Fork: the keep rule kept this exact saved task session (conversation-keep-rule.fork.ts): any change of settings. */
   allowPiSettingsChange?: boolean;
+  antigravitySourceRunId?: string;
   /** The fingerprint verified the prior guidance and app selection of this task session. */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
@@ -1533,8 +1601,11 @@ export function rebindNativeSessionCheckpoint(input: {
   if ((input.previousRun.supersededByFreshContinuation === true && (!kept || kept !== input.currentExecution.binding.runId)) || crash !== undefined) {
     const { binding, provider, session } = input.currentExecution;
     const saved = record(previousProfile.sessionCheckpoint);
-    if (!crash || !input.requireSameSession || input.previousRun.supersededByFreshContinuation !== true
-      || input.previousRun.errorCode !== NATIVE_PROVIDER_PROCESS_CRASHED || input.previousRun.id !== crash.sourceRunId
+    // The delivery names the fallen opening. Its pinned writer must not itself have been superseded.
+    const source = input.previousRun.supersededByFreshContinuation === true
+      ? input.previousRun.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.previousRun.id
+      : input.previousRun[retriedOpening];
+    if (!crash || !input.requireSameSession || !source || source !== crash.sourceRunId
       || binding.companyId !== crash.companyId || binding.issueId !== crash.issueId || binding.agentId !== crash.agentId
       || binding.runId !== crash.runId || provider.kind !== "pi_rpc" || session.normalizedSessionId !== crash.nativeSessionId
       || saved.sessionId !== crash.sessionId || saved.providerSessionId !== crash.providerSessionId) return null;

@@ -14,6 +14,9 @@ import type {
   SecretStatus,
   SecretProposalView,
   SecretProposalStatus,
+  AgentSecretBindingPolicyView,
+  AgentSecretSortChoice,
+  UpdateAgentSecretBindingPolicy,
   ApproveSecretProposalInput,
   RejectSecretProposalInput,
   UserSecretCoverageSummary,
@@ -78,6 +81,8 @@ export interface CreateSecretInput {
   providerVersionRef?: string | null;
   providerConfigId?: string | null;
   providerMetadata?: Record<string, unknown> | null;
+  /** A company admin's sort of the new secret for agents; without it the secret starts unsorted. */
+  agentSort?: AgentSecretSortChoice;
 }
 
 export interface SecretProviderHealthResponse {
@@ -269,4 +274,10 @@ export const secretsApi = {
       `/companies/${companyId}/secret-proposals/${proposalId}/reject`,
       data,
     ),
+  // Whether an agent's binding of an existing company secret applies at once or
+  // waits for a person, and the secrets that always wait. Company admins only.
+  getAgentSecretBindingPolicy: (companyId: string) =>
+    api.get<AgentSecretBindingPolicyView>(`/companies/${companyId}/agent-secret-binding-policy`),
+  updateAgentSecretBindingPolicy: (companyId: string, data: UpdateAgentSecretBindingPolicy) =>
+    api.put<AgentSecretBindingPolicyView>(`/companies/${companyId}/agent-secret-binding-policy`, data),
 };

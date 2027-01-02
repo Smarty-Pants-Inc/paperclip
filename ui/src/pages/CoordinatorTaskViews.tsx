@@ -12,6 +12,8 @@ import { loadTaskListView, taskListViewStorageKey } from "@/lib/task-list-views"
 import { DEFAULT_TASK_VIEW, ORGANIZATION_SCOPED_PARAMS, normalizeTaskViewKey, resolveInitialTaskView, taskView, type TaskViewKey } from "@/lib/task-views";
 import { Navigate, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { Inbox } from "./Inbox";
+import { isFloat } from "@/float/float";
+import { floatTaskView } from "@/float/tasks/views";
 
 const CoordinatorTasks = lazy(() => import("./CoordinatorTasks").then((module) => ({ default: module.CoordinatorTasks })));
 
@@ -47,7 +49,7 @@ export function CoordinatorTaskViews() {
   const savedView = preference.key === key ? preference.view : loadView(key, userId);
   const requested = params.get("view") === "inbox" ? "mine" : params.get("view");
   const organizationScoped = [...ORGANIZATION_SCOPED_PARAMS, "workspaceId", "status", "label", "sortField", "sortDir"].some(param => params.getAll(param).some(Boolean));
-  const view = resolveInitialTaskView(requested, organizationScoped, savedView);
+  const view = isFloat() ? floatTaskView(requested, organizationScoped, savedView, key) : resolveInitialTaskView(requested, organizationScoped, savedView);
   const definition = taskView(view);
   useEffect(() => {
     if (!loaded || !userId || !selectedCompanyId) return;
@@ -60,7 +62,7 @@ export function CoordinatorTaskViews() {
     return <Navigate to={`/issues?${next.toString()}${location.hash}`} replace />;
   }
   const views = <TaskViewsMenu coordinator value={view} onChange={selectView} onPrefetchView={prefetchView} />;
-  if (definition.surface === "issues") {
+  if (definition.surface === "issues" || isFloat()) {
     return (
       <Suspense fallback={<PageSkeleton variant="issues-list" />}>
         <CoordinatorTasks viewControl={views} />

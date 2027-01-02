@@ -160,7 +160,7 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
     const lines = await t.line(next.id);
     expect(lines).toHaveLength(1);
-    expect(reasons(lines)).toEqual(["this run acts for a different person than the saved conversation"]);
+    expect(reasons(lines)).toEqual(["the saved conversation was for a different person"]);
     // The line names no person.
     expect(JSON.stringify(lines)).not.toContain(t.owner);
     expect(JSON.stringify(lines)).not.toContain(t.nextPerson);

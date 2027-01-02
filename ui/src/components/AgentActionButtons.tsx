@@ -31,7 +31,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { AgentStatusBadge } from "./StatusBadge";
-import { agentDisplayStatus } from "@/lib/agent-status-presentation";
+import { agentDisplayStatus, companyPauseControl } from "@/lib/agent-status-presentation";
 import { agentsApi } from "../api/agents";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
@@ -189,6 +189,8 @@ export function AgentActionButtons({
   hideTerminate = false,
   workActionsInMenu = false,
   menuItems = [],
+  showDuplicate = true,
+  chatLabel = "Chat",
   children,
   className,
 }: {
@@ -221,6 +223,9 @@ export function AgentActionButtons({
   workActionsInMenu?: boolean;
   /** Extra overflow items shown after the work actions when `workActionsInMenu` is on. */
   menuItems?: ReadonlyArray<{ label: string; icon: typeof Plus; onSelect: () => void; disabled?: boolean }>;
+  /** Leave out "Duplicate agent" with `workActionsInMenu`. */
+  showDuplicate?: boolean;
+  chatLabel?: string;
   /**
    * Optional inline error reporter. When provided it is used instead of a toast
    * for action failures (preserves the detail page's inline error banner). When
@@ -261,7 +266,11 @@ export function AgentActionButtons({
 
   const resolvedCompanyId = companyId ?? agent.companyId;
   const canonicalAgentRef = agentRouteRef(agent);
-  const isPaused = agent.lifecycleState ? agent.lifecycleState === "paused" : agent.status === "paused";
+  const companyPause = companyPauseControl(agent);
+  const showResume = companyPause ? companyPause.action === "resume" : (agent.lifecycleState ?? agent.status) === "paused";
+  const pauseNote = companyPause && (
+    <span role="status" className="w-0 basis-full text-right text-xs text-muted-foreground">{companyPause.note}</span>
+  );
   const isAgentError = agent.status === "error";
   const needsSetup = agent.pauseReason === "setup" && agent.status !== "terminated"
     && !["terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState ?? "");
@@ -374,8 +383,9 @@ export function AgentActionButtons({
   const isPendingApproval = agent.status === "pending_approval";
   const disabled = actionsDisabled || agentAction.isPending;
   const assignAndRunDisabled = disabled || isPendingApproval || workActionsDisabled || agent.status === "terminated";
-  const pauseResumeDisabled = disabled || isPendingApproval || (isPaused && workActionsDisabled)
-    || Boolean(agent.lifecycleState && ["pausing", "terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState));
+  const pauseResumeDisabled = disabled || isPendingApproval || (showResume && workActionsDisabled)
+    || (agent.lifecycleState === "pausing" && !companyPause)
+    || Boolean(agent.lifecycleState && ["terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState));
   const clearErrorDisabled = disabled;
   const runtimeConfig = agent.runtimeConfig as Record<string, unknown> | null;
   const runtimeDebug =
@@ -450,11 +460,11 @@ export function AgentActionButtons({
       action();
     };
     return (
-      <div className={className ?? "flex shrink-0 items-center gap-2"}>
+      <div className={cn(className ?? "flex shrink-0 items-center gap-2", companyPause && "flex-wrap justify-end")}>
         {persistentProviderTrace ? (
           <span
             className="hidden items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-primary lg:inline-flex"
-            title="Exact provider traffic will be captured for future runs and retained for up to 24 hours."
+            title="Exact provider traffic will be captured for future runs. Traces do not expire."
           >
             <Bug className="h-3.5 w-3.5" />
             Raw tracing on
@@ -505,7 +515,7 @@ export function AgentActionButtons({
                 <CheckCircle2 className={cn(icon, "text-destructive")} />
                 Clear error
               </button>
-            ) : isPaused ? (
+            ) : showResume ? (
               <button type="button" className={item} disabled={pauseResumeDisabled} onClick={select(() => agentAction.mutate("resume"))}>
                 <Play className={icon} />
                 Resume
@@ -528,10 +538,10 @@ export function AgentActionButtons({
                 {label}
               </button>
             ))}
-            <button type="button" className={item} disabled={duplicateAgent.isPending} onClick={handleDuplicateAgent}>
+            {showDuplicate && <button type="button" className={item} disabled={duplicateAgent.isPending} onClick={handleDuplicateAgent}>
               {duplicateAgent.isPending ? <Loader2 className={cn(icon, "animate-spin")} /> : <Copy className={icon} />}
               Duplicate agent
-            </button>
+            </button>}
             <button
               type="button"
               className={item}
@@ -563,10 +573,10 @@ export function AgentActionButtons({
             )}
           </PopoverContent>
         </Popover>
-        {showChat && <Button variant="outline" size={size} aria-label={`Chat with ${agent.name}`} title="Chat with this agent"
+        {showChat && <Button variant="outline" size={size} aria-label={`${chatLabel === "Chat" ? "Chat with" : chatLabel} ${agent.name}`} title={chatLabel === "Chat" ? "Chat with this agent" : `${chatLabel} this agent`}
           disabled={disabled} onClick={() => { if (!onBeforeNavigate || onBeforeNavigate()) navigate(`/chats/${canonicalAgentRef}`); }}>
           <MessagesSquare className="size-4" />
-          Chat
+          {chatLabel}
         </Button>}
         {needsSetup ? (
           <Button size={size} disabled={disabled} onClick={finishSetup}>
@@ -584,6 +594,7 @@ export function AgentActionButtons({
             {assignLabel}
           </Button>
         )}
+        {pauseNote}
         {pauseDialog}
         {terminateDialog}
       </div>
@@ -591,11 +602,11 @@ export function AgentActionButtons({
   }
 
   return (
-    <div className={className ?? "flex items-center gap-1 sm:gap-2 shrink-0"}>
+    <div className={cn(className ?? "flex items-center gap-1 sm:gap-2 shrink-0", companyPause && "flex-wrap justify-end")}>
       {persistentProviderTrace ? (
         <span
           className="hidden items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-primary lg:inline-flex"
-          title="Exact provider traffic will be captured for future runs and retained for up to 24 hours."
+          title="Exact provider traffic will be captured for future runs. Traces do not expire."
         >
           <Bug className="h-3.5 w-3.5" />
           Raw tracing on
@@ -630,7 +641,7 @@ export function AgentActionButtons({
         />
       ) : (
         <PauseResumeButton
-          isPaused={isPaused}
+          isPaused={showResume}
           onPause={() => (pauseConfirm ? setPauseConfirmOpen(true) : agentAction.mutate("pause"))}
           onResume={() => agentAction.mutate("resume")}
           disabled={pauseResumeDisabled}
@@ -717,6 +728,7 @@ export function AgentActionButtons({
           )}
         </PopoverContent>
       </Popover>
+      {pauseNote}
     </div>
   );
 }

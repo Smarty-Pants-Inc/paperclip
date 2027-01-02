@@ -74,14 +74,14 @@ describeEmbeddedPostgres("a run's GitHub commands while its server restarts", ()
   }
 
   /** The first server lets the run go, a second one takes it over, and the agent goes on with its commands all the while. */
-  async function restart({ run, gh }: Awaited<ReturnType<typeof runWithBridge>>, stops: () => number, begun: Promise<string>[] = []) {
+  async function restart({ run, gh }: Awaited<ReturnType<typeof runWithBridge>>, stops: () => number, begun: Promise<string>[] = [], tries = 1) {
     const said: string[] = [], next = heartbeatService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
     let asking = true, between: Promise<string> | undefined;
     const commands = (async () => { while (asking) said.push(await gh()); })();
     try {
       expect((await detachNativeSessionsForRestart([run.id])).detachedRunIds).toEqual([run.id]);
       await t.heartbeat.drainActiveRunExecutions();
-      expect(stops(), "the old bridge was asked to stop").toBe(1);
+      expect(stops(), "the old bridge was asked to stop, a refused stop once more").toBe(tries);
       // One more begins now, when no server is there.
       between = gh();
       await t.db.update(nativeRunFinalizations).set({ controllerBootId: randomUUID(), controllerPid: 2_000_000_001 })
@@ -121,7 +121,7 @@ describeEmbeddedPostgres("a run's GitHub commands while its server restarts", ()
     // The old bridge lives on without its folder. That it stays is what the provider's refusal costs, with any order of the steps.
     expect(await restart(work, beforeStop(async () => {
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat command failed: 429" });
-    })), "bridges in the box").toBe(2);
+    }), [], 2), "bridges in the box").toBe(2);
   }, 300_000);
 
   boxIt("refuses none whose question the old server is still looking up", async () => {

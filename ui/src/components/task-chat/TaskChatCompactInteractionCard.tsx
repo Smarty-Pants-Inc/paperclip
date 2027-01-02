@@ -76,6 +76,7 @@ import { QuestionAnswerValue } from "./QuestionAnswerValue";
 import { hasTextConstraints } from "@/lib/question-card";
 import { interactionQuestionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
 import { InteractionQuestionForm } from "./InteractionQuestionForm";
+import { HeldInstead, withAnswerUndo } from "@/float/answer-hold";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useAttachmentReceiptHref } from "@/hooks/useAttachmentReceiptHref";
 import { CoordinatorTaskCommitment } from "@/components/coordinator/CoordinatorTaskCommitment";
@@ -313,7 +314,7 @@ function ActionRow({
   hint?: string | null;
 }) {
   const leading = useResumeReviewLeading();
-  if (leading) return <ResumeReviewFooter leading={leading}>{children}</ResumeReviewFooter>;
+  if (leading) return <ResumeReviewFooter leading={leading}><HeldInstead />{children}</ResumeReviewFooter>;
   return (
     <div className="mt-3 flex flex-wrap items-center gap-2">
       {hint ? (
@@ -321,7 +322,7 @@ function ActionRow({
       ) : (
         <span className="mr-auto" />
       )}
-      {children}
+      <HeldInstead />{children}
     </div>
   );
 }
@@ -1956,6 +1957,7 @@ export function TaskChatCompactInteractionCard({
   mentions,
 }: TaskChatCompactInteractionCardProps) {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
+  ({ onAcceptInteraction, onRejectInteraction } = withAnswerUndo(interaction, onAcceptInteraction, onRejectInteraction));
   const questionKey = interaction.kind === "ask_user_questions" ? interactionQuestionDraftKey(interaction, currentUserId) : undefined;
   useEffect(() => {
     if (interaction.status !== "pending") retireQuestionDraft(questionKey);

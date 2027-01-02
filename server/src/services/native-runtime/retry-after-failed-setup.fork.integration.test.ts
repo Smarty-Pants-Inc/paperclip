@@ -9,6 +9,7 @@ import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
 import { agents, agentTaskSessions, authUsers, companyMemberships, environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -67,14 +68,8 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
 
   /** The server's own periodic work once five more minutes have passed. */
   async function fiveMinutesLater() {
-    for (const table of ["agent_wakeup_requests", "heartbeat_runs", "issue_recovery_actions"]) {
-      const columns = await t.db.execute(sql`select column_name from information_schema.columns where table_name = ${table}
-        and table_schema = 'public' and data_type = 'timestamp with time zone'`) as unknown as Array<{ column_name: string }>;
-      await t.db.execute(sql`update ${sql.identifier(table)} set ${sql.join(columns.map(({ column_name: name }) =>
-        sql`${sql.identifier(name)} = ${sql.identifier(name)} - interval '5 minutes'`), sql`, `)}`);
-    }
-    // The order of starts goes by when each was claimed, so the claims grow older with their runs.
-    await t.db.execute(sql`update native_run_finalizations set created_at = created_at - interval '5 minutes'`);
+    // Every stored time, also the next try that the recovery of a folder notes in its evidence and the one on a lease.
+    await advanceStoredTimeBesideWork(t.db, 5 * 60_000);
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
       .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
@@ -108,8 +103,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   const LOST = expect.stringContaining("Your last turn couldn't be saved");
 
   /** One press of the board's Retry button, and the run it starts. */
-  async function press(userId: string) {
-    const failed = (await t.runs()).at(-1)!;
+  function board(userId: string) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -119,7 +113,17 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     const storage = createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http")));
     app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
-    const response = await request(app).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: failed.id, idempotencyKey: randomUUID() });
+    return request(app);
+  }
+  /** What the task's own page says about Retry before anybody presses it. */
+  async function page(userId: string) {
+    const response = await board(userId).get(`/api/issues/${t.issueId}`);
+    expect(response.status, response.body.error).toBe(200);
+    return response.body.interruption;
+  }
+  async function press(userId: string) {
+    const failed = (await t.runs()).at(-1)!;
+    const response = await board(userId).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: failed.id, idempotencyKey: randomUUID() });
     expect(response.status, response.body.error).toBeLessThan(300);
     // The answer can come before the run is there. Its turn is waited for apart: the time a turn takes says nothing about the press.
     await expect.poll(async () => (await t.runs()).at(-1)!.id, { timeout: 20_000 }).not.toBe(failed.id);
@@ -134,6 +138,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     await t.say(WORDS);
     expect((await t.drain()).at(-1)).toMatchObject({ status: "failed", errorCode: "setup_failed", runtimeMode: "legacy" });
     working();
+    expect((await page(t.owner))?.retryConversation?.message).toMatch(/^Retry may start a new conversation/);
     const [answered] = await Promise.all([press(t.owner), how === "two presses at once" ? press(t.owner) : null,
       how === "a press beside a message" ? t.say(MORE) : null]);
     if (how === "one press") expect(answered.status, answered.error ?? "first press").toBe("succeeded");
@@ -304,6 +309,10 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
         createdAt: new Date(), updatedAt: new Date() });
       await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: presser, principalType: "user", status: "active", membershipRole: "owner" });
     }
+    // The page warned of it. Only the sandbox that stays behind has the last answer.
+    const shown = await page(presser);
+    expect(shown, JSON.stringify(shown)).toMatchObject({ canRetry: true, retryConversation: {
+      message: "Retry may start a new conversation: the agent's last answer isn't saved yet. Your messages stay here. In a new conversation the agent gets the first and latest messages again, but not everything it did before." } });
     const answered = await press(presser);
     expect(answered.status, answered.error ?? "first press").toBe("succeeded");
     expect(answered.nativeSessionId).not.toBe(first!.nativeSessionId);
@@ -311,5 +320,38 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     if (who === "the person") expect(await newSessionNotes(answered)).toEqual([LOST]);
     expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
     expect(await t.heard(WORDS)).toBe(1);
+  }, 240_000);
+
+  // The Runner's files didn't get into a new box, so nothing of the turn began. A Retry goes on in the saved conversation, but only for the
+  // person whose start that was, and only if nobody else wrote since.
+  boxIt.each(["nobody", "the same person", "a colleague"])("says before the press what a note of %s since the failed start does", async who => {
+    t.provider.reopenRecordedFolder = true;
+    await t.say("Check March.");
+    const first = (await t.drain())[0]!;
+    expect(first.status, first.error ?? "first turn").toBe("succeeded");
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, t.issueId),
+      eq(nativeHarnessBackups.status, "current")))).map(row => row.runId), { timeout: 15_000 }).toEqual([first.id]);
+    await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }).destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
+    t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/provider-pack");
+    await t.say(WORDS);
+    expect((await t.drain()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", error: "Boat signed upload failed: the transfer was refused" });
+    t.provider.refuse = () => false;
+    if (who !== "nobody") {
+      let author = t.owner;
+      if (who === "a colleague") {
+        author = randomUUID();
+        await t.db.insert(authUsers).values({ id: author, name: "Colleague", email: `${author}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+        await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: author, principalType: "user", status: "active", membershipRole: "owner" });
+      }
+      await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: author, body: "A note beside it." });
+    }
+    const shown = await page(t.owner), reason = "another person works on this task now", kept = who !== "a colleague";
+    expect(shown, JSON.stringify(shown)).toMatchObject({ canRetry: true });
+    const answered = await press(t.owner);
+    expect(answered.status, answered.error ?? "first press").toBe("succeeded");
+    expect(answered.nativeSessionId === first.nativeSessionId).toBe(kept);
+    expect(shown.retryConversation?.message ?? "").toBe(kept ? ""
+      : `Retry may start a new conversation: ${reason}. Your messages stay here. In a new conversation the agent gets the first and latest messages again, but not everything it did before.`);
+    expect(JSON.stringify(answered.runnerProfileJson?.sessionContinuity ?? null)).toMatch(kept ? /^null$/ : new RegExp(reason));
   }, 240_000);
 });

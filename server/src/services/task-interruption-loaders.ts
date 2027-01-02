@@ -14,6 +14,7 @@ import {
 } from "@paperclipai/db";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
+import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
@@ -31,6 +32,7 @@ import {
 } from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
 import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-runtime/native-tool-call-limit.js";
+import { automaticStartRetrySql, startFailedBeforeTurnSql } from "./person-stop-result.js";
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
@@ -62,6 +64,11 @@ export function boundedJsonString(value: SQL, limit: number) {
  * running, and queued runs).
  */
 const INTERRUPTION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// The closed resume diagnostic is at the end, after a variable-length lease id.
+// Keep both the latest and owed-input reads bounded; only classified copy leaves the server.
+export const sandboxResumeDiagnostic = sql<string | null>`case when ${heartbeatRuns.errorCode} = ${REUSABLE_SANDBOX_RESUME_FAILED_CODE}
+  then right(${heartbeatRuns.error}, 256) end`;
 
 export type LoadLatestInterruptionRunsOptions = {
   terminalIssueIds?: ReadonlySet<string>;
@@ -184,6 +191,8 @@ export async function loadLatestInterruptionRuns(
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
     "personStop" jsonb,
+    "firstTurnDispatchCommitted" jsonb,
+    "pauseStop" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "finalizationReasonCode" jsonb,
@@ -279,7 +288,7 @@ export async function loadLatestInterruptionRuns(
             and ${heartbeatRuns.errorCode} in ('native_session_interrupted', 'provider_session_open_rejected', 'native_provider_terminal_failed')
             and ${heartbeatRuns.error} ~* ${NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN})
           then left(${heartbeatRuns.error}, 1000)
-        else null end`,
+        else ${sandboxResumeDiagnostic} end`,
       errorCode: heartbeatRuns.errorCode,
       claudeExecutionPolicy: sql<unknown>`case when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
         then ${heartbeatRuns.contextSnapshot}->'executionPolicy' end`,
@@ -322,6 +331,17 @@ export async function loadLatestInterruptionRuns(
       savedConversationWait: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${STORAGE_UNAVAILABLE_WAIT_RETRY_REASON} then (
         select replace(left(tried.error, 600), ' (runner_harness_state_mismatch: resumed_unavailable)', '') from heartbeat_runs tried join native_run_finalizations ended on ended.run_id = tried.id
         where tried.id = ${heartbeatRuns.retryOfRunId} and ended.failure_detail->>'savedConversationUnread' is not null) end`,
+      // Fork: a person's Stop ended the next try of a start that had failed. It stands on the failed run while no try was in line,
+      // otherwise on the try it cancelled before its turn. A person's own Retry is not such a try.
+      stoppedNextTry: sql<{ userId: string | null } | null>`case
+        when ${heartbeatRuns.status} in ('failed', 'interrupted') and ${rjCol("personStop")}->'beforeTurn' = 'true'::jsonb and ${rjCol("personStop")}->'pending' is null
+          then jsonb_build_object('userId', ${boundedJsonString(sql`${rjCol("personStop")}->'userId'`, 160)})
+        when ${heartbeatRuns.status} = 'cancelled' and ${rjCol("cancelledByActorType")} = '"user"'::jsonb
+          and (${heartbeatRuns.startedAt} is null or ${rjCol("personStop")}->'beforeTurn' = 'true'::jsonb)
+          and ${rjCol("firstTurnDispatchCommitted")} is distinct from 'true'::jsonb and ${automaticStartRetrySql()}
+          and exists (select 1 from ${heartbeatRuns} failed where failed.company_id = ${heartbeatRuns.companyId}
+            and failed.id = ${heartbeatRuns.retryOfRunId} and ${startFailedBeforeTurnSql("failed")})
+          then jsonb_build_object('userId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)}) end`,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
       // Candidate only: the coordinator also pushes nextAttemptAt forward while
@@ -370,6 +390,8 @@ export async function loadLatestInterruptionRuns(
         'projectAccessDenied', ${rjCol("projectAccessDenied")},
         'cancelledByActorType', ${boundedJsonString(rjCol("cancelledByActorType"), 32)},
         'cancelledByUserId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)},
+        'pauseStop', case when ${rjCol("pauseStop")} is not null then jsonb_build_object(
+          'companyPauseReason', left(${rjCol("pauseStop")}->>'companyPauseReason', 32)) end,
         'personStopped', coalesce(${rjCol("personStop")} is not null
           or (${rjCol("cancellation")}->>'source' = 'operator' and ${rjCol("cancellation")}#>>'{initiator,type}' = 'user'), false),
         'queuedCommentInterruptQueueId', ${boundedJsonString(rjCol("queuedCommentInterruptQueueId"), 160)},
@@ -657,7 +679,7 @@ export function deriveRecoveryActionViews(params: {
   const recoveringRunIdSet = new Set(recoveringRunIds);
   const queuedContinuationIdSet = new Set(queuedContinuationIds);
 
-  const actionMap = new Map<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">>();
+  const actionMap = new Map<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence"> & { boardHold: boolean }>();
   for (const row of recoveryRows) {
     if (!row.hasSystemRecovery || !row.runId || !runIdSet.has(row.runId)) continue;
     // R53: the hold left active as the person's wait after a restore wins the projection.
@@ -665,6 +687,8 @@ export function deriveRecoveryActionViews(params: {
     if (!actionMap.has(row.sourceIssueId) || restoredWait) {
       actionMap.set(row.sourceIssueId, {
         updatedAt: row.updatedAt,
+        boardHold: row.ownerType === "board" && !row.hasExecutionReconciliation
+          && (row.status === "active" || row.status === "escalated" || row.preservedWithoutReplay),
         evidence: {
           systemRecovery: row.systemRecovery,
           ...(row.systemRecoveryActiveAt !== null ? { systemRecoveryActiveAt: row.systemRecoveryActiveAt } : {}),
@@ -855,6 +879,7 @@ export async function clearUnheldDecisionWaits(
     issueId: string;
     requestedByActorId: string | null;
     sourceRunId: string | null;
+    answeredCardId: string | null;
     executionWaitReason: string | null;
   }>,
 ): Promise<void> {
@@ -864,7 +889,7 @@ export async function clearUnheldDecisionWaits(
     db,
     companyId,
     decisionWaits.flatMap((wait) => (wait.requestedByActorId
-      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId }]
+      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId, answeredCardId: wait.answeredCardId }]
       : [])),
   );
   for (const wait of decisionWaits) {

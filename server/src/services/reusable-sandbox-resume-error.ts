@@ -63,6 +63,17 @@ export class ReusableSandboxResumeError extends Error {
   }
 }
 
+/** Read only the closed diagnostic written above, including on runs saved before
+ * the access notice existed. An explicit HTTP status outranks a label inferred
+ * from provider text. Neither the lease id nor provider text belongs on the card. */
+export function sandboxResumeAccessDenied(run?: { errorCode?: string | null; error?: string | null } | null) {
+  if (run?.errorCode !== REUSABLE_SANDBOX_RESUME_FAILED_CODE) return false;
+  const diagnostic = /could not be resumed \(cause=([a-z_]+)(?: status=(\d{3}))?(?: code=[A-Z][A-Z0-9_]{1,31})?\); the lease was preserved and no replacement was created\.$/.exec(run.error ?? "");
+  if (!diagnostic) return false;
+  const [, label, status] = diagnostic;
+  return status ? status === "401" || status === "403" : label === "provider_access_denied";
+}
+
 /** Find a resume failure through the orchestrator's error wrappers. */
 export function findReusableSandboxResumeError(error: unknown): ReusableSandboxResumeError | null {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {

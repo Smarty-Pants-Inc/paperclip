@@ -955,4 +955,72 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(JSON.stringify(heldRes.body)).not.toContain(secretValue);
   });
 
+
+  it("marks a daily-limit held message display-only so a reorder sends only the queue's own ids", async () => {
+    const f = await seedQueue();
+    const dailyLimitCommentId = randomUUID();
+    await db.insert(issueComments).values({
+      id: dailyLimitCommentId,
+      companyId: f.companyId,
+      issueId: f.issueId,
+      authorType: "user",
+      authorUserId: "queue-owner",
+      body: "Held at the daily limit",
+      origin: "comment",
+      clientRequestId: randomUUID(),
+      createdAt: new Date("2026-08-22T15:04:00.000Z"),
+      updatedAt: new Date("2026-08-22T15:04:00.000Z"),
+    });
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxDailyRuns: 1 } } }).where(eq(agents.id, f.agentId));
+    await db.update(issues).set({
+      conversationAgentId: f.agentId,
+      conversationUserId: "queue-owner",
+      conversationState: "active",
+      originKind: "agent_conversation",
+      originId: `agent:${f.agentId}:user:queue-owner`,
+    }).where(eq(issues.id, f.issueId));
+    // One finished run today reaches maxDailyRuns: 1 while the seeded active run keeps the queue.
+    await db.insert(heartbeatRuns).values({
+      companyId: f.companyId,
+      agentId: f.agentId,
+      invocationSource: "assignment",
+      triggerDetail: "daily limit test",
+      status: "succeeded",
+      startedAt: new Date(),
+      finishedAt: new Date(),
+      contextSnapshot: { issueId: randomUUID() },
+    });
+
+    const client = app(f.companyId);
+    const path = `/api/issues/${f.issueId}/queued-comments`;
+    const initial = await request(client).get(path).expect(200);
+    expect(initial.body.entries.map((entry: { comment: { id: string } }) => entry.comment.id))
+      .toEqual([...f.commentIds, dailyLimitCommentId]);
+
+    // The board reorders the queue-owned rows and submits only their ids.
+    const uiPayload = initial.body.entries
+      .filter((entry: { displayOnly?: boolean }) => !entry.displayOnly)
+      .map((entry: { comment: { id: string } }) => entry.comment.id);
+    const reordered = await request(client).put(`${path}/order`).send({
+      queueId: initial.body.queueId,
+      revision: initial.body.revision,
+      orderedCommentIds: [uiPayload[1], uiPayload[0], ...uiPayload.slice(2)],
+    });
+    expect(reordered.status, JSON.stringify(reordered.body)).toBe(200);
+    expect(initial.body.entries[2]).toMatchObject({ canEdit: false, canDiscard: false, displayOnly: true });
+
+    // The reordered owned messages keep their new order, and the daily-limit message still shows.
+    const current = await request(client).get(path).expect(200);
+    expect(current.body.entries.map((entry: { comment: { id: string } }) => entry.comment.id))
+      .toEqual([f.commentIds[1], f.commentIds[0], dailyLimitCommentId]);
+    expect(current.body.entries[2]).toMatchObject({ canEdit: false, canDiscard: false, displayOnly: true });
+
+    // The server's ownership check is unchanged: submitting the read-only id is still rejected.
+    const rejected = await request(client).put(`${path}/order`).send({
+      queueId: current.body.queueId,
+      revision: current.body.revision,
+      orderedCommentIds: [f.commentIds[1], f.commentIds[0], dailyLimitCommentId],
+    }).expect(409);
+    expect(rejected.body.details.code).toBe("queued_comment_order_mismatch");
+  });
 });

@@ -196,7 +196,7 @@ describe("agent auth middleware", () => {
   it.each([
     { status: "running", conversationMode: false, requested: true },
     { status: "running", conversationMode: true, requested: true },
-  ])("revokes writes but preserves reads while cancellation is requested on a running run: %j", async ({ status, conversationMode, requested }) => {
+  ])("revokes writes for a stopped run, and reads once it is over: %j", async ({ status, conversationMode, requested }) => {
     const agentId = randomUUID();
     const companyId = randomUUID();
     const runId = randomUUID();
@@ -211,8 +211,8 @@ describe("agent auth middleware", () => {
     expect(write.status).toBe(403);
     expect(write.body.code).toBe(conversationMode ? "conversation_turn_cancelled" : "agent_run_cancelled");
     const read = await request(client).get(endpoint).set("Authorization", `Bearer ${token}`);
-    expect(read.status).toBe(200);
-    expect(read.body.readable).toBe(true);
+    expect(read.status).toBe(status === "cancelled" ? 403 : 200);
+    expect(read.body.readable).toBe(status === "cancelled" ? undefined : true);
   });
 
   it.each([

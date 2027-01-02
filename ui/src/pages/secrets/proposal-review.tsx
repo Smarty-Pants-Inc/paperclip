@@ -2,7 +2,7 @@ import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { useCallback, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Copy, Fingerprint, KeyRound, Link2, ShieldAlert, Variable, ServerCog } from "lucide-react";
+import { KeyRound, Link2, ShieldAlert, Variable, ServerCog } from "lucide-react";
 import type {
   ApproveSecretProposalInput,
   CompanySecretProviderConfig,
@@ -33,66 +33,13 @@ import {
   deliveryModeLabel,
 } from "../../lib/secret-delivery";
 import { cn } from "../../lib/utils";
-import { copyTextToClipboard } from "../../lib/clipboard";
 import { SecretPathName } from "./SecretPathName";
 import { describeError } from "@/api/errors";
+import { useKeyWords } from "@/float/key-words";
 
 /* -------------------------------------------------------------------------- */
 /* Presentation helpers (shared by the tab + agent-settings surfaces)         */
 /* -------------------------------------------------------------------------- */
-
-/** Short, non-reversible fingerprint label. Never renders the value. */
-export function fingerprintLabel(fingerprint: string | null, length: number | null): string {
-  const digest = fingerprint ? `sha256:${fingerprint.slice(0, 10)}…` : "no fingerprint";
-  const size = typeof length === "number" ? `${length} ${length === 1 ? "byte" : "bytes"}` : null;
-  return size ? `${digest} · ${size}` : digest;
-}
-
-/**
- * Fingerprint + length label. When a full digest is present the truncated form
- * is click-to-copy so an approver can verify a rotation against a known SHA-256
- * (10 hex chars isn't enough entropy to compare on sight). Never the value.
- */
-export function FingerprintChip({
-  fingerprint,
-  length,
-  className,
-}: {
-  fingerprint: string | null;
-  length: number | null;
-  className?: string;
-}) {
-  const { pushToast } = useToastActions();
-  const label = fingerprintLabel(fingerprint, length);
-  if (!fingerprint) {
-    return (
-      <span className={cn("inline-flex items-center gap-1 font-mono", className)}>
-        <Fingerprint className="size-3 shrink-0" />
-        {label}
-      </span>
-    );
-  }
-  const full = `sha256:${fingerprint}`;
-  return (
-    <button
-      type="button"
-      onClick={() => {
-        copyTextToClipboard(full)
-          .then(() => pushToast({ title: "Fingerprint copied", tone: "success" }))
-          .catch(() => pushToast({ title: "Couldn’t copy fingerprint", tone: "error" }));
-      }}
-      title={`Copy full digest — ${full}`}
-      className={cn(
-        "inline-flex items-center gap-1 font-mono hover:text-foreground",
-        className,
-      )}
-    >
-      <Fingerprint className="size-3 shrink-0" />
-      {label}
-      <Copy className="size-3 shrink-0 opacity-60" />
-    </button>
-  );
-}
 
 /**
  * An agent-authored justification, framed as an *untrusted claim* rather than
@@ -259,6 +206,7 @@ export function useProposalDecision(
   companyId: string | null,
   callbacks: { onApproved?: () => void; onRejected?: () => void } = {},
 ): UseProposalDecision {
+  const say = useKeyWords();
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [error, setError] = useState<string | null>(null);
@@ -275,10 +223,10 @@ export function useProposalDecision(
       secretsApi.approveProposal(companyId!, proposal.id, input),
     onSuccess: (result) => {
       pushToast({
-        title: result.kind === "secret" ? "Secret approved" : "Access approved",
+        title: result.kind === "secret" ? say("Secret approved") : "Access approved",
         body:
           result.kind === "secret"
-            ? (result.proposedName ?? "Secret created")
+            ? (result.proposedName ?? say("Secret created"))
             : `${result.target?.name ?? "Agent"} · ${bindingEnvKey(result) || "access"}`,
         tone: "success",
       });
@@ -455,6 +403,7 @@ function ApproveDialog({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const say = useKeyWords();
   const isSecret = draft?.proposal.kind === "secret";
   const previewName = draft
     ? draft.folder.trim()
@@ -471,12 +420,12 @@ function ApproveDialog({
           <>
             <DialogHeader>
               <DialogTitle>
-                {isSecret ? "Approve and save secret" : "Approve access"}
+                {isSecret ? say("Approve and save secret") : "Approve access"}
               </DialogTitle>
               <DialogDescription>
                 {isSecret
-                  ? "The value is saved exactly as the agent recorded it. You can rename it or move it to another folder first."
-                  : "Give the agent access to this secret. Access is granted with your permissions."}
+                  ? "The value stays hidden and is saved exactly as the agent recorded it. You can rename it or move it to another folder first."
+                  : say("Give the agent access to this secret. Access is granted with your permissions.")}
               </DialogDescription>
             </DialogHeader>
 
@@ -554,13 +503,6 @@ function ApproveDialog({
                     </select>
                   </div>
                 ) : null}
-
-                <div className="rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-muted-foreground">
-                  <FingerprintChip
-                    fingerprint={draft.proposal.valueFingerprintSha256}
-                    length={draft.proposal.valueLength}
-                  />
-                </div>
               </div>
             ) : (
               <BindingApproveBody draft={draft} onChange={onChange} />
@@ -580,9 +522,9 @@ function ApproveDialog({
                 {pending
                   ? "Approving…"
                   : isSecret
-                    ? "Approve and save secret"
+                    ? say("Approve and save secret")
                     : draft.cascade
-                      ? "Approve access and save secret"
+                      ? say("Approve access and save secret")
                       : "Approve access"}
               </Button>
             </DialogFooter>
@@ -600,6 +542,7 @@ function BindingApproveBody({
   draft: ApproveDraft;
   onChange: (next: ApproveDraft) => void;
 }) {
+  const say = useKeyWords();
   const { proposal } = draft;
   const secret = bindingSecretLabel(proposal);
   const envKey = bindingEnvKey(proposal);
@@ -622,7 +565,7 @@ function BindingApproveBody({
           </span>
         </div>
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs text-muted-foreground">Secret</span>
+          <span className="text-xs text-muted-foreground">{say("Secret")}</span>
           <span className="flex items-center gap-1.5">
             <KeyRound className="size-3.5 text-muted-foreground" />
             <span className="font-medium">{secret.name}</span>
@@ -638,10 +581,10 @@ function BindingApproveBody({
             checked={draft.cascade}
             onCheckedChange={(checked) => onChange({ ...draft, cascade: checked === true })}
             className="mt-0.5"
-            aria-label="Also approve the proposed secret"
+            aria-label={say("Also approve the proposed secret")}
           />
           <span className="text-foreground/90">
-            Also approve the proposed secret{" "}
+            {say("Also approve the proposed secret")}{" "}
             <span className="font-medium">{secret.name}</span> and save it in the same step. Access
             can’t be approved without it.
           </span>
@@ -672,6 +615,7 @@ function RejectDialog({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const say = useKeyWords();
   const canConfirm = reason.trim().length > 0;
   return (
     <Dialog open={Boolean(proposal)} onOpenChange={(open) => !open && onCancel()}>
@@ -682,8 +626,7 @@ function RejectDialog({
               <DialogTitle>Reject proposal</DialogTitle>
               <DialogDescription>
                 The reason is sent back to{" "}
-                <AgentRefChip agent={proposal.proposedBy} className="text-foreground" />. Requests to
-                use this secret are rejected too.
+                <AgentRefChip agent={proposal.proposedBy} className="text-foreground" />{say(". Requests to use this secret are rejected too.")}
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-1">

@@ -31,8 +31,14 @@
       (() => {
         const key = "paperclip.theme";
         const lightThemeColor = "#ffffff";
+        // Share this paint's decision with ui-refresh.ts. Another tab can change
+        // the saved preference before the module runs.
+        document.paperclipUiRefresh = false;
         try {
-          const refreshed = window.localStorage.getItem("paperclip.legacy-ui") === "false";
+          const refreshed = !document.documentElement.hasAttribute("data-ui-float")
+            && !document.querySelector('meta[name="paperclip-hidden-menus"][content~="navigation.advanced"]')
+            && window.localStorage.getItem("paperclip.legacy-ui") === "false";
+          document.paperclipUiRefresh = refreshed;
           document.documentElement.toggleAttribute("data-ui-refresh", refreshed);
           const darkThemeColor = refreshed ? "#212220" : "#18181b";
           const stored = window.localStorage.getItem(key);

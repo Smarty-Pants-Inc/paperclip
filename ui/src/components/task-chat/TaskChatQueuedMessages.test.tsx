@@ -7,6 +7,7 @@ import { appearanceForPalette } from "@paperclipai/shared";
 import type { IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { normalizeIssueQueuedCommentQueue } from "@/lib/issue-queued-comment-queue";
 import {
   TaskChatQueuedMessages,
   resolveQueuedMessageSender,
@@ -699,5 +700,32 @@ describe("TaskChatQueuedMessages inline error lifecycle", () => {
     expect(container.querySelector('[data-testid="task-chat-queued-message-q-3"]')).not.toBeNull();
     expect(container.textContent).not.toContain("Couldn’t reorder");
     expect(container.textContent).not.toContain("The queue changed in another session");
+  });
+  it("keeps a read-only daily-limit message out of reorder and submits only the queue's own ids", async () => {
+    const first = makeEntry({ id: "q-1", body: "First message", authorUserId: "user-me" }, { canEdit: true });
+    const second = makeEntry({ id: "q-2", body: "Second message", authorUserId: "user-me" }, { canEdit: true });
+    const dailyLimitReadOnly = { canEdit: false, canDiscard: false, displayOnly: true } as const;
+    const dailyLimit = makeEntry(
+      { id: "q-held", body: "Agent reached its daily run limit. Your message is saved.", authorUserId: "user-me" },
+      dailyLimitReadOnly,
+    );
+    const onReorder = vi.fn(async () => {});
+
+    await act(async () => {
+      renderQueue(normalizeIssueQueuedCommentQueue(
+        makeQueue([first, second, dailyLimit]),
+        "issue-1",
+      ), { onReorder });
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-queued-message-q-held"]')).not.toBeNull();
+    const heldHandle = container.querySelector<HTMLButtonElement>(
+      '[data-testid="task-chat-queued-message-q-held"] button[aria-label^="Reorder queued message"]',
+    );
+
+    await triggerKeyboardReorderDown("q-1");
+
+    expect(onReorder).toHaveBeenCalledWith(["q-2", "q-1"], "rev-1");
+    expect(heldHandle?.disabled).toBe(true);
   });
 });

@@ -5,14 +5,13 @@ import { useAccountIdentity } from "@/api/companies-query";
 import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import { PinnedNavigationContext, type PinUpdate } from "@/hooks/usePinnedNavigation";
 import { legacyPinKey } from "@/lib/navigation-pin-keys";
 import { retryTransientOnly } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
+import { DEFAULT_PINS, INITIAL_PAGES, withShortPages } from "@/lib/short-navigation";
 import { useCompany } from "./CompanyContext";
-
-const initialPages = ["new-task", "/issues", "/decisions"];
-const defaults = [...initialPages, "/apps"];
 
 function cachedPins(key: string): string[] | undefined {
   try {
@@ -33,7 +32,7 @@ function browserPins(userId: string, companyId: string) {
     // company imports its own resources on its first visit, never before.
     const pins = saved.filter((key): key is string => typeof key === "string" &&
       (key.startsWith("/") || ["task", "project", "agent-chat"].some(kind => key.startsWith(`${kind}:${companyId}:`))));
-    return [...new Set([...initialPages, ...pins])];
+    return [...new Set([...INITIAL_PAGES, ...pins])];
   } catch { return null; }
 }
 
@@ -53,6 +52,9 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
   const { selectedCompanyId: companyId, companies } = useCompany();
   const { userId, current } = useAccountIdentity();
   const coordinatorWorkspace = useCoordinatorWorkspaceEnabled();
+  // With the short menus everybody has all its pages. They are drawn at once, and saved with the first
+  // edit, which the effect below makes by itself.
+  const { short } = useShortMenus();
   const client = useQueryClient();
   const queryKey = useMemo(() => queryKeys.sidebarPreferences.pins(companyId, userId), [companyId, userId]);
   const cacheKey = `paperclip.coordinator.pins:${companyId}:${userId}`;
@@ -69,7 +71,7 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     queryFn: async ({ signal }) => {
       const saved = await loadPins(userId!, companyId!, coordinatorWorkspace.enabled);
       if (!signal.aborted) confirmed.current.set(cacheKey, saved);
-      return saved ?? defaults;
+      return saved ?? DEFAULT_PINS;
     },
     // Do not leave the main navigation blank during the transient-error backoff.
     retry: retryTransientOnly(0),
@@ -77,7 +79,7 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
   });
   // A failed refresh keeps the last list visible, but only a successful read allows edits.
   // A failed first read falls back to this account's cached list before defaults.
-  const pins = query.data ?? (query.error ? cachedPins(cacheKey) ?? defaults : undefined);
+  const pins = query.data ?? (query.error ? cachedPins(cacheKey) ?? DEFAULT_PINS : undefined);
   const canPin = enabled && query.isSuccess && !query.isPlaceholderData;
   useEffect(() => {
     if (canPin && query.data && !client.isMutating({ mutationKey: queryKey })) cachePins(cacheKey, query.data);
@@ -92,7 +94,7 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
         const expected = confirmed.current.get(cacheKey) ?? null;
         try {
           // With no saved list, the first edit starts from the old browser list, as the import would have.
-          return await sidebarPreferencesApi.savePins(companyId!, userId!, update(expected ?? browserPins(userId!, companyId!) ?? defaults), {
+          return await sidebarPreferencesApi.savePins(companyId!, userId!, update(expected ?? browserPins(userId!, companyId!) ?? DEFAULT_PINS), {
             expectedPinnedNavigation: expected,
           });
         } catch (error) {
@@ -132,17 +134,31 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     return () => window.removeEventListener("storage", changed);
   }, [client, cacheKey, enabled, queryKey]);
 
+  const complete = (list: string[]) => short ? withShortPages(list) : list;
+  const save = (update: PinUpdate) => {
+    if (!canPin) return;
+    void client.cancelQueries({ queryKey });
+    client.setQueryData<string[]>(queryKey, current => current && update(complete(current)));
+    mutation.mutate(current => update(complete(current)));
+  };
+  // Once per person and company: after a refused save the next load tries again, not this one.
+  const added = useRef<string | null>(null);
+  const due = short && canPin && !!query.data && withShortPages(query.data) !== query.data;
+  useEffect(() => {
+    if (!due || added.current === cacheKey) return;
+    added.current = cacheKey;
+    save(list => list);
+  }, [due, cacheKey]);
+
   return <PinnedNavigationContext.Provider value={{
     userId,
-    pins: enabled ? pins : undefined,
+    pins: enabled ? pins && complete(pins) : undefined,
     canPin,
-    read: () => canPin ? client.getQueryData<string[]>(queryKey) : undefined,
-    save: update => {
-      if (!canPin) return;
-      void client.cancelQueries({ queryKey });
-      client.setQueryData<string[]>(queryKey, current => current && update(current));
-      mutation.mutate(update);
+    read: () => {
+      const saved = canPin ? client.getQueryData<string[]>(queryKey) : undefined;
+      return saved && complete(saved);
     },
+    save,
     error: query.error ? "Couldn’t load pinned items. Reload to try again."
       : mutation.error ? "Couldn’t save pinned items. Check your connection and try again." : null,
   }}>{children}</PinnedNavigationContext.Provider>;

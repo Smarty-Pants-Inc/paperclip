@@ -492,7 +492,7 @@ function pruneBucket<T>(bucket: CacheBucket<T>, now: number): void {
   }
 }
 
-const uncachedReads = new AsyncLocalStorage<boolean>();
+const uncachedReads = new AsyncLocalStorage<{ signInUnread: boolean }>();
 
 /**
  * Fork: permission reads made inside `work` go to the database; they neither use
@@ -501,7 +501,23 @@ const uncachedReads = new AsyncLocalStorage<boolean>();
  * or not this process saw the write.
  */
 export function withUncachedMembershipReads<T>(work: () => Promise<T>): Promise<T> {
-  return uncachedReads.run(true, work);
+  return uncachedReads.run({ signInUnread: false }, work);
+}
+
+/** Inside `withUncachedMembershipReads`. The sign-in that a permission belongs to is read from the database then too. */
+export function readsPermissionsUncached(): boolean {
+  return uncachedReads.getStore() !== undefined;
+}
+
+/** The sign-in could not be read, so nobody knows whose request this is. The middleware goes on as if nobody were signed in. */
+export function noteSignInUnread(): void {
+  const reads = uncachedReads.getStore();
+  if (reads) reads.signInUnread = true;
+}
+
+/** Inside `withUncachedMembershipReads`: "nobody" only means that the sign-in could not be read. */
+export function signInWasUnread(): boolean {
+  return uncachedReads.getStore()?.signInUnread === true;
 }
 
 function readFromBucket<T>(

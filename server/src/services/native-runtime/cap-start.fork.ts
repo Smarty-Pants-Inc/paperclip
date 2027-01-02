@@ -11,6 +11,7 @@ import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { hasNewerIssueRun } from "./native-run-ownership.js";
 import { readPredecessorRetirementFallback } from "./predecessor-retirement.js";
+import { ANSWERED_FROM_ALARM } from "./alarm-answer.fork.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_HINT, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE } from "./status-arbiter.js";
@@ -39,7 +40,7 @@ const personStopSql = sql<{ userId?: string | null } | null>`coalesce(${heartbea
  * executor itself lets go of the run: whoever owns a finalization holds back the next run of the task. */
 export function withdrawnBeforeTurn(run: Pick<Run, "resultJson">) {
   const fence = run.resultJson?.startupCancellation as { errorCode?: unknown } | null | undefined;
-  return run.resultJson?.firstTurnDispatchCommitted !== true && fence?.errorCode === CAP_START_REFUSED;
+  return run.resultJson?.firstTurnDispatchCommitted !== true && (fence?.errorCode === CAP_START_REFUSED || fence?.errorCode === ANSWERED_FROM_ALARM);
 }
 
 /** Such a start is over here: its executor has given up exactly this claim, and under the fence no turn could begin. Nobody is left who
@@ -131,7 +132,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   if (run.resultJson?.startupCancellation || run.resultJson?.personStop || run.resultJson?.personStopHeld ||
       nativeRunHasStopRequest(run.resultJson)) return "stopping";
   const [prior] = await tx.select({ status: heartbeatRuns.status, executionState: issues.executionState,
-    executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+    executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId, conversationAgentId: issues.conversationAgentId,
     decisionId: statusDecisions.id, assessmentId: workAssessments.id, appliedAt: statusDecisions.appliedAt,
     externalBlock: sql<boolean>`${workAssessments.assessmentJson}->'blocker' @> '{"ownerKind":"external","scope":"task_wide"}'::jsonb`,
     action: sql<string | null>`${workAssessments.assessmentJson}#>>'{blocker,unblockAction}'` })
@@ -179,6 +180,16 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   if (!ownsTask) return "superseded";
   // The waiting or arriving input's own run is the continuation (stoppedTurnNote). The task stays in progress for it.
   if (waiting === "input" || (waiting === null && cause === "input")) return "handed_over";
+  if (prior.conversationAgentId) {
+    // Something holds the chat, a question or an approval say. It waits for the person, as after any other turn, and is never blocked.
+    const { notifyStatusCardIssueChange } = await import("../status-card-notifications.js");
+    await notifyStatusCardIssueChange(tx, run.companyId);
+    await tx.update(issues).set({ status: "in_review", conversationState: "waiting", statusVersion: sql`${issues.statusVersion} + 1`, updatedAt: new Date() })
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+    await logActivityAfterCommit(tx, { companyId: run.companyId, actorType: "system", actorId: "conversation", action: "issue.updated",
+      entityType: "issue", entityId: issueId, issueId, runId: source, details: { status: "in_review", conversationState: "waiting" } });
+    return "restored";
+  }
   const reported = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
   // Say why it ends here. What the run itself had asked of somebody outside still stands beside it.
   const action = cause !== "check" || waiting !== null || run.status === "running" ? reported
@@ -194,7 +205,6 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
     expectedExecutionLock: { executionRunId: prior.executionRunId, checkoutRunId: prior.checkoutRunId,
       keepUntilSettlement: run.status === "running" || !sourceSettled } }, tx, publications);
   if (!restored) return "superseded";
-  const { logActivityAfterCommit } = await import("../activity-log.js");
   await logActivityAfterCommit(tx, {
     companyId: run.companyId, actorType: "system", actorId: "native-status-committer", action: "issue.updated",
     entityType: "issue", entityId: issueId, issueId, runId: source,

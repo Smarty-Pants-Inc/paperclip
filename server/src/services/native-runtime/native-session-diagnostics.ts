@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { logger } from "../../middleware/logger.js";
 import { isNativeSandboxDiskFullReport } from "./native-sandbox-disk-full.js";
+import { nativeProviderFailureLineFromText } from "./native-provider-failure-line.js";
 
 export interface NativeDiagnosticOwner {
   companyId: string;
@@ -12,6 +13,7 @@ export interface NativeDiagnosticOwner {
 export interface NativeDiagnosticLease {
   retire(): void;
   sandboxDiskFullObserved(): boolean;
+  providerFailureLineObserved(): string | null;
   /** Told each time the Runner is replaced while this lease's run owns the session, also in a retained session. */
   onRunnerReplaced(observe: (exit: RunnerReplacedDiagnostic) => void): void;
 }
@@ -55,7 +57,7 @@ const warmCloseReasons = new Set([
 ]);
 
 type Sink = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
-type Epoch = { owner: NativeDiagnosticOwner; sink?: Sink; sandboxDiskFull?: boolean; runnerReplaced?: (exit: RunnerReplacedDiagnostic) => void };
+type Epoch = { owner: NativeDiagnosticOwner; sink?: Sink; sandboxDiskFull?: boolean; providerFailureLine?: string; runnerReplaced?: (exit: RunnerReplacedDiagnostic) => void };
 const sessions = new WeakMap<object, NativeSessionDiagnostics>();
 
 export class NativeSessionDiagnostics {
@@ -103,6 +105,7 @@ export class NativeSessionDiagnostics {
     return {
       retire: () => { if (this.active === epoch) this.active = undefined; },
       sandboxDiskFullObserved: () => epoch.sandboxDiskFull === true,
+      providerFailureLineObserved: () => epoch.providerFailureLine ?? null,
       onRunnerReplaced: observe => { epoch.runnerReplaced = observe; },
     };
   }
@@ -175,6 +178,18 @@ export class NativeSessionDiagnostics {
     return this.selfClosed;
   }
 
+  private takenOverRunner: (() => Promise<boolean>) | undefined;
+
+  /** Fork: this server took the session's Runner over from another one. `provenEnded` looks whether that process is gone. */
+  runnerTakenOver(provenEnded: () => Promise<boolean>): void {
+    this.takenOverRunner = provenEnded;
+  }
+
+  /** Fork: looks now whether a Runner that was taken over is gone. If that is proven, its transport counts as closed by itself. */
+  async lookForTakenOverRunner(): Promise<void> {
+    if (!this.selfClosed && await this.takenOverRunner?.() === true) this.selfClosed = true;
+  }
+
   private transportClose(reason: string): TransportCloseDiagnostic {
     const context = closeContext.getStore();
     const closeOrigin = context?.channel === this && context.reason === reason ? context.origin : runnerCloseOrigins.get(reason);
@@ -194,6 +209,8 @@ export class NativeSessionDiagnostics {
   record(chunk: string): void {
     const epoch = this.active;
     if (epoch && isNativeSandboxDiskFullReport(chunk)) epoch.sandboxDiskFull = true;
+    const providerFailureLine = nativeProviderFailureLineFromText(chunk);
+    if (epoch && providerFailureLine) epoch.providerFailureLine = providerFailureLine;
     const owner = epoch?.owner ?? this.lastOwner;
     if (chunk.startsWith(closePrefix)) {
       const close = this.transportClose(chunk.slice(closePrefix.length).trim());

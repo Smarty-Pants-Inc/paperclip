@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import {
   Check,
+  ChevronsUpDown,
   LogOut,
   RefreshCw,
 } from "lucide-react";
@@ -25,12 +26,14 @@ import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useSidebar } from "../context/SidebarContext";
+import { isFloat } from "@/float/float";
 import { CompanyPatternIcon } from "./CompanyPatternIcon";
 import { TruncatedText } from "./TruncatedText";
 import { FlyoutHeader, FlyoutOptions } from "./ui/flyout";
 
 import { PluginOrganizationSwitcher } from "./PluginOrganizationSwitcher";
 import { useCompanyHomePath } from "@/hooks/useCompanyHomePath";
+import { useShortMenus } from "@/hooks/useShortMenus";
 
 interface SidebarCompanyMenuProps {
   open?: boolean;
@@ -74,6 +77,7 @@ function StaticCompanyItem({
   return (
     <DropdownMenuItem
       data-selected={isSelected || undefined}
+      {...(isFloat() && !isEditing ? { role: "menuitemradio", "aria-checked": isSelected } : {})}
       onSelect={(event) => {
         if (isEditing) {
           event.preventDefault();
@@ -104,6 +108,8 @@ function StaticCompanyItem({
 }
 
 export function SidebarCompanyMenu(props: SidebarCompanyMenuProps = {}) {
+  // Only the built-in fallback is shortened. A plug-in may also list
+  // organizations on other servers.
   return (
     <PluginOrganizationSwitcher {...props}>
       <BuiltinCompanyMenu {...props} />
@@ -120,6 +126,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
   const location = useLocation();
   const navigate = useNavigate();
   const { path: homePath } = useCompanyHomePath();
+  const { short } = useShortMenus();
   const open = controlledOpen ?? internalOpen;
   const setOpen = onOpenChange ?? setInternalOpen;
   const sidebarCompanies = useMemo(
@@ -165,7 +172,8 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
     setOpen(false);
     if (isMobile) setSidebarOpen(false);
     if (shouldLeaveCurrentRoute) {
-      navigate(`/${company.issuePrefix}${homePath}`);
+      // With the short menus home depends on the company, so its own address has to work it out.
+      navigate(`/${company.issuePrefix}${short ? "" : homePath}`);
     }
   }
 
@@ -198,6 +206,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
               {currentName ?? `Select ${switcherNoun}`}
             </TruncatedText>
           </span>
+          {isFloat() ? <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden /> : null}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
@@ -209,7 +218,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
           <DropdownMenuLabel className="p-0 text-(length:--text-compact) font-semibold text-foreground">
             Organizations
           </DropdownMenuLabel>
-          <button
+          {short ? null : <button
             type="button"
             onClick={(event) => {
               event.preventDefault();
@@ -219,10 +228,10 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
             className="rounded px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             {isEditingOrder ? "Done" : "Edit"}
-          </button>
+          </button>}
         </FlyoutHeader>
         <FlyoutOptions className="flex max-h-96 flex-col gap-0.5 overflow-y-auto px-2.5 pb-2 pt-1">
-          {isEditingOrder ? (
+          {isEditingOrder && !short ? (
             <Suspense
               fallback={orderedCompanies.map((company) => (
                 <StaticCompanyItem
@@ -276,7 +285,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
             )
           ) : null}
         </FlyoutOptions>
-        {session?.session ? (
+        {session?.session && !short ? (
           <FlyoutOptions className="flex flex-col gap-0.5 border-t border-border px-2.5 pb-2.5 pt-2">
             <DropdownMenuItem
               className={ORGANIZATION_ACTION_CLASS}

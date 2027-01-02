@@ -160,6 +160,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   // Missing access / user setup / credentials
   configuration_incomplete: "missing_access",
   pi_model_provider_required: "missing_access",
+  paperclip_runner_antigravity_model_not_gemini: "provider_error",
   ephemeral_execution_configuration_required: "missing_access",
   slack_configuration_incomplete: "missing_access",
   signing_secret_unconfigured: "missing_access",
@@ -255,6 +256,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   issue_assignee_changed: "task_changed",
   interaction_addressee_cannot_run: "waiting_for_person",
   issue_terminal_status: "task_changed",
+  issue_monitor_settled: "task_changed",
   issue_not_in_progress: "task_changed",
   issue_execution_lock_changed: "task_changed",
   issue_dependencies_blocked: "task_changed",

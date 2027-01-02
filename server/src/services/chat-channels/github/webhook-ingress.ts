@@ -9,6 +9,7 @@ import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordina
 
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence } from "../runtime-types.js";
 
+import { stageGitHubWakeEvent } from "../../github-wake-event.fork.js";
 import { githubRepositoryInventoryItemFromPayload } from "./resources.js";
 
 import { dueChatAction, PROVIDER_EFFECT_STALE_MS } from "../../chat-action-work.js";
@@ -72,6 +73,7 @@ import {
   readGitHubAppWebhookConfig,
   requestGitHubAppWebhookRedelivery,
   getGitHubRecoveryComment,
+  sameGitHubTime,
   type GitHubAppWebhookDelivery,
   type GitHubAppWebhookDeliveryDetail,
 } from "../../chat-github-webhook-config.js";
@@ -586,6 +588,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           .onConflictDoNothing()
           .returning({ id: chatActions.id });
         if (inserted[0]?.id) {
+          await stageGitHubWakeEvent(tx, currentEndpoint.companyId, eventType, parsedPayload);
           return { actionId: inserted[0].id, kind: "staged" } as const;
         }
 
@@ -1413,7 +1416,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           detail.redelivery ||
           detail.url !== webhookUrl ||
           detail.event !== original.event ||
-          detail.deliveredAt !== original.deliveredAt ||
+          !sameGitHubTime(detail.deliveredAt, original.deliveredAt) ||
           detail.statusCode !== original.statusCode ||
           detail.installationId !== original.installationId ||
           detail.repositoryId !== original.repositoryId ||

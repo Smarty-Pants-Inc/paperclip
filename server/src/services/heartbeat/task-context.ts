@@ -30,8 +30,10 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
 import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
+import { withCurrentDependencyBlockers } from "./dependency-blockers.js";
 import { PROMPT_SECTIONS_BEYOND_TASK_KEY, promptSectionsBeyondTask } from "../managed-ai-session-personal-use.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
+import { getHiddenSettings } from "../settings-visibility.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
 import { heartbeatExternalProvider } from "./external-provider.js";
 import { readNativeReviewAssignmentContext } from "../native-runtime/native-review-participant.js";
@@ -61,7 +63,7 @@ export interface HeartbeatTaskContextInput {
   /** Fork: the start's own table, when its caller opened one (keepMaskedTexts). */
   providerExcerpts?: ProviderExcerpts;
   services: {
-    issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
+    issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors" | "listDependencyReadiness">;
     getPinnedSkillTestContext: RunPreparation["getPinnedSkillTestContext"];
   };
 }
@@ -83,6 +85,10 @@ async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId:
     .where(and(eq(issuesTable.companyId, input.companyId), eq(heartbeatRunsTable.companyId, input.companyId),
       eq(heartbeatRunsTable.agentId, input.agentId), ne(heartbeatRunsTable.id, input.runId),
       inArray(heartbeatRunsTable.status, ["queued", "running"]),
+      sql`${heartbeatRunsTable.resultJson}->>'monitorOfferBy' is distinct from ${input.runId}`,
+      sql`(${issuesTable.visibility} = 'open' or exists (select 1 from issues current_task
+        where current_task.id = ${input.issueId} and current_task.company_id = ${input.companyId} and current_task.visibility = 'private'
+          and coalesce(current_task.privacy_root_issue_id, current_task.id) = coalesce(${issuesTable.privacyRootIssueId}, ${issuesTable.id})))`,
       input.issueId ? ne(issuesTable.id, input.issueId) : sql`true`))
     .orderBy(issuesTable.id).limit(5);
   if (!rows.length) return null;
@@ -209,6 +215,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     } else {
       delete continuationContext.paperclipSkillTest;
     }
+    // The text's copy only, read before the next promise starts so that no rejection of it goes unheard meanwhile.
+    const textContext = await withCurrentDependencyBlockers(db, issuesSvc, {
+      companyId: agent.companyId, issueId: issueRef?.id ?? null, context: continuationContext });
     const executionContinuationPromise =
       issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
         ? buildExecutionContinuation({
@@ -237,7 +246,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         companyId: agent.companyId,
         agentId: agent.id,
         runId: run.id,
-        contextSnapshot: continuationContext,
+        contextSnapshot: textContext,
         executionContinuationPromise,
         wakeCommentRows: wakeCommentsRead.value,
         // Fork (c8abfb0a): a failed start's parked messages open the turn that runs.
@@ -566,13 +575,13 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     issueContext?.chatAssignedAgentId === agent.id
       ? issueContext.chatCommunicationGuidance
       : null;
-  // Use the standing chat owner's saved preferences, never worker text.
+  // Short menus always show the standard workspace, without changing the chat owner's saved choice.
   // Recovery retains the admitted choices instead of silently changing its prompt.
   const coordinatorWorkspace = agent.adapterType === "paperclip_runner" && isConversation(issueContext)
     && issueContext?.conversationUserId
     ? input.policy.recovering
       ? context.paperclipCoordinatorWorkspaceEnabled === true
-      : conversationOwnerPreference?.coordinatorWorkspaceEnabled === true
+      : getHiddenSettings().has("navigation.advanced") || conversationOwnerPreference?.coordinatorWorkspaceEnabled === true
     : false;
   context.paperclipCoordinatorWorkspaceEnabled = Boolean(coordinatorWorkspace);
   const savedPersonTimeZone = input.policy.recovering
@@ -686,7 +695,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
   context.paperclipCodeModeEnabled = codeModeOn;
   context.paperclipInteractiveDecisionViewsEnabled = experimentalInstanceSettings.enableInteractiveDecisionViews === true;
-  const assignmentPrefix = liveVoiceTaskPrefix;
+  const assignmentPrefix = liveVoiceTaskPrefix + (context.codingProviderChoice === run.id
+    ? "Paperclip assigned this task because your provider had room; disregard older provider preferences in the task.\n\n"
+    : context.codingProviderHandoff && context.nativeStatusWakeIntentId
+      ? "You are continuing this task in a fresh session after a provider refusal. Check the task history and pushed work before continuing.\n\n"
+      : "");
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
   // Keep other tasks in the shared-connection read record even when their notice travels in compact events.

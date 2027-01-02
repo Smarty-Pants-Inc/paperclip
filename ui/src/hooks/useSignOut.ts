@@ -7,6 +7,7 @@ import { clearPersistedQueryCache } from "@/lib/persisted-query-cache";
 import { clearAgentSetupHandoffs } from "@/lib/agent-setup-handoff-storage";
 import { clearBrowserDataForSignOut } from "@/lib/account-browser-data";
 import { resetProductAnalyticsIdentity } from "@/lib/analytics/product-analytics";
+import { forgetSignOutPressed, noteSignOutPressed, tellOtherTabsOfSignOut } from "@/lib/pressed-sign-out";
 import { useCloudInstance } from "./useCloudInstance";
 
 const CLOUD_SIGN_OUT_PATH = "/cloud/logout";
@@ -65,7 +66,13 @@ export function useSignOut({ onSignedOut }: UseSignOutOptions = {}) {
         return "cloud" as const;
       }
 
-      await authApi.signOut();
+      // Noted before the request: the session is gone as soon as the server answers.
+      noteSignOutPressed();
+      await authApi.signOut().catch((error: unknown) => {
+        forgetSignOutPressed();
+        throw error;
+      });
+      tellOtherTabsOfSignOut();
       return "self-hosted" as const;
     },
     onSuccess: async (target) => {

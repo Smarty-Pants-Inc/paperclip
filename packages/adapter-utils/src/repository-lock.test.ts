@@ -108,6 +108,19 @@ describe("repository lock", () => {
     expect(await long).toBe("long");
   });
 
+  it("does not call a free repository busy when preparing its lock takes longer than the wait", async () => {
+    const mkdir = fs.mkdir;
+    const spy = vi.spyOn(fs, "mkdir").mockImplementation((async (...args: never[]) => {
+      await wait(120);
+      return await (mkdir as (...given: never[]) => Promise<unknown>)(...args);
+    }) as never);
+    try {
+      expect(await withRepositoriesInUse(["/a"], async () => "done", { waitMs: 40 })).toBe("done");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("does not wait for itself inside an operation that already uses the repository", async () => {
     expect(await withRepositoriesInUse(["/b", "/a"], () => withRepositoriesInUse(["/a"], async () => "done", { waitMs: 50 }))).toBe("done");
   });

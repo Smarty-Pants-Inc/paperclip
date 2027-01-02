@@ -1,4 +1,5 @@
 import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
+import { readMonitorOffer } from "./monitor-offers.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { mergeFreshSession } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -513,11 +514,12 @@ export async function resolveExecutionRunAdapterConfig(input: {
             }
           : undefined,
       )
-    : { env: {}, secretKeys: new Set<string>(), manifest: [] };
+    : { env: {}, secretKeys: new Set<string>(), manifest: [], withheld: [] };
   const {
     config: resolvedConfig,
     secretKeys,
     manifest,
+    withheld: agentWithheld,
   } = await input.secretsSvc.resolveAdapterConfigForRuntime(
     input.companyId,
     executionRunConfig,
@@ -561,7 +563,7 @@ export async function resolveExecutionRunAdapterConfig(input: {
             }
           : undefined,
       )
-    : { env: {}, secretKeys: new Set<string>(), manifest: [] };
+    : { env: {}, secretKeys: new Set<string>(), manifest: [], withheld: [] };
   if (Object.keys(projectEnvResolution.env).length > 0) {
     for (const key of projectEnvResolution.secretKeys) {
       secretKeys.add(key);
@@ -586,7 +588,7 @@ export async function resolveExecutionRunAdapterConfig(input: {
             }
           : undefined,
       )
-    : { env: {}, secretKeys: new Set<string>(), manifest: [] };
+    : { env: {}, secretKeys: new Set<string>(), manifest: [], withheld: [] };
   if (Object.keys(routineEnvResolution.env).length > 0) {
     for (const key of routineEnvResolution.secretKeys) {
       secretKeys.add(key);
@@ -682,6 +684,13 @@ export async function resolveExecutionRunAdapterConfig(input: {
       ...(manifest ?? []),
       ...(projectEnvResolution.manifest ?? []),
       ...(routineEnvResolution.manifest ?? []),
+    ],
+    // Tell the run which policy bindings supplied no value.
+    withheldSecrets: [
+      ...(environmentEnvResolution.withheld ?? []),
+      ...(agentWithheld ?? []),
+      ...(projectEnvResolution.withheld ?? []),
+      ...(routineEnvResolution.withheld ?? []),
     ],
   };
 }
@@ -2101,6 +2110,9 @@ export function mergeCoalescedContextSnapshot(
     ...existing,
     ...incoming,
   };
+  // Fork: a waiting run that was only to answer, because its task was blocked, may work once the blockers are done.
+  if (incoming.wakeReason === "issue_blockers_resolved")
+    for (const key of ["dependencyBlockedInteraction", "unresolvedBlockerIssueIds", "unresolvedBlockerCount", "unresolvedBlockerSummaries"]) delete merged[key];
   // Only executeRun can mint this proof. Coalescence may retain an unchanged
   // admitted proof, but must never accept a new marker from an incoming wake.
   delete merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
@@ -2777,6 +2789,11 @@ export async function buildPaperclipWakePayload(input: {
   const readByEarlierTurnPromise = issueId && input.agentId
     ? readByEarlierTurnCommentIds(input.db, { companyId: input.companyId, issueId, agentId: input.agentId,
       commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
+      .then(async read => {
+        // Fork: what the agent has answered in this chat from the alarm's task counts as read, too. The start can be for an open message beside it.
+        const answered = conversationMode ? await (await import("../native-runtime/alarm-answer.fork.js")).answeredFromAlarm(input.db, input.companyId, issueId, commentRows.map(row => row.id)) : [];
+        return new Set([...read, ...answered]);
+      })
       .catch(() => new Set<string>())
     : Promise.resolve(new Set<string>());
   const description = !conversationMode && issueSummary?.description != null
@@ -3242,8 +3259,12 @@ export async function buildPaperclipWakePayload(input: {
   const summary = safeContinuationSummary ? providerExcerpt(excerpts, safeContinuationSummary.body, 4_000) : null;
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
+    ...(input.contextSnapshot.wakeReason === "issue_monitor_due"
+      ? { monitorOffer: await readMonitorOffer(input.db, input) } : {}),
     addressedInteraction,
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
+    ...(input.contextSnapshot.source === "issue.monitor" && input.contextSnapshot.monitorEvent
+      ? { monitorEvent: input.contextSnapshot.monitorEvent } : {}),
     runnerLost: issueId && input.agentId
       ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
     // Fork: after refused turns, the calls they had finished.
@@ -3295,6 +3316,11 @@ export async function buildPaperclipWakePayload(input: {
       : [],
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
+    // Fork: other agents' answers that waited until a person continued a refused task (refused-task-hold.fork.ts).
+    ...(Array.isArray(input.contextSnapshot.savedInteractionIds) ? { savedInteractionIds: input.contextSnapshot.savedInteractionIds } : {}),
+    ...(typeof input.contextSnapshot.childIssueSummaryOmittedCount === "number"
+      ? { childIssueSummaryOmittedCount: input.contextSnapshot.childIssueSummaryOmittedCount }
+      : {}),
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??

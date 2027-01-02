@@ -3,6 +3,7 @@ import { wakeWithHomeNotice } from "../home-left-out.fork.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import type { NativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
@@ -60,6 +61,7 @@ import { documentService } from "../documents.js";
 import { readPortableTaskReseed } from "../plugin-task-ownership.js";
 import type { PluginTaskDescription } from "../environment-task-runtime.js";
 import { managedAgentProfileService } from "../managed-agent-profiles.js";
+import { NO_REQUEST_LEFT } from "../person-stop-result.js";
 import { remoteAgentProfileService } from "../remote-agent-profiles.js";
 import { authorizeCompanyMicrosoftFoundryConnection } from "../microsoft-foundry/index.js";
 import {
@@ -117,7 +119,7 @@ import { configuredSecretGuidance } from "../native-runtime/configured-secret-gu
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
 import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
-import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
+import { nominateKeptSkillVersions, type SkillVersionChange } from "./skill-version-continuity.js";
 import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
 import { taskNotice } from "./task-notice.js";
 
@@ -246,11 +248,12 @@ export interface HeartbeatRuntimeSelectionInput {
     taskResumeSessionId: string | null;
     configFreshness?: Record<string, unknown>;
     /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
-    skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
+    skillVersionsReplayed?: readonly SkillVersionChange[];
     /** The fingerprint kept the saved session across an instructions edit. */
     instructionsReplayed?: boolean;
     /** Fork: the keep rule kept the saved session, whatever its settings (conversation-keep-rule.fork.ts). */
     settingsKept?: boolean;
+    antigravitySourceRunId?: string;
     /** Fork: the one line that tells the kept conversation what changed, when something did. */
     settingsNotice?: string | null;
     /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
@@ -259,10 +262,10 @@ export interface HeartbeatRuntimeSelectionInput {
     authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<{
       connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;
       connectionAvailability?: ConnectionAvailability;
-      skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
+      skillVersionsReplayed: readonly SkillVersionChange[];
     }>;
     isFailedChatRunRetry: boolean;
-    getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+    getFreshSessionHandoff: NativeSessionHandoffLoader | undefined;
   };
   workspace: {
     persistedExecutionWorkspace: Pick<typeof executionWorkspaces.$inferSelect,
@@ -276,6 +279,7 @@ export interface HeartbeatRuntimeSelectionInput {
     projectRepositoryPaths: string[];
     /** Fork: the provider's own look at the sandbox of an earlier lease. */
     inspectLease?: Parameters<typeof import("../native-runtime/last-saved-turn.fork.js")["goBackToLastSavedTurn"]>[1]["inspect"];
+    /** Fork: the start was stopped. */ signal?: AbortSignal;
     onCheckpoint?: Parameters<typeof prepareNativeWorkspaceSync>[0]["onCheckpoint"];
     onPhase?: Parameters<typeof prepareNativeWorkspaceSync>[0]["onPhase"];
   };
@@ -325,7 +329,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
-  getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+  getNativeFreshSessionHandoff: NativeSessionHandoffLoader | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
   /** Fork: the checkpoint selection's authorization for any change of settings. */
   allowPiSettingsChange?: boolean;
@@ -610,7 +614,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   let allowPiInstructionRecovery: boolean | undefined;
   let allowPiSkillRecovery: boolean | undefined;
   let allowPiSettingsRecovery: boolean | undefined;
-  let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+  let getNativeFreshSessionHandoff: NativeSessionHandoffLoader | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let brandNewNativeSession = false;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
@@ -680,13 +684,17 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // Preserve every admitted pending chat request while also
       // retaining newer user direction materialized by recovery.
       // A file-only wake must not inherit an old task objective.
-      const latestComment =
-        executionContinuation?.messages.findLast(
+      // Fork: the current request is the one that the continuation names. The newest message can be one that its sender stopped:
+      // that is told with a note, and is nothing that this turn has to fulfil.
+      const currentRequest = executionContinuation?.objectiveSource;
+      const latestComment = executionContinuation?.objective === NO_REQUEST_LEFT || (currentRequest && currentRequest.kind !== "comment") ? undefined
+        : executionContinuation?.messages.findLast(
           (message) =>
             message.authorType === "user" &&
             !message.createdByRunId &&
             !message.deleted &&
-            message.body.trim().length > 0,
+            message.body.trim().length > 0 &&
+            (!currentRequest || message.id === currentRequest.id),
         );
       const latestRequest = latestComment?.body;
       // The same comment can arrive both ways: the wake's inline copy is cut to 4,000 characters
@@ -987,7 +995,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     if (savedSessionId && !isDotRun && !persistedNativeExecutionInput && context.forceFreshSession !== true && isUnusedNativeSessionBootstrap(run, false)) {
       const { goBackToLastSavedTurn } = await import("../native-runtime/last-saved-turn.fork.js");
       await goBackToLastSavedTurn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id, context,
-        createdAt: run.createdAt, target: executionTarget, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise });
+        createdAt: run.createdAt, target: executionTarget, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise, signal: input.workspace.signal });
     }
     const resumeStatePromise = loadResumeState();
     const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
@@ -1024,7 +1032,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           // Ours: what a start that failed, or that the person's own parking held off, didn't bring (answers-not-brought.fork.ts). An outside chat's
           // answer has a delivery of its own.
           const owed = context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] ? null : await answersNotBrought(db,
-            { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id });
+            { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id, personId: run.responsibleUserId });
           if (owed?.messageIds.length) {
             const own = Array.isArray(context.carriedQuestionCommentIds) ? context.carriedQuestionCommentIds : [];
             context.carriedQuestionCommentIds = [...new Set([...own, ...owed.messageIds])];
@@ -1280,7 +1288,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         || nativeRuntimeResolution.profile.backend === "opencode_server"
         || nativeRuntimeResolution.profile.backend === "pi_rpc"
         || (nativeRuntimeResolution.profile.backend === "acpx_runtime"
-          && parseObject(agent.adapterConfig).acpxAgent === "copilot")
+          && (parseObject(agent.adapterConfig).acpxAgent === "copilot"
+            || parseObject(agent.adapterConfig).acpxAgent === "antigravity"))
         ? projectPaperclipRunnerTaskConfig(
             nativeRuntimeResolution.profile.backend,
             agent.adapterConfig,
@@ -1516,6 +1525,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // One input for both selections below: a field that only one of them had would make the second refuse the checkpoint.
       const checkpointSelection = {
         piLegacyMcpDigest, vetoPiPromptComposition,
+        antigravitySourceRunId: taskResumeSessionId && requestedNativeSessionId === taskResumeSessionId
+          && previousNativeRun?.id === input.session.antigravitySourceRunId ? input.session.antigravitySourceRunId : undefined,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         allowPiSettingsChange,

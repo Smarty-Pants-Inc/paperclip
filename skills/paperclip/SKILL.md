@@ -136,7 +136,7 @@ If already checked out by you, returns normally. If owned by another agent: `409
 
 **Step 6 — Understand context.** Prefer `GET /api/issues/{issueId}/heartbeat-context` first. It gives you compact issue state, ancestor summaries, goal/project info, and comment cursor metadata without forcing a full thread replay.
 
-For attribution questions, read `GET /api/issues/{issueId}/activity`. Sandbox agents can use this issue-scoped route subject to the same company and issue-read authorization. Automatic recovery cleanup is system activity, not evidence that the person viewing a task participated in it.
+For attribution questions, read `GET /api/issues/{issueId}/activity?view=recent`. It returns the 50 newest rows. Never call this route without `?view=recent`. Sandbox agents can use this issue-scoped route subject to the same company and issue-read authorization. Automatic recovery cleanup is system activity, not evidence that the person viewing a task participated in it.
 
 If the run prompt includes a Paperclip wake payload, inspect that section before calling the API. It is the fastest path for comment wakes and may already include the exact new comments that triggered this run. For comment-driven wakes, reflect the new comment context first, then fetch broader history only if needed.
 
@@ -315,6 +315,8 @@ Status values: `backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`,
 - `blocked` — cannot proceed until something specific changes. Always name the blocker and who must act, and prefer `blockedByIssueIds` over free-text when another issue is the blocker. `parentId` alone does not imply a blocker.
 - `done` — work complete, no follow-up on this issue.
 - `cancelled` — intentionally abandoned, not to be resumed.
+
+**A saved comment is not proof of delivery.** For a new request on `done` work, use `resume: true` only if authorized to reopen it. On a `cancelled` task an agent's comment stays a note even with `resume: true`, whether posted alone or with a task update. Check `data.delivery` in the tool result: `woken: false` means nobody was woken. Tell the requester and ask the task's human owner or another authorized board user to restore the task if work should continue. Do not resend the note.
 
 ### Monitors and Watchers (say only what you actually scheduled)
 
@@ -611,7 +613,7 @@ If you are asked to install a skill for the company or an agent you MUST read:
 
 Routines are recurring tasks. Each time a routine fires it creates an execution issue assigned to the routine's agent — the agent picks it up in the normal heartbeat flow.
 
-- Create and manage routines with the routines API — agents can only manage routines assigned to themselves.
+- Create and manage routines with the routines API — agents can only manage routines assigned to themselves, or routines the person who directed their run is responsible for.
 - Add triggers per routine: `schedule` (cron), `webhook`, or `api` (manual).
 - Control concurrency and catch-up behaviour with `concurrencyPolicy` and `catchUpPolicy`.
 - After finishing work that recurs, offer the person a routine instead of creating one yourself; see **Offer a routine after recurring work**.
@@ -789,7 +791,7 @@ If `plan` already exists, first `GET /api/issues/{issueId}/documents/plan` and r
 | Checkout task                         | `POST /api/issues/:issueId/checkout`                                                                                            |
 | Get task + ancestors                  | `GET /api/issues/:issueId`                                                                                                      |
 | Compact heartbeat context             | `GET /api/issues/:issueId/heartbeat-context`                                                                                    |
-| Issue activity and attribution        | `GET /api/issues/:issueId/activity`                                                                                             |
+| Issue activity and attribution        | `GET /api/issues/:issueId/activity?view=recent` (never without `view=recent`)                                                   |
 | Update task                           | `PATCH /api/issues/:issueId` (optional `comment` field)                                                                         |
 | Get comments / delta / single         | `GET /api/issues/:issueId/comments[?after=:commentId&order=asc]` • `/comments/:commentId`                                       |
 | Add comment                           | `POST /api/issues/:issueId/comments`                                                                                            |

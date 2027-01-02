@@ -114,7 +114,7 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
       .send({ env: { ACME_ADMIN_KEY: ref(writerSecret.id) } });
     expect(res.status).toBe(403);
     expect(res.body.error).toContain("env.ACME_ADMIN_KEY");
-    expect(res.body.error).toContain("A board user sets this binding on the project");
+    expect(res.body.error).toContain("ask a person to set it on the project, or fetch the value where it is kept");
     expect(await projectEnv(companyId, project.id)).toBeNull();
     expect(await bound(companyId, "project", project.id)).toEqual([]);
   });

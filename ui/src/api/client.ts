@@ -1,6 +1,8 @@
+import { outlivesPage } from "@/float/leaving";
 import { markApiFetchNetworkFailure } from "@/lib/api-fetch-network-failure";
 import { intentionalAbortReason } from "@/lib/intentional-abort";
 import { getPageVisibility, getVisibilityHeaderValue } from "@/lib/page-visibility";
+import { noteServerTime } from "@/lib/server-clock";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { ApiError, apiErrorFromResponse } from "./api-error";
 import { errorCopy, isTransientError } from "./errors";
@@ -149,7 +151,9 @@ export async function requestResponse(path: string, init?: RequestInit): Promise
     credentials: "include",
     ...init,
     headers,
+    ...(outlivesPage(init?.body) ? { keepalive: true } : {}),
   });
+  noteServerTime(res.headers?.get("Date"));
   if (!res.ok) {
     const errorBody = await readApiJson(res);
     const recovery = tenantSessionRecovery.recoverIfNeeded(res.status, errorBody);
@@ -307,8 +311,8 @@ export const api = {
       signal: options?.signal,
       headers: { "Content-Type": "application/octet-stream", ...(options?.headers ?? {}) },
     }),
-  patch: <T>(path: string, body: unknown, options?: RequestOptions) =>
-    request<T>(path, { method: "PATCH", body: JSON.stringify(body), signal: options?.signal }),
+  patch: <T>(path: string, body: unknown, options?: RequestOptions & Pick<RequestInit, "keepalive">) =>
+    request<T>(path, { method: "PATCH", body: JSON.stringify(body), signal: options?.signal, keepalive: options?.keepalive }),
   delete: <T>(path: string, bodyOrOptions?: unknown, options?: RequestOptions) => {
     const requestOptions = isRequestOptions(bodyOrOptions) ? bodyOrOptions : options;
     const body = bodyOrOptions === undefined || isRequestOptions(bodyOrOptions) ? undefined : JSON.stringify(bodyOrOptions);

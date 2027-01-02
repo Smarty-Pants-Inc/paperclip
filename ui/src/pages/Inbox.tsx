@@ -10,6 +10,7 @@ import { topTaskTargets, usePreloadTaskChats } from "../hooks/usePreloadTaskChat
 import { describeError } from "../api/errors";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
+import { retryWaitText } from "../components/execution-blocker-policy";
 import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -40,6 +41,8 @@ import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { queryKeys } from "../lib/queryKeys";
+import { createUuid } from "../lib/uuid";
+import { retryConversationWarning } from "../lib/retry-conversation.fork";
 import {
   buildMineRevealSources,
   mineRevealSourcesQueryKey,
@@ -412,7 +415,7 @@ export function FailedRunInboxRow({
   const issue = issueId ? issueById.get(issueId) ?? null : null;
   const interruption = issue?.interruption;
   const displayError = isRetrying ? "Thinking"
-    : interruption?.retryWait ? interruption.retryWait.message
+    : interruption?.retryWait ? retryWaitText(interruption)
     : interruption?.state === "working" ? "Thinking"
     : interruption?.state === "retry_scheduled" ? "Trying again…"
       : interruption?.savedFilesMissing ? `${interruption.savedFilesMissing.title}. ${interruption.savedFilesMissing.message}`
@@ -2044,9 +2047,12 @@ function StreamlinedInbox({
     mutationFn: async (run: HeartbeatRun) => {
       const issueId = readIssueIdFromRun(run);
       if (issueId) {
+        // Fork: a row has no room to say that Retry begins a new conversation. The task says it beside its own Retry.
+        const warning = await retryConversationWarning(issueId, run.id);
+        if (warning) return { newRun: { runId: null, issueId }, originalRun: run, warning };
         let idempotencyKey = retryRequestKeys.current.get(run.id);
         if (!idempotencyKey) {
-          idempotencyKey = crypto.randomUUID();
+          idempotencyKey = createUuid();
           retryRequestKeys.current.set(run.id, idempotencyKey);
         }
         const result = await issuesApi.retryTask(issueId, { idempotencyKey, observedRunId: run.id }).catch(error => {
@@ -2075,8 +2081,9 @@ function StreamlinedInbox({
     onMutate: (run) => {
       setRetryingRunIds((prev) => new Set(prev).add(run.id));
     },
-    onSuccess: ({ newRun, originalRun }) => {
+    onSuccess: ({ newRun, originalRun, warning }) => {
       retryRequestKeys.current.delete(originalRun.id);
+      if (warning) pushToast({ title: "Not retried yet", body: `${warning} Press Retry in the task to go on.`, tone: "info" });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe(originalRun.companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(originalRun.companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(originalRun.companyId, originalRun.agentId) });
@@ -3186,6 +3193,7 @@ function StreamlinedInbox({
                   const originatingViaAgentId =
                     originatingActor?.kind === "user" ? originatingActor.viaAgentId ?? null : null;
                   const isLive = liveIssueIds.has(issue.id);
+                  const waiting = issueWaitingOf(liveIssueIds, issue.id);
                   const loadedSubtreeLiveCount = subtreeLiveCounts.get(issue.id) ?? 0;
                   const runningDescendantCount = resolveIssueRunningDescendantCount(issue, subtreeCounts.running.get(issue.id) ?? 0);
                   const blockerAttention = resolveInboxIssueBlockerAttention(issue, {
@@ -3234,11 +3242,12 @@ function StreamlinedInbox({
                         <span data-slot="task-row-disclosure-spacer" className={cn("h-4 w-4 shrink-0", !nestingEnabled && "hidden sm:block")} aria-hidden="true" />
                       ) : undefined}
                       statusSlot={streamlinedUiEnabled ? rowStatusIcon : undefined}
+                      metadataWithTitle={Boolean(waiting?.modelWait)}
                       metadata={streamlinedUiEnabled ? (
                         <InboxIssueMetaLeading
                           issue={issue}
                           isLive={isLive}
-                          waiting={issueWaitingOf(liveIssueIds, issue.id)}
+                          waiting={waiting}
                           subtreeLiveCount={runningDescendantCount}
                           showSubtreeLiveChip={showSubtreeLiveChip}
                           showStatus={false}
@@ -3272,7 +3281,7 @@ function StreamlinedInbox({
                           <InboxIssueMetaLeading
                             issue={issue}
                             isLive={isLive}
-                          waiting={issueWaitingOf(liveIssueIds, issue.id)}
+                            waiting={waiting}
                             subtreeLiveCount={runningDescendantCount}
                             showSubtreeLiveChip={showSubtreeLiveChip}
                             showStatus={showStatus}

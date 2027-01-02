@@ -32,10 +32,22 @@ export async function recordChildTaskReads(db: Db, input: {
     children[child.id] = { status: child.status, updatedAt: child.updatedAt.toISOString(), statusDecisionId: child.lastStatusDecisionId ?? null };
     groups.set(child.parentId, children);
   }
-  await appendHeartbeatRunEventBatch(db, [...groups].map(([parentIssueId, children]) => ({
-    companyId: input.companyId, runId: input.runId, agentId: input.agentId,
-    eventType: CHILD_TASK_READ_EVENT, stream: "system", level: "info", payload: { parentIssueId, children },
-  })));
+  if (groups.size === 0) return;
+  await db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    // Only a turn that can still do something with it has received it. A call that comes back after the turn's result, or after its end,
+    // would otherwise take the child's report away from the next turn. Both are written under this row: lock it first, then look.
+    const [run] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
+    if (run?.status !== "running") return;
+    const [given] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, input.companyId),
+      eq(heartbeatRunEvents.runId, input.runId), eq(heartbeatRunEvents.eventType, "run.result.accepted"))).limit(1);
+    if (given) return;
+    await appendHeartbeatRunEventBatch(tx, [...groups].map(([parentIssueId, children]) => ({
+      companyId: input.companyId, runId: input.runId, agentId: input.agentId,
+      eventType: CHILD_TASK_READ_EVENT, stream: "system", level: "info", payload: { parentIssueId, children },
+    })));
+  });
 }
 
 type ParentScope = Pick<NativeChildCompletionRecipient, "companyId" | "issueId" | "agentId">;

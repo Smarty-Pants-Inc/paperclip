@@ -14,6 +14,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { deriveInitials } from "@/components/Identity";
+import { isFloat } from "@/float/float";
+import { useGiveBackFocus } from "@/float/give-back-focus";
 import { cn } from "@/lib/utils";
 import type { RoutinePageAgent, RoutinePageProject, RoutinePerson } from "./RoutinePage";
 import { WEBHOOK_HEALTH_LABELS, webhookHealth, webhookTitle } from "./routine-summary";
@@ -78,6 +80,8 @@ export type RoutineEditDialogProps = {
   webhooks?: readonly RoutineTrigger[];
   /** Opens the webhook dialog; `null` starts a new webhook. Omit while creating a routine. */
   onOpenWebhook?: (trigger: RoutineTrigger | null) => void;
+  /** False leaves out the "Add webhook" button. Saved webhooks still open, change and go as before. */
+  canAddWebhook?: boolean;
   onRemoveWebhook?: (trigger: RoutineTrigger) => void;
   /** Webhooks removed while this form is open, offered back with Undo. */
   removedWebhooks?: readonly RoutineTrigger[];
@@ -117,11 +121,13 @@ export function RoutineEditDialog({
   onCreateSecret,
   webhooks = [],
   onOpenWebhook,
+  canAddWebhook = true,
   onRemoveWebhook,
   removedWebhooks = [],
   onRestoreWebhook,
   children,
 }: RoutineEditDialogProps) {
+  const giveBack = useGiveBackFocus(open);
   const [draft, setDraft] = useState(initial);
   const [secretsOpen, setSecretsOpen] = useState(() => Object.keys(initial.env ?? {}).length > 0);
   const [scheduleValid, setScheduleValid] = useState(true);
@@ -191,7 +197,7 @@ export function RoutineEditDialog({
 
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : requestClose())}>
-      <DialogContent className="flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
+      <DialogContent data-routine-window {...giveBack} className="flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
         <DialogHeader className="px-6 pb-4 pt-6">
           <DialogTitle>{mode === "create" ? "New routine" : "Edit routine"}</DialogTitle>
           <DialogDescription className="sr-only">
@@ -307,7 +313,7 @@ export function RoutineEditDialog({
             )}
           </div>
 
-          {onOpenWebhook ? (
+          {onOpenWebhook && (canAddWebhook || webhooks.length > 0 || removedWebhooks.length > 0) ? (
             <div className="flex flex-col gap-2">
               <Label>Webhooks</Label>
               {removedWebhooks.map((trigger) => (
@@ -341,6 +347,7 @@ export function RoutineEditDialog({
                             variant="ghost"
                             size="icon-xs"
                             aria-label={`Remove ${webhookTitle(trigger)}`}
+                            data-remove-webhook
                             className="mr-1 text-muted-foreground opacity-0 hover:text-destructive focus-visible:opacity-100 group-hover/webhook:opacity-100 group-focus-within/webhook:opacity-100"
                             onClick={() => onRemoveWebhook(trigger)}
                           >
@@ -352,10 +359,12 @@ export function RoutineEditDialog({
                   })}
                 </ul>
               ) : null}
-              <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => onOpenWebhook(null)}>
-                <Plus className="h-3.5 w-3.5" />
-                Add webhook
-              </Button>
+              {canAddWebhook ? (
+                <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => onOpenWebhook(null)}>
+                  <Plus className="h-3.5 w-3.5" />
+                  Add webhook
+                </Button>
+              ) : null}
             </div>
           ) : null}
 
@@ -493,7 +502,7 @@ export function RoutineEditDialog({
             </div>
           </div>
 
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-2" hidden={isFloat()}>
             <Label>Secrets</Label>
             {secretsOpen ? (
               <EnvironmentVariablesEditor

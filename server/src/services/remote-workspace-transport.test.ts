@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { deflateSync } from "node:zlib";
+import { deflateSync, gunzipSync, gzipSync } from "node:zlib";
 import net from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -1209,14 +1209,14 @@ return result};`);
       if (args[4]?.endsWith("archive.cjs") && args[5]) {
         // Hold the actual codec subprocesses until both captures have started.
         // The codec and all archive writes still run unchanged on real files.
-        const body = Buffer.from(args[5], "base64").toString("utf8");
+        const body = gunzipSync(Buffer.from(args[5], "base64")).toString("utf8");
         const controlled = `const barrierFs=require('node:fs/promises');(async()=>{
           const barrier=${JSON.stringify(barrier)};await barrierFs.writeFile(barrier+'/'+process.pid,'ready');
           const until=Date.now()+10000;while((await barrierFs.readdir(barrier)).length<2){
             if(Date.now()>until)throw Error('capture barrier timed out');await new Promise(resolve=>setTimeout(resolve,5));}
           ${body}
         })().catch(error=>{process.stderr.write(error.message);process.exitCode=1});`;
-        return run({ ...input, args: [...args.slice(0, 5), Buffer.from(controlled).toString("base64")] });
+        return run({ ...input, args: [...args.slice(0, 5), gzipSync(controlled).toString("base64")] });
       }
       return run(input);
     });
@@ -2173,7 +2173,7 @@ return result};`);
     expect(await fs.readFile(outside, "utf8")).toBe("outside sentinel\n");
   });
 
-  it("names the repository and the key when a promisor remote named by its URL has no url key", async () => {
+  it("saves a repository whose promisor remote is named by a URL with a credential, without that URL", async () => {
     // The scratch repository an agent makes with `git init` and
     // `git fetch --depth 1 --filter=blob:none <URL> <commit>`: Git records
     // remote.<URL>.promisor and remote.<URL>.partialclonefilter, and no url key.
@@ -2184,19 +2184,19 @@ return result};`);
     await fs.mkdir(repo, { recursive: true });
     await git(repo, "init", "-q");
     await git(repo, "fetch", "-q", "--depth", "1", "--filter=blob:none", pathToFileURL(origin).href, commit);
-    // Name the promisor by a made-up URL with a credential. The refusal must name
-    // the key, never the URL. A file URL is not portable, so the save refuses it
-    // even where it keeps a promisor named by its own portable URL.
-    const url = "file://SYNTHETIC_PRIVATE_USER:SYNTHETIC_PRIVATE_TOKEN@example.invalid/source.git";
+    await git(repo, "update-ref", "refs/heads/kept", commit);
+    const url = "https://SYNTHETIC_PRIVATE_USER:SYNTHETIC_PRIVATE_TOKEN@example.invalid/source.git";
     await git(repo, "config", "--rename-section", `remote.${pathToFileURL(origin).href}`, `remote.${url}`);
     const { remote } = target({ GIT_ALLOW_PROTOCOL: "file" }, "one-shot");
-    const failure = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() })
-      .then(() => null, (error: Error) => error);
-    // The message keeps the stable code. Neither the cause nor the run's cause
-    // shows the remote's URL, its credential or a setting's value.
-    expect(failure?.message).toBe("remote_workspace_archive_unsupported_git_setting");
-    expect((failure?.cause as Error | undefined)?.message).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
-    expect(remoteWorkspaceFailureCause(failure)).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid|blob:none/);
+    const captured = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: workspace, operationId: randomUUID() });
+    try {
+      const restoredRoot = path.join(scratch, "restored-without-url"), restored = path.join(restoredRoot, "work", "fork");
+      await restoreRemoteWorkspaceDirectory({ target: remote, remoteCwd: restoredRoot, archivePath: captured.archivePath,
+        manifestDigest: captured.manifestDigest, restorationIdentity: "e".repeat(64) });
+      expect((await git(restored, "rev-parse", "kept")).stdout.trim()).toBe(commit);
+      expect(await fs.readFile(path.join(restored, ".git", "config"), "utf8")).not.toMatch(/SYNTHETIC_PRIVATE|example\.invalid/);
+      expect((await fs.readFile(captured.archivePath)).includes("SYNTHETIC_PRIVATE")).toBe(false);
+    } finally { await captured.cleanup(); }
   });
 
   it("identifies a timed-out preparation without exposing transport output or retrying it", async () => {

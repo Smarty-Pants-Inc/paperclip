@@ -1,3 +1,4 @@
+import { isFloat } from "@/float/float";
 import type { AskUserQuestionsInteraction } from "@/lib/issue-thread-interactions";
 import type { PaperclipQuestionResponse, PaperclipQuestionSet } from "@paperclipai/adapter-utils";
 
@@ -16,7 +17,9 @@ export function questionSetForInteraction(
         (option) => option.freeText === true,
       );
       if (question.selectionMode === "single" && freeText && question.options.length === 1) {
-        return { id: question.id, prompt: question.prompt, helpText: question.helpText ?? undefined,
+        // Float draws no option here, so what the option says stands with the question.
+        const help = isFloat() ? [question.helpText, freeText.label, freeText.description].filter((text) => text?.trim() && text.trim() !== question.prompt.trim()).join("\n\n") : question.helpText;
+        return { id: question.id, prompt: question.prompt, helpText: help || undefined,
           required: question.required === true, answerMode: "text" as const };
       }
       return {
@@ -34,6 +37,7 @@ export function questionSetForInteraction(
             id: option.id,
             label: option.label,
             ...(option.description ? { description: option.description } : {}),
+            ...(isFloat() && option.recommended ? { recommended: true } : {}), // Float shows the suggested one
           })),
         ...(freeText
           ? {

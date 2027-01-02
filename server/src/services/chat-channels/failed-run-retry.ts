@@ -1,6 +1,7 @@
 import { hasCommittedNativeControllerContainment } from "../native-runtime/native-failed-run-owner-release.js";
 import { nativeEffectiveTerminal } from "../native-runtime/native-accepted-outcome.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
+import { resultBesidesStartStop } from "../person-stop-result.js";
 import { notifyDeferredExecutionWork, notifyTaskRetrySettlement } from "../deferred-execution-notifications.js";
 import { notifyNativeResponsePresentation } from "../native-response-presentation-notifications.js";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
@@ -317,7 +318,9 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false &&
       Object.keys(recovery).every(key => ["kind", "providerWorkStarted"].includes(key)) &&
       run.resultJson?.stopReason === "adapter_failed" &&
-      Object.keys(run.resultJson).every(key => ["executionRecovery", ...(workspaceValidation ? ["workspaceValidation"] : []), "stopReason",
+      // Fork: a message that the Stop gave back to its writer is not sent again.
+      !(run.resultJson.personStop as { returned?: unknown[] } | undefined)?.returned?.length &&
+      Object.keys(resultBesidesStartStop(run.resultJson)).every(key => ["executionRecovery", ...(workspaceValidation ? ["workspaceValidation"] : []), "stopReason",
         "effectiveTimeoutSec", "timeoutConfigured", "timeoutFired", "timeoutSource", "failureCause"].includes(key));
     const diagnostic = failedRetry ? retryDiagnostic : workspacePreparation ? run.error : "reviewed_chat_execution_binding_not_authorized";
     const dispatchOnlyProfile = failedRetry || workspacePreparation;

@@ -1,14 +1,15 @@
 import { writeSetupFailure } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
-import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
+import { ensureModelSelectionFailureNotice, isModelSelectionFailureCode } from "../model-selection-failure.js";
 import { preserveAcceptedRunUsageProjectionSql, runUsageAccountingFields } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { NativeProviderStateIncompatibleError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD,
   PRE_DISPATCH_TASK_WAIT_KEY, failureCauseFromAdapterResult, failureCauseFromError,
-  isNativePreDispatchTransientFailure, isPreDispatchTaskWaitGateErrorCode } from "./run-failure-cause.js";
+  isDatabaseFailureBeforeRuntimeSelection, isNativePreDispatchTransientFailure, isPreDispatchTaskWaitGateErrorCode } from "./run-failure-cause.js";
+import { stoppedFailedStart } from "../person-stop-result.js";
 import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
 import {
@@ -57,7 +58,8 @@ import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { announceRunReply, settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
-import { materializeCommittedSteeredChatReplies } from "../native-runtime/native-run-finalizer.js";
+import { materializeCommittedSteeredChatReplies, repairCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
+import { savedAcrossCompanyStop } from "../native-runtime/preserved-native-result-finalization.js";
 import { acknowledgedSteering } from "../native-runtime/native-steered-chat-replies.js";
 import { retryNativeChatReviewPresentation } from "../native-runtime/native-chat-review-presentation.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
@@ -67,7 +69,7 @@ import { measureRunTransaction } from "../execution-transaction-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "../native-runtime/native-turn-start-refusal.js";
-import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
+import { ANTIGRAVITY_MODEL_NOT_GEMINI, PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
@@ -106,6 +108,7 @@ import {
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType, shouldResetTaskSessionForWake } from "./run-state.js";
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
+import { onlyAfterUnfinishedRun } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
@@ -117,7 +120,7 @@ import { isSecretProviderClientError } from "../../secrets/types.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
 import { hasRecordedUserStopRequest, recordedUserStopRequestSql } from "../acknowledged-native-stop.js";
-import { isGovernancePauseStop } from "../governance-pause-stop.js";
+import { isGovernancePauseStop, isCompanyEmergencyStop } from "../governance-pause-stop.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
@@ -153,8 +156,10 @@ import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagno
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
-import { readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
+import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, waitingTurnPresentsAnswer } from "../native-runtime/native-governance.js";
+import { hasYieldedSemanticResult, readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
+import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
+import { nativeRunTurnStopRequested } from "../native-runtime/status-decision-committer.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
 import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
@@ -416,8 +421,9 @@ function nonRetryablePreflightFailureCode(error: unknown): string | null {
   const gitAuthCode = findGitAuthenticationFailureCode(error);
   if (gitAuthCode) return gitAuthCode;
   return mapErrorInCauseChain(error, (cause) => {
-    if (cause instanceof PaperclipRunnerProviderProfileError && cause.code === ANTIGRAVITY_SWARM_UNAVAILABLE) {
-      return ANTIGRAVITY_SWARM_UNAVAILABLE;
+    if (cause instanceof PaperclipRunnerProviderProfileError &&
+        (cause.code === ANTIGRAVITY_SWARM_UNAVAILABLE || cause.code === ANTIGRAVITY_MODEL_NOT_GEMINI)) {
+      return cause.code;
     }
     if (cause instanceof ChatControlRecoveryUnresolvedError) {
       return CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
@@ -750,6 +756,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     failedProcessRunCancellations,
     pluginWorkerManager,
   } = dependencies;
+
+  // Pi can refuse during setup; Antigravity checks the effective model later, at runtime selection.
+  // The terminal failure is durable. A missed notice can be repaired without replaying the turn.
+  async function settleModelSelectionFailure(run: Run) {
+    await ensureModelSelectionFailureNotice(db, run, issuesSvc.addComment)
+      .catch((err) => logger.warn({ err, runId: run.id }, "Model selection notice deferred to recovery"));
+    await settleConversationTurn(db, run);
+  }
 
   // Both terminal paths persist server-prepared authority, never adapter-supplied
   // receipts. Completion also publishes legacy session state; a throw cannot do
@@ -1263,7 +1277,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
-      try {
+      // Fork: this run's chosen answer is the closing message of a turn that ended waiting.
+      let waitingAnswerChosen = false;
+      // A late live save must use the same locked reply and receipt as recovery,
+      // never publish separately or bypass a cancellation or handoff.
+      if (issueId && livenessRun.runtimeMode === "native" && adapterResult.nativeFinalization?.terminal.runTerminalState === "succeeded"
+        && (isCompanyEmergencyStop(livenessRun) || savedAcrossCompanyStop(livenessRun))) {
+        await repairCommittedNativeChatResponse(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id });
+      } else try {
         let finalAgentMessage =
           await measureRunPhase("response.resolve", () => findLatestCompletedFinalAgentMessage(
             livenessRun.id,
@@ -1301,6 +1322,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
             ))
           : null;
+        // Fork: a turn that a person stopped or paused keeps today's rule.
+        const waitingTurnFinished = Boolean(issueId) && !isConversation(issueContext) && !externalChatPresentationContext && livenessRun.status === "succeeded"
+          && !nativeRunTurnStopRequested(livenessRun.resultJson) && hasYieldedSemanticResult(responseResultJson ?? {})
+          && await measureRunPhase("response.resolve", () => waitingTurnPresentsAnswer({
+            db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
+            agentId: livenessRun.agentId,
+            finalizationPhase: persistedResultJson?.finalizationPhase,
+            finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
+          }));
         const resolved = resolveHeartbeatRunResponse({
           resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
@@ -1318,12 +1348,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               finalizationPhase: persistedResultJson?.finalizationPhase,
               finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
             })),
+          waitingTurnFinished,
+          finalTextAsSaved: waitingTurnFinished && finalAgentMessage && mayContainInventedHostLink(finalAgentMessage.text)
+            ? relativizeInventedHostLinks(finalAgentMessage.text, { companyPrefix: issueRef?.identifier?.split("-")[0] ?? null, ownOrigin: instancePublicOrigin() }) : null,
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
             && (chatProseBesideCardEnabled() || finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD ||
               (Boolean(finalAgentMessage) && Boolean(issueId) && await finalFollowsOwnCard(db, { companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id, finalSeq: finalAgentMessage!.seq }))),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
-          runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
+          runComments: issueId && (existingRunComment || waitingTurnFinished) && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
               clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
               eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
@@ -1343,6 +1376,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             externalChatPresentationAuthorization ===
               CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         });
+        waitingAnswerChosen = waitingTurnFinished && resolved.decision.chosenSource === "final_agent_message";
         let presentationDecision = resolved.decision;
         // Prose written before the card is shown beside it and is no reply: no completion report, no decision comment.
         const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
@@ -1572,6 +1606,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         livenessRun,
         agent,
         resolvedPresentationDecision,
+        waitingAnswerChosen,
       );
       const conversationSettled = await settleConversationTurn(db, livenessRun, { cardWaitNotice: true });
       // The next run may be admitted as soon as the issue is released: save the
@@ -1675,6 +1710,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         await publishDeferredRunStatus(broadcastRun, autoRetryScheduled);
       }
     }
+  }
+
+  /** Fork: a person's Stop on the failed start ended its next try (person-stop-result.ts). Read after the decision about that try. */
+  async function stoppedByPerson(runId: string) {
+    return stoppedFailedStart(await getRun(runId).catch(() => null));
   }
 
   async function publishDeferredRunStatus(
@@ -2359,7 +2399,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         secretValues: readFailureReportSecrets(), predecessorRetirementRetry: decision });
       predecessorRetirementReportRun = null;
     };
-    const settleAgent = () => finalizeAgentStatus(agent.id, "failed", message, {
+    const settleAgent = async () => finalizeAgentStatus(agent.id, "failed", message, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
@@ -2367,7 +2407,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
         runnerRevisionWaitOutcome === "scheduled" ||
-        runtimeUpdateWaitScheduled,
+        runtimeUpdateWaitScheduled || await stoppedByPerson(run.id),
     });
     try {
       await setWakeupStatus(run.wakeupRequestId, "failed", {
@@ -2384,6 +2424,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         });
         const livenessRun =
           (await measureRunPhase("completion.liveness", () => classifyAndPersistRunLiveness(failedRun))) ?? failedRun;
+        if (isModelSelectionFailureCode(livenessRun.errorCode)) {
+          await settleModelSelectionFailure(livenessRun);
+        }
         try {
           await completeSkillTestRunForHeartbeatOutcome({
             run: livenessRun,
@@ -2546,7 +2589,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           const sessionUntouched = unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
-            && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false));
+            && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false))
+            // Fork: nobody asked for the new conversation, and this start opened none. The next start may still go back to the last saved turn.
+            || Boolean(taskKey && !goalCheckpointSession.current && onlyAfterUnfinishedRun(parseObject(livenessRun.contextSnapshot))
+              && !openedNativeSession(livenessRun, agent));
           // A native run that opened a session keeps that session for the task even when it fails, as completeRun
           // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
           // restored, a provider side effect awaits reconciliation, cleanup is quarantined, or an exact resume was
@@ -3057,12 +3103,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).issueId,
       );
       if (setupFailureIssueId) {
-        if (livenessRun.errorCode === PI_MODEL_PROVIDER_REQUIRED) {
-          // The terminal failure is durable authority to park the turn. Notice
-          // publication is repairable and must never prevent settle/release.
-          await ensurePiModelSelectionFailureNotice(db, livenessRun, issuesSvc.addComment)
-            .catch((noticeError) => logger.warn({ err: noticeError, runId }, "Pi selection notice deferred to recovery"));
-          await settleConversationTurn(db, livenessRun);
+        if (isModelSelectionFailureCode(livenessRun.errorCode)) {
+          await settleModelSelectionFailure(livenessRun);
         }
         await completeSkillTestRunForHeartbeatOutcome({
           run: livenessRun,
@@ -3105,11 +3147,27 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             })
             : null;
           setupRetryScheduled = retry?.outcome === "scheduled";
-          if (!setupRetryScheduled) {
+          // Fork: a Stop that ended the retry leaves the files as they are; the person's own Retry puts them back.
+          const stopped = retry?.outcome === "not_scheduled" && "errorCode" in retry && retry.errorCode === "person_stopped";
+          if (!setupRetryScheduled && !stopped) {
             await escalateRemoteWorkspaceRestoreFailure(db, livenessRun).catch((escalationError) => {
               logger.error({ err: escalationError, runId: livenessRun.id }, "failed to record a recovery action for a remote workspace restore failure");
             });
           }
+        } else if (isDatabaseFailureBeforeRuntimeSelection(livenessRun)
+          && !providerDispatchStarted && nativeDispatchMayHaveStarted === false && !signal.aborted) {
+          // Retry the untouched input in the bounded preparation lane, unless a
+          // new message won the issue lock. Keep an answer a resolved continuation.
+          const retry = await scheduleBoundedRetryForRun(livenessRun, failedAgent, {
+            retryReason: INTERRUPTED_PREPARATION_RETRY_REASON,
+            latestRunSeenId: livenessRun.id,
+            ...(isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot)
+              ? { wakeReason: readNonEmptyString(livenessRun.contextSnapshot?.wakeReason) ?? undefined } : {}),
+          }).catch(error => {
+            logger.warn({ err: error, runId }, "failed to retry a database failure before runtime selection");
+            return null;
+          });
+          setupRetryScheduled = retry?.outcome === "scheduled";
         } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED) {
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
@@ -3192,7 +3250,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled,
+        // Fork: nor is a start whose next try a person stopped.
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled || await stoppedByPerson(runId),
       }).catch(() => undefined);
     }
     } finally {

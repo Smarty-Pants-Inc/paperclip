@@ -19,7 +19,7 @@ import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAt
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
-  WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
+  COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES, WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
 
 const SCHEMA = "paperclip.workspace-snapshot.v1";
 const KEY_SCHEMA = "paperclip.workspace-snapshot-key.v1";
@@ -165,7 +165,8 @@ export async function findUnchangedWorkspaceSnapshot(input: {
   db: Db; storage: StorageService; snapshot: SnapshotRow; manifestDigest: string; archiveSha256: string; archiveBytes: number;
   timing?: WorkspaceSnapshotStorageTiming;
 }): Promise<WorkspaceSnapshotRef | null> {
-  return withRequestStats(input.timing, async () => {
+  // A background copy-back has no run's storage scope. Without its own wait it would fail at once in an outage.
+  return withRequestStats(input.timing, () => waitOutStorageOutages(() => storageOutageWaitFor("saving the workspace", async () => {
     const { snapshot } = input;
     if (!snapshot.parentSnapshotId || snapshot.status !== "pending" || snapshot.objectKey !== null
       || snapshot.sha256 !== null || snapshot.byteSize !== null || snapshot.key !== null || snapshot.manifestDigest !== null
@@ -183,7 +184,7 @@ export async function findUnchangedWorkspaceSnapshot(input: {
     if (key.plaintextSha256 !== input.archiveSha256 || key.plaintextBytes !== input.archiveBytes) return null;
     const head = await input.storage.headObject(ref.companyId, ref.objectKey);
     return head.exists && head.contentLength === ref.byteSize ? ref : null;
-  });
+  })));
 }
 
 export async function recoverWorkspaceSnapshotUpload(input: {
@@ -381,6 +382,11 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     // bytes, on a worker thread so the server's thread stays free. An unchanged
     // file identity across that read replaces the separate digest pass.
     const before = await lstat(input.archivePath);
+    // The archive itself says its format and its expanded size. A compressed one past the limit is refused before
+    // it is encrypted or anything is sent. The identity check below covers this read too.
+    const archive = await inspectWorkspaceArchiveFile(input.archivePath);
+    const compressed = archive.format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT;
+    if (compressed && archive.expandedBytes > COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES) failure("expanded_too_large");
     const sealed = await timedStep(input.timing, "encryptMs", "storage.snapshot.encrypt", () => encryptFileOffThread({
       source: input.archivePath, target: encrypted, prefix: Buffer.concat([MAGIC, iv]), key: dataKey, iv, aad: aad(identity),
     }, input.signal));
@@ -399,9 +405,8 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     if (input.timing) input.timing.bytes = content.byteSize;
     const attempt: UploadAttempt = { objectKey: `${identity.companyId}/workspace-snapshots/${identity.workspaceId}/${identity.id}/${randomUUID()}.pcws`,
       ...content, key: material, manifestDigest: input.manifestDigest,
-      // The archive itself says its format. Publishing the attempt records it on the row.
-      ...((await inspectWorkspaceArchiveFile(input.archivePath)).format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT
-        ? { format: COMPRESSED_WORKSPACE_ARCHIVE_FORMAT } : {}) };
+      // Publishing the attempt records the archive's format on the row.
+      ...(compressed ? { format: COMPRESSED_WORKSPACE_ARCHIVE_FORMAT } : {}) };
     // Recheck after encryption, then bind admission to the unchanged ledger.
     // Remote I/O stays outside the row lock. An older upload completing after
     // this check can still win the pending-to-uploaded publication below.

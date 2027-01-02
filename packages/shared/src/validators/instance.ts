@@ -54,6 +54,13 @@ export function readSavedModelAfterRefusal(raw: unknown): Record<string, z.infer
     return list.success ? [[companyId, list.data]] : [];
   }));
 }
+const modelSlotCount = z.number().int().nonnegative();
+export const patchRunSlotsByModelSchema = z.object({
+  claude: modelSlotCount.nullable().optional(),
+  claudeHelpers: modelSlotCount.nullable().optional(),
+  gpt: modelSlotCount.nullable().optional(),
+  gptHelpers: modelSlotCount.nullable().optional(),
+}).strict();
 
 export const instanceGeneralSettingsSchema = z.object({
   censorUsernameInLogs: z.boolean().default(false),
@@ -66,6 +73,14 @@ export const instanceGeneralSettingsSchema = z.object({
   executionMode: z.enum(["kubernetes", "any"]).optional(),
   // Fork: "Show reasoning" for a person who has not chosen. Absent = Inline.
   reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
+  // Null is a patch instruction to remove a key, never a stored limit. This reads what is stored: a limit that
+  // only a newer version knows is skipped, and a damaged one drops the limits, never the other settings.
+  runSlotsByModel: z.object({
+    claude: modelSlotCount.optional(),
+    claudeHelpers: modelSlotCount.optional(),
+    gpt: modelSlotCount.optional(),
+    gptHelpers: modelSlotCount.optional(),
+  }).optional().catch(undefined),
   // Kill switch for links between a person's primary agents in two companies. On: every link on this server
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.
@@ -80,6 +95,7 @@ export const instanceGeneralSettingsSchema = z.object({
 export const patchInstanceGeneralSettingsSchema = z
   .object(shapeWithoutDefaults(instanceGeneralSettingsSchema.shape))
   .partial()
+  .extend({ runSlotsByModel: patchRunSlotsByModelSchema.optional() })
   .strict();
 
 export const instanceExperimentalSettingsSchema = z.object({
@@ -134,6 +150,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableStatusCards: z.boolean().default(false),
   enableResponsibilities: z.boolean().default(false),
   enableRecords: z.boolean().default(false),
+  enableSmarts: z.boolean().default(false),
   enableDecisions: z.boolean().default(false),
   enableFastResponses: z.boolean().default(false),
   enableDecisionPrioritization: z.boolean().default(false),
@@ -220,7 +237,9 @@ export const startTaskDrainRequestSchema = z.object({
 export type InstanceGeneralSettings = z.infer<typeof instanceGeneralSettingsSchema>;
 // The patch schema removes each default so an absent key stays absent. Declare
 // the type from the full settings type, so every field keeps its precise type.
-export type PatchInstanceGeneralSettings = Partial<InstanceGeneralSettings>;
+export type PatchInstanceGeneralSettings = Partial<Omit<InstanceGeneralSettings, "runSlotsByModel">> & {
+  runSlotsByModel?: z.infer<typeof patchRunSlotsByModelSchema>;
+};
 export type InstanceExperimentalSettings = z.infer<typeof instanceExperimentalSettingsSchema>;
 export type PatchInstanceExperimentalSettings = Partial<
   Omit<

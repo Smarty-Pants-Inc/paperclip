@@ -296,7 +296,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
         } finally {
           select.mockRestore();
         }
-        return { kind: "skipped" };
+        return { kind: "skipped", reason: "test_read_only" };
       });
     } finally {
       blocker.mockRestore();
@@ -317,7 +317,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       const { blocker } = await recovery.readBlocker({ commentId: null });
       if (leaseHeld) expect(blocker).toMatchObject({ cause: "execution_owner_active", runId, recoveryActionId: null });
       else expect(blocker).toBeNull();
-      return { kind: "skipped" };
+      return { kind: "skipped", reason: "test_read_only" };
     });
     expect(queries.filter(query => query.includes('from "issue_recovery_actions"'))).toEqual([
       expect.stringMatching(/^select "id" from "issue_recovery_actions" where .*"company_id".*"source_issue_id".* limit /),
@@ -346,7 +346,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
         await writer.execute(sql`set local lock_timeout = '250ms'`);
         await writeAction(writer as unknown as Db);
       })).rejects.toMatchObject({ cause: { code: "55P03" } });
-      return { kind: "skipped" };
+      return { kind: "skipped", reason: "test_read_only" };
     });
 
     await writeAction(db);
@@ -354,7 +354,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       await expect(recovery.readBlocker({ commentId: null })).resolves.toMatchObject({
         blocker: { recoveryActionId: action.id, cause: action.cause },
       });
-      return { kind: "skipped" };
+      return { kind: "skipped", reason: "test_read_only" };
     });
   });
 
@@ -435,7 +435,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
         .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
       await expect(lockIssue()).resolves.toMatchObject({ conversationAgentId: agentId });
       await expect(recovery.readBlocker(input)).resolves.toEqual({ verifiedReset: true, blocker: null });
-      return { kind: "skipped" };
+      return { kind: "skipped", reason: "test_read_only" };
     });
   });
 
@@ -450,7 +450,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       expect(await lockIssue()).toMatchObject({ id: issueId, companyId });
       await expect(db.execute(sql`select id from issues where id = ${issueId} for update nowait`))
         .rejects.toMatchObject({ cause: { code: "55P03" } });
-      return { kind: "skipped" };
+      return { kind: "skipped", reason: "test_read_only" };
     });
   });
 

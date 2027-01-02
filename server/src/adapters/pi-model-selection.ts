@@ -226,6 +226,26 @@ export async function piChatCatalogModels(environmentId: string) {
   return models.size ? [...models].map(([id, levels]) => ({ id: `paperclip/${id}`, label: id, levels })) : null;
 }
 
+type ChosenAiConnection = Awaited<ReturnType<ReturnType<typeof aiConnectionService>["select"]>>;
+
+/** Where a chosen connection lists its models; none unless it is a gateway or a local endpoint. */
+function piGatewayRoute(service: ReturnType<typeof aiConnectionService>, selection: ChosenAiConnection) {
+  const route = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai).data?.routing;
+  if (!route || !["gateway", "local"].includes(route.kind)) return;
+  const headers = async (): Promise<Record<string, string>> => {
+    if (route.auth === "none") return {};
+    const credential = await service.runtimeCredential(selection);
+    return route.auth === "api_key" ? { "x-api-key": credential } : { Authorization: `Bearer ${credential}` };
+  };
+  return { url: aiRoutingBaseUrl(route, "pi_rpc"), connectionId: selection.connection.id, headers, protocol: route.protocol };
+}
+
+// Strip only the managed provider prefix. A namespaced gateway ID retains
+// all subsequent slashes (for example paperclip/qwen/qwen3 -> qwen/qwen3).
+const piGatewayModelId = (model: string) => model.startsWith("paperclip/") ? model.slice("paperclip/".length) : model;
+
+const notOfferedByGateway = (model: string) => `Pi cannot use model ${JSON.stringify(model)}: not offered by the gateway`;
+
 async function getPiGatewaySelection(
   db: Db,
   agent: PiSelectionAgent,
@@ -248,14 +268,34 @@ async function getPiGatewaySelection(
     allowLegacyValidation: true,
   }).catch(() => null);
   if (!selection) return; // Existing connection validation owns access/config errors.
-  const route = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai).data?.routing;
-  if (!route || !["gateway", "local"].includes(route.kind)) return;
-  const headers = async (): Promise<Record<string, string>> => {
-    if (route.auth === "none") return {};
-    const credential = await service.runtimeCredential(selection);
-    return route.auth === "api_key" ? { "x-api-key": credential } : { Authorization: `Bearer ${credential}` };
-  };
-  return { config, model: config.model, url: aiRoutingBaseUrl(route, "pi_rpc"), connectionId: selection.connection.id, headers, protocol: route.protocol };
+  const route = piGatewayRoute(service, selection);
+  return route && { config, model: config.model, ...route };
+}
+
+/** How many of a connection's models a refused hire is told. */
+const LISTED_GATEWAY_MODELS = 20;
+
+/** A hire or create: the catalog check of a model edit, against the connection already chosen for the new agent. That
+ * connection may not be installed for the agent yet, so choosing it again would fail and skip the check. The refusal
+ * names what the connection serves, in the form a hire must send. */
+export async function assertPiGatewayServesNewAgentModel(
+  db: Db,
+  agent: { adapterType: string; adapterConfig: unknown },
+  selection: ChosenAiConnection,
+): Promise<void> {
+  const config = parseObject(agent.adapterConfig);
+  const model = config.model;
+  if (agent.adapterType !== "paperclip_runner" || config.provider !== "pi_rpc" || typeof model !== "string" || !model) return;
+  const route = piGatewayRoute(aiConnectionService(db), selection);
+  if (!route) return;
+  const models = await listGatewayModels(route.url, route.headers, route.connectionId);
+  if (!models || models.has(piGatewayModelId(model))) return;
+  // The model sent under another prefix (anthropic/<id>) is named first, so the limit cannot cut it.
+  const sent = model.slice(model.indexOf("/") + 1);
+  const served = [...models].sort((a, b) => Number(b === sent) - Number(a === sent));
+  const more = served.length - LISTED_GATEWAY_MODELS;
+  const listed = served.slice(0, LISTED_GATEWAY_MODELS).map(id => `paperclip/${id}`).join(", ") || "none";
+  throw unprocessable(`${notOfferedByGateway(model)}. Models it offers: ${listed}${more > 0 ? ` and ${more} more` : ""}.`);
 }
 
 /** Start a refresh on chat open without holding up the response. */
@@ -289,12 +329,8 @@ export async function validatePiGatewayModelSelection(
   // A settings write keeps the bounded gateway preflight before persistence. An unknown gateway list allows the
   // model; the pinned levels below are local and are checked either way.
   const models = send ? peekGatewayModels(url, connectionId) : await listGatewayModels(url, headers, connectionId);
-  // Strip only the managed provider prefix. A namespaced gateway ID retains
-  // all subsequent slashes (for example paperclip/qwen/qwen3 -> qwen/qwen3).
-  const id = model.startsWith("paperclip/") ? model.slice("paperclip/".length) : model;
-  if (models && !models.has(id)) {
-    throw unprocessable(`Pi cannot use model ${JSON.stringify(model)}: not offered by the gateway`);
-  }
+  const id = piGatewayModelId(model);
+  if (models && !models.has(id)) throw unprocessable(notOfferedByGateway(model));
   const provider = protocol === "responses" ? "openai" : protocol === "messages" ? "anthropic" : null;
   if (!provider || !managedChat || !model.startsWith("paperclip/")) return;
   const environmentId = await managedChat.environmentId();

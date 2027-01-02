@@ -444,6 +444,8 @@ export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:"
 
 /** The private thread of one person's primary agent link half: its origin id is the half's id. */
 export const PRIMARY_AGENT_LINK_ORIGIN_KIND = "primary_agent_link" as const;
+/** Fork: a lead's small task about people's messages that reached no turn after a minute; its origin id is the lead's agent id. */
+export const PERSON_MESSAGE_ALARM_ORIGIN_KIND = "person_message_alarm";
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
   "routine_execution",
@@ -462,6 +464,7 @@ export const ISSUE_ORIGIN_KINDS = [
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   PRIMARY_AGENT_LINK_ORIGIN_KIND,
+  PERSON_MESSAGE_ALARM_ORIGIN_KIND,
 ] as const;
 export type BuiltInIssueOriginKind = (typeof ISSUE_ORIGIN_KINDS)[number];
 export type PluginIssueOriginKind = `plugin:${string}`;
@@ -828,7 +831,7 @@ export type EnvironmentCustomImageSetupConnectionType =
 export const ROUTINE_STATUSES = ["active", "paused", "archived"] as const;
 export type RoutineStatus = (typeof ROUTINE_STATUSES)[number];
 
-export const ROUTINE_CONCURRENCY_POLICIES = ["coalesce_if_active", "always_enqueue", "skip_if_active"] as const;
+export const ROUTINE_CONCURRENCY_POLICIES = ["coalesce_if_active", "always_enqueue", "skip_if_active", "join_waiting"] as const;
 export type RoutineConcurrencyPolicy = (typeof ROUTINE_CONCURRENCY_POLICIES)[number];
 
 export const ROUTINE_CATCH_UP_POLICIES = ["skip_missed", "enqueue_missed_with_cap"] as const;
@@ -878,6 +881,24 @@ export type PauseReason = (typeof PAUSE_REASONS)[number];
 export const AI_BILLING_POLICIES = ["allow_paid", "subscription_only"] as const;
 export type AiBillingPolicy = (typeof AI_BILLING_POLICIES)[number];
 export const AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE = "ai_billing_policy_subscription_only" as const;
+
+/**
+ * A company's policy for an agent's binding of a company secret it already
+ * holds onto itself or one of its reports: `automatic` applies it in the same
+ * request, `approval` waits for a person. Only company admins read or change it.
+ */
+export const AGENT_SECRET_BINDING_POLICY_MODES = ["automatic", "approval"] as const;
+export type AgentSecretBindingPolicyMode = (typeof AGENT_SECRET_BINDING_POLICY_MODES)[number];
+export const DEFAULT_AGENT_SECRET_BINDING_POLICY_MODE: AgentSecretBindingPolicyMode = "automatic";
+/**
+ * How a company admin sorts a company secret, once: every company secret starts
+ * unsorted, and its bindings wait for a person until it is sorted, when it is
+ * made or later. `fine_for_agents` lets the policy apply its bindings as for
+ * any other secret; `client_data` marks it as holding a client's or another
+ * party's data, so its bindings always wait for a person.
+ */
+export const AGENT_SECRET_SORT_CHOICES = ["fine_for_agents", "client_data"] as const;
+export type AgentSecretSortChoice = (typeof AGENT_SECRET_SORT_CHOICES)[number];
 
 export const PROJECT_COLORS = [
   "#6366f1", // indigo
@@ -1276,6 +1297,7 @@ export const PERMISSION_KEYS = [
   // Fork: read (never change) another person's Mine inbox. Granted as data, never by default; only a
   // board user grants it. Unscoped (every member) or exactly { userId }; see inbox-read-grant-scope.ts.
   "inbox:read",
+  "run_slots:manage",
   "users:invite",
   "users:manage_permissions",
   "tasks:assign",

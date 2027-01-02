@@ -91,6 +91,9 @@ function StalledDependencyRow({ entry, child, readError, isFetching, refetch }: 
       {retry.takingLonger ? (
         <span role="status" className="basis-full text-xs text-muted-foreground">Taking longer than usual…</span>
       ) : null}
+      {canRetry && child?.interruption?.retryConversation && (!retry.optimistic || retry.takingLonger) && (
+        <span className="basis-full text-sm" data-testid="retry-conversation">{child.interruption.retryConversation.message}</span>
+      )}
       {canRetry || failed || retry.takingLonger ? (
         <Button
           size="sm"

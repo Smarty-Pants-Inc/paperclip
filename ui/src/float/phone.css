@@ -1,0 +1,379 @@
+/* Float's frame on a phone: the bar at the bottom, the panel behind its round button, the button on top and the window it
+   opens. How the sidebar's own rows look inside that window is in the theme pack. */
+[data-ui-float] {
+  --float-phone-x: 16px;
+  --float-phone-top: 12px;
+  --float-phone-round: 44px;
+  --float-veil: color-mix(in oklab, var(--foreground) 16%, transparent);
+}
+.dark[data-ui-float] { --float-veil: oklch(0 0 0 / 0.4); }
+
+@media (width < 48rem) {
+  /* Everything in the app that keeps clear of the bar asks for these. A home indicator at the bottom fits under the bar. */
+  html:root[data-ui-float] {
+    --mobile-nav-height: 62px;
+    --mobile-nav-bottom: max(21px, calc(var(--sz-safe-bottom) - 13px));
+    --tc-composer-visible-nav-offset: calc(var(--mobile-nav-height) + var(--mobile-nav-bottom) + 4px);
+    --mobile-nav-overlay-bottom: calc(var(--mobile-nav-height) + var(--mobile-nav-bottom) + 12px);
+    --selection-bar-bottom: var(--mobile-nav-overlay-bottom);
+    --sz-calc-14: calc(var(--mobile-nav-height) + var(--mobile-nav-bottom) + 28px);
+  }
+}
+
+.fl-phone,
+.fl-top,
+.fl-top-room,
+.fl-head-phone {
+  color: var(--float-fg);
+  font: 400 16px/22px var(--float-font);
+  letter-spacing: normal;
+}
+.fl-press {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+/* What lies on a card has the card's letters. */
+.fl-bar-row,
+.fl-more,
+.fl-mini,
+.fl-where,
+.fl-top-tools { --foreground: var(--card-foreground); --float-fg: var(--card-foreground); color: var(--card-foreground); }
+/* As tall as the smallest letters are drawn (useBigLetters). */
+.fl-letter { position: absolute; visibility: hidden; font: 400 11px/1 var(--float-font); }
+.fl-letter::before { content: "M"; }
+.fl-press:focus-visible { outline: 2px solid var(--float-ring); outline-offset: -2px; }
+.fl-badge {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--float-r-full);
+  background: var(--float-primary);
+  color: var(--float-primary-fg);
+  font: 600 11px/1.6364 var(--float-font);
+  font-style: normal;
+}
+
+/* The bar */
+.fl-bar-row {
+  position: fixed;
+  z-index: 30;
+  right: var(--float-phone-x);
+  bottom: var(--mobile-nav-bottom);
+  left: var(--float-phone-x);
+  display: flex;
+  gap: 8px;
+  max-width: 560px;
+  margin-inline: auto;
+  touch-action: none;
+  transition: transform var(--float-med) var(--float-ease), visibility 0s;
+}
+.fl-bar-row[data-tucked] { visibility: hidden; transform: translateY(calc(100% + var(--mobile-nav-bottom) + 16px)); transition: transform var(--float-med) var(--float-ease), visibility 0s var(--float-med); }
+.fl-bar-big { display: flex; flex: 1; box-sizing: border-box; min-width: 0; height: 62px; padding: 4px; border-radius: var(--float-r-full); }
+.fl-bar-big .fl-press {
+  position: relative;
+  display: grid;
+  flex: 1 1 0;
+  place-items: center;
+  align-content: center;
+  gap: 1px;
+  min-width: 0;
+  height: 54px;
+  border-radius: var(--float-r-full);
+  font: 500 11px/1.1818 var(--float-font);
+  touch-action: none;
+}
+.fl-bar-big .fl-press[aria-current] { background: var(--float-selected); font-weight: 600; }
+.fl-bar-big .fl-badge { position: absolute; top: 2px; left: calc(50% + 5px); }
+.fl-place-icon { display: grid; place-items: center; width: 28px; height: 28px; }
+.fl-place-icon > svg { width: 24px; height: 24px; }
+.fl-place-icon > [data-slot="agent-avatar"] { width: 28px; height: 28px; }
+.fl-place-icon > .fl-bone { width: 26px; height: 26px; border-radius: 50%; }
+.fl-place-name { box-sizing: border-box; max-width: 100%; padding: 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fl-bar-round { position: relative; display: grid; flex: none; place-items: center; width: 58px; height: 62px; border-radius: var(--float-r-full); }
+.fl-bar-round .fl-badge { position: absolute; top: 2px; left: calc(50% + 5px); }
+.fl-press.fl-glass { background: var(--float-glass); }
+@media (prefers-reduced-transparency: reduce) { .fl-bar-big.fl-glass, .fl-press.fl-glass { background: var(--float-card); } }
+/* Letters too big for a name under an icon: the bar keeps the icons, and the panel has every name. */
+[data-letters="big"] .fl-bar-big .fl-place-name { display: none; }
+[data-letters="big"] .fl-badge { font-size: 0; }
+[data-letters="big"] .fl-tiles .fl-badge { height: auto; font-size: 11px; line-height: 1.2; }
+.fl-phone[data-open="edit"] .fl-bar-round { background: var(--float-primary); color: var(--float-primary-fg); }
+
+/* While it is being changed */
+.fl-spots { display: flex; flex-basis: 0; min-width: 0; }
+.fl-spot { position: relative; display: flex; flex: 1 1 0; min-width: 0; border-radius: var(--float-r-full); touch-action: none; }
+.fl-spots .fl-spot { cursor: grab; }
+.fl-spot[data-dragging] { z-index: 3; }
+.fl-spot[data-dragging] .fl-press { background: var(--float-card); box-shadow: var(--float-edge), var(--float-shadow-2); scale: 1.06; }
+.fl-spot .fl-press:disabled { cursor: default; }
+.fl-spot .fl-place-icon { transform: scale(0.9); }
+.fl-off,
+.fl-on { display: grid; place-items: center; box-sizing: border-box; width: 18px; height: 18px; border-radius: 50%; }
+.fl-off { position: absolute; top: 0; left: calc(50% - 25px); background: var(--float-fg); color: var(--float-bg); box-shadow: 0 0 0 2px var(--float-card); }
+.fl-on { background: var(--float-primary); color: var(--float-primary-fg); }
+
+/* What scrolls fades out before it reaches the bar. In a conversation the message field stands there. */
+.fl-phone-fade { position: fixed; z-index: 26; right: 0; bottom: 0; left: 0; height: calc(var(--mobile-nav-height) + var(--mobile-nav-bottom) + 37px); background: linear-gradient(transparent, var(--float-bg) 62%); pointer-events: none; }
+
+/* The panel behind the round button */
+.fl-phone-veil {
+  position: fixed;
+  z-index: 28;
+  inset: 0;
+  background: var(--float-veil);
+  cursor: default;
+  touch-action: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--float-fast), visibility 0s var(--float-fast);
+}
+.fl-phone:not([data-open="shut"]) .fl-phone-veil { opacity: 1; visibility: visible; transition: opacity var(--float-fast); }
+.fl-more {
+  position: fixed;
+  z-index: 29;
+  right: var(--float-phone-x);
+  bottom: calc(var(--mobile-nav-height) + var(--mobile-nav-bottom) + 8px);
+  left: var(--float-phone-x);
+  --fl-more-h: calc(100dvh - 170px - var(--sz-safe-top));
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  max-width: 560px;
+  max-height: var(--fl-more-h);
+  margin-inline: auto;
+  overflow: hidden;
+  outline: 0;
+  border-radius: 30px;
+  background: var(--float-card);
+  box-shadow: var(--float-edge), var(--float-shadow-2);
+  transform-origin: calc(100% - 28px) 100%;
+  touch-action: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(36px) scale(0.97);
+  transition: opacity var(--float-fast), transform var(--float-med) var(--float-ease-sheet), visibility 0s var(--float-fast);
+}
+.fl-more-list { min-height: 0; padding: 8px 12px 12px; overflow: auto; overscroll-behavior: contain; }
+.fl-more-list[data-scrolls="true"], .fl-more-error { touch-action: pan-y; }
+.fl-phone:not([data-open="shut"]) .fl-more { opacity: 1; visibility: visible; transform: none; transition: opacity var(--float-fast), transform var(--float-med) var(--float-ease-sheet); }
+.fl-more-grip { display: block; width: 36px; height: 5px; margin: 0 auto 10px; border-radius: 9px; background: var(--border); }
+.fl-more-say { margin: 0; padding: 0 6px 14px; color: var(--float-muted-fg); font: 400 15px/1.4 var(--float-font); }
+.fl-more-say b { display: block; color: var(--float-fg); font: 600 17px/1.353 var(--float-font); }
+.fl-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px 4px; padding: 2px 0 6px; }
+.fl-tiles .fl-press { position: relative; display: grid; justify-items: center; align-content: start; gap: 6px; min-height: 78px; border-radius: 16px; font: 500 12.5px/1.28 var(--float-font); text-align: center; }
+.fl-tiles .fl-place-icon { width: 54px; height: 54px; border-radius: 17px; background: var(--float-accent); color: var(--float-primary); transition: transform var(--float-fast); }
+.dark .fl-tiles .fl-place-icon,
+.fl-tiles [aria-current] .fl-place-icon { background: var(--float-selected); }
+.fl-tiles .fl-place-name { max-width: none; padding: 0; overflow: visible; }
+.fl-tiles .fl-press:active .fl-place-icon { transform: scale(0.94); }
+.fl-tiles .fl-badge, .fl-tiles .fl-on { position: absolute; top: -5px; left: calc(50% + 12px); }
+.fl-tiles .fl-on { box-shadow: 0 0 0 2px var(--float-card); }
+[data-letters="big"] .fl-tiles { grid-template-columns: minmax(0, 1fr); }
+[data-letters="big"] .fl-tiles .fl-press { grid-template-columns: 54px minmax(0, 1fr); align-items: center; justify-items: start; gap: 12px; min-height: 58px; text-align: left; overflow-wrap: anywhere; }
+/* On the sign, clear of the name beside it. */
+[data-letters="big"] .fl-tiles .fl-badge, [data-letters="big"] .fl-tiles .fl-on { right: calc(100% - 60px); left: auto; }
+/* With big letters the bar's places stand here by name, each with a grip to move it. */
+.fl-on-bar { padding: 0 0 12px; }
+.fl-on-bar .fl-spots { flex-direction: column; }
+.fl-on-bar .fl-spots .fl-spot { cursor: auto; }
+.fl-on-bar .fl-spot { flex: none; border-radius: 12px; touch-action: auto; }
+.fl-on-bar .fl-press { position: relative; display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; min-height: 48px; padding: 6px; border-radius: 12px; font: 400 17px/1.2942 var(--float-font); text-align: left; overflow-wrap: anywhere; }
+.fl-on-bar .fl-place-icon { flex: none; }
+.fl-on-bar .fl-place-name { flex: 1; min-width: 0; padding: 0; overflow: visible; white-space: normal; }
+.fl-on-bar .fl-off { top: calc(50% - 22px); left: 0; }
+.fl-grip { display: grid; flex: none; place-items: center; align-self: center; width: 44px; height: 44px; color: var(--float-muted-fg); cursor: grab; touch-action: none; }
+.fl-grip > svg { width: 20px; height: 20px; }
+/* The pins in the person's own order. The names only stand there, the grip moves them. */
+.fl-pin-row { position: relative; display: flex; align-items: center; gap: 12px; box-sizing: border-box; min-height: 48px; padding: 6px 44px 6px 6px; border-radius: 12px; font: 400 17px/1.2942 var(--float-font); }
+.fl-pin-row .fl-grip { right: 0; opacity: 1; }
+.fl-more h3 { margin: 0; padding: 10px 6px 4px; color: var(--float-muted-fg); font: 600 14px/1.2857 var(--float-font); letter-spacing: normal; }
+.fl-pins .fl-press { display: flex; align-items: center; gap: 12px; box-sizing: border-box; width: 100%; min-height: 48px; padding: 6px; border-radius: 12px; font: 400 17px/1.2942 var(--float-font); text-align: left; }
+.fl-pins .fl-press[aria-current] { background: var(--float-selected); font-weight: 600; }
+.fl-pins .fl-place-icon { flex: none; width: 22px; height: 22px; }
+.fl-pins .fl-place-icon > svg { width: 20px; height: 20px; }
+.fl-pins .fl-place-icon > [data-slot="agent-avatar"] { width: 22px; height: 22px; }
+/* Whole names, on as many lines as they need: two that begin alike must not look the same. */
+.fl-pins .fl-place-name { flex: 1; min-width: 0; padding: 0; overflow: visible; overflow-wrap: anywhere; white-space: normal; }
+.fl-more-change { display: flex; align-items: center; justify-content: center; gap: 8px; box-sizing: border-box; width: 100%; min-height: 46px; margin-top: 8px; padding: 2px 16px; border-radius: 23px; background: var(--float-muted); font-weight: 600; line-height: 1.25; }
+/* Under the list, not over it: both can always be seen. On a very low screen it scrolls by itself and leaves the list its half. */
+.fl-more-error { flex: none; box-sizing: border-box; max-height: max(var(--fl-more-h) / 2, var(--fl-more-h) - 130px); margin: 0; padding: 10px 18px 14px; overflow: auto; overscroll-behavior: contain; border-top: 1px solid var(--float-hairline); color: var(--float-problem-text); font: 400 14px/1.3572 var(--float-font); }
+
+/* While somebody reads back in a conversation only this stays. */
+.fl-mini {
+  position: fixed;
+  z-index: 27;
+  bottom: var(--mobile-nav-bottom);
+  left: 21px;
+  display: grid;
+  place-items: center;
+  width: 62px;
+  height: 62px;
+  border-radius: 50%;
+  background: var(--float-card);
+  box-shadow: inset 0 0 0 1px var(--float-glass-line), var(--float-shadow-2);
+  opacity: 0;
+  visibility: hidden;
+  transform: scale(0.7);
+  transition: transform var(--float-med) var(--float-ease), opacity var(--float-fast), visibility var(--float-med);
+}
+.fl-mini[data-shown] { opacity: 1; visibility: visible; transform: none; }
+.fl-mini > [data-slot="agent-avatar"] { width: 32px; height: 32px; }
+
+/* The bar gives way to the keyboard. */
+.paperclip-app-shell[data-keyboard-open="true"] .fl-phone { display: none; }
+
+/* The top. It floats over the page, which leaves room for it (.fl-top-room, or a Float page's own padding). */
+.fl-top-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; box-sizing: border-box; height: calc(var(--float-phone-top) + var(--float-phone-round)); padding: var(--float-phone-top) var(--float-phone-x) 0; }
+.fl-where { position: relative; display: flex; flex: 0 1 auto; align-items: center; gap: 8px; box-sizing: border-box; min-width: 0; height: var(--float-phone-round); padding: 0 14px 0 10px; border-radius: var(--float-r-full); }
+.fl-where-name { min-width: 0; overflow: hidden; font-weight: 600; line-height: 1.375; text-overflow: ellipsis; white-space: nowrap; }
+.fl-where[data-small] { justify-content: center; width: var(--float-phone-round); flex: none; padding: 0; }
+.fl-where-mark { flex: none; width: 22px; height: 22px; border-radius: 6px; font-size: 11px; }
+.fl-where .fl-badge { position: absolute; top: -5px; right: -5px; }
+.fl-where, .fl-top-tools { pointer-events: auto; }
+/* While a menu or a window has the page to itself, a press here only closes it, like anywhere else. */
+body[style*="pointer-events: none"] .fl-where,
+body[style*="pointer-events: none"] .fl-top-tools { pointer-events: none; }
+.fl-top-tools { display: flex; flex: none; align-items: center; gap: 8px; }
+.fl-top-tools[data-wide] { flex: 1; min-width: 0; }
+.fl-top-tools:empty { display: none; }
+.fl-top-room { padding: calc(var(--float-phone-top) + var(--float-phone-round) + 16px) var(--float-phone-x) 0; }
+.fl-top-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.fl-top-title h1 { display: flex; align-items: center; gap: 10px; min-width: 0; margin: 0; overflow-wrap: anywhere; font: 700 var(--float-title) var(--float-font); letter-spacing: var(--float-title-track); text-transform: none; }
+
+@media (width < 48rem) {
+  [data-ui-float] .coordinator-workspace[data-mobile] .app-breadcrumb {
+    top: var(--sz-safe-top);
+    height: calc(var(--float-phone-top) + var(--float-phone-round) + 12px);
+    margin-bottom: calc(-1 * (var(--float-phone-top) + var(--float-phone-round) + 12px));
+    background: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    pointer-events: none;
+  }
+  /* Words fade out before they reach what floats on top. */
+  [data-ui-float] .coordinator-workspace[data-mobile] .app-breadcrumb::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: calc(-1 * var(--sz-safe-top)) 0 auto;
+    height: calc(76px + var(--sz-safe-top));
+    background: linear-gradient(var(--float-bg) 45%, transparent);
+  }
+  /* A Float page leaves the room itself, whatever its own style sheet says about its top. */
+  [data-ui-float] .coordinator-workspace[data-mobile] .fl-page[class] { padding-block-start: var(--float-page-top); }
+  /* Where something of the page's own stands above it, such as a routine's buttons, that leaves the room in its place. */
+  [data-ui-float] .coordinator-workspace[data-mobile] [data-float-above]:first-child { margin-block-start: calc(var(--float-phone-top) + var(--float-phone-round)); }
+  [data-ui-float] .coordinator-workspace[data-mobile] :is([data-float-above] ~ .fl-page, [data-float-above] ~ * .fl-page)[class] { padding-block-start: 12px; }
+  /* A conversation scrolls by itself, below the top. */
+  html[data-ui-float][data-task-viewport="mobile"] .coordinator-workspace[data-mobile] .app-breadcrumb { margin-bottom: 0; }
+
+  /* The message field starts and ends where the bar does: the page's 16 px, less the 8 px the field's dock reaches out. */
+  [data-ui-float] .task-chat-composer-dock { padding-inline: calc(var(--float-phone-x) - 8px); }
+
+  /* The page's own buttons at the right */
+  [data-ui-float] .fl-top-tools [data-slot="button"][data-size^="icon"] {
+    width: var(--float-phone-round);
+    height: var(--float-phone-round);
+    margin: 0;
+    border-radius: 50%;
+    background: var(--float-card);
+    box-shadow: inset 0 0 0 1px var(--float-glass-line), var(--float-shadow-2);
+    color: var(--float-fg);
+  }
+
+  /* The window behind the button on top: the sidebar's own, without the pages, which are on the bar. */
+  [data-ui-float] .coordinator-workspace > [data-mobile-drawer] {
+    inset: calc(var(--sz-safe-top) + var(--float-phone-top) + var(--float-phone-round) + 8px) auto auto var(--float-phone-x);
+    box-sizing: border-box;
+    width: min(320px, calc(100vw - 2 * var(--float-phone-x)));
+    max-height: calc(100dvh - var(--sz-safe-top) - 164px);
+    padding: 0;
+    border-radius: var(--float-r-group);
+    background: var(--float-card);
+    --foreground: var(--card-foreground);
+    --float-fg: var(--card-foreground);
+    color: var(--card-foreground);
+    box-shadow: var(--float-edge), var(--float-shadow-2);
+    translate: none;
+    transform-origin: 40px 0;
+    transition: opacity var(--float-fast) var(--float-ease), transform var(--float-fast) var(--float-ease), visibility 0s;
+  }
+  [data-ui-float] .coordinator-workspace > [data-mobile-drawer][inert] { opacity: 0; visibility: hidden; transform: scale(0.96); transition: opacity var(--float-fast), transform var(--float-fast), visibility 0s var(--float-fast); }
+  [data-ui-float] .coordinator-workspace > [data-mobile-drawer] .w-60 { width: 100%; }
+  [data-ui-float] .coordinator-workspace > [data-mobile-drawer] .design-sidebar-navigation { overscroll-behavior: contain; }
+  /* A finger needs 44 px. */
+  [data-ui-float] .coordinator-workspace > [data-mobile-drawer] .design-sidebar-item,
+  [data-ui-float] .coordinator-workspace > [data-mobile-drawer] [data-sidebar-account] button,
+  [data-ui-float] .coordinator-workspace > [data-mobile-drawer] .fl-org button { min-height: 44px; }
+  [data-ui-float] .coordinator-workspace > [data-mobile-drawer] [class~="group/sidebar-section"] [data-slot="icon-button"][aria-label] { top: 50%; right: -8px; left: auto; width: 44px; height: 44px; translate: 0 -50%; }
+  /* Nobody can point at a row on a phone, so its pin always shows and always takes a tap. */
+  [data-ui-float] .coordinator-workspace > [data-mobile-drawer] .design-sidebar-pin-target > .design-sidebar-item { padding-inline-end: 48px; }
+  [data-ui-float] .coordinator-workspace > [data-mobile-drawer] .design-sidebar-pin-target > [aria-pressed] { right: 0; width: 44px; height: 44px; opacity: 1; pointer-events: auto; }
+  [data-ui-float] .coordinator-workspace > [data-slot="mobile-drawer-backdrop"] { background: none; touch-action: none; }
+}
+.fl-head-phone { padding: 8px 8px 0; border-radius: 0; background: none; box-shadow: none; }
+.fl-head-phone .fl-org { height: 44px; }
+.fl-head-phone .fl-icon { width: 44px; height: 44px; border-radius: var(--float-r-field); }
+
+/* In the installed app: reload, share, open in the browser. */
+.fl-browser { flex: none; }
+.fl-browser > div { height: auto; justify-content: flex-start; padding: 4px 8px; border-top: 1px solid var(--float-hairline); border-bottom: 0; background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.fl-browser button { width: 44px; height: 44px; }
+
+/* Search on a phone: the field takes the bar's place, and what it finds stands above it. */
+@media (width < 48rem) {
+  .fl-veil { background: var(--float-veil); touch-action: none; }
+  .fl-search {
+    --fl-search-bar: calc(62px + 8px);
+    top: auto;
+    right: var(--float-phone-x);
+    bottom: max(var(--mobile-nav-bottom), calc(100dvh - var(--mobile-entity-picker-visual-viewport-height, 100dvh) + 8px));
+    left: var(--float-phone-x);
+    width: auto;
+    max-width: none;
+    --fl-search-h: calc(var(--mobile-entity-picker-visual-viewport-height, 100dvh) - 90px - var(--sz-safe-top));
+    padding: 8px 8px 0;
+    overflow: visible;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+    transform-origin: 50% 100%;
+    --foreground: var(--card-foreground);
+    --float-fg: var(--card-foreground);
+    color: var(--card-foreground);
+  }
+  .fl-search::before { content: ""; position: absolute; z-index: -1; inset: 0 0 var(--fl-search-bar); border-radius: var(--float-r-group); background: var(--float-card); box-shadow: var(--float-edge), var(--float-shadow-2); }
+  .fl-search [cmdk-root] { display: contents; }
+  .fl-search-list { flex: 0 1 auto; margin: 0; }
+  .fl-search-foot { order: 1; max-height: calc((var(--fl-search-h) - 78px) / 2); }
+  .fl-search .fl-ask { height: 48px; line-height: 1.375; }
+  .fl-search-field { order: 2; box-sizing: border-box; height: 62px; margin: 16px 62px 0 -8px; padding: 0 18px; border-radius: var(--float-r-full); background: var(--float-card); box-shadow: var(--float-edge), var(--float-shadow-2); }
+  .fl-search-field input { height: 44px; font-size: 17px; }
+  .fl-search .fl-search-close { position: absolute; right: 0; bottom: 0; display: grid; place-items: center; width: 62px; height: 62px; border-radius: 50%; background: var(--float-card); box-shadow: var(--float-edge), var(--float-shadow-2); }
+  /* With big letters what stands beside a name goes under it. */
+  .fl-hit > [cmdk-item] { flex-wrap: wrap; height: auto; min-height: 48px; gap: 0 12px; font-size: 17px; line-height: 1.375; }
+  .fl-hit > [cmdk-item] > .fl-hit-name { flex: 1 1 4.5em; }
+  .fl-hit small { line-height: 1.3334; }
+  .fl-hit-icon { width: 22px; height: 22px; }
+  .fl-hit-icon > svg { width: 20px; height: 20px; }
+  .fl-search .fl-hit-pin { width: 44px; height: 48px; }
+  .fl-search [cmdk-group-heading] { font-size: 14px; line-height: 1.2857; }
+}
+@media (width >= 48rem) { .fl-search .fl-search-close { display: none; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .fl-more, .fl-mini, .fl-bar-row { transition: none !important; }
+}

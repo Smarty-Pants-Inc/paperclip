@@ -11,6 +11,7 @@ import { notifyNativeStatusReassessment } from "./native-status-reassessment-not
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
 import { notifyChatConfirmationResolution } from "./chat-confirmation-notifications.js";
 import { releaseDecisionHeldExecution } from "./deferred-execution-wait.js";
+import { expediteFreshContinuationPendingDecisionCheck } from "./fresh-continuation-decision-expedite.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
@@ -33,7 +34,7 @@ import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { isUniqueViolation } from "../db-errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
-import { connectionIntentDeliveries } from "@paperclipai/db";
+import { afterTransactionCommit, connectionIntentDeliveries } from "@paperclipai/db";
 import { isDeepStrictEqual } from "node:util";
 import {
   and,
@@ -184,6 +185,7 @@ import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
 import {
   logActivity,
+  logActivityAfterCommit,
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
@@ -1793,7 +1795,7 @@ async function resolveLinkedSecretProposal(
     outcome.actor.agentId ??
     outcome.actor.systemId ??
     "system";
-  await logActivity(db, {
+  await logActivityAfterCommit(db, {
     companyId: interaction.companyId,
     actorType,
     actorId,
@@ -2011,7 +2013,7 @@ async function emitInteractionResolvedTelemetry(
       ? (roleByAgentId.get(interaction.createdByAgentId) ?? undefined)
       : undefined;
 
-    withTelemetryCompany(interaction.companyId, () => trackInteractionResolved(telemetryClient, {
+    afterTransactionCommit(() => withTelemetryCompany(interaction.companyId, () => trackInteractionResolved(telemetryClient, {
       interactionKind:
         interaction.kind === "connection_intent" || interaction.kind === "suggest_routine"
           || interaction.kind === "propose_responsibility_bar" || interaction.kind === "propose_automation"
@@ -2028,7 +2030,7 @@ async function emitInteractionResolvedTelemetry(
       }),
       legacyInheritedRestriction:
         interaction.resolverPolicyProvenance === "legacy_inherited_restriction",
-    }));
+    })));
   } catch (error) {
     console.error(
       "[paperclip] Failed to emit interaction.resolved telemetry",
@@ -2330,6 +2332,7 @@ function resolveRequestItemVerdictSubmissions(args: {
 function normalizeQuestionAnswers(args: {
   questions: AskUserQuestionsInteraction["payload"]["questions"];
   textQuestionIds?: ReadonlySet<string>;
+  answeredByUser: boolean;
   answers: RespondIssueThreadInteraction["answers"];
 }) {
   const questionById = new Map(
@@ -2364,11 +2367,12 @@ function normalizeQuestionAnswers(args: {
       );
     }
 
-    // Canonical text fields may contain code or intentional whitespace. The
-    // legacy custom-answer path keeps its historical newline/trim behavior.
+    // Free text keeps all whitespace. In Other, only non-user callers
+    // use the legacy convention of encoding line breaks with backslashes.
+    const rawText = answer.otherText ?? "";
     const otherText = args.textQuestionIds?.has(answer.questionId)
-      ? answer.otherText ?? ""
-      : normalizeEscapedLineBreaks(answer.otherText ?? "").trim();
+      ? rawText
+      : (args.answeredByUser ? rawText : normalizeEscapedLineBreaks(rawText)).trim();
     if (otherText && question.allowOther === false && !question.options.some(option => option.freeText)) {
       throw unprocessable(`Question ${answer.questionId} only allows listed options`);
     }
@@ -3300,6 +3304,13 @@ export function issueThreadInteractionService(
         lockedCurrent,
         args.actor,
       );
+      // Board and plug-in answers share this transaction. A hold belongs
+      // to the proposal, not to the client rendering its button.
+      const proposalId = linkedSecretProposalId(lockedCurrent);
+      if (proposalId) {
+        const { createSecretProposalsService } = await import("./secret-proposals.js");
+        await createSecretProposalsService(tx as unknown as Db).assertCardHoldReleased(issueContext.companyId, proposalId);
+      }
 
       const lockedTarget = (hydrateInteraction(lockedCurrent) as RequestConfirmationLikeInteraction).payload.target;
       await assertRequestConfirmationTargetIsCurrent(tx, {
@@ -5416,7 +5427,11 @@ export function issueThreadInteractionService(
         const executionStatus = proposalAlreadyExecuted
           ? "executed"
           : execution.status;
-        if (executionStatus === "failed" && proposal.status === "pending") {
+        // A binding whose card waited for its target, refused because the
+        // target is busy, stays pending: a person approves it once the target
+        // is free, so this attempt does not reject it.
+        const heldForTarget = execution.errorCode === "secret_binding_target_busy";
+        if (executionStatus === "failed" && proposal.status === "pending" && !heldForTarget) {
           const resolutionReason = `Interaction acceptance failed: ${execution.errorCode ?? "secret_proposal_execution_failed"}`;
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.secretProposalExpiry, proposal.companyId);
           await tx
@@ -6891,6 +6906,8 @@ export function issueThreadInteractionService(
         } satisfies RequestItemVerdictsResult;
         if (complete) await notifyIssueReviewState(tx, { companyId: issue.companyId, issueId: issue.id });
         else await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
+        // Fork: these answers don't pass releaseDecisionHeldExecution, which tells the alarm of all others.
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.personMessages);
         const [updated] = await tx
           .update(issueThreadInteractions)
           .set({
@@ -7664,6 +7681,10 @@ export function issueThreadInteractionService(
             issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_dashboard_changes") : undefined,
           ),
         );
+      // A waiting binding has no interaction yet. Expire it too, including
+      // when there are no cards on this task.
+      const { createSecretProposalsService } = await import("./secret-proposals.js");
+      await createSecretProposalsService(db).expireWaitingBindingsForIssue(issue.companyId, issue.id);
       if (rows.length === 0) return [];
 
       const now = new Date();
@@ -7911,6 +7932,7 @@ export function issueThreadInteractionService(
       );
       const normalizedAnswers = normalizeQuestionAnswers({
         questions: payload.questions,
+        answeredByUser: Boolean(actor.userId) && !actor.agentId,
         textQuestionIds: new Set((payload.questionSet?.questions ?? [])
           .filter((question) => question.answerMode === "text")
           .map((question) => question.id)),
@@ -7936,6 +7958,7 @@ export function issueThreadInteractionService(
       const postCommitActivityPublications: ActivityPublication[] = [];
       const postCommitBoardEvents: BoardEventView[] = [];
       let shouldTouchIssueAfterCommit = false;
+      let expediteDecision: Parameters<typeof expediteFreshContinuationPendingDecisionCheck>[1] | null = null;
       const updated = await db.transaction(async (tx) => {
         // Serialize against task completion/cancellation and use the persisted
         // status, including when the caller read the task before it closed.
@@ -7991,6 +8014,8 @@ export function issueThreadInteractionService(
         // This answer updates conversation history only. It must not resume
         // the completed source run or enqueue new work for the closed task.
         if (!historicalAnswer) {
+          expediteDecision = { companyId: issue.companyId, issueId: issue.id,
+            reason: "question_pending", sourceRunId: current.sourceRunId };
           // Ours: no delivery, so no run, for an answer nobody waits for; input its turn held on the card still needs that run.
           if (!answerStartsNoRun(answered) || (answered.sourceRunId && await cardHoldsUnsettledInput(tx as unknown as Db,
             { companyId: issue.companyId, cardId: row.id, runId: answered.sourceRunId }))) {
@@ -8044,6 +8069,12 @@ export function issueThreadInteractionService(
         return row;
       });
 
+      if (expediteDecision) {
+        // The answer is saved: a failure here is only logged, and the hourly check still runs.
+        await db.transaction(tx => expediteFreshContinuationPendingDecisionCheck(tx as unknown as Db, expediteDecision!))
+          .catch((err: unknown) => logger.warn({ err, issueId: issue.id, interactionId },
+            "Saved an answer but could not bring its held check forward"));
+      }
       for (const publication of postCommitActivityPublications) {
         publishActivity(publication);
       }

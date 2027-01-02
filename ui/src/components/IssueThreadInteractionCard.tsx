@@ -68,6 +68,8 @@ import { QuestionAnswerValue } from "./task-chat/QuestionAnswerValue";
 import { hasTextConstraints } from "@/lib/question-card";
 import { interactionQuestionDraftKey, retireQuestionDraft, useQuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { InteractionQuestionForm } from "./task-chat/InteractionQuestionForm";
+import { withAnswerUndo } from "@/float/answer-hold";
+import { isFloat } from "@/float/float";
 import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useAttachmentReceiptHref } from "@/hooks/useAttachmentReceiptHref";
@@ -1540,7 +1542,7 @@ function AskUserQuestionsCard({
         <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, ...drawnTexts])} />
       </div> : null}
 
-      {interaction.status === "pending" && (interaction.payload.questionSet || isOnboardingWelcomeChoice(interaction)) ? (
+      {interaction.status === "pending" && (interaction.payload.questionSet || isOnboardingWelcomeChoice(interaction) || isFloat()) ? (
         <InteractionQuestionForm
           interaction={interaction}
           footerSlot={footerSlot}
@@ -4505,6 +4507,7 @@ export function IssueThreadInteractionCard({
 }: IssueThreadInteractionCardProps) {
   const { enabled: coordinatorEnabled } = useCoordinatorWorkspaceEnabled();
   const compactDecision = presentationVariant === "coordinator-decision";
+  ({ onAcceptInteraction, onRejectInteraction } = withAnswerUndo(interaction, onAcceptInteraction, onRejectInteraction));
   // Single enforcement point (PAP-424, plan from PAP-420; extended by PAP-437):
   // a card that should never be drawn — a degenerate `ask_user_questions`
   // (placeholder junk like the onboarding `Test / A` card, no genuine question)

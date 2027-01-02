@@ -303,6 +303,8 @@ interface IssueChatMessageContext {
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
+  /** Fork: see IssueChatThreadProps. */
+  waitingReasons?: ReadonlyMap<string, string>;
   onVote?: (
     commentId: string,
     vote: FeedbackVoteValue,
@@ -639,6 +641,10 @@ interface IssueChatThreadProps {
   /** Resume a paused assignee agent so runs can start again. */
   onResumeAssignee?: () => Promise<void> | void;
   resumeAssigneePending?: boolean;
+  /** Fork: who paused the assignee and since when. */
+  assigneePaused?: string | null;
+  /** Fork: why a message that no turn has received still waits, by message id. */
+  waitingReasons?: ReadonlyMap<string, string>;
   /** Requeues a blocked task after its no-live-execution-path recovery notice. */
   onTryAgainNoLiveExecutionPath?: () => Promise<void> | void;
   tryAgainNoLiveExecutionPathPending?: boolean;
@@ -2017,12 +2023,14 @@ function IssueChatUserMessage({
     currentUserId,
     userLabelMap,
     userProfileMap,
+    waitingReasons,
   } = useContext(IssueChatCtx);
   const custom = message.metadata.custom as Record<string, unknown>;
   const anchorId =
     typeof custom.anchorId === "string" ? custom.anchorId : undefined;
   const commentId =
     typeof custom.commentId === "string" ? custom.commentId : message.id;
+  const waitingReason = waitingReasons?.get(commentId);
   const authorName =
     typeof custom.authorName === "string" ? custom.authorName : null;
   const authorUserId =
@@ -2195,6 +2203,11 @@ function IssueChatUserMessage({
       {sentFromIMessage && !deleted ? (
         <div className="mt-1 px-1 text-xs text-muted-foreground">
           Sent from iMessage
+        </div>
+      ) : null}
+      {waitingReason && !deleted ? (
+        <div data-testid="issue-chat-waiting-reason" className="mt-1 px-1 text-(length:--text-micro) text-muted-foreground">
+          {waitingReason}
         </div>
       ) : null}
       {pending ? (
@@ -5959,6 +5972,8 @@ export function IssueChatThread({
   resumeFromBacklogPending = false,
   onResumeAssignee,
   resumeAssigneePending = false,
+  assigneePaused,
+  waitingReasons,
   onTryAgainNoLiveExecutionPath: _onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending: _tryAgainNoLiveExecutionPathPending,
   onRetryFailedRun: _onRetryFailedRun,
@@ -6644,6 +6659,7 @@ export function IssueChatThread({
       currentUserId,
       userLabelMap,
       userProfileMap,
+      waitingReasons,
       onVote: stableOnVote,
       onStopRun: stableOnStopRun,
       stopRunLabel,
@@ -6673,6 +6689,7 @@ export function IssueChatThread({
       currentUserId,
       userLabelMap,
       userProfileMap,
+      waitingReasons,
       stableOnVote,
       stableOnStopRun,
       stopRunLabel,
@@ -6871,6 +6888,7 @@ export function IssueChatThread({
                       issueStatus={issueStatus}
                       onResume={onResumeAssignee}
                       resuming={resumeAssigneePending}
+                      paused={assigneePaused}
                     />
                   </div>
                 ) : (
@@ -6884,6 +6902,7 @@ export function IssueChatThread({
                       issueStatus={issueStatus}
                       onResume={onResumeAssignee}
                       resuming={resumeAssigneePending}
+                      paused={assigneePaused}
                     />
                   </div>
                 )}
@@ -6903,7 +6922,7 @@ export function IssueChatThread({
           </IssueChatErrorBoundary>
 
           {showComposer && composerAccessory ? (
-            <div data-testid="issue-chat-composer-accessory" className="mb-2">
+            <div data-testid="issue-chat-composer-accessory" className="mb-2 empty:hidden">
               {composerAccessory}
             </div>
           ) : null}

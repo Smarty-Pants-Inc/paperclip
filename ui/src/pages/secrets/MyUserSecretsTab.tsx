@@ -19,6 +19,7 @@ import { SetMyUserSecretDialog } from "./SetMyUserSecretDialog";
 import { SecretPathName } from "./SecretPathName";
 import { myValueState } from "./my-value-state";
 import { describeError } from "@/api/errors";
+import { useKeyWords } from "@/float/key-words";
 
 /**
  * Secrets → My secrets tab. Lists every secret the organization asks each
@@ -26,6 +27,7 @@ import { describeError } from "@/api/errors";
  * and lets them add, replace or remove it.
  */
 export function MyUserSecretsTab({ companyId }: { companyId: string }) {
+  const say = useKeyWords();
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [dialogFor, setDialogFor] = useState<MyUserSecretEntry | null>(null);
@@ -60,7 +62,7 @@ export function MyUserSecretsTab({ companyId }: { companyId: string }) {
   );
 
   return (
-    <section aria-label="My secrets" className="flex flex-1 flex-col gap-4">
+    <section aria-label={say("My secrets")} className="flex flex-1 flex-col gap-4">
       <p className="max-w-xl text-sm text-muted-foreground">
         Values only you provide. Agents use them when they work for you.
         {missingCount > 0 ? (
@@ -74,14 +76,14 @@ export function MyUserSecretsTab({ companyId }: { companyId: string }) {
       {mySecretsView.kind === "error" ? (
         <QueryErrorState
           error={mySecretsQuery.error}
-          action="load your secrets"
+          action={say("load your secrets")}
           onRetry={mySecretsView.retry}
           retrying={mySecretsView.isFetching}
         />
       ) : entries.length === 0 && !mySecretsQuery.isPending && mySecretsView.kind !== "reconnecting" ? (
         <EmptyState placement="upper"
           icon={KeyRound}
-          message="Nothing is asked of you yet. An admin decides which secrets each member provides."
+          message={say("Nothing is asked of you yet. An admin decides which secrets each member provides.")}
         />
       ) : (
         <ul className="divide-y divide-border border-y border-border">

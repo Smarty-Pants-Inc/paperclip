@@ -707,7 +707,7 @@ export function ResponsibilityCoordinationView({
                             </Link>
                             {task.waitingReasons.length > 0 ? (
                               <span className="pl-6 text-xs text-muted-foreground">
-                                Waiting on: {task.waitingReasons.join(" · ")}
+                                {task.waitingReasons.join(" · ")}
                               </span>
                             ) : null}
                           </div>

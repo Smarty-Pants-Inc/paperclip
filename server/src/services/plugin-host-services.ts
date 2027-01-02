@@ -23,7 +23,7 @@ import {
   principalPermissionGrants,
   projects as projectsTable,
 } from "@paperclipai/db";
-import { eq, and, like, desc, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
+import { eq, and, like, desc, getTableColumns, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
 import type {
   HostServices,
   Company,
@@ -84,6 +84,7 @@ import {
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { logActivity } from "./activity-log.js";
+import { activityColumns } from "./activity-issue-queries.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
@@ -93,16 +94,18 @@ import {
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
+import { taskSettingsRefusal } from "./main-agent-task-settings.fork.js";
 import {
   authorizationService,
   canActorReadIssuePrivacy,
   issuePrivacyMode,
   issueReadSqlCondition,
+  projectReadSqlCondition,
   type AuthorizationActor,
   type IssuePrivacyRow,
 } from "./authorization.js";
 import { redactEventPayload, sanitizeRecord } from "../redaction.js";
-import type { WorkerHostCallContext } from "@paperclipai/plugin-sdk";
+import type { PluginEvent, WorkerHostCallContext } from "@paperclipai/plugin-sdk";
 import { WORKSPACE_OPERATION_FAILURE_REASONS } from "@paperclipai/plugin-sdk";
 import {
   normalizeProviderFamily,
@@ -744,6 +747,7 @@ export function buildHostServices(
     pluginKey,
     manifest: options.manifest,
     pluginWorkerManager: options.pluginWorkerManager,
+    readsProject: (projectId, companyId) => pluginReadsProject(projectId, companyId),
   });
   const managedSkills = pluginManagedSkillService(db, {
     pluginId,
@@ -766,6 +770,7 @@ export function buildHostServices(
   const approvalSvc = approvalService(db);
   const interactions = issueThreadInteractionService(db);
   const scopedBus = eventBus.forPlugin(pluginKey);
+  let eventTurn: Promise<void> = Promise.resolve();
   const lifecycleInbox = pluginLifecycleInbox(db, pluginId);
 
   // --- Issue privacy for plugin-facing reads (PAP-16091 / PAP-16050) ---------
@@ -865,6 +870,43 @@ export function buildHostServices(
       throw new Error("Issue not found");
     }
     return issue as Issue;
+  };
+  // Private projects follow the same rule with the same non-member actor and privacy mode: for a plugin, a project it
+  // may not read does not exist. Every call that takes a project's id asks here, so no method has its own check.
+  const pluginReadsProject = async (projectId: string, companyId: string): Promise<boolean> =>
+    db.select({ id: projectsTable.id }).from(projectsTable)
+      .where(and(eq(projectsTable.id, projectId), eq(projectsTable.companyId, companyId),
+        await projectReadSqlCondition(db, pluginIssuePrivacyActor)))
+      .limit(1).then((rows) => rows.length > 0);
+  /** The same question for an event. It is asked again until the database answers, so a failed read loses no event. */
+  const pluginReadsEventProject = async (event: PluginEvent): Promise<boolean> => {
+    for (let wait = 100; !disposed; wait = Math.min(wait * 2, 5_000)) {
+      try {
+        return await pluginReadsProject(event.entityId!, event.companyId);
+      } catch (err) {
+        logger.warn({ err, pluginId, eventType: event.eventType, eventId: event.eventId }, "plugin event waits: its project could not be read");
+        await new Promise<void>((resolve) => { setTimeout(resolve, wait).unref(); });
+      }
+    }
+    return false;
+  };
+  const getPluginReadableProject = async (projectId: string, companyId: string) => {
+    const project = await pluginReadsProject(projectId, companyId) ? await projects.getById(projectId) : null;
+    return inCompany(project, companyId) ? project : null;
+  };
+  const requirePluginReadableProject = async (projectId: unknown, companyId: string): Promise<void> => {
+    if (typeof projectId === "string" && projectId && !(await pluginReadsProject(projectId, companyId))) {
+      throw notFound("Project not found");
+    }
+  };
+  /** The plugin's own managed project. One that a person has since made private is reported missing and left as it is. */
+  const resolvePluginManagedProject = async (companyId: string, projectKey: string, change?: { reset?: boolean }) => {
+    const target = { companyId, pluginId, pluginKey, projectKey };
+    const current = await projects.resolveManagedProject({ ...target, createIfMissing: false });
+    if (current.projectId && !(await pluginReadsProject(current.projectId, companyId))) {
+      return { ...current, projectId: null, project: null, status: "missing" as const };
+    }
+    return change ? projects.resolveManagedProject({ ...target, ...change }) : current;
   };
   const assertPluginTaskModelPolicy = async (
     companyId: string,
@@ -1010,6 +1052,15 @@ export function buildHostServices(
     for (const actor of await pluginCallActors(companyId, actorUserId)) {
       const denial = await authorization.decidePrimaryAgentControl({ actor, action, companyId, agentId });
       if (denial) throw primaryAgentRefusal(denial);
+    }
+  };
+  /** The settings a plugin gives a task, asked for everyone the call acts as (see assertPluginOriginMayControlAgent). */
+  const assertPluginTaskSettings = async (
+    reader: Db, input: Omit<Parameters<typeof taskSettingsRefusal>[1], "actor">, actorUserId?: string | null,
+  ) => {
+    for (const actor of await pluginCallActors(input.companyId, actorUserId)) {
+      const refusal = await taskSettingsRefusal(reader, { ...input, actor });
+      if (refusal) throw primaryAgentRefusal({ explanation: refusal.message, reason: "deny_primary_agent_owner" });
     }
   };
   /**
@@ -1611,8 +1662,8 @@ export function buildHostServices(
       };
     }
     if (pathInfo.table === "project") {
-      const project = await projects.getById(resourceId);
-      if (!inCompany(project, companyId)) return null;
+      const project = await getPluginReadableProject(resourceId, companyId);
+      if (!project) return null;
       const policy = project.executionWorkspacePolicy && typeof project.executionWorkspacePolicy === "object"
         ? (project.executionWorkspacePolicy as unknown as Record<string, unknown>).authorizationPolicy
         : null;
@@ -1797,10 +1848,15 @@ export function buildHostServices(
         await scopedBus.emit(params.name, params.companyId, params.payload);
       },
       async subscribe(params: { eventPattern: string; filter?: Record<string, unknown> | null }) {
-        const handler = async (event: import("@paperclipai/plugin-sdk").PluginEvent) => {
-          if (notifyWorker) {
-            notifyWorker("onEvent", { event });
-          }
+        const handler = (event: PluginEvent) => {
+          // An event about a project names it, so it is sent only if the plugin may read the project. Every event
+          // waits for the one before it, so that this question does not change their order.
+          const turn = eventTurn.then(async () => {
+            if (event.entityType === "project" && event.entityId && !(await pluginReadsEventProject(event))) return;
+            notifyWorker?.("onEvent", { event });
+          });
+          eventTurn = turn.catch(() => {});
+          return turn;
         };
         if (params.filter) {
           scopedBus.subscribe(params.eventPattern as any, params.filter as any, handler);
@@ -1966,11 +2022,17 @@ export function buildHostServices(
       async resolveGitCredential(params, context) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        return projectGitAuthorizationService(db).resolve(params, context.invocationScope?.projectGit);
+        // Inside a run's own workspace preparation the credential follows that run's access, checked below.
+        const scope = context.invocationScope?.projectGit;
+        if (!(scope?.runId && scope.agentId) && !(await pluginReadsProject(params.projectId, companyId))) {
+          throw notFound("Active project not found");
+        }
+        return projectGitAuthorizationService(db).resolve(params, scope);
       },
       async getInstanceSecrets(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
+        if (!(await pluginReadsProject(params.projectId, companyId))) throw new Error("Project instance secrets unavailable");
         return projectInstanceSecretService(db, pluginId).read(companyId, params.projectId);
       },
       async list(params) {
@@ -1978,19 +2040,21 @@ export function buildHostServices(
         await ensurePluginAvailableForCompany(companyId);
         // taskCount counts only tasks a non-member may read, like the plugin's own task list.
         const readCondition = await issueReadSqlCondition(db, pluginIssuePrivacyActor);
-        return applyWindow((await projects.list(companyId, { readCondition })) as Project[], params);
+        const readable = new Set((await db.select({ id: projectsTable.id }).from(projectsTable)
+          .where(and(eq(projectsTable.companyId, companyId), await projectReadSqlCondition(db, pluginIssuePrivacyActor))))
+          .map((row) => row.id));
+        // Filter before the window, so a page never shows that something was left out.
+        return applyWindow((await projects.list(companyId, { readCondition })).filter((project) => readable.has(project.id)) as Project[], params);
       },
       async get(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        const project = await projects.getById(params.projectId);
-        return (inCompany(project, companyId) ? project : null) as Project | null;
+        return await getPluginReadableProject(params.projectId, companyId) as Project | null;
       },
       async listWorkspaces(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        const project = await projects.getById(params.projectId);
-        if (!inCompany(project, companyId)) return [];
+        if (!(await pluginReadsProject(params.projectId, companyId))) return [];
         const rows = await projects.listWorkspaces(params.projectId);
         return rows.map((row) => {
           const path = sanitizeWorkspacePath(row.cwd);
@@ -2013,8 +2077,8 @@ export function buildHostServices(
       async getPrimaryWorkspace(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        const project = await projects.getById(params.projectId);
-        if (!inCompany(project, companyId)) return null;
+        const project = await getPluginReadableProject(params.projectId, companyId);
+        if (!project) return null;
         const row = project.primaryWorkspace;
         const path = sanitizeWorkspacePath(project.codebase.effectiveLocalFolder);
         const name = sanitizeWorkspaceName(row?.name ?? project.name, path);
@@ -2039,11 +2103,11 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const issue = await issues.getById(params.issueId);
-        if (!inCompany(issue, companyId)) return null;
+        if (!inCompany(issue, companyId) || !(await pluginCanReadIssue(issue))) return null;
         const projectId = (issue as Record<string, unknown>).projectId as string | null;
         if (!projectId) return null;
-        const project = await projects.getById(projectId);
-        if (!inCompany(project, companyId)) return null;
+        const project = await getPluginReadableProject(projectId, companyId);
+        if (!project) return null;
         const row = project.primaryWorkspace;
         const path = sanitizeWorkspacePath(project.codebase.effectiveLocalFolder);
         const name = sanitizeWorkspaceName(row?.name ?? project.name, path);
@@ -2066,34 +2130,17 @@ export function buildHostServices(
       async getManaged(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        return projects.resolveManagedProject({
-          companyId,
-          pluginId,
-          pluginKey,
-          projectKey: params.projectKey,
-          createIfMissing: false,
-        });
+        return resolvePluginManagedProject(companyId, params.projectKey);
       },
       async reconcileManaged(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        return projects.resolveManagedProject({
-          companyId,
-          pluginId,
-          pluginKey,
-          projectKey: params.projectKey,
-        });
+        return resolvePluginManagedProject(companyId, params.projectKey, {});
       },
       async resetManaged(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
-        return projects.resolveManagedProject({
-          companyId,
-          pluginId,
-          pluginKey,
-          projectKey: params.projectKey,
-          reset: true,
-        });
+        return resolvePluginManagedProject(companyId, params.projectKey, { reset: true });
       },
     },
 
@@ -2118,6 +2165,7 @@ export function buildHostServices(
       async managedReconcile(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
+        await requirePluginReadableProject(params.projectId, companyId);
         return managedRoutines.reconcile(params.routineKey, companyId, {
           assigneeAgentId: params.assigneeAgentId,
           projectId: params.projectId,
@@ -2126,6 +2174,7 @@ export function buildHostServices(
       async managedReset(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
+        await requirePluginReadableProject(params.projectId, companyId);
         return managedRoutines.reset(params.routineKey, companyId, {
           assigneeAgentId: params.assigneeAgentId,
           projectId: params.projectId,
@@ -2141,6 +2190,7 @@ export function buildHostServices(
       async managedRun(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
+        await requirePluginReadableProject(params.projectId, companyId);
         return managedRoutines.run(params.routineKey, companyId, {
           assigneeAgentId: params.assigneeAgentId,
           projectId: params.projectId,
@@ -2201,6 +2251,7 @@ export function buildHostServices(
             : originKind,
         );
         if (issueInput.parentId) await requirePluginReadableIssue(issueInput.parentId, companyId);
+        await requirePluginReadableProject(issueInput.projectId, companyId);
         const sourceRunId = params.originRunId ?? actorRunId;
         if (sourceRunId) {
           const [sourceRun] = await db.select().from(heartbeatRuns)
@@ -2213,6 +2264,7 @@ export function buildHostServices(
         }
         await assertPluginTaskModelPolicy(companyId, issueInput.assigneeAgentId, issueInput.assigneeAdapterOverrides, "task_create");
         await assertPluginOriginMayControlAgent(companyId, issueInput.assigneeAgentId, "tasks:assign", actorUserId);
+        await assertPluginTaskSettings(db, { companyId, agentId: issueInput.assigneeAgentId, settings: issueInput.assigneeAdapterOverrides }, actorUserId);
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
           originKind: normalizedOriginKind,
@@ -2222,6 +2274,10 @@ export function buildHostServices(
           createdByUserId: actorUserId ?? null,
           actorResponsibleUserId: actorUserId ?? null,
           trustExplicitResponsibleUserId: true,
+          ...(issueInput.assigneeAdapterOverrides ? {
+            assertCanCreateIssue: (tx: unknown) => assertPluginTaskSettings(tx as Db,
+              { companyId, agentId: issueInput.assigneeAgentId, settings: issueInput.assigneeAdapterOverrides }, actorUserId),
+          } : {}),
         })) as Issue;
         await logPluginActivity({
           companyId,
@@ -2246,6 +2302,7 @@ export function buildHostServices(
         const existing = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
         await requirePluginReadableIssue(params.issueId, companyId);
         const patch = { ...(params.patch as Record<string, unknown>) };
+        await requirePluginReadableProject(patch.projectId, companyId);
         const actorAgentId = typeof patch.actorAgentId === "string" ? patch.actorAgentId : null;
         const actorUserId = typeof patch.actorUserId === "string" ? patch.actorUserId : null;
         const actorRunId = typeof patch.actorRunId === "string" ? patch.actorRunId : null;
@@ -2270,6 +2327,11 @@ export function buildHostServices(
           ...(patch as any),
           actorAgentId,
           actorUserId,
+          ...(patch.assigneeAdapterOverrides === undefined ? {} : {
+            beforeLockedUpdate: (tx: Db, task: typeof issuesTable.$inferSelect, locked: Partial<typeof issuesTable.$inferInsert>) =>
+              assertPluginTaskSettings(tx, { companyId, task, settings: patch.assigneeAdapterOverrides,
+                agentId: locked.assigneeAgentId === undefined ? task.assigneeAgentId : locked.assigneeAgentId }, actorUserId),
+          }),
         })) as Issue;
         await logPluginActivity({
           companyId,
@@ -2284,6 +2346,7 @@ export function buildHostServices(
               status: existing.status,
               assigneeAgentId: existing.assigneeAgentId,
               assigneeUserId: existing.assigneeUserId,
+              ...(patch.description !== undefined ? { description: existing.description } : {}), // Fork: whole.
             },
           },
         });
@@ -3146,7 +3209,7 @@ export function buildHostServices(
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
         await assertPluginMayWriteConversation(issue);
-        await documents.deleteIssueDocument(params.issueId, params.key);
+        const removed = await documents.deleteIssueDocument(params.issueId, params.key);
         await logPluginActivity({
           companyId,
           action: "issue.document_deleted",
@@ -3157,6 +3220,10 @@ export function buildHostServices(
             documentKey: params.key,
           },
         });
+        const expired = removed ? await interactions.expireStaleRequestConfirmationsForIssueDocument(issue,
+          { id: removed.id, key: removed.key, latestRevisionId: null, latestRevisionNumber: null }, {}) : [];
+        for (const card of expired) await logPluginActivity({ companyId, action: "issue.thread_interaction_expired", entityType: "issue", entityId: issue.id,
+          details: { identifier: issue.identifier, interactionId: card.id, interactionKind: card.kind, interactionStatus: card.status, source: "issue.document_deleted", result: card.result ?? null } });
       },
     },
 
@@ -3528,7 +3595,7 @@ export function buildHostServices(
             });
           });
         } else if (params.resourceType === "project") {
-          const project = requireInCompany("Project", await projects.getById(params.resourceId), companyId);
+          const project = requireInCompany("Project", await getPluginReadableProject(params.resourceId, companyId), companyId);
           const executionWorkspacePolicy = project.executionWorkspacePolicy && typeof project.executionWorkspacePolicy === "object"
             ? { ...(project.executionWorkspacePolicy as unknown as Record<string, unknown>) }
             : {};
@@ -3570,6 +3637,7 @@ export function buildHostServices(
       async previewAssignment(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
+        await requirePluginReadableProject(params.target.projectId, companyId);
         return authorization.decide({
           actor: pluginAssignmentActor(params.actor),
           action: "tasks:assign",
@@ -3586,6 +3654,7 @@ export function buildHostServices(
       async explainAssignment(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
+        await requirePluginReadableProject(params.target.projectId, companyId);
         return authorization.decide({
           actor: pluginAssignmentActor(params.actor),
           action: "tasks:assign",
@@ -3609,6 +3678,11 @@ export function buildHostServices(
           : null;
         const conditions = [
           eq(activityLog.companyId, companyId),
+          // A row about a project names it, so the plugin gets it only while it may read the project. Nobody can tell
+          // any more whether a deleted project was private, so its rows stay out too.
+          issuePrivacyMode() === "enforce" ? sql`(${activityLog.entityType} <> 'project' or exists (select 1 from ${projectsTable}
+            where ${projectsTable.id}::text = ${activityLog.entityId} and ${projectsTable.companyId} = ${companyId}
+              and ${await projectReadSqlCondition(db, pluginIssuePrivacyActor)}))` : undefined,
           params.action ? eq(activityLog.action, params.action) : undefined,
           params.actorType ? eq(activityLog.actorType, params.actorType) : undefined,
           params.actorId ? eq(activityLog.actorId, params.actorId) : undefined,
@@ -3616,13 +3690,15 @@ export function buildHostServices(
           params.entityId ? eq(activityLog.entityId, params.entityId) : undefined,
           decisionFilter ? authorizationAuditDecisionCondition(decisionFilter) : undefined,
         ].filter((condition): condition is NonNullable<typeof condition> => Boolean(condition));
-        const rows = await db
-          .select()
+        const page = db
+          .select(getTableColumns(activityLog))
           .from(activityLog)
           .where(and(...conditions))
           .orderBy(desc(activityLog.createdAt))
           .limit(limit)
-          .offset(offset);
+          .offset(offset)
+          .as("activity_log");
+        const rows = await db.select(activityColumns).from(page).orderBy(desc(page.createdAt));
         return rows.map((row) => ({
           ...row,
           details: row.details && typeof row.details === "object"

@@ -3,7 +3,7 @@ import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { activityLog, agentWakeupRequests, completionContracts, goals, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companyMemberships, principalPermissionGrants, completionContracts, goals, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { heartbeatService } from "../heartbeat.js";
@@ -142,6 +142,40 @@ describe("an uncertain runner API call across a retry", () => {
       close: () => new Promise<void>(resolve => { relay.close(() => resolve()); for (const socket of sockets) socket.destroy(); }),
     };
   }
+
+  it("recovers completed hire_agent receipts without repeating the write", async () => {
+    const f = await server.fixture({ disableWakeOnDemand: true, conversation: true });
+    const { companyId, agentId } = f;
+    // Native hires inherit the caller's stored choices, not a model default.
+    await server.db.update(agents).set({
+      adapterConfig: sql`${agents.adapterConfig} || '{"model":"gpt-5.4","modelReasoningEffort":"medium"}'::jsonb`,
+    }).where(eq(agents.id, agentId));
+    await server.db.insert(companyMemberships).values({
+      companyId, principalType: "agent", principalId: agentId, membershipRole: "member", status: "active",
+    });
+    await server.db.insert(principalPermissionGrants).values([
+      { companyId, principalType: "agent", principalId: agentId, permissionKey: "agents:create" },
+      { companyId, principalType: "user", principalId: f.responsibleUserId!, permissionKey: "agents:create" },
+    ]);
+
+    const hire = { tool: "hire_agent", callId: randomUUID(), arguments: { name: "Receipt helper", instructions: "Read the report." } };
+    const result = await f.authority.execute(hire);
+    expect(result).toMatchObject({ ok: true, status: 201, apiOperationId: "POST /api/companies/{companyId}/agent-hires" });
+    const effects = async () => {
+      const rows = await server.db.select({ id: agents.id, config: agents.adapterConfig }).from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.name, hire.arguments.name)));
+      const snapshot = await f.snapshot();
+      return { rows, approvals: snapshot.approvals, calls: snapshot.activity.filter(row => row.action === "runner.api_called") };
+    };
+    const before = await effects();
+    expect(before.rows).toHaveLength(1);
+    expect(before.rows[0]!.config).toMatchObject({ model: "gpt-5.4", modelReasoningEffort: "medium" });
+    expect(before.calls).toHaveLength(1);
+    const reopened = new PaperclipRunnerToolAuthority(server.db, f.authority.binding);
+    expect(await reopened.recover(hire)).toEqual({ result });
+    expect(await reopened.recover({ ...hire, arguments: { ...hire.arguments, name: "Different helper" } })).toBeNull();
+    expect(await effects()).toEqual(before);
+  });
 
   it("lets the retry make a call that never reached the server", async () => {
     const fixture = await server.fixture();
@@ -340,10 +374,19 @@ describe("an uncertain runner API call across a retry", () => {
       }
       relay.letThrough();
       expect(await late).toMatchObject({ ok: false, status: null, outcome: "unknown" });
+      if (state === "finished") {
+        // The run's key is over with the run: the request does not come as far as its marker, and the call stays free for a retry.
+        expect(relay.answer()).toMatch(/^HTTP\/1\.1 401 /);
+        expect(await activity(fixture.runId, "runner.api_received", "late-comment")).toEqual([]);
+        expect(await commentsOn(retry.authority, fixture.issueId)).toEqual([]);
+        expect(await comment(retry.authority, "late-comment-again", fixture.issueId, "Late note.")).toMatchObject({ ok: true, status: 201 });
+        expect(await commentsOn(retry.authority, fixture.issueId)).toEqual(["Late note."]);
+        return;
+      }
       expect(relay.answer()).toMatch(/^HTTP\/1\.1 409 [\s\S]*"code":"runner_call_run_finished"/);
       // The request arrived (its marker is there), and the server recorded the refusal, not a route's result.
       expect(await activity(fixture.runId, "runner.api_received", "late-comment")).toHaveLength(1);
-      if (state === "released") {
+      {
         // The release was decided while the call had not arrived; it arrived after the release and was refused.
         const at = async (action: string) => (await server.db.select({ createdAt: activityLog.createdAt }).from(activityLog).where(and(
           eq(activityLog.runId, fixture.runId), eq(activityLog.action, action), sql`${activityLog.details}->>'callKey' = ${callKey("late-comment")}`)))[0]!.createdAt;
@@ -351,7 +394,7 @@ describe("an uncertain runner API call across a retry", () => {
       }
       await vi.waitFor(async () => expect(await activity(fixture.runId, "runner.api_completed", "late-comment"))
         .toEqual([{ details: { callKey: callKey("late-comment"), status: 409 } }]), { timeout: 10_000, interval: 25 });
-      expect(await commentsOn(retry.authority, fixture.issueId)).toEqual(state === "released" ? ["Late note."] : []);
+      expect(await commentsOn(retry.authority, fixture.issueId)).toEqual(["Late note."]);
     } finally { await relay.close(); }
   });
 

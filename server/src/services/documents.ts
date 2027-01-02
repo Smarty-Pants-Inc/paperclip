@@ -1,11 +1,14 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { assertTaskStillWithAgent } from "./free-task-write.fork.js";
 import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { documentRevisions, documents, issueDocuments, issues } from "@paperclipai/db";
+import { documentRevisions, documents, issueDocuments, issues, smartDocuments } from "@paperclipai/db";
 import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
+import { smartsAsSwitched } from "../smarts/documents.js";
+import { assertNotSmart } from "../smarts/not-smart.js";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
@@ -72,6 +75,7 @@ export function mapIssueDocumentRow(
     sourceTrust: typeof documents.$inferSelect.sourceTrust;
     createdAt: Date;
     updatedAt: Date;
+    smart?: boolean;
   },
   includeBody: boolean,
 ) {
@@ -95,6 +99,7 @@ export function mapIssueDocumentRow(
     sourceTrust: row.sourceTrust ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
+    ...(row.smart ? { smart: true as const } : {}),
   };
 }
 
@@ -118,6 +123,7 @@ export const issueDocumentSelect = {
   sourceTrust: documents.sourceTrust,
   createdAt: documents.createdAt,
   updatedAt: documents.updatedAt,
+  smart: sql<boolean>`exists (select 1 from ${smartDocuments} where ${smartDocuments.documentId} = ${documents.id})`,
 };
 
 export function documentService(db: Db) {
@@ -151,8 +157,8 @@ export function documentService(db: Db) {
 
       return {
         planDocument: planDocument ? mapIssueDocumentRow(planDocument, true) : null,
-        documentSummaries: filterSystemDocuments(rows, options.includeSystem ?? false)
-          .map((row) => mapIssueDocumentRow(row, false)),
+        documentSummaries: await smartsAsSwitched(db, filterSystemDocuments(rows, options.includeSystem ?? false)
+          .map((row) => mapIssueDocumentRow(row, false))),
         legacyPlanDocument: legacyPlanBody
           ? {
               key: "plan" as const,
@@ -202,7 +208,7 @@ export function documentService(db: Db) {
         const legacyPlanBody = planDocument ? null : extractLegacyPlanBody(issue.description);
         payloads.set(issue.id, {
           planDocument: planDocument ? mapIssueDocumentRow(planDocument, true) : null,
-          documentSummaries: filterSystemDocuments(rows, includeSystem).map((row) => mapIssueDocumentRow(row, false)),
+          documentSummaries: await smartsAsSwitched(db, filterSystemDocuments(rows, includeSystem).map((row) => mapIssueDocumentRow(row, false))),
           legacyPlanDocument: legacyPlanBody
             ? {
                 key: "plan" as const,
@@ -229,7 +235,7 @@ export function documentService(db: Db) {
           ? and(eq(issueDocuments.companyId, options.companyId), eq(issueDocuments.issueId, issueId))
           : eq(issueDocuments.issueId, issueId))
         .orderBy(asc(issueDocuments.key), desc(documents.updatedAt));
-      return filterSystemDocuments(rows, options.includeSystem ?? false).map((row) => mapIssueDocumentRow(row, true));
+      return smartsAsSwitched(db, filterSystemDocuments(rows, options.includeSystem ?? false).map((row) => mapIssueDocumentRow(row, true)));
     },
 
     getIssueDocumentByKey: async (issueId: string, rawKey: string, options: { companyId?: string } = {}) => {
@@ -251,7 +257,7 @@ export function documentService(db: Db) {
           eq(issueDocuments.key, key),
         ))
         .then((rows) => rows[0] ?? null);
-      return row ? mapIssueDocumentRow(row, true) : null;
+      return row ? (await smartsAsSwitched(db, [mapIssueDocumentRow(row, true)]))[0]! : null;
     },
 
     /** Caller authorizes the task set first. One query reads only the requested key. */
@@ -275,7 +281,7 @@ export function documentService(db: Db) {
         const rows = await connection
           .select({ ...issueDocumentSelect, latestBody: includeBody ? documents.latestBody : sql<string>`''` })
           .from(issueDocuments).innerJoin(documents, join).where(condition);
-        return rows.map(row => mapIssueDocumentRow(row, includeBody));
+        return smartsAsSwitched(db, rows.map(row => mapIssueDocumentRow(row, includeBody)));
       };
       return includeBody
         ? db.transaction(tx => read(tx as unknown as Db), { isolationLevel: "repeatable read", accessMode: "read only" })
@@ -360,7 +366,9 @@ export function documentService(db: Db) {
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
-    }, options: { initialTaskCreation?: boolean } = {}) => {
+      /** Fork: the agent's run doesn't hold the task. */
+      leftFree?: boolean;
+    }, options: { initialTaskCreation?: boolean; /** The finished version of a Smart that this text is (smarts/not-smart.ts). */ finishedSmart?: string } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
         .select({
@@ -380,6 +388,7 @@ export function documentService(db: Db) {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           return await db.transaction(async (tx) => {
+          if (input.leftFree && input.createdByAgentId) await assertTaskStillWithAgent(tx, issue, input.createdByAgentId);
           await notifyStatusCardIssueChange(tx, issue.companyId);
           const now = new Date();
           const existing = await tx
@@ -432,6 +441,7 @@ export function documentService(db: Db) {
           });
 
           if (existing) {
+            await assertNotSmart(tx, existing.id, Boolean(input.createdByAgentId), options.finishedSmart ? { versionId: options.finishedSmart, text: input } : undefined);
             if (existing.lockedAt) {
               if (input.lockedDocumentStrategy === "create_new_document") {
                 const issueDocumentKeys = await tx
@@ -701,6 +711,10 @@ export function documentService(db: Db) {
             }
             throw conflict("Document key already exists on this issue", { key });
           }
+          // Fork: a save that names the revision it read has met another one at the very same moment. It is told what a later one is told.
+          if (input.baseRevisionId && isUniqueViolation(error, "document_revisions_document_revision_uq")) {
+            throw conflict("Document was updated by someone else", { key });
+          }
           throw error;
         }
       }
@@ -810,6 +824,7 @@ export function documentService(db: Db) {
         ]);
 
         if (!existing || !issue) throw notFound("Document not found");
+        await assertNotSmart(tx, existing.id, Boolean(input.createdByAgentId));
         if (existing.lockedAt) {
           throw conflict("Document is locked", {
             key: existing.key,
@@ -907,7 +922,7 @@ export function documentService(db: Db) {
           .set({ updatedAt: now })
           .where(eq(issueDocuments.documentId, existing.id));
 
-        const { latestBody: _previousBody, ...existingMetadata } = existing;
+        const { latestBody: _previousBody, smart: _smart, ...existingMetadata } = existing;
         return {
           restoredFromRevisionId: revision.id,
           restoredFromRevisionNumber: revision.revisionNumber,
@@ -932,6 +947,8 @@ export function documentService(db: Db) {
       key: string;
       lockedByAgentId?: string | null;
       lockedByUserId?: string | null;
+      /** Fork: called once nobody can write the document beside this any more. If it throws, nothing is locked. */
+      check?: (tx: Pick<Db, "select">, documentId: string) => Promise<void>;
     }) => {
       const key = normalizeDocumentKey(input.key);
       return db.transaction(async (tx) => {
@@ -965,6 +982,7 @@ export function documentService(db: Db) {
             updatedAt: now,
           })
           .where(eq(documents.id, existing.id));
+        await input.check?.(tx, existing.id);
 
         await tx
           .update(issueDocuments)

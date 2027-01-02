@@ -8,6 +8,7 @@ import { startMcpIngressHandoffExpiry } from "./services/public-mcp/ingress-hand
 import { runnerAttachmentDownloadRoutes } from "./services/native-runtime/runner-attachment-download.js";
 import { nativeRunMcpRoutes } from "./routes/native-run-mcp.js";
 import { primaryAgentPolicy, primaryConversationWriteGate } from "./routes/primary-agent-gates.js";
+import { taskReaderGate } from "./routes/task-reader-gate.fork.js";
 import { connectionEventWakeRoutes } from "./routes/connection-event-wake.js";
 import { registerGitHubReviewProjectionWork } from "./services/chat-channels/github/review-projection-work.js";
 import { finishServiceShutdown } from "./shutdown.js";
@@ -91,6 +92,9 @@ import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
+import { smartDocumentRoutes } from "./routes/smart-documents.js";
+import { withUncachedMembershipReads } from "./services/membership-read-cache.js";
+import { hasSmartsPeople, NO_SMARTS, type SmartsSupervisor } from "./smarts/supervisor.js";
 import { supportSessionAnswers } from "./middleware/support-session-answers.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { liveRunCallLastBoundary } from "./http/live-run-call-admission.js";
@@ -523,6 +527,8 @@ export async function createApp(
   db: Db,
   opts: {
     cloudWarmStandby?: CloudWarmStandby;
+    /** The documents' process, in a server that is meant to run it. */
+    smarts?: SmartsSupervisor;
     uiMode: UiMode;
     serverPort: number;
     storageService: StorageService;
@@ -620,6 +626,7 @@ export async function createApp(
     companyDeletionEnabled: opts.companyDeletionEnabled,
     databaseBackupHealth: opts.databaseBackupHealth,
     isWarmStandby: isHttpWarmStandby,
+    smarts: opts.smarts?.state,
   });
   const captureRawBody = (
     req: express.Request,
@@ -787,6 +794,9 @@ export async function createApp(
     .getExperimental()
     .catch(() => {});
   app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController, db));
+  // Whether somebody may still be in a Smart is asked when a right has changed, and not again after that: each answer comes
+  // from the database, not from a cache that may be some seconds old.
+  app.use("/api/smarts", (_req, _res, next) => void withUncachedMembershipReads(async () => next()));
   app.use(
     actorMiddleware(db, {
       deploymentMode: opts.deploymentMode,
@@ -893,7 +903,9 @@ export async function createApp(
   const api = Router();
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
-  // Apply the conversation gate before dispatching any /issues/:id route.
+  // Fork: before every router, only a reader of the task passes.
+  api.use(taskReaderGate(db));
+  // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
   api.use(primaryConversationWriteGate(db));
   const primaryPolicy = primaryAgentPolicy(db);
   const apiDispatch = createPrefixDispatchRouter({ deepSplitPrefixes: ["companies", "issues"] });
@@ -1158,11 +1170,13 @@ export async function createApp(
   // route prefixes, so this dependency does not change issue-route precedence.
   apiDispatch.use("/issues", issueDetailEtagMiddleware);
   apiDispatch.use(issueRoutes(db, opts.storageService, {
+    smarts: opts.smarts,
     chatRunRetries: chatChannels,
     pluginWorkerManager: workerManager,
     approveToolActionRequest: (input) => toolGateway.approveActionRequest(input),
     declineToolActionRequest: (input) => toolGateway.declineActionRequest(input),
   }), { scopeMiddlewareToRoutes: true });
+  apiDispatch.use(smartDocumentRoutes(db, opts.smarts ?? NO_SMARTS, { people: hasSmartsPeople(opts.deploymentMode) }));
   apiDispatch.use(slackToolRoutes(db, opts.authPublicBaseUrl));
   app.locals.toolGateway = toolGateway;
   registerAssignedMcpGateway(db, toolGateway);

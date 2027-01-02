@@ -70,6 +70,7 @@ import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery
 import { NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS } from "../fresh-continuation-fallback.js";
 import { requestNativeStartupCleanup, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-startup-cleanup.js";
 import { readNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
+import { portTakenIn } from "./pre-turn-session.js";
 import { NATIVE_PROVIDER_PROCESS_EVENT_TYPES } from "./native-provider-process-event-types.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt,
   SystemRecoveryFailure, type SystemRecoveryState } from "../system-recovery-state.js";
@@ -193,6 +194,8 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
  */
 export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string;
   controllerGeneration?: number;
+  /** When keeping an earlier copy, check that it still covers the conversation in the marking statement. */
+  requiredPublication?: SQLWrapper;
   closedBy?: { runId: string; at: Date; controllerGeneration?: number } }) {
   const { closedBy } = input;
   const holder = closedBy && closedBy.runId !== input.runId ? closedBy : null;
@@ -205,6 +208,7 @@ export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: s
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
       eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
       generation === undefined ? undefined : eq(nativeRunFinalizations.controllerGeneration, generation),
+      input.requiredPublication ? exists(input.requiredPublication) : undefined,
       holder?.controllerGeneration === undefined ? undefined : exists(db.select({ runId: held.runId }).from(held).where(and(
         eq(held.companyId, input.companyId), eq(held.runId, holder.runId), eq(held.controllerBootId, input.controllerBootId),
         eq(held.controllerGeneration, holder.controllerGeneration))))));
@@ -257,18 +261,22 @@ export async function liveWarmSessionOwnerRetryAt(input: {
  * and holds nothing either. It can be the named one, because a saved copy can hold its Runner's state; then a run after it can
  * hold the conversation without being named, as after a close. What this process holds itself it knows without asking. The run
  * that held the closed session is looked at again as well, once it was claimed anew after that close. Nor does a run wait that goes on
- * without the newest turn in another sandbox, because that turn failed and nobody can save it any more.
+ * without the newest turn in another sandbox, because that turn failed and nobody can save it any more, or because the line to its sandbox
+ * cut it off (cut-off-turn.fork.ts) and nobody can hand it over.
  */
 export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: Parameters<typeof warmConversationHolder>[1]): ReturnType<typeof warmConversationHolder> {
   const held = await warmConversationHolder(db, input);
   if (!held) return null;
-  const { goesOnWithoutHeldSession } = await import("./last-saved-turn-pin.fork.js");
-  return await goesOnWithoutHeldSession(db, { companyId: input.owner.companyId, runId: input.waitingRunId }) ? null : held;
+  const { goesOnBehindCutOffTurn, goesOnWithoutHeldSession } = await import("./last-saved-turn-pin.fork.js");
+  const run = { companyId: input.owner.companyId, runId: input.waitingRunId };
+  return await goesOnWithoutHeldSession(db, run) || await goesOnBehindCutOffTurn(db, run, held.runId) ? null : held;
 }
 
 async function warmConversationHolder(db: Pick<Db, "select">, input: {
   owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
   finishedAt: Date | null; idleTimeoutMs: number | null; waitingRunId: string; now?: Date;
+  /** The named run's own saved suspension. Like a close record, it cannot release a later owner. */
+  hasSavedSuspension?: () => Promise<boolean>;
 }): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
   const { owner, now } = input;
   const retryAt = await liveWarmSessionOwnerRetryAt(input);
@@ -276,8 +284,10 @@ async function warmConversationHolder(db: Pick<Db, "select">, input: {
   // A start that fell names its crash in this very record. Nobody else is asked about.
   const fell = async (run: { runId: string; companyId: string; failureDetail?: unknown }) =>
     (run.failureDetail as { providerCrash?: unknown } | null | undefined)?.providerCrash != null && await runFellOpeningConversation(db, run);
-  if (!warmSessionOwnerClosed(owner) && !await fell(owner)) return retryAt && { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
-  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed?: { heldByRunId?: unknown; heldByGeneration?: unknown } } | null)?.warmSessionClosed ?? {};
+  const closed = warmSessionOwnerClosed(owner), suspended = !closed && retryAt !== null && await input.hasSavedSuspension?.() === true;
+  if (!closed && !suspended && !await fell(owner)) return retryAt && { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  const { heldByRunId, heldByGeneration } = suspended ? {} :
+    (owner.failureDetail as { warmSessionClosed?: { heldByRunId?: unknown; heldByGeneration?: unknown } } | null)?.warmSessionClosed ?? {};
   // No session outlives its run by more than its idle time and the margin for its close.
   const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
   const holder = alias(heartbeatRuns, "closed_session_run");
@@ -2597,6 +2607,8 @@ export async function claimNativeRestartRecoveries(input: {
       const progressCredit = await restartResumeKeepsAttempt(tx, { runId: row.run.id, coordinator: row.coordinator });
       const progressRestartCredit = cleanDrainSuspension
         ? { keepsAttempt: true, noProgressRestarts: previousNoProgressRestarts(row.coordinator.recoveryHistory) }
+        // Fork: a taken port is a try that failed. The retry of a saved conversation is charged below.
+        : !failedRemoteRetry && portTakenIn(row.coordinator.recoveryHistory.at(-1)) ? { ...progressCredit, keepsAttempt: false }
         : progressCredit;
       const interruptionProgressed = progressCredit.noProgressRestarts === 0
         || await cleanReattachSincePreviousClaim(tx, { runId: row.run.id, coordinator: row.coordinator });

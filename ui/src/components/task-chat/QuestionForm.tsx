@@ -30,6 +30,10 @@ import { acknowledgementOption, hasTextConstraints } from "@/lib/question-card";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { matchSafeQuestionValidationPattern } from "./question-validation-pattern";
 
+import { sendWithUndo, useHeldAnswer } from "@/float/answer-hold";
+import { isFloat } from "@/float/float";
+import { answerBytes, answerWords, HeldAnswer, ownAnswerLabel, ownAnswerNote } from "@/float/question-card";
+
 export { QuestionResponseSummary } from "./QuestionAnswerValue";
 
 type Question = PaperclipQuestionSet["questions"][number];
@@ -220,8 +224,8 @@ function SelectOption({
             {label}
           </MarkdownBody>
           {recommended ? (
-            <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-muted-foreground">
-              Recommended
+            <span data-float-suggested className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-muted-foreground">
+              {isFloat() ? "Suggested" : "Recommended"}
             </span>
           ) : null}
         </span>
@@ -282,6 +286,7 @@ function QuestionFormForRequest({
   onCancel,
 }: QuestionFormProps) {
   const imageKey = draftKey ?? id;
+  const heldAnswer = useHeldAnswer(imageKey); // Float: an answer that waits for Undo
   const images = useMemo(() => questionImages(imageKey), [imageKey]);
   const takeoverActions = useTaskChatComposerTakeoverActions();
   // A provider default is an editable draft only. An existing response or
@@ -368,6 +373,10 @@ function QuestionFormForRequest({
     (question.customAnswer?.enabled ?? implicitCustomAnswer);
   const isCustomActive = customActive[question.id] === true;
   const optionFilter = filters[question.id]?.trim().toLowerCase() ?? "";
+  // Float: one question with one answer is answered by one tap, and writing one's own needs no choice first.
+  const oneTap = isFloat() && !multiple && !inlineTextOption && !acknowledgement
+    && questionSet.questions.length === 1 && question.answerMode === "single_select";
+  const ownWords = isFloat() && allowsCustom ? [ownAnswerLabel(question), ownAnswerNote(question)].filter((words) => words !== null) : [];
   const visibleOptions = (question.options ?? []).filter(
     (option) =>
       !optionFilter ||
@@ -392,6 +401,8 @@ function QuestionFormForRequest({
 
   function toggleOption(optionId: string) {
     if (disabled || working || inputUploading) return;
+    // Float: a tap sends that choice and leaves the draft as it is, so that Undo brings back exactly what stood here.
+    if (oneTap) return acknowledge({ id: optionId });
     const optionIds = multiple
       ? selected.includes(optionId)
         ? selected.filter((candidate) => candidate !== optionId)
@@ -447,7 +458,7 @@ function QuestionFormForRequest({
     setWorking("submit");
     setError(null);
     try {
-      await images.send(async () => {
+      const send = () => images.send(async () => {
         const prepared = structuredClone(responseAnswers);
         for (const answer of Object.values(prepared)) {
           if (answer.text) answer.text = await images.prepare(answer.text, imageUploadHandler);
@@ -455,10 +466,14 @@ function QuestionFormForRequest({
         }
         return { schema: "paperclip.question_response.v1" as const, answers: prepared };
       }, onSubmit);
+      await (isFloat() ? sendWithUndo(imageKey, answerWords(questionSet, responseAnswers), send, { bytes: answerBytes(responseAnswers) }) : send());
       retireQuestionDraft(draftKey);
       await images.clear();
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === "AbortError") return;
+      // Float: the choice that did not arrive is ticked, for another try with the button; words of one's own stay first.
+      if (oneTap && !latestDraft().customActive[question!.id]) update(current => ({ ...current,
+        answers: { ...current.answers, [question!.id]: { ...current.answers[question!.id], ...responseAnswers[question!.id] } } }));
       setError({
         message:
           cause instanceof Error
@@ -625,8 +640,8 @@ function QuestionFormForRequest({
               </MarkdownBody>
             </div>
           )}
-          {decision && !acknowledgement ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
-            {uiRefresh || promptStated ? null : " · "}{question.required ? "Required" : "Optional"}
+          {decision && !acknowledgement && !oneTap ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
+            {uiRefresh || promptStated || isFloat() ? null : " · "}{question.required ? "Required" : "Optional"}
           </span> : null}
         </div>
         {question.helpText ? (
@@ -725,29 +740,33 @@ function QuestionFormForRequest({
           ) : null}
           {allowsCustom ? (
             <div className="space-y-1.5">
-              <SelectOption
+              {isFloat() ? null : <SelectOption
                 id={`${id}-${question.id}-custom`}
                 label={question.customAnswer?.label ?? "Other"}
                 selected={isCustomActive}
                 multiple={multiple}
                 disabled={disabled || working != null}
                 onClick={toggleCustom}
-              />
-              {isCustomActive ? (
+              />}
+              {ownWords.length ? <div id={`${id}-${question.id}-own`} className="fl-own-label">
+                {ownWords.map((words) => <MarkdownBody key={words} mediaMode="render" linkIssueReferences={true} onImageClick={handleImageClick} className="tc-question-markdown-inline">{words}</MarkdownBody>)}
+              </div> : null}
+              {isCustomActive || isFloat() ? (
                 <TaskChatRichInput
                   questionAnswer
                   plainText={hasTextConstraints(question)}
-                  ariaLabelledBy={`${id}-${question.id}-prompt`}
+                  ariaLabelledBy={`${id}-${question.id}-prompt${ownWords.length ? ` ${id}-${question.id}-own` : ""}`}
                   testId="question-other-answer-composer"
                   value={answer.customText ?? ""}
                   placeholder={
-                    question.customAnswer?.placeholder ?? "Type your answer"
+                    ownWords.length ? "Type your answer" : question.customAnswer?.placeholder ?? (isFloat() ? "Or write your own answer" : "Type your answer")
                   }
                   disabled={disabled || working != null}
-                  onChange={(value) =>
-                    updateAnswer({ ...answer, customText: value })
+                  onChange={(value) => isFloat()
+                    ? updateAnswer({ ...answer, customText: value, ...(!multiple && value.trim() ? { selectedOptionIds: [] } : {}) }, Boolean(value.trim()))
+                    : updateAnswer({ ...answer, customText: value })
                   }
-                  autoFocus
+                  autoFocus={!isFloat()}
                   imageUploadHandler={imageUploadHandler && images.stage}
                   imagePreviewHandler={images.preview}
                   mentions={mentions}
@@ -766,10 +785,12 @@ function QuestionFormForRequest({
         <p role="alert" className="mt-2 text-xs text-destructive">{currentError}</p>
       ) : null}
   </>;
+  if (heldAnswer) return <HeldAnswer of={imageKey} words={heldAnswer.words} phase={heldAnswer.phase} onUndo={heldAnswer.undo} />;
   return (
     <div
       key={question.id}
       className="tc-question-page min-w-0 wrap-anywhere"
+      data-one-tap={oneTap || undefined}
       onKeyDown={(event) => {
         if (
           disabled ||
@@ -811,7 +832,7 @@ function QuestionFormForRequest({
               {working === "cancel" ? (
                 <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
               ) : null}{" "}
-              Cancel
+              {isFloat() && onCancel ? "Cancel question" : "Cancel"}
             </Button>
           ) : null}
           {!question.required && !acknowledgement ? (
@@ -825,7 +846,7 @@ function QuestionFormForRequest({
               Skip
             </Button>
           ) : null}
-          <Button
+          {oneTap && !isCustomActive && !errorMessage ? null : <Button
             type="button"
             size="sm"
             data-wrap-label
@@ -836,7 +857,7 @@ function QuestionFormForRequest({
               <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
             ) : null}
             {acknowledgement ? acknowledgement.label : isLastPage ? (questionSet.submitLabel ?? "Submit answers") : "Next"}
-          </Button>
+          </Button>}
         </div>
       </DecisionCardFooter>
       {lightboxImage ? (

@@ -144,6 +144,7 @@ export { runnerApiResponseReservations } from "./runner_api_response_reservation
 export { issueAttachments } from "./issue_attachments.js";
 export { documents } from "./documents.js";
 export { documentRevisions } from "./document_revisions.js";
+export { smartDocuments, smartUpdates, smartSnapshots, smartFiles, smartVersions, smartWriter } from "./smarts.js";
 export { issueDocuments } from "./issue_documents.js";
 export { summarySlots } from "./summary_slots.js";
 export { statusCards, statusCardUpdates } from "./status_cards.js";
@@ -179,6 +180,9 @@ export { remoteAgentProfiles } from "./remote_agent_profiles.js";
 export { companySecretVersions } from "./company_secret_versions.js";
 export { companySecretBindings } from "./company_secret_bindings.js";
 export { companySecretProposals } from "./company_secret_proposals.js";
+export { companySecretBindingApprovalRequirements } from "./company_secret_binding_approval_requirements.js";
+export { companySecretBindingUnsortedSecrets } from "./company_secret_binding_unsorted_secrets.js";
+export { companySecretPolicyBindings } from "./company_secret_policy_bindings.js";
 export { userSecretDeclarations } from "./user_secret_declarations.js";
 export { secretAccessEvents } from "./secret_access_events.js";
 export {
