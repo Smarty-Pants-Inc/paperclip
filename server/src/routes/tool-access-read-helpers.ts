@@ -75,6 +75,7 @@ export async function describeConnectionCapabilitiesRead(params: {
   toolGateway?: ToolGatewayService;
   knownIsManagerPromise?: Promise<boolean>;
   schedule?: ConcurrencyScheduler;
+  signal?: AbortSignal;
 }) {
   const { db, req, connection, membership, isToolConnectionManagerQuiet, toolGateway } = params;
   const run = params.schedule ?? (<T>(task: () => Promise<T>) => task());
@@ -98,12 +99,13 @@ export async function describeConnectionCapabilitiesRead(params: {
               .select({ id: agents.id })
               .from(agents)
               .where(eq(agents.companyId, connection.companyId));
+            params.signal?.throwIfAborted();
             if (companyAgents.length === 0) return [] as string[];
             const agentCapabilities = await management.describeAgentInstallCapabilities(
               req.actor,
               resource,
               companyAgents.map((agent) => agent.id),
-              { readContext },
+              { readContext, signal: params.signal },
             );
             const ids: string[] = [];
             for (let i = 0; i < companyAgents.length; i++) {
@@ -112,12 +114,12 @@ export async function describeConnectionCapabilitiesRead(params: {
             return ids;
           })
         : Promise.resolve([] as string[]),
-      run(() => management.capability(req.actor, "connections:configure", resource, { readContext })),
+      run(() => management.capability(req.actor, "connections:configure", resource, { readContext, signal: params.signal, batchInstallReads: true })),
       run(() => management.capability(
         req.actor,
         "connections:test",
         { ...resource, operation: "use" },
-        { mutation: false, readContext },
+        { mutation: false, readContext, signal: params.signal },
       )),
       params.knownIsManagerPromise ?? run(() => isToolConnectionManagerQuiet(req, connection.companyId)),
       req.actor.type === "agent" && req.actor.agentId && toolGateway
@@ -126,6 +128,7 @@ export async function describeConnectionCapabilitiesRead(params: {
             connectionId: connection.id,
             agentId: req.actor.agentId!,
             heartbeatRunId: req.actor.runId,
+            signal: params.signal,
             issueId: resource.issueId,
             projectId: resource.projectId,
           }))
@@ -171,6 +174,7 @@ export async function loadConnectionGrantsPayload<
   db: Db;
   req: Request;
   ref: AuthorizedConnectionRef;
+  signal: AbortSignal;
   membership: ToolMembershipRoleSummary;
   getConnectionRow: (connectionId: string, companyId: string) => Promise<TConnection>;
   listConnectionAudienceMembers: (companyId: string) => Promise<TMember[]>;
@@ -178,7 +182,7 @@ export async function loadConnectionGrantsPayload<
   describeConnectionCapabilities: (
     req: Request,
     connection: { id: string; companyId: string },
-    readOptions: { knownIsManagerPromise: Promise<boolean>; schedule: ConcurrencyScheduler },
+    readOptions: { knownIsManagerPromise: Promise<boolean>; schedule: ConcurrencyScheduler; signal: AbortSignal },
   ) => Promise<TCapabilities>;
   describeGrantCapabilities: (
     grant: { kind: string; subjectUserId: string | null; createdByUserId: string | null },
@@ -190,7 +194,14 @@ export async function loadConnectionGrantsPayload<
   const likelyCanConfigure =
     membership.unrestricted
     || (membership.isActive && (membership.role === "owner" || membership.role === "admin"));
-  const limit = createConcurrencyLimiter(4);
+  const schedule = createConcurrencyLimiter(4);
+  // Check inside the limiter: a branch can spend the rest of the request queued.
+  const limit: ConcurrencyScheduler = (task) => schedule(async () => {
+    params.signal.throwIfAborted();
+    const result = await task();
+    params.signal.throwIfAborted();
+    return result;
+  });
   const isManagerPromise = limit(() => params.isToolConnectionManagerQuiet(req, ref.companyId));
   const [connection, grants, capabilities, isManager, prefetchedAudienceMembers] = await Promise.all([
     limit(() => params.getConnectionRow(ref.connectionId, ref.companyId)),
@@ -198,20 +209,21 @@ export async function loadConnectionGrantsPayload<
     params.describeConnectionCapabilities(
       req,
       { id: ref.connectionId, companyId: ref.companyId },
-      { knownIsManagerPromise: isManagerPromise, schedule: limit },
+      { knownIsManagerPromise: isManagerPromise, schedule: limit, signal: params.signal },
     ),
     isManagerPromise,
     likelyCanConfigure
       ? limit(() => params.listConnectionAudienceMembers(ref.companyId))
       : Promise.resolve<TMember[] | null>(null),
   ]);
+  params.signal.throwIfAborted();
   const grantContext = {
     userId: connectionRequestUserId(req) ?? null,
     isManager,
     mutationCapable: membership.unrestricted || (membership.isActive && !membership.isViewer),
   };
   const members = capabilities.canConfigure
-    ? (prefetchedAudienceMembers ?? await params.listConnectionAudienceMembers(connection.companyId))
+    ? (prefetchedAudienceMembers ?? await limit(() => params.listConnectionAudienceMembers(connection.companyId)))
     : [];
   const visibleGrants = grants.filter((grant) =>
     grant.kind === "organization"

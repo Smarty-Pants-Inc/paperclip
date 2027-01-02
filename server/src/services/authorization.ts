@@ -1344,8 +1344,14 @@ export async function ownerPrimaryAccess(db: Db | DbTransaction, actor: Authoriz
 
 export async function canManagePrimaryPeer(db: Db | DbTransaction, actor: AuthorizationActor,
   target: { id: string; companyId: string }) {
+  return checkPrimaryPeer(db, actor, target);
+}
+
+async function checkPrimaryPeer(db: Db | DbTransaction, actor: AuthorizationActor,
+  target: { id: string; companyId: string }, snapshot?: ReadAuthorizationSnapshot) {
   if (actor.agentId === target.id || !await ownerPrimaryAccess(db, actor, target.companyId)) return false;
-  return (await primaryAgentOwners(db, target.companyId, target.id)).length > 0;
+  const owners = snapshot?.installOwners?.get(`${target.companyId}:${target.id}`);
+  return owners ? owners.some(owner => owner.active) : (await primaryAgentOwners(db, target.companyId, target.id)).length > 0;
 }
 
 /** Only actors known to pass without a lookup. Agent access depends on a primary binding. */
@@ -1669,6 +1675,7 @@ export function authorizationDeniedDetails(decision: AuthorizationDecision) {
 }
 
 type ReadAuthorizationSnapshot = {
+  installOwners?: Map<string, { userId: string; name: string | null; active: boolean }[]>;
   boardPermission?: RetainedAuthorizationRows["boardPermission"];
   /** `readable` is absent when the actor's privacy predicate was not evaluated; decide() then reads it. */
   issues: Map<string, IssueAuthorizationRow & IssuePrivacyRow & { readable?: boolean }>;
@@ -1806,6 +1813,28 @@ async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number
 
 export function authorizationService(db: Db | DbTransaction) {
   return createAuthorizationService(db);
+}
+
+/** Short-lived policy inputs for one saved connection's install description.
+ * A missing binding in this set means no owner, not a missing policy decision. */
+export async function installProbeAuthorization(db: Db, companyId: string, targets: string[]) {
+  const rows = await db.select({
+    agentId: userCompanyPreferences.primaryAgentId, userId: userCompanyPreferences.userId, name: authUsers.name,
+    status: companyMemberships.status,
+  }).from(userCompanyPreferences)
+    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
+      inArray(companyMemberships.status, ["active", "suspended", "pending"])))
+    .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
+    .where(and(eq(userCompanyPreferences.companyId, companyId), inArray(userCompanyPreferences.primaryAgentId, targets)));
+  const installOwners: NonNullable<ReadAuthorizationSnapshot["installOwners"]> = new Map();
+  for (const id of targets) installOwners.set(`${companyId}:${id}`, []);
+  for (const row of rows) installOwners.get(`${companyId}:${row.agentId}`)?.push({
+    userId: row.userId, name: row.status === "active" ? row.name : null, active: row.status === "active",
+  });
+  return createAuthorizationService(db, {
+    issues: new Map(), projects: new Map(), agents: new Map(), runs: new Map(), memo: new Map(), installOwners,
+  });
 }
 
 function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadAuthorizationSnapshot) {
@@ -2182,7 +2211,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const person = primaryAgentRulePerson(input.actor);
     if (input.actor.type === "agent" && !person) return null;
     if (await exemptFromPrimaryAgentRule(input.actor)) return null;
-    const owners = await primaryAgentProtectionOwners(db, input.companyId, input.agentId);
+    const owners = readSnapshot?.installOwners?.get(`${input.companyId}:${input.agentId}`)
+      ?? await primaryAgentProtectionOwners(db, input.companyId, input.agentId);
     // Keep the existing right to direct one's own primary agent, including through a worker.
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
     // Managing a peer agent never grants edits to a person's conversation with it.
@@ -4214,7 +4244,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (input.resource.type === "agent" && input.resource.agentId && isSimpleAssignableAgentStatus(actorAgent.status)
         && (input.action === "agent_config:read" || input.action === "agent_config:update"
           || input.action === "agent_instructions:update" || input.action === "skill_config:update")
-        && await canManagePrimaryPeer(db, input.actor, { companyId, id: input.resource.agentId })) {
+        && await checkPrimaryPeer(db, input.actor, { companyId, id: input.resource.agentId }, readSnapshot)) {
       // Only the dedicated handlers name these operations. Other configuration
       // requests need the ordinary grants below, never the peer exception.
       const operation = input.scope?.primaryPeerOperation;
@@ -4362,7 +4392,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
     const companyId = companyIdForResource(input.resource);
     const snapshot = isConnectionManagementAction(input.action)
-      ? await loadResponsibleUserSnapshot(companyId, responsibleUserId)
+      ? await (readSnapshot?.installOwners
+        ? batchRead(`install-user:${companyId}:${responsibleUserId}`, () => loadResponsibleUserSnapshot(companyId, responsibleUserId))
+        : loadResponsibleUserSnapshot(companyId, responsibleUserId))
       : await getResponsibleUserSnapshot({ actor: input.actor, companyId, userId: responsibleUserId });
     const denyCode: AuthorizationDecision["code"] =
       snapshot.userExists && snapshot.activeMembership

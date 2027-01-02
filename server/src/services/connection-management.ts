@@ -1,4 +1,4 @@
-import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { assertAgentInteraction, readInstallTargets } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { authorizationCheckScopeActive, withFreshAuthorizationReads } from "./authorization-read-scope.js";
 import { inUuidArray } from "../database-id-filter.js";
@@ -7,7 +7,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { agents, agentApiKeys, companyMemberships, heartbeatRuns, runIdentityContexts, issues, projects, toolApplications, toolCatalogEntries, toolConnections, toolConnectionInstalls, toolProfiles, toolProfileEntries, toolProfileBindings, toolMcpGateways, aiConnectionPools, connectionGrants, routines, type Db } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
 import { ownerRuleCoversTask } from "./responsibility-privacy.js"; // Fork
-import { authorizationService, authorizationDeniedDetails, canActorReadIssuePrivacy, canActorReadProjectPrivacy, type AuthorizationActor, type AuthorizationDecision } from "./authorization.js";
+import { authorizationService, installProbeAuthorization, authorizationDeniedDetails, canActorReadIssuePrivacy, canActorReadProjectPrivacy, type AuthorizationActor, type AuthorizationDecision } from "./authorization.js";
 import { captureRunIdentity, runIdentityTaskFields, type RunIdentityCapture } from "./run-identity.js";
 import type { LogActivityInput } from "./activity-log.js";
 import type { ConnectionManagementAction, ConnectionManagementResource } from "./connection-management-policy.js";
@@ -25,7 +25,7 @@ export type ConnectionManagementContext = {
 type CapturedConnectionRun = RunIdentityCapture<"task_authorization">;
 const connectionReadRuns = new WeakMap<ConnectionManagementContext, CapturedConnectionRun>();
 
-type AuthorizationOptions = { targetAgentIds?: string[]; mutation?: boolean; afterHumanAction?: boolean; expandedProfile?: boolean; gatewayContextChecked?: boolean; readContext?: ConnectionManagementContext; capabilityProbe?: boolean; probeScope?: CapabilityProbeScope };
+type AuthorizationOptions = { batchInstallReads?: boolean; signal?: AbortSignal; targetAgentIds?: string[]; mutation?: boolean; afterHumanAction?: boolean; expandedProfile?: boolean; gatewayContextChecked?: boolean; readContext?: ConnectionManagementContext; capabilityProbe?: boolean; probeScope?: CapabilityProbeScope };
 
 /**
  * Shares one actor's own reads (agent, run identity and task) across the
@@ -336,8 +336,13 @@ export function connectionManagementService(db: Db) {
       expandedTargets, prefetchedCompanyTargets, referencedConnections, currentGatewayResource, savedConnection };
   }
 
-  async function evaluateTarget(prepared: PreparedAuthorization, targetAgentId: string | undefined, companyTargets?: ReadonlySet<string>): Promise<AuthorizationDecision> {
+  async function evaluateTarget(
+    prepared: PreparedAuthorization, targetAgentId: string | undefined, companyTargets?: ReadonlySet<string>,
+    probe?: { authorization: typeof authorization; assertConfigure?: (id: string) => Promise<void> },
+  ): Promise<AuthorizationDecision> {
+    const policy = probe?.authorization ?? authorization;
     const { actor, action, resource, responsibleUserId } = prepared;
+    prepared.options.signal?.throwIfAborted();
     const resolved = { ...resource, ...(targetAgentId ? { targetAgentId } : {}) };
     const reusableBoardReadDecision =
       actor.type === "board" &&
@@ -350,15 +355,15 @@ export function connectionManagementService(db: Db) {
       prepared.options.readContext.resource.companyId === resource.companyId
         ? prepared.options.readContext.decision
         : undefined;
-    const decision = reusableBoardReadDecision ?? await authorization.decide({ actor, action, resource: resolved, scope: { ...resolved } });
+    const decision = reusableBoardReadDecision ?? await policy.decide({ actor, action, resource: resolved, scope: { ...resolved } });
     if (!decision.allowed) throw forbidden(decision.explanation, { reason: decision.reason, code: decision.code, operation: resource.operation });
     if (Object.hasOwn(resource, "requestedProvider") && resource.requestedProvider !== resource.provider) {
       const proposed = { ...resolved, provider: resource.requestedProvider };
-      const proposedDecision = await authorization.decide({ actor, action, resource: proposed, scope: { ...proposed } });
+      const proposedDecision = await policy.decide({ actor, action, resource: proposed, scope: { ...proposed } });
       if (!proposedDecision.allowed) throw forbidden(proposedDecision.explanation, { reason: proposedDecision.reason, code: proposedDecision.code, operation: resource.operation });
     }
     if (actor.type === "agent" && actor.runId && (resolved.projectId || resolved.issueId)) {
-      const resourceTrust = await authorization.decide({ actor: { ...actor, runId: undefined }, action, resource: resolved, scope: { ...resolved } });
+      const resourceTrust = await policy.decide({ actor: { ...actor, runId: undefined }, action, resource: resolved, scope: { ...resolved } });
       if (!resourceTrust.allowed) throw forbidden(resourceTrust.explanation);
     }
     if (targetAgentId) {
@@ -366,7 +371,8 @@ export function connectionManagementService(db: Db) {
         : (await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, targetAgentId), eq(agents.companyId, resource.companyId))))[0];
       if (!target) throw forbidden("Target agent is outside this company");
       if (targetAgentId === resource.targetAgentId && (prepared.options.mutation ?? action !== "connections:read")) {
-        await assertAgentToolAssignmentInteractions(db, actor.type === "agent" ? actor.agentId : null, resource.companyId, [targetAgentId]);
+        if (probe?.assertConfigure) await probe.assertConfigure(targetAgentId);
+        else await assertAgentToolAssignmentInteractions(db, actor.type === "agent" ? actor.agentId : null, resource.companyId, [targetAgentId]);
       }
       // Explicitly enforce both principals even when unrelated authorization is in shadow mode.
       // Existing human routes retain their domain-specific target authority.
@@ -374,16 +380,18 @@ export function connectionManagementService(db: Db) {
       const principals: AuthorizationActor[] = actor.type === "agent" || resource.selfServiceAgentInstalls ? [actor] : [];
       if (actor.type === "agent") principals.push({ type: "board", userId: responsibleUserId, source: "session", ignoreInstanceAdmin: true });
       for (const principal of principals) {
-        const targetDecision = await authorization.decide({ actor: principal, action: "agent_config:update", resource: { type: "agent", companyId: resource.companyId, agentId: targetAgentId }, scope: { targetAgentId } }, { interactionPolicy: "defer_to_mutation" });
+        const targetDecision = await policy.decide({ actor: principal, action: "agent_config:update", resource: { type: "agent", companyId: resource.companyId, agentId: targetAgentId }, scope: { targetAgentId } }, { interactionPolicy: "defer_to_mutation" });
         if (!targetDecision.allowed) throw forbidden(targetDecision.explanation, authorizationDeniedDetails(targetDecision));
       }
     }
+    prepared.options.signal?.throwIfAborted();
     return decision;
   }
 
   async function finishAuthorization(prepared: PreparedAuthorization): Promise<ConnectionManagementContext> {
     const { actor, action, resource, options, responsibleUserId, workContext, capturedRun,
       expandedTargets, referencedConnections, currentGatewayResource } = prepared;
+    options.signal?.throwIfAborted();
     const targets = [...new Set([...expandedTargets, ...(resource.targetAgentId ? [resource.targetAgentId] : [])])];
     // Preserve the ordinary lookup for noncanonical UUID spellings. Decisions
     // remain per target, including scoped grants and agent interaction checks.
@@ -394,9 +402,17 @@ export function connectionManagementService(db: Db) {
           ? new Set((await db.select({ id: agents.id }).from(agents)
             .where(and(eq(agents.companyId, resource.companyId), inArray(agents.id, targets)))).map(row => row.id))
           : undefined;
+    // The same payload also describes configure authority. A company
+    // install expands that single probe to the entire roster as well.
+    const probe = options.batchInstallReads && options.capabilityProbe && actor.type === "agent"
+      && action === "connections:configure" && !resource.targetAgentId && companyTargets && targets.length > 1
+      && !resource.profileId && !resource.gatewayId && !resource.routineId && !resource.issueId && !resource.projectId
+      && !referencedConnections.length && !currentGatewayResource
+      ? { authorization: await installProbeAuthorization(db, resource.companyId, targets) }
+      : undefined;
     let decision: AuthorizationDecision | undefined;
     for (const targetAgentId of targets.length ? targets : [undefined]) {
-      decision = await evaluateTarget(prepared, targetAgentId, companyTargets);
+      decision = await evaluateTarget(prepared, targetAgentId, companyTargets, probe);
     }
     if (action === "connections:profiles" && resource.requestedInstallCompanyIds && !resource.selfServiceAgentInstalls) {
       await authorize(actor, "connections:configure", resource, options);
@@ -476,20 +492,25 @@ export function connectionManagementService(db: Db) {
 
   /** Descriptions only: retained installation authority is checked once per
    * call. Mutations and human continuations always start a fresh authorization.
-   * Complex resources and delegated actors retain the ordinary evaluator. */
+   * Complex resources retain the ordinary evaluator. */
   async function describeAgentInstallCapabilities(
     actor: AuthorizationActor,
     resource: ConnectionManagementResource,
     candidateAgentIds: readonly string[],
-    options: { readContext?: ConnectionManagementContext } = {},
+    options: { readContext?: ConnectionManagementContext; signal?: AbortSignal } = {},
   ): Promise<ConnectionCapability[]> {
+    options.signal?.throwIfAborted();
     if (!candidateAgentIds.length) return [];
     const candidates = [...candidateAgentIds];
     const base = { ...resource, readOnly: false };
-    const probeOptions = { readContext: options.readContext, capabilityProbe: true, mutation: true };
+    const probeOptions = {
+      signal: options.signal, readContext: options.readContext, capabilityProbe: true, mutation: true,
+      probeScope: createCapabilityProbeScope(actor),
+    };
     const results: ConnectionCapability[] = [];
     const describeRemaining = async (start: number) => {
       for (let i = start; i < candidates.length; i++) {
+        options.signal?.throwIfAborted();
         results.push(await capability(actor, "connections:profiles", { ...base, targetAgentId: candidates[i] }, probeOptions));
       }
       return results;
@@ -499,14 +520,22 @@ export function connectionManagementService(db: Db) {
     try {
       prepared = await prepareAuthorization(actor, "connections:profiles", { ...base, targetAgentId: candidates[0] }, probeOptions);
     } catch (error) {
-      results.push(deniedCapability(error, base.operation));
+      const denied = deniedCapability(error, base.operation);
+      // Simple preparation has no candidate-specific lookup or decision.
+      // In particular a missing personal grant rejects the whole list.
+      if (actor.type === "agent" && base.connectionId && !base.profileId && !base.gatewayId && !base.routineId
+          && !base.projectId && !base.issueId) return candidates.map(() => ({ ...denied }));
+      results.push(denied);
       return describeRemaining(1);
     }
+    options.signal?.throwIfAborted();
     const resolved = prepared.resource;
     const isCanonicalAgentId = (id: string) => isUuidLike(id) && id === id.toLowerCase();
     // Direct AI accounts use the same target checks. Pools with members still
     // use the full evaluator through referencedConnections below.
-    const eligible = actor.type === "board" && prepared.savedConnection
+    const delegated = actor.type === "agent" && actor.agentId && !currentPluginInteractionOrigin()
+      && typeof (db as { nestedIndex?: number }).nestedIndex !== "number";
+    const eligible = (actor.type === "board" || delegated) && prepared.savedConnection
       && [resolved.profileId, resolved.gatewayId, resolved.routineId, resolved.projectId, resolved.issueId].every(id => id == null)
       && !Object.hasOwn(resolved, "requestedProvider") && !Object.hasOwn(resolved, "requestedInstallCompanyIds")
       && !resolved.selfServiceAgentInstalls
@@ -528,6 +557,52 @@ export function connectionManagementService(db: Db) {
     }
 
     const targets = [...new Set([...prepared.expandedTargets, ...candidates])];
+    if (delegated) {
+      const [peers, policy] = await Promise.all([
+        readInstallTargets(db, resolved.companyId, actor.agentId!, targets),
+        installProbeAuthorization(db, resolved.companyId, targets),
+      ]);
+      const probe = { authorization: policy, assertConfigure: peers.assertConfigure };
+      const evaluate = (id: string, named: boolean) => evaluateTarget({
+        ...prepared, resource: { ...resolved, targetAgentId: named ? id : undefined },
+      }, id, peers.companyTargets, probe);
+
+      // Each ordinary evaluation walks the retained targets in order, then
+      // appends the candidate unless it was already in that set. Only its
+      // named occurrence checks interaction switches. Preserve the first
+      // refusal, even when a later retained target also fails.
+      const named = new Set(candidates);
+      const refusals = new Map<string, ConnectionCapability>();
+      let last: AuthorizationDecision | undefined;
+      let commonRefusal: ConnectionCapability | undefined;
+      for (const id of prepared.expandedTargets) {
+        if (named.has(id)) {
+          try { await evaluate(id, true); }
+          catch (error) { refusals.set(id, deniedCapability(error, base.operation)); }
+        }
+        try { last = await evaluate(id, false); }
+        catch (error) {
+          commonRefusal = deniedCapability(error, base.operation);
+          break;
+        }
+      }
+      for (const id of candidates) {
+        options.signal?.throwIfAborted();
+        const denied = refusals.get(id) ?? commonRefusal;
+        if (denied) {
+          results.push({ ...denied });
+          continue;
+        }
+        try {
+          const decision = prepared.expandedTargets.has(id) ? last! : await evaluate(id, true);
+          results.push({ allowed: true, reason: decision.reason, operation: base.operation });
+        } catch (error) {
+          results.push(deniedCapability(error, base.operation));
+        }
+      }
+      return results;
+    }
+
     const companyTargets = authorizationCheckScopeActive() && targets.length
       ? new Set((await db.select({ id: agents.id }).from(agents)
         .where(and(eq(agents.companyId, resolved.companyId), inArray(agents.id, targets)))).map(row => row.id))
@@ -543,6 +618,7 @@ export function connectionManagementService(db: Db) {
       return candidates.map(() => ({ ...denied }));
     }
     for (const targetAgentId of candidates) {
+      options.signal?.throwIfAborted();
       try {
         // With no retained targets, the named candidate is the first policy
         // target: a targetless preflight can incorrectly deny scoped grants.
