@@ -21,7 +21,7 @@ import { boxCommandServer, runBoxCommand } from "./box-commands.fork.js";
 import { savedFolders } from "./saved-folders.fork.js";
 import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
 import { fakeCodexAppServer, type nativeRestartFixture } from "./native-restart.js";
-import { getsThrough, lostSight, ownBoot, wordByWord } from "./lost-sight.fork.js";
+import { getsThrough, hearsUntilDeaf, lostSight, ownBoot, wordByWord } from "./lost-sight.fork.js";
 import { channel, type Controller } from "./sandbox-conversation.fork.test-worker.js";
 
 const sha = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
@@ -235,6 +235,7 @@ createServer(outer => {
       end.on("close", () => sockets.delete(end));
       end.on("error", () => { outer.destroy(); inner.destroy(); });
     }
+    hearsUntilDeaf(outer, inner);
     outer.pipe(inner).pipe(outer);
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
