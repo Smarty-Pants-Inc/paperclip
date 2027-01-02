@@ -48,6 +48,41 @@ describe.skipIf(!support.supported)("waiting runs that nobody has started", () =
   }
   const named = async (options?: Parameters<typeof listUndispatchedQueuedRuns>[1]) => (await listUndispatchedQueuedRuns(db, options)).map(run => run.runId);
 
+  it("plans each dispatch page afresh but prepares the reads on either side", async () => {
+    const { companyId, agent, run } = await company();
+    const [agentId] = await agent() as [string];
+    const at = new Date("2026-01-01T00:00:00Z");
+    const waiting = [run(agentId, "queued", randomUUID(), { createdAt: at }), run(agentId, "queued", randomUUID(), { createdAt: at })];
+    await db.insert(heartbeatRuns).values(waiting);
+    const ids = waiting.map(row => row.id).sort();
+    const client = createDb(database.connectionString, { prepare: true, maxConnections: 1, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
+    try {
+      const before = client.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+      const after = client.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+      await before;
+      const pages = new Set<string>();
+      for (const checkModels of [false, true]) {
+        for (const [company, owner] of [[undefined, undefined], [companyId, undefined], [undefined, agentId], [companyId, agentId]] as const) {
+          for (const cursor of [null, { at: at.toISOString(), runId: ids[0]! }]) {
+            const page = undispatchedQueuedRunPageQuery(client, company, cursor ? at : null, cursor, 2, owner, checkModels);
+            const query = page.toSQL();
+            expect(query.params).toEqual(expect.arrayContaining(["queued", "running", "scheduled_retry"]));
+            pages.add(query.sql);
+            const rows = await page;
+            expect(rows.map(row => row.runId)).toEqual(cursor ? ids.slice(1) : ids);
+            expect("modelWatch" in rows[0]!).toBe(checkModels);
+          }
+        }
+      }
+      await after;
+      const held = (await client.execute<{ statement: string }>(sql`select statement from pg_prepared_statements`)).map(row => row.statement);
+      expect(held).toEqual(expect.arrayContaining([before.toSQL().sql, after.toSQL().sql]));
+      expect(held.filter(text => pages.has(text))).toEqual([]);
+    } finally {
+      await client.$client.end();
+    }
+  });
+
   it("reads what is at work once, however many runs wait and whatever the database counted", async () => {
     const WAITING = 500, WORKING = 20;
     const { companyId, agent, run } = await company();

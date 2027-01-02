@@ -4,6 +4,8 @@ export const PREPARED_QUERY_TEXT_LIMIT = 1_000;
 export const PREPARED_QUERY_TEXT_MAX_LENGTH = 8_192;
 /** A marked text may be this long. The marks are few and read one by one, so the usual limit does not hold for them. */
 export const MARKED_PREPARED_QUERY_TEXT_MAX_LENGTH = 40_960;
+/** First in the select list when a generic plan cannot use the indexes for the bound values. */
+export const UNPREPARED_SELECT_HINT = "/* paperclip:unprepared */";
 export const LONG_PREPARED_SELECT_HINT = "/* paperclip:prepare-long */";
 /** How many pinned texts a state holds outside the first-come limit. */
 export const PREPARED_QUERY_PIN_LIMIT = 64;
@@ -119,7 +121,7 @@ const markIn = (text: string) => { const mark = ANY_MARK.exec(text); return mark
 function shouldPrepare(state: PreparedQueryState, text: string): boolean {
   if (state.texts.has(text) || state.pinned.has(text) || state.long === text) return true;
   const refuse = () => { state.stats.unprepared++; return false; };
-  if (state.demoted.has(text)) return refuse();
+  if (state.demoted.has(text) || text.startsWith(`select ${UNPREPARED_SELECT_HINT} `)) return refuse();
   // The one hinted long SELECT takes its own slot, whatever the other budgets hold. A demoted one may still occupy
   // backend memory, so its slot is not reused.
   if (text.length > state.maxLength && text.startsWith(`select ${LONG_PREPARED_SELECT_HINT} `)) {
