@@ -11,6 +11,8 @@ import { readConnectionCatalogRows } from "../services/tool-access/catalog/reade
 import { dedicatedIdentityAgentIds } from "../services/tool-access/connections/agent-grant.js";
 import { readConnectionGrantRows } from "../services/tool-access/connections/grants.js";
 import { readConnectionInstallRows } from "../services/tool-access/connections/installs.js";
+import { isPersonAtTheBoard } from "../services/tool-access/repeatable-writes.fork.js";
+import { writesAreRepeatable } from "../services/repeatable-writes-mark.fork.js";
 import type { ToolGatewayService } from "../services/tool-gateway.js";
 import { assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 import { connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
@@ -163,7 +165,7 @@ export async function describeConnectionCapabilitiesRead(params: {
 }
 
 export async function loadConnectionGrantsPayload<
-  TConnection extends { id: string; uid: string; companyId: string; credentialPolicy: string },
+  TConnection extends { id: string; uid: string; companyId: string; credentialPolicy: string; config: Record<string, unknown> },
   TMember,
   TCapabilities extends { canConfigure: boolean; canViewOtherPersonalIdentities: boolean },
   TGrantCapabilities,
@@ -227,6 +229,7 @@ export async function loadConnectionGrantsPayload<
     currentUserId: grantContext.userId,
     members,
     dedicatedAgentIds: dedicatedIdentityAgentIds(connection, grants),
+    repeatableWrites: { on: await writesAreRepeatable(db, connection), canSet: capabilities.canConfigure && isPersonAtTheBoard(req.actor) },
     canShareDedicatedIdentity: grants.some((grant) =>
       grant.kind === "agent"
       && grant.status === "active"

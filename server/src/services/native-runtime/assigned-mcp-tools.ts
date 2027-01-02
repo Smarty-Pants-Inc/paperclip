@@ -648,7 +648,8 @@ export interface AssignedMcpTools {
   definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[];
   has(name: string): boolean;
   isReadOnlyTool?(call: { tool: string; arguments: unknown }): boolean;
-  execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown>;
+  /** `callId` is the agent's own number for this request: the gateway tells by it a new one from the same one delivered again. */
+  execute(call: { tool: string; arguments: unknown; callId?: string }, currentWorkMode?: WorkMode): Promise<unknown>;
   rebindForRun?(next: {
     gatewayPublicId: string;
     bearerToken: string;
@@ -856,7 +857,7 @@ export async function createAssignedMcpTools(input: {
         }
         return tools.get(call.tool)?.tool.risk === "read";
       },
-      async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
+      async execute(call: { tool: string; arguments: unknown; callId?: string }, currentWorkMode?: WorkMode): Promise<unknown> {
         if (call.tool === SEARCH_TOOL) return search(call.arguments, currentWorkMode);
         let name = call.tool;
         let parameters = call.arguments;
@@ -885,6 +886,7 @@ export async function createAssignedMcpTools(input: {
             sessionToken: bound.bearerToken,
             tool: descriptor.name,
             parameters,
+            requestId: call.callId,
           }),
           input.delivery === "on_demand", () => reviewPublicationTools.has(descriptor.name), () => isPullRequestRead(descriptor));
       },

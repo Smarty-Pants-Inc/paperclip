@@ -268,7 +268,10 @@ export const createToolConnectionSchema = z.object({
 
 export type CreateToolConnection = z.infer<typeof createToolConnectionSchema>;
 
-export const updateToolConnectionSchema = objectWithoutDefaults(createToolConnectionSchema.omit({ applicationId: true })).partial().refine(
+export const updateToolConnectionSchema = objectWithoutDefaults(createToolConnectionSchema.omit({ applicationId: true }).extend({
+  /** Fork: sets or takes away only the mark `config.repeatableWrites`. A person signed in at the board may send it. */
+  repeatableWrites: z.boolean(),
+})).partial().refine(
   (value) => Object.keys(value).length > 0,
   { message: "At least one tool connection field is required" },
 );

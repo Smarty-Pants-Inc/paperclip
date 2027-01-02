@@ -3,6 +3,7 @@ import { AiConnectionPoolConnector } from "@/components/ai-connections/AiConnect
 import { aiConnectionRouterPluginKey, googleWorkspaceSelectedScopes, paperclipPeerFromMcpUrl, paperclipPeerInstructionTemplate, type GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
 import { ConnectionInstructionsSettings } from "@/features/connections/ConnectionInstructions";
 import { HonchoWorkspaceSettings } from "@/features/connections/HonchoWorkspaceSettings";
+import { RepeatableWritesSetting } from "@/features/connections/RepeatableWritesSetting.fork";
 import { BrowserUseSettingsPanel } from "./app-detail/BrowserUseSettingsPanel";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE, isRemoteMcpConnectorId, isRemoteMcpConnectorMethod } from "@paperclipai/shared";
 import { RemoteMcpManagement } from "@/features/connections/remote-mcp/RemoteMcpManagement";
@@ -1269,6 +1270,9 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                   queryClient.invalidateQueries({ queryKey: queryKeys.tools.testAgentAccessesForConnection(connectionId) });
                 }}
               />
+              {connection.connectionPurpose === "tool" && grantsQuery.data?.repeatableWrites && (
+                <RepeatableWritesSetting key={connection.id} connectionId={connection.id} setting={grantsQuery.data.repeatableWrites} />
+              )}
               {managesRemoteMcpAccess && isRemoteMcpConnectorId(connection.config?.sourceTemplateKey) && <RemoteMcpManagement
                 providerName={baseAppName} ownAppName={ownAppName} needsNoKey={connectionNeedsNoKey(connection)} leavesKey={removalLeavesKey(connection, application?.metadata)} canReconnect={canReconnect} canDisconnect={grantsQuery.data?.capabilities.canConfigure === true}
                 busy={disconnectRemote.isPending}

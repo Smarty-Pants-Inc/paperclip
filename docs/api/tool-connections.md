@@ -72,6 +72,61 @@ Each returned policy includes `order`, its 1-based position in the caller's
 full visible company policy list before agent filtering. Passing a non-UUID
 `agentId` returns `400`.
 
+## Mark a Connection's Writes as Repeatable
+
+```
+PATCH /api/tool-connections/{connectionId}
+{
+  "repeatableWrites": true
+}
+```
+
+A write can fail, time out, or never report an end. Nobody knows then whether the other server carried it out, and an error answer
+doesn't tell either. So Paperclip doesn't send it again:
+
+- In the same run, the same call with the same arguments returns `409`, `failed_call_not_repeated`, with the earlier error. Only a call
+  that could not have run goes out again. A 401 while opening an MCP session is such a case, once the connection is healthy.
+  A 401 after dispatch is not, even if the sign-in was renewed. Check whether the write went through before trying again with
+  changed arguments. A 404 in a session only counts as an ended session if it says so and does not carry the tool request's id.
+- In a run that continues an earlier one, each write with the same tool on that task returns `409`, `recovery_effect_outcome_unresolved`.
+  Commenting on or editing the task doesn't lift this.
+
+Where a double entry does no harm, such as a memory that merges what it already knows, a person can mark the connection. On its page this is
+the switch "Agents may send a failed save again". Open pages follow changes to the mark on other devices. Then:
+
+- A write goes out again when the agent asks for it again, and the agent reads the server's answer.
+- A write is no longer refused in a run that continues an earlier one.
+- A destructive action is refused as before in the same run. In a run that continues an earlier one it is refused only when an earlier open
+  one had the same arguments, or when the arguments of that one aren't known.
+
+Paperclip never sends a call again by itself because of the mark. Each request of an agent comes with an id: a runner's call id, or the
+`id` of a JSON-RPC request to the gateway's MCP address. The same request delivered twice goes out once, and of two requests at the same
+moment one goes out. These are not sent again in the same run, with the mark or without it:
+
+- a call that is still running, or that a restart of Paperclip has cut off
+- a request without an id (`POST /api/tool-gateway/tools/call`), unless it has a new `idempotencyKey`
+- a message to Slack, because its own record says whether it arrived
+- a marked write after ten attempts in this run, including attempts that failed while opening the session
+
+Whether a tool writes or destroys is its risk level in the connection's catalog.
+
+Only a person who is signed in at the board can set the mark, change it, or give a marked connection another `url`, `endpoint`,
+`remoteUrl` or `sourceTemplateKey`. The same request from an agent, from any API key (a board API key too), or through an MCP sign-in
+changes nothing and returns `403` with `details.code` `repeatable_writes_person_only`.
+
+The mark is saved as `repeatableWrites: true` in the connection's `config`. It counts only if a person has set it, so the setting alone
+doesn't tell. `GET /api/tool-connections/{connectionId}/grants` does: `repeatableWrites.on` says whether the mark counts, and
+`repeatableWrites.canSet` whether the caller may change it.
+
+The mark goes when the connection gets another key or account: a new key (`POST /api/tool-connections/{connectionId}/reconnect`, new
+credential references or a swap of keys between headers in a `PATCH`, a new default account through `POST /api/tool-connections/{connectionId}/grants/installations`, or a new
+client, secret or key of a machine sign-in), a new setup, or a new sign-in with a shared account. One person's own sign-in leaves it, and so
+does a new version of a secret that is made in the secret store itself. If a new setup fails and the connection goes back to what it was,
+the mark comes back with it.
+
+Each time, the activity log gets a line with who did it: `tool_connection.repeatable_writes_set`,
+`tool_connection.repeatable_writes_removed`, or `tool_connection.repeatable_writes_restored` after a failed setup.
+
 ## Change a Connection's Address
 
 ```

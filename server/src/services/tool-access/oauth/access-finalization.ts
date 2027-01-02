@@ -17,6 +17,7 @@ import type { OAuthCredentialStore } from "./credential-store.js";
 
 import type { FinishConnectionSetup } from "../catalog/contracts.js";
 import { connectionRemovedOrSignInCancelled, lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { takeRepeatableWritesAway } from "../repeatable-writes.fork.js";
 import { alignSharedCredentialRefs, connectionOwnRefs, keepRefsTakenOff, onlySharedCredentialRefs } from "../connections/organization-grant.js";
 import { withAccessTokenHeader, withOwnRefs } from "../connections/own-credential-paths.js";
 import { oauthGrantConfig } from "./client-settings.js";
@@ -348,7 +349,7 @@ async function finalizeOAuthAccess(
             })
             .where(and(eq(connectionGrants.id, personalGrant.id), eq(connectionGrants.companyId, companyId)));
           await notifyToolConnectionHealth(tx, connection);
-          [connection] = await tx
+          const [shared] = await tx
             .update(toolConnections)
             .set({
               credentialPolicy: "shared",
@@ -365,6 +366,7 @@ async function finalizeOAuthAccess(
               ),
             )
             .returning();
+          connection = await takeRepeatableWritesAway(tx, shared!, "new_sign_in", actor);
           await keepRefsTakenOff(tx, connection, connectionOwnRefs(locked), connectionOwnRefs(connection));
           await syncCredentialBindings(connection, [], tx);
         });

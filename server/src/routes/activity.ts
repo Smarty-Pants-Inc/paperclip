@@ -421,6 +421,10 @@ export function activityRoutes(db: Db) {
     if (normalizedEntityType === "connection_content_deletion_case" || normalizedAction.startsWith("tool_connection.content_deletion_case")) {
       throw forbidden("Connection content deletion case events cannot be submitted directly");
     }
+    // The mark that a connection's writes may be repeated counts only with the server's own line (repeatable-writes-mark.fork.ts).
+    if (normalizedAction.startsWith("tool_connection.repeatable_writes")) {
+      throw forbidden("Repeatable-writes events cannot be submitted directly");
+    }
     const event = await svc.create({
       companyId,
       ...req.body,

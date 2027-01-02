@@ -2633,6 +2633,10 @@ function invalidateActivityQueries(
       !!currentActor.agentId &&
       actorId === currentActor.agentId);
 
+  if (entityType === "tool_connection" && entityId && action?.startsWith("tool_connection.repeatable_writes_")) {
+    void invalidateAfterInFlightRead(queryClient, queryKeys.tools.connectionGrants(entityId));
+  }
+
   if (action?.startsWith("ai_connection.") || action?.startsWith("connection_grant.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
   }

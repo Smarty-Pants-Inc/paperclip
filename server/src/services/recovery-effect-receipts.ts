@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gt, sql, ne, or, inArray, notExists } from "drizzle-orm";
-import { activityLog, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues, toolInvocations, type Db } from "@paperclipai/db";
+import { activityLog, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { issueDocumentKeySchema, normalizeIssueIdentifier } from "@paperclipai/shared";
 import { mayContainInventedHostLink } from "@paperclipai/shared/agent-invented-host-links";
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
+import { writesAreRepeatable } from "./repeatable-writes-mark.fork.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
@@ -173,10 +174,14 @@ const UNFENCED_GITHUB_CHAT_TOOLS = ["comment", "update_comment", "submit_review"
 /** Generic upstream tools have no common authoritative result-query protocol.
  * Preserve their uncertain mutation fence across recovery. Exact publication
  * protocols can reconcile through their existing owner instead. No transcript
- * assertion or new call/idempotency key clears an old uncertain operation. */
+ * assertion or new call/idempotency key clears an old uncertain operation.
+ * Fork: a person can vouch for a connection (`config.repeatableWrites`). Its writes are never held back, and a deletion
+ * only behind an open one with the same arguments, or with arguments nobody knows. */
 export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   companyId: string; issueId: string; runId: string; connectionId: string;
   toolName: string; risk: string; providerType?: string | null; upstreamToolName?: string | null;
+  /** Every hash a row with these same arguments may hold. Left out, any open deletion counts as the same. */
+  argumentsHashes?: string[];
 }): Promise<string | null> {
   if (input.risk === "read") return null;
   if (input.providerType === "paperclip_github_chat"
@@ -184,6 +189,10 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   const ancestry = await recoveryRunAncestry({ db, companyId: input.companyId,
     issueId: input.issueId, sourceRunIds: [input.runId] });
   if (!ancestry.some(source => source.id !== input.runId)) return null;
+  const [connection] = await db.select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config }).from(toolConnections)
+    .where(and(eq(toolConnections.id, input.connectionId), eq(toolConnections.companyId, input.companyId)));
+  const repeatable = await writesAreRepeatable(db, connection);
+  if (repeatable && input.risk === "write") return null;
   const [prior] = await db.select({ id: toolInvocations.id }).from(toolInvocations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, toolInvocations.runId),
       eq(heartbeatRuns.companyId, input.companyId)))
@@ -195,6 +204,9 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
       sql`${toolInvocations.startedAt} is not null`,
       sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs
         where id = ${input.runId} and company_id = ${input.companyId})`,
+      repeatable && input.argumentsHashes
+        ? or(sql`coalesce(${toolInvocations.argumentsHash}, '') = ''`, inArray(toolInvocations.argumentsHash, input.argumentsHashes))
+        : undefined,
     )).limit(1);
   return prior?.id ?? null;
 }

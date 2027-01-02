@@ -27,6 +27,7 @@ import { vercelTokenRequest, type VercelConnectClient } from "../../vercel-conne
 import type { createConnectionCredentialValidation } from "./credential-validation.js";
 import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
 import { publishActivity } from "../../activity-log.js";
+import { takeRepeatableWritesAway } from "../repeatable-writes.fork.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 type GrantDependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
@@ -517,6 +518,8 @@ replaceConnectionGrantMembers: async (
                 eq(connectionGrants.kind, "organization"),
               ),
             );
+          // Fork: from here on the gateway signs in with this key.
+          await takeRepeatableWritesAway(tx, locked, "new_key", actor);
         }
         const [created] = await tx
           .insert(connectionGrants)

@@ -59,6 +59,7 @@ import {
 import { normalizeOAuthProviderError } from "./provider-errors.js";
 import type { OAuthTransport } from "./types.js";
 import { connectionRemovedOrSignInCancelled } from "../connections/first-sign-in.js";
+import { takeRepeatableWritesAway, withStoredRepeatableWrites } from "../repeatable-writes.fork.js";
 import { withAccessTokenHeader, withOwnRefs } from "../connections/own-credential-paths.js";
 import { companySecretHeldBeyondPath } from "../connections/removal.js";
 
@@ -501,10 +502,13 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       const revision = Number(oauthConfig(locked).credentialRevision ?? 0) + 1;
       const config = { ...baseConfig, oauth: { ...asRecord(asRecord(baseConfig).oauth), credentialRevision: revision } };
       const [row] = await tx.update(toolConnections)
-        .set({ ...resolved, config, transportConfig: config, credentialDestinations: await destinationsAfterDiscovery(tx, locked, config), updatedAt: now() })
+        .set({ ...resolved, config: withStoredRepeatableWrites(config), transportConfig: withStoredRepeatableWrites(config),
+          credentialDestinations: await destinationsAfterDiscovery(tx, locked, config), updatedAt: now() })
         .where(and(eq(toolConnections.id, locked.id), eq(toolConnections.companyId, locked.companyId)))
         .returning();
-      return row!;
+      // A staged key signs nobody in yet, and a fresh access token is the same account's.
+      const newKey = Boolean(written[CLIENT_SECRET_PATH]) || oauthConfig(row!).clientId !== oauthConfig(locked).clientId;
+      return newKey ? await takeRepeatableWritesAway(tx, row!, "new_key", actor) : row!;
     }));
     await syncGrantAndBindings(updated);
     emitConnectionUpdated(updated, previous, "gallery");
@@ -817,7 +821,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
         }),
         updatedAt: now(),
       }).where(and(eq(toolConnections.id, locked.id), eq(toolConnections.companyId, locked.companyId))).returning();
-      return row!;
+      return await takeRepeatableWritesAway(tx, row!, "new_key", actor);
     }));
     await syncGrantAndBindings(updated);
     emitConnectionUpdated(updated, connection, "gallery");

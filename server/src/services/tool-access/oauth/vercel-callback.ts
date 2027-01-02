@@ -11,6 +11,7 @@ import type { ConnectionGrantKind, ConnectToolAppResult } from "@paperclipai/sha
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError } from "../../../errors.js";
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { takeRepeatableWritesAway } from "../repeatable-writes.fork.js";
 import { deriveVercelConnectSubject, vercelGrantReference, vercelTokenRequest, VercelConnectClientError, type VercelConnectClient } from "../../vercel-connect.js";
 
 import type { OAuthStateStore } from "./state.js";
@@ -224,7 +225,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
           connectedAt: connectedAt.toISOString(),
         },
       };
-      return tx
+      const signedIn = await tx
         .update(toolConnections)
         .set({
           status: "active",
@@ -242,6 +243,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
           ),
         )
         .returning();
+      return grantKind === "user" ? signedIn : [await takeRepeatableWritesAway(tx, signedIn[0]!, "new_sign_in", input.actor)];
     });
     emitConnectionUpdated(
       connection,

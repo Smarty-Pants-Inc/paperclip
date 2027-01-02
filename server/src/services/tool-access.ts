@@ -53,6 +53,8 @@ import { createPersonalConnectionIdentity } from "./tool-access/connections/pers
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
 import { createOAuthCatalogCompletion } from "./tool-access/oauth/catalog-completion.js";
 import { NEW_WRITE_TOOL_REASON } from "./tool-access/catalog/new-write-tool.fork.js";
+import { logRepeatableWrites, newConnectionIsMarked, settingsWithRepeatableWrites, takeRepeatableWritesAway, withRepeatableWritesOf, withStoredRepeatableWrites } from "./tool-access/repeatable-writes.fork.js";
+import { writesAreRepeatable } from "./repeatable-writes-mark.fork.js";
 import { createOAuthAuthorizationStart } from "./tool-access/oauth/authorization-start.js";
 import { createDirectOAuthCallback } from "./tool-access/oauth/direct-callback.js";
 import { createCloudOAuthCallback } from "./tool-access/oauth/cloud-callback.js";
@@ -2973,6 +2975,7 @@ export function toolAccessService(
       : "customer";
     let applicationRow: typeof toolApplications.$inferSelect | null = null;
     let connectionRow: typeof toolConnections.$inferSelect | null = null;
+    let previousWasMarked = false;
     let revivedConnectionPrevious: typeof toolConnections.$inferSelect | null =
       retainedConnection ?? null;
     let revivedGrantMutation: {
@@ -3208,6 +3211,10 @@ export function toolAccessService(
           const destinations = await destinationsAfterReconnect(tx, locked ?? previous, config);
           await assertKeyKeepsSavedAddress(tx, companyId, credentialSecretRefs);
           await endSignInsAtEarlierAddress(tx, locked ?? previous, config);
+          // The new settings are written without the mark. A setup that fails gives back what the row held just before.
+          previousWasMarked = await writesAreRepeatable(tx, locked);
+          if (previousWasMarked) await logRepeatableWrites(tx, previous, false, "new_setup", actor);
+          Object.assign(previous, withRepeatableWritesOf(locked ?? previous, previous));
           return tx
           .update(toolConnections)
           .set({
@@ -3719,6 +3726,7 @@ export function toolAccessService(
                   updatedAt: new Date(),
                 })
                 .where(eq(toolConnections.id, revivedConnectionPrevious.id));
+              if (previousWasMarked) await logRepeatableWrites(tx, revivedConnectionPrevious, true, "setup_failed", actor);
             } else {
               preserveConcurrentRevival = true;
             }
@@ -3955,7 +3963,7 @@ export function toolAccessService(
             .for("update");
           await notifyGitHubCredentialChange(tx, connection);
           await notifyToolConnectionHealth(tx, connection);
-          const [row] = await tx.update(toolConnections).set({ config, transportConfig: config, status: "active", enabled: true, ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}), updatedAt: new Date() })
+          const [row] = await tx.update(toolConnections).set({ config: withStoredRepeatableWrites(config), transportConfig: withStoredRepeatableWrites(config), status: "active", enabled: true, ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}), updatedAt: new Date() })
             .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId))).returning();
           await tx.update(toolApplications).set({ status: "active", updatedAt: new Date() }).where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)));
           return row;
@@ -4631,7 +4639,7 @@ export function toolAccessService(
           .where(and(eq(connectionGrants.id, agentGrant.id), eq(connectionGrants.companyId, companyId)));
         await keepRefsTakenOff(tx, current, agentGrant.credentialSecretRefs, credentialSecretRefs);
       }
-      const [nextConnection] = await tx
+      const [rekeyed] = await tx
         .update(toolConnections)
         .set({
           credentialRefs,
@@ -4645,6 +4653,7 @@ export function toolAccessService(
         })
         .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId)))
         .returning();
+      const nextConnection = await takeRepeatableWritesAway(tx, rekeyed, "new_key", actor);
       // A shared or per_user_with_fallback connection's agent calls without a
       // personal grant read its active default organization grant. Bring that
       // grant into line at the paths this reconnect replaced, and only there,
@@ -5852,6 +5861,7 @@ export function toolAccessService(
       const config = normalizeGoogleSheetsConnectionConfig(
         memoryConnectionConfig(input.config ?? input.transportConfig ?? {}, actor?.managementContext),
       );
+      const marked = newConnectionIsMarked(actor?.managementContext, { config, transportConfig: input.transportConfig ?? config });
       await assertConnectorConnectionSetupEnabled({ config, applicationId, companyId });
       // Validate company-scoped references before touching a caller-supplied
       // network endpoint. Besides failing fast, this keeps cross-company
@@ -5960,6 +5970,7 @@ export function toolAccessService(
         await ensureDefaultOrganizationGrant(row, tx);
         await syncCredentialBindings(row, [], tx);
         await createToolRuntimeSlots(tx, runtimeSupervisor).ensureRuntimeSlot(row);
+        if (marked) await logRepeatableWrites(tx, row, true, "settings", actor);
         return row;
       });
       emitConnectionCreated(row, "api");
@@ -6180,6 +6191,9 @@ export function toolAccessService(
           if (!current) throw notFound("Tool connection not found");
           savedConfig = memoryConnectionConfig(config, managementContext, current);
         }
+        // Fork: who may set the mark that writes may be repeated, and what takes it away.
+        const settings = await settingsWithRepeatableWrites(database, existing,
+          savedConfig && { config: savedConfig, transportConfig: transportOverride ?? savedConfig }, input.repeatableWrites, credentials, managementContext);
         return database
           .update(toolConnections)
           .set({
@@ -6193,7 +6207,7 @@ export function toolAccessService(
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
             // The settings hold the sign-in's state too, so a renewal may have
             // written them since. An edit that names none leaves them alone.
-            ...(savedConfig && { config: savedConfig, transportConfig: transportOverride ?? savedConfig }),
+            ...settings,
             ...credentials,
             ...(input.credentialPolicy !== undefined ? { credentialPolicy: input.credentialPolicy } : {}),
             updatedAt: new Date(),
