@@ -1,0 +1,13 @@
+{
+  "ui/src/api/document-annotations.test.ts": "Checks cancellation options and paths on reads, not writes or authorization.",
+  "ui/src/components/AgentConversationsSidebar.test.tsx": "Checks sidebar filtering, preload timing and unread counts, not message delivery.",
+  "ui/src/components/new-agent/ExternalAgentInviteDialog.test.tsx": "Checks settings advice, not invite creation.",
+  "ui/src/components/task-chat/TaskMessageScroller.test.tsx": "Checks keyboard focus and scroll behavior, not message retention.",
+  "ui/src/hooks/useMobileNavVisibility.test.tsx": "Checks navigation visibility during scrolling and keyboard use.",
+  "ui/src/lib/onboarding-motion-tokens.test.ts": "Checks motion and status display durations.",
+  "ui/src/lib/provider-limit-message.test.ts": "Formats reset notices without scheduling a retry.",
+  "ui/src/lib/transcriptPresentation.test.ts": "Checks tool summary wording, not stored conversation content.",
+  "ui/src/lib/workspace-restore-marker.test.ts": "Checks status text, not plan persistence or file recovery.",
+  "ui/src/pages/AgentCostsPanel.perf.test.tsx": "Checks query reuse, cancellation and error display, not charges or totals.",
+  "ui/src/pages/apps/app-detail/AgentConnectionAccess.performance.test.tsx": "Counts grant lookups and rendered rows, not access decisions."
+}
