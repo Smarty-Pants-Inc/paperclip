@@ -2,7 +2,9 @@ import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { configDefaults, defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "../../scripts/ci/vitest-unit-gate.ts";
+import { offByList } from "../../scripts/ci/unit-gate.mjs";
+import unitTestsOff from "../../scripts/ci/unit-tests-off.json" with { type: "json" };
 import { RunnerSequencer } from "./scripts/vitest-sequencer.mjs";
 import { retryReporterEnabled, vitestRetryCount } from "../../scripts/ci/vitest-retry.mjs";
 
@@ -36,6 +38,7 @@ export default defineConfig({
     ],
   },
   test: {
+    exclude: [...configDefaults.exclude, ...offByList(unitTestsOff["packages/paperclip-runner"])],
     ...(ciReporters.length > 0 ? { reporters: [...configDefaults.reporters, ...ciReporters] } : {}),
     ...(retry > 0 ? { retry } : {}),
     environment: "node",
