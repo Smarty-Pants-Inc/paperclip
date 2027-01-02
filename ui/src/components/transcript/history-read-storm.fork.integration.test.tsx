@@ -5,10 +5,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
-import { __liveUpdatesTestUtils, type CompanyLiveEventHandler } from "@/context/LiveUpdatesProvider";
+import { CompanyProvider } from "@/context/CompanyContext";
+import { __liveUpdatesTestUtils, LiveUpdatesProvider, type CompanyLiveEventHandler } from "@/context/LiveUpdatesProvider";
+import { ToastProvider } from "@/context/ToastContext";
 import { LiveTranscriptInterests } from "@/lib/live-transcript-interests";
 import { createLiveQueryRecovery } from "@/lib/live-query-recovery";
 import { isLiveReconciledQuery } from "@/lib/live-reconcile";
+import { MemoryRouter } from "@/lib/router";
 import { allowHistoryReads, MAX_HISTORY_READS } from "./history-read-queue";
 import { useNativeRunReasoning } from "./useNativeRunReasoning";
 import { useNativeRunTranscripts, type NativeRunTranscriptSource } from "./useNativeRunTranscripts";
@@ -32,6 +35,12 @@ let latest: ReturnType<typeof useNativeRunTranscripts>;
 let visibility: DocumentVisibilityState;
 let start: number;
 
+/** What the page's frame asks the server for, besides histories. */
+const shell: Record<string, unknown> = {
+  "/api/health": { status: "ok", deploymentMode: "local_trusted" },
+  "/api/auth/get-session": { user: { id: "person" }, session: { id: "session", userId: "person" } },
+  "/api/companies": [{ id: "company", name: "Company", status: "active", issuePrefix: "CO" }],
+};
 const row = (runId: string, seq: number): HeartbeatRunEvent => ({ id: seq, seq, runId, companyId: "company", agentId: "agent", eventType: "item.completed",
   stream: null, level: null, color: null, message: null, createdAt: new Date("2026-01-01T00:00:00Z"), payload: { prpEvent: { schema: "paperclip.prp.event.v1",
     schemaVersion: 1, eventType: "item.completed", runId, emittedAt: "2026-01-01T00:00:00Z", itemId: `answer-${seq}`, payload: { kind: "agentMessage", text: `Row ${seq}` } } } });
@@ -71,7 +80,8 @@ beforeEach(() => {
   requests = []; mostOpen = 0; start = Date.now();
   answer = request => ({ ms: 50, rows: request.after ? [] : [1] });
   vi.stubGlobal("fetch", (input: string, init: RequestInit) => new Promise<Response>((resolve, reject) => {
-    const url = new URL(input, "http://page.test"), run = /heartbeat-runs\/([^/]+)\/events/.exec(url.pathname)![1]!;
+    const url = new URL(input, "http://page.test"), run = /heartbeat-runs\/([^/]+)\/events/.exec(url.pathname)?.[1];
+    if (!run) { resolve(Response.json(shell[url.pathname] ?? {}, { status: url.pathname in shell ? 200 : 404 })); return; }
     const request: Request = { run, at: Date.now() - start, after: Number(url.searchParams.get("afterSeq")), view: url.searchParams.get("view"), open: true, aborted: false };
     requests.push(request);
     mostOpen = Math.max(mostOpen, finished().filter(entry => entry.open).length);
@@ -312,4 +322,37 @@ it("holds reasoning reads too for the time a refusal of one names", async () => 
   expect(requests).toHaveLength(MAX_HISTORY_READS);
   await pass(15_000);
   expect(new Set(requests.map(request => request.run)).size).toBe(20);
+});
+
+it("reads the reasoning of 40 finished runs once each when the page's own live line comes back while they load", async () => {
+  const lines: { readyState: number; onopen?: () => void; onclose?: () => void }[] = [];
+  vi.stubGlobal("WebSocket", class {
+    readyState = 0;
+    constructor() { lines.push(this); }
+    send() {}
+    close() { this.readyState = 3; }
+  });
+  const open = () => act(async () => { const line = lines.at(-1)!; line.readyState = 1; line.onopen!(); });
+  function Reasoning({ runId }: { runId: string }) { useNativeRunReasoning({ companyId: "company", viewerId: "person", runId, read: true }); return null; }
+  const chat = (runs: NativeRunTranscriptSource[]) => act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><CompanyProvider><ToastProvider>
+    <LiveUpdatesProvider>{runs.map(run => <Reasoning key={run.id} runId={run.id} />)}</LiveUpdatesProvider>
+  </ToastProvider></CompanyProvider></MemoryRouter></QueryClientProvider>));
+  await chat([]);
+  await pass(1_000);
+  await open();
+  await pass(3_000);
+  await act(async () => { const line = lines.at(-1)!; line.readyState = 3; line.onclose!(); });
+  // One read fails. That one is worth another.
+  answer = (request, nth) => request.run === "run-3" && nth === 1 ? { ms: 500, status: 500 } : { ms: 500, rows: [] };
+  await chat(finishedRuns(40));
+  await pass(1_100);
+  expect(lines, "the page asks for its live line again").toHaveLength(2);
+  const before = requests.length;
+  expect(before, "some histories are read, others still wait").toBeLessThan(40);
+  await open();
+  await pass(20_000);
+  const reads = finishedRuns(40).map(run => of(run.id).length);
+  console.log("reasoning of 40 over a reconnect", JSON.stringify({ before, whole: requests.length }));
+  expect(reads.filter((_, index) => index !== 3), "reads of each run's reasoning").toEqual(Array(39).fill(1));
+  expect(reads[3], "the one read that had failed is made again, once").toBe(2);
 });

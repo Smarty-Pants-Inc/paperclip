@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { hashKey, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import { hasFinalAnswer } from "./live-reconcile";
 
 /**
  * An invalidation that lands while a read is in flight joins that read
@@ -25,7 +26,10 @@ export function useRereadAfterJoinedInvalidation(
 
 const rereadAfterInFlight = new WeakSet<Query>();
 
-/** Read a query once more after its in-flight read settles, without restarting that read. */
+/**
+ * Read a query once more after its in-flight read settles, without restarting that read.
+ * Whether it still needs that is asked only then: the read may have brought an answer that never changes.
+ */
 export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Query): void {
   if (query.state.fetchStatus !== "fetching" || rereadAfterInFlight.has(query)) return;
   rereadAfterInFlight.add(query);
@@ -38,7 +42,7 @@ export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Quer
     if (!settled) return;
     unsubscribe();
     rereadAfterInFlight.delete(query);
-    if (event.type !== "removed") void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+    if (event.type !== "removed" && !hasFinalAnswer(query)) void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
   });
 }
 

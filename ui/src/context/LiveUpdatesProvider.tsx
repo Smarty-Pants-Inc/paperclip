@@ -108,8 +108,8 @@ import { invalidateAfterInFlightRead, readAgainAfterInFlightRead } from "../lib/
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
 const TOAST_COOLDOWN_MAX = 3;
 const RECONNECT_SUPPRESS_MS = 2000;
-/** Reads that can miss a change made before the socket subscribed while they were in flight. */
-const READ_AGAIN_AFTER_OPEN = [["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"]] as const;
+/** Reads that need a follow-up even on the first subscription. */
+const READ_AGAIN_ON_FIRST_OPEN = [["issues", "queued-comments"], ["issues", "interactions"], ["email-thread"]] as const;
 const RUN_TOAST_MAX_AGE_MS = 5 * 60_000;
 const MAX_OBSERVED_RUN_OUTCOMES = 2000;
 const DISCONNECTED_POLL_INTERVAL_MS = 15_000;
@@ -3780,8 +3780,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         }
         setConnectedScopeKey(socketScopeKey);
         stopPolling();
-        connectivity.reportSocketStatus("open");
-        transcripts.open(nextSocket);
         if (reconnectAttempt > 0) {
           gateRef.current.suppressUntil = Date.now() + RECONNECT_SUPPRESS_MS;
         }
@@ -3789,9 +3787,11 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         // too. Reconcile that gap as well as reconnects: events are not replayed.
         // Skip freshly booted company-wide lists and seed the spaced lanes'
         // baseline so mount reads are not immediately doubled 1 second later.
-        const initialHealthyOpen = !openedSocketScopesRef.current.has(socketScopeKey) && !hasNeededSocketRecovery.current;
+        const openedBefore = openedSocketScopesRef.current.has(socketScopeKey);
+        const initialHealthyOpen = !openedBefore && !hasNeededSocketRecovery.current;
+        // A page first loaded while hidden isn't a healthy open, but it hasn't lost a subscription either.
+        const reconnected = openedBefore || reconnectAttempt > 0;
         openedSocketScopesRef.current.add(socketScopeKey);
-        refreshPendingTaskBrowserReads(queryClient);
         const openAt = Date.now();
         if (initialHealthyOpen) {
           invalidationBatcher.markBaseline(openAt);
@@ -3803,14 +3803,18 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             onAttentionSurface: isAttentionSurfaceLocation(pathnameRef.current, searchRef.current),
           })
           : isLiveReconciledQuery;
-        // A card, queue or email read already in flight was sent before this subscription, and the reconcile
-        // below joins it. When an invalidation started that read, joining it records no new invalidation, so
-        // nothing reads again after it settles: read once more then, and only then.
-        for (const query of queryClient.getQueryCache().findAll({ type: "active", predicate: reconcile })) {
-          if (READ_AGAIN_AFTER_OPEN.some(prefix => startsWithQueryKey(query.queryKey, prefix))) {
+        // Reconciliation joins older reads, which can miss changes while disconnected. Queue one follow-up
+        // before reporting open: that call can synchronously start recovery reads. Those and paused reads
+        // send their requests after subscription. Browser lists already have their own follow-up.
+        refreshPendingTaskBrowserReads(queryClient);
+        for (const query of queryClient.getQueryCache().findAll({ type: "active", fetchStatus: "fetching", predicate: reconcile })) {
+          if (query.queryKey[0] === "task-browsers") continue;
+          if (reconnected || READ_AGAIN_ON_FIRST_OPEN.some(prefix => startsWithQueryKey(query.queryKey, prefix))) {
             readAgainAfterInFlightRead(queryClient, query);
           }
         }
+        connectivity.reportSocketStatus("open");
+        transcripts.open(nextSocket);
         void queryClient.invalidateQueries({ type: "active", predicate: reconcile }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };

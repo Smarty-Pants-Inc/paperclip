@@ -42,10 +42,16 @@ function isFreshOnlyVisibilityQueryKey(key: QueryKey): boolean {
   return isFreshOnlyStatusCardQueryKey(key) || isFreshOnlyToolQueryKey(key);
 }
 
+type QueryKeyAndData = Pick<Query, "queryKey"> & { state?: Pick<Query["state"], "data"> };
+
+/** Fork: a finished run's reasoning never changes once read. Only a read that failed is worth another. */
+export function hasFinalAnswer(query: QueryKeyAndData): boolean {
+  return query.queryKey[0] === "native-run-reasoning" && query.state?.data !== undefined;
+}
+
 /** Whether a socket reconcile should refresh this query. */
-export function isLiveReconciledQuery(query: Pick<Query, "queryKey"> & { state?: Pick<Query["state"], "data"> }) {
-  // Fork: a finished run's reasoning never changes once read. Only a read that failed is worth another.
-  if (query.queryKey[0] === "native-run-reasoning" && query.state?.data !== undefined) return false;
+export function isLiveReconciledQuery(query: QueryKeyAndData) {
+  if (hasFinalAnswer(query)) return false;
   return !LIVE_EVENT_FREE_QUERY_KEYS.some((prefix) => startsWithQueryKey(query.queryKey, prefix));
 }
 
