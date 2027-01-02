@@ -11,7 +11,8 @@ import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation, submitsNoTaskOpening } from "../execution-continuation.js";
-import { confirmationTurns } from "../queued-interaction-response.js";
+import { confirmationTurns, repeatedRunId } from "../queued-interaction-response.js";
+import { ACCEPTED_CONFIRMATION_WAKE_FIELDS } from "../stopped-accepted-confirmation.js";
 import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
@@ -122,7 +123,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const commentIds = [...new Set([...extractWakeCommentIds(context), ...(wakeCommentId ? [wakeCommentId] : [])])];
   const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;
   const interactionId = readNonEmptyString(context.interactionId);
-  const acceptedPlan = (() => {
+  // Read when it's needed: a Retry's card can fall away while the opening is prepared.
+  const acceptedPlan = () => {
     const accepted = parseObject(
       parseObject(context.planReviewInteraction).acceptedTargetRevision,
     );
@@ -136,7 +138,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           ? accepted.revisionNumber
           : null,
     };
-  })();
+  };
 
   const summaryPromise = issueRef && !isConversation(issueContext)
     ? getIssueContinuationSummaryDocument(db, issueRef.id)
@@ -195,11 +197,19 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       const works = agent.adapterType === "paperclip_runner" && !input.policy.recovering && !submitsNoTaskOpening(context);
       // Read once: the opening names these cards and the continuation leaves the same ones out, whatever happens to their starts meanwhile.
       const turns = await confirmationTurns(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, mode: issueRef.workMode === "planning" && isConversation(issueContext) ? "standard" : issueRef.workMode,
-        personId: works && issueContext?.assigneeAgentId === agent.id ? run.responsibleUserId ?? null : null, givesBack: works, message: commentIds.length > 0,
-        ownIds: interactionId ? [interactionId, ...cards] : cards });
-      // An accepted confirmation whose own start fell comes with this run, as its own turn would have brought it: a kept
+        personId: works && issueContext?.assigneeAgentId === agent.id ? run.responsibleUserId ?? null : null, commentIds,
+        repeatsRunId: repeatedRunId(context),
+        startedFor: interactionId, ownIds: interactionId ? [interactionId, ...cards] : cards });
+      // An accepted confirmation that this run takes along comes as its own turn would have brought it: a kept
       // conversation is given only what is new, and that start never told it. Other adapters get every decision in each turn's text.
-      if (turns.bring.length) context.interactionIds = [...cards, ...turns.bring];
+      const dropped = (id: string) => turns.past.includes(id) || turns.held.includes(id);
+      const kept = cards.filter(id => !dropped(id));
+      if (turns.bring.length || kept.length < cards.length) context.interactionIds = [...kept, ...turns.bring];
+      // The same run can be prepared again, and then the card isn't on its context any more.
+      const ended = parseObject(context.confirmationTurns).ended;
+      if (!turns.ended && Array.isArray(ended)) turns.ended = ended.filter((id): id is string => turns.past.includes(id as string));
+      // A Retry puts the card back as the one it was started for (buildAcceptedConfirmationWakeFields).
+      if (interactionId && dropped(interactionId)) for (const field of ACCEPTED_CONFIRMATION_WAKE_FIELDS) delete context[field];
       if (agent.adapterType === "paperclip_runner") context.confirmationTurns = turns;
       else context.confirmationTurns = { later: turns.later };
     }
@@ -288,6 +298,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     return { executionContinuation, paperclipWakePayload };
   };
 
+  const opening = loadContinuationAndWake();
   const [
     summary,
     ancestors,
@@ -315,7 +326,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     ancestorsPromise,
     pinnedSkillTestPromise,
     wakeCommentsPromise,
-    loadContinuationAndWake(),
+    opening,
     issueContext?.chatAssignedAgentId === agent.id && issueContext.chatProvider === "speko"
       ? liveVoiceExecutionGuidance(db, { companyId: agent.companyId, issueId: issueContext.id, agentId: agent.id })
       : Promise.resolve(null),
@@ -422,13 +433,13 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       ? getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
       : Promise.resolve(null),
     issueRef && !isConversation(issueContext)
-      ? getTaskPlanContext({
+      ? (acceptedPlan() ? opening : Promise.resolve(null)).then(() => getTaskPlanContext({
           db,
           companyId: agent.companyId,
           issueId: issueRef.id,
-          approvedRevisionId: acceptedPlan?.revisionId,
+          approvedRevisionId: acceptedPlan()?.revisionId,
           exposeLowTrustRaw,
-        })
+        }))
       : Promise.resolve(null),
     !issueRef && experimentalInstanceSettings.enableResponsibilities === true
       && readNonEmptyString(context.wakeReason) === "heartbeat_timer"
@@ -693,7 +704,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         "accepted_plan_confirmation" &&
       Object.keys(parseObject(context.acceptedPlanWakeRouting)).length ===
         0,
-    acceptedPlan,
+    acceptedPlan: acceptedPlan(),
   };
   // Unlike the frozen initial communication preferences, live-call context
   // must also reach resumed turns. Rebuild it from server records each wake.

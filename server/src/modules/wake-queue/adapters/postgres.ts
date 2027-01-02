@@ -80,14 +80,14 @@ import {
   documentAnnotationCommentReactions,
   documentAnnotationComments,
   heartbeatRuns,
-  issueComments,
+  issueComments, issueThreadInteractions,
   issueRecoveryActions,
   issueRelations,
   issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
-import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { confirmationStartEnded, laterWordsOwed, hasConsumedInteractionResponse, readQueuedInteractionResponse, tellConfirmationEnded } from "../../../services/queued-interaction-response.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -491,10 +491,31 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
             ),
           )
-          .orderBy(...wakeDispatchOrder)
+          // A yes waits behind the message that its person wrote after it: that message's turn takes the yes along, and has the last word.
+          .orderBy(sql`case when ${agentWakeupRequests.payload} @> '{"mutation":"interaction","interactionStatus":"accepted"}'
+            and ${agentWakeupRequests.payload}->>'interactionKind' in ('request_confirmation', 'request_checkbox_confirmation')
+            and exists (select 1 from agent_wakeup_requests written where written.company_id = ${companyId} and written.agent_id = ${agentWakeupRequests.agentId}
+              and written.status = ${DEFERRED_WAKE_STATUS} and written.payload->>'issueId' = ${issueId} and written.payload->>'mutation' is distinct from 'interaction'
+              and written.requested_by_actor_type = 'user' and written.requested_by_actor_id = ${agentWakeupRequests.requestedByActorId}
+              and coalesce(written.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+              and written.requested_at > ${agentWakeupRequests.requestedAt}) then 1 else 0 end`, ...wakeDispatchOrder)
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
+        // A yes that its person's later word or a newer Plan has overtaken ends here, before it becomes a turn: what waits behind it goes on.
+        const overtaken = row.payload?.mutation === "interaction" && !row.payload.queuedCommentInterrupt
+          ? await confirmationStartEnded(tx, { companyId }, parseObject(row.payload[DEFERRED_WAKE_CONTEXT_KEY])) : null;
+        if (overtaken?.line) {
+          if (await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId, reason: overtaken.reason, now: new Date() }))
+            await tellConfirmationEnded(tx as unknown as Db, { companyId, issueId, interactionId: String(row.payload?.interactionId), line: overtaken.line });
+          continue;
+        }
+        const later = row.payload?.mutation === "interaction" && row.payload.interactionStatus === "accepted" && !row.payload.queuedCommentInterrupt
+          ? await laterWordsOwed(tx, { companyId, issueId, interactionId: String(row.payload.interactionId) }) : [];
+        if (later.length) {
+          row.payload = withQueuedCommentIdsInWakePayload(row.payload, later);
+          await tx.update(agentWakeupRequests).set({ payload: row.payload, updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.companyId, companyId)));
+        }
         // Fork: a refused assignment can be newer than the stopped review.
         // The reservation belongs to the task, not the run releasing its queue.
         if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;

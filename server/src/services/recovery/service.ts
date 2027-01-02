@@ -9,7 +9,7 @@ import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
-import { confirmationAskedIn, confirmationHadItsTurn, confirmationIsReadable, confirmationStartFell, confirmationWorksFor, giveBackConfirmationStart, settledConfirmation } from "../queued-interaction-response.js";
+import { confirmationAskedIn, confirmationHadItsTurn, confirmationIsOld, confirmationIsReadable, confirmationOfOlderPlan, confirmationOvertaken, confirmationStartFell, confirmationWorksFor, settledConfirmation } from "../queued-interaction-response.js";
 import { wakeBearingConfirmation } from "../interaction-response-consumption.js";
 import { hasCommittedIssueDeliveryOwner } from "../conversation-owed-input.js";
 import { readRunFailureStage } from "../run-failure-stage.js";
@@ -1330,6 +1330,9 @@ function isOperatorCancelledRun(
     ].includes(latestRun.errorCode ?? "")
   )
     return true;
+  // A yes whose start was refused while it already stood in line: a person has stopped or changed that work since. A turn for a later message
+  // is newer than this one, so if this one is the latest, what comes next is a person's move.
+  if (latestRun?.agentId === currentAgentId && latestRun.status === "cancelled" && latestRun.errorCode === "confirmation_start_ended") return true;
   // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
   if (
     latestRun?.agentId === currentAgentId &&
@@ -2526,6 +2529,7 @@ export function recoveryService(
         confirmation: sql<boolean>`${wakeBearingConfirmation}`,
         settled: sql<boolean>`(${settledConfirmation(companyId, issueId)} OR ${confirmationHadItsTurn(companyId, issueId)}
           OR ${confirmationStartFell(companyId, issueId, true)} AND NOT ${confirmationStartFell(companyId, issueId, false)})`,
+        held: sql<boolean>`(${wakeBearingConfirmation} AND (${confirmationOfOlderPlan} OR ${confirmationIsOld} OR ${confirmationOvertaken(companyId, issueId)}))`,
         sourceRunId: issueThreadInteractions.sourceRunId,
         resolvedAt: issueThreadInteractions.resolvedAt,
         updatedAt: issueThreadInteractions.updatedAt,
@@ -6303,26 +6307,18 @@ export function recoveryService(
             CONTINUATION_WAITING_ON_REVIEW_ERROR_CODE,
             acceptedInteractionResolvedAt,
           );
-        // This recovery continues the task's latest run, in the name of its person. Another person's yes gets its own start back instead.
-        const giver = acceptedContinuationInteraction.confirmation && !acceptedContinuationInteraction.settled
-          ? acceptedContinuationInteraction.card.resolvedByUserId : null;
-        const [foreign] = giver ? await db.select({ personId: heartbeatRuns.responsibleUserId, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+        // This recovery repeats the yes's own start, but under the identity of the task's latest run. So only for the person the yes works for.
+        const yes = acceptedContinuationInteraction.confirmation && !acceptedContinuationInteraction.settled ? acceptedContinuationInteraction : null;
+        const [latest] = yes ? await db.select({ personId: heartbeatRuns.responsibleUserId, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
           gte(heartbeatRuns.createdAt, acceptedInteractionResolvedAt))).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1) : [];
-        const anotherPersons = !!giver && !!foreign?.personId && ![giver, acceptedContinuationInteraction.worksFor].includes(foreign.personId);
+        const anotherPersons = !!yes && !!latest?.personId && ![yes.card.resolvedByUserId, yes.worksFor].includes(latest.personId);
         // In Ask mode an order to work stays for the next working turn. One that nobody can read would only fail.
-        const notNow = !!giver && (issue.workMode === "ask" && acceptedContinuationInteraction.askedIn !== "ask" || !confirmationIsReadable(acceptedContinuationInteraction.card));
-        // Like the recovery below: not within the two minutes, and not after a person's Stop, which in review nothing above has looked at.
-        const mayReturn = anotherPersons && !notNow && agentInvokable && foreign.status === "succeeded" && !personStopOutcome(foreign.resultJson);
-        const returnsAt = acceptedInteractionResolvedAt.getTime() + INTERACTION_CONTINUATION_RECOVERY_GRACE_MS;
-        if (mayReturn && recoveryNow.getTime() < returnsAt) opts?.onDeferredDeadline?.(returnsAt);
-        else if (mayReturn && await giveBackConfirmationStart(db, { companyId: issue.companyId, issueId: issue.id,
-          card: acceptedContinuationInteraction.card }) === "later") {
-          result.continuationRequeued += 1;
-          result.issueIds.push(issue.id);
-          continue;
-        }
-        const successfulRunSinceResolution = anotherPersons || notNow || acceptedContinuationInteraction.settled || await hasSuccessfulIssueRunSince(
+        const notNow = !!yes && (issue.workMode === "ask" && yes.askedIn !== "ask" || !confirmationIsReadable(yes.card));
+        const held = !!yes && (yes.held || anotherPersons || notNow);
+        // What is held is the yes, not a failed turn for somebody's message after it. In review nothing else repeats that one, so this does, without the yes.
+        const repeatsMessage = held && issue.status === "in_review" && ["failed", "timed_out", "interrupted"].includes(latest?.status ?? "");
+        const successfulRunSinceResolution = held ? !repeatsMessage : acceptedContinuationInteraction.settled || await hasSuccessfulIssueRunSince(
           issue.companyId,
           issue.id,
           agentId,
@@ -6439,7 +6435,7 @@ export function recoveryService(
               acceptedContinuationInteraction.sourceRunId ??
               latestRun?.id ??
               null,
-            extraContext: {
+            extraContext: repeatsMessage ? {} : {
               mutation: "interaction",
               interactionId: acceptedContinuationInteraction.id,
               interactionKind: acceptedContinuationInteraction.kind,

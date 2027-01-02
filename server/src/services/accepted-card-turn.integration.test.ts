@@ -3,22 +3,26 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, budgetIncidents, budgetPolicies, budgetResumeClaims, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
 import { longTaskConversation } from "../__tests__/helpers/long-task-conversation.js";
 import { nativeRestartFixture } from "../__tests__/helpers/native-restart.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { getStorageService } from "../storage/index.js";
+import { deliverBudgetResumeContinuations } from "./budget-resume-continuation.js";
 import { documentService } from "./documents.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { issueService } from "./issues.js";
-import { confirmationTurns, giveBackConfirmationStart, readQueuedInteractionResponse } from "./queued-interaction-response.js";
+import { ASSIGNED_WORK_CONTINUATION_SOURCE } from "./recovery/assigned-work-sweep.js";
+import { confirmationTurns, readQueuedInteractionResponse } from "./queued-interaction-response.js";
+import { requestTaskRetry } from "./task-retry.js";
 
 const leave = "Leave work that depends on those confirmations to their own turns.";
 const check = "First read what the previous turn did.";
 const reopened = "Reopened to carry out your yes";
 const past = "Don't start their work again unless a newer message asks for it.";
-const waits = "Say in your reply that it still waits,";
+const waits = "Say in your reply that it still waits for";
+const lastWord = "it has the last word.";
 
 // The fixture records actual provider openings from Runner. Seed the boundary left by
 // the interrupted turn, not the decision, its wake, the successor, or its prompt.
@@ -29,7 +33,8 @@ describe("a confirmation has one executing turn", () => {
     const { db, companyId, issueId, agentId, person } = t;
     if (chat) await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: person, conversationState: "active" }).where(eq(issues.id, issueId));
     // A conversation that goes on is given only what is new, so nothing from its history stands in for a yes it never got.
-    if (kept) await t.send("Begin with February.");
+    // The fixture takes the finished task up again, so the server can add a turn of its own here.
+    if (kept) { await t.wake((await t.say("Begin with February.")).id); await t.drain(); }
     const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
       runtimeMode: "native", status: "running", invocationSource: "automation", responsibleUserId: person,
       startedAt: new Date(), contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" } }).returning();
@@ -80,7 +85,7 @@ describe("a confirmation has one executing turn", () => {
         await event;
       } finally { await sub.unlisten(); }
     }
-    async function settle(how: "lost" | "listed" | "stop-lost" | "stopped" | "closed") {
+    async function settle(how: "lost" | "listed" | "stop-lost" | "stopped" | "closed", stoppedBy = person) {
       const stop = how === "stop-lost" || how === "stopped";
       const lost = how === "lost" || how === "stop-lost";
       await db.update(nativeRunFinalizations).set({ phase: lost ? "terminal_failure" : "committed", leaseOwner: null, leaseExpiresAt: null })
@@ -88,13 +93,20 @@ describe("a confirmation has one executing turn", () => {
       if (!lost) await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
         createdByRunId: busy!.id, body: stop ? "Stopped." : "Checked May." });
       await db.update(heartbeatRuns).set({ status: lost ? "failed" : "succeeded", finishedAt: new Date(),
-        ...(stop ? { resultJson: { personStop: { userId: person, requestedAt: new Date().toISOString(), interrupt: { state: "acknowledged" } } } } : {}),
+        ...(stop ? { resultJson: { personStop: { userId: stoppedBy, requestedAt: new Date().toISOString(), interrupt: { state: "acknowledged" } } } } : {}),
         ...(lost ? { errorCode: stop ? "native_workspace_sync_out_retry_exhausted" : "native_provider_terminal_failed" } : {})
       }).where(eq(heartbeatRuns.id, busy!.id));
       await db.update(issues).set({ executionRunId: null, executionLockedAt: null,
         ...(how === "closed" ? { status: "done", completedAt: new Date() } : {}) }).where(eq(issues.id, issueId));
     }
+    /** Her message goes into the turn that works: that turn has it, and no other one gets it. */
+    const joins = async (body: string) => {
+      const said = await t.say(body);
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ queuedSteeringAcknowledgements: { [said.id]: { status: "acknowledged" } } })}::jsonb` }).where(eq(heartbeatRuns.id, busy!.id));
+      return said;
+    };
     const notes = () => db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, reopened)));
+    const lines = async () => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system")))).map(one => one.body);
     const status = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status;
     const message = async () => t.wake((await t.say("And check June.")).id);
     /** The card's own turn begins and its sandbox doesn't come up. */
@@ -103,11 +115,15 @@ describe("a confirmation has one executing turn", () => {
       await t.drain();
       t.hooks.beforeSelection = async () => {};
     }
-    /** Another member of the company writes on the same task. */
-    async function other(body: string, wakesAgent: string = agentId) {
+    async function member() {
       const id = randomUUID();
       await db.insert(authUsers).values({ id, name: "Blair", email: `blair-${id.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
       await db.insert(companyMemberships).values({ companyId, principalId: id, principalType: "user", status: "active", membershipRole: "owner" });
+      return id;
+    }
+    /** Another member of the company writes on the same task. */
+    async function other(body: string, wakesAgent: string = agentId) {
+      const id = await member();
       const [said] = await db.insert(issueComments).values({ companyId, issueId, body, authorType: "user", authorUserId: id }).returning();
       await t.heartbeat.wakeup(wakesAgent, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: id,
         payload: { issueId, commentId: said!.id, mutation: "comment" },
@@ -117,7 +133,7 @@ describe("a confirmation has one executing turn", () => {
     /** The yes is older than the sweep's two minutes. */
     const age = (id: string) => db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '4 minutes'`, resolvedAt: sql`now() - interval '3 minutes'` }).where(eq(issueThreadInteractions.id, id));
     const sweep = async () => { await t.heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId }); await t.drain(); };
-    return { ...t, fall, other, age, sweep, page, path, decide, list, settle, message, notes, status, live: busy!.id };
+    return { ...t, fall, member, other, age, sweep, page, path, decide, list, settle, message, joins, notes, lines, status, live: busy!.id };
   }
 
   for (const chat of [false, true]) {
@@ -143,9 +159,12 @@ describe("a confirmation has one executing turn", () => {
       await t.drain();
       const turns = await t.turns();
       expect(turns[0]?.text).toContain("Check April too.");
-      expect(turns[0]?.text).toContain(leave);
       expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(1);
-      expect(turns[1]?.text).toContain(card.id);
+      // What she wrote before her yes leaves the yes its own turn. What she wrote after it takes the yes along.
+      expect(turns).toHaveLength(earlier ? 2 : 1);
+      expect(turns[0]?.text.includes(leave)).toBe(Boolean(earlier));
+      for (const part of [card.id, check]) expect(turns.at(-1)?.text).toContain(part);
+      expect(turns.at(-1)?.text.includes(lastWord)).toBe(!earlier);
       expect(await card.queued()).toBeNull();
     }, 120_000);
 
@@ -248,17 +267,34 @@ describe("a confirmation has one executing turn", () => {
     expect((await card.wake()).status).toBe("cancelled");
   }, 120_000);
 
-  it("s2: the turn of a second yes brings the first one along when that one's own turn fell", async () => {
+  it("s2: the turn of a second yes doesn't set off the first one, whose own start fell; her next message does", async () => {
     const t = await scenario();
     const a = await t.decide(), b = await t.decide("request_checkbox_confirmation");
     await t.settle("listed");
     await t.db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date(), error: "The start fell" }).where(eq(agentWakeupRequests.id, (await a.wake()).id));
     await t.drain();
-    const [turn, ...more] = await t.turns();
-    expect(turn?.text).toContain(check);
-    expect(JSON.parse(turn!.text).interactionResponses.map((x: { interactionId: string }) => x.interactionId).sort()).toEqual([a.id, b.id].sort());
-    expect(more).toHaveLength(0);
+    const given = async () => (await t.turns()).map(turn => /(?:This turn owns these accepted confirmations|that work hasn't been carried out): ([^.]+)\./.exec(turn.text)?.[1] ?? null);
+    expect(await given()).toEqual([b.id]);
+    expect((await t.turns())[0]?.text).toContain(waits);
+    await t.message();
+    await t.drain();
+    expect(await given()).toEqual([b.id, a.id]);
   }, 120_000);
+
+  it.each(["Stop, then yes", "send now"])("%s: a yes after the Stop, or sent now, isn't held, and its own turn goes at once", async how => {
+    {
+      const t = await scenario(false, 1, true);
+      const pressed = new Date(Date.now() - 1_000);
+      const card = await t.decide();
+      await t.settle("stopped");
+      await t.db.update(heartbeatRuns).set(how === "send now"
+        ? { status: "cancelled", errorCode: "operator_interrupted", resultJson: { cancelledByActorType: "user", cancelledByUserId: t.person, cancellation: { source: "queued_message", initiator: { type: "user", id: t.person }, recordedAt: new Date().toISOString() } } }
+        : { resultJson: { personStop: { userId: t.person, requestedAt: pressed.toISOString(), interrupt: { state: "acknowledged" } } } }).where(eq(heartbeatRuns.id, t.live));
+      await t.drain();
+      expect((await t.turns()).filter(turn => turn.text.includes(check)), how).toHaveLength(1);
+      expect((await card.wake()).status).toBe("completed");
+    }
+  }, 180_000);
 
   it.each(["its own turn", "the turn that brought it along"])("s1: she stops %s, and the yes comes back only with her word", async which => {
     const t = await scenario();
@@ -291,11 +327,11 @@ describe("a confirmation has one executing turn", () => {
     await t.settle("listed");
     await t.fall();
     const [next] = await t.db.insert(agents).values({ companyId: t.companyId, name: "Successor", role: "engineer", adapterType: "paperclip_runner" }).returning();
-    const told = () => confirmationTurns(t.db, { companyId: t.companyId, issueId: t.issueId, runId: randomUUID(), personId: t.person, mode: "standard", givesBack: true, ownIds: [] });
-    expect(await told()).toEqual({ own: [], bring: [card.id], later: [], held: [], past: [] });
+    const told = () => confirmationTurns(t.db, { companyId: t.companyId, issueId: t.issueId, runId: randomUUID(), personId: t.person, mode: "standard", ownIds: [] });
+    expect(await told()).toEqual({ own: [], bring: [], later: [], held: [card.id], past: [], after: [] });
     await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status: "succeeded", runtimeMode: "native", invocationSource: "automation",
       startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: t.issueId } });
-    const past = { own: [], bring: [], later: [], held: [], past: [card.id] };
+    const past = { own: [], bring: [], later: [], held: [], past: [card.id], after: [] };
     expect(await told()).toEqual(past);
     await t.age(card.id);
     await t.sweep();
@@ -306,11 +342,12 @@ describe("a confirmation has one executing turn", () => {
 
   it("the yes's own turn gets the full framing after a turn that was told to leave it, and the turn after it needn't", async () => {
     const t = await scenario(false, 1, true);
+    const earlier = await t.say("And check April.");
     const card = await t.decide();
     await t.settle("listed");
     await t.db.update(agentWakeupRequests).set({ requestedAt: sql`now() + interval '1 minute'` }).where(eq(agentWakeupRequests.id, (await card.wake()).id));
     const before = (await t.turns()).length;
-    await t.message();
+    await t.wake(earlier.id);
     await t.drain();
     await t.message();
     await t.drain();
@@ -320,108 +357,56 @@ describe("a confirmation has one executing turn", () => {
     expect(turns[own + 1]?.compact).toBe(true);
   }, 120_000);
 
-  it.each(["stays open", "waits for an answer", "is done"])("another member writes and the task then %s: her yes gets its own turn back, in her name, once", async then => {
-    const t = await scenario(false, 1, true);
-    const card = await t.decide();
-    await t.settle("listed");
-    await t.fall();
-    const blair = await t.other("Check April.");
-    t.hooks.beforeSelection = async () => {
-      t.hooks.beforeSelection = async () => {};
-      if (then !== "stays open") await t.db.update(issues).set(then === "is done" ? { status: "done", completedAt: new Date() } : { status: "in_review" }).where(eq(issues.id, t.issueId));
-    };
-    await t.drain();
-    const from = (await t.runs()).findIndex(run => run.responsibleUserId === blair);
-    const runs = (await t.runs()).slice(from), turns = (await t.turns()).slice(-runs.length);
-    expect(turns[0]?.text).toContain("Check April.");
-    expect(turns[0]?.text).not.toContain(check);
-    expect(turns[0]?.text).toContain(leave);
-    const own = runs.filter(run => run.contextSnapshot?.interactionId === card.id);
-    expect(own.map(run => [run.status, run.responsibleUserId])).toEqual([["succeeded", t.person]]);
-    expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(1);
-    await t.age(card.id);
+  /** Four turns that nobody who gave the yes has caused. Afterwards nothing of it has started. */
+  async function nobodyButHer(t: Awaited<ReturnType<typeof scenario>>, cardId: string) {
+    const starts = (await t.runs()).filter(run => run.contextSnapshot?.interactionId === cardId).length;
+    const [peer] = await t.db.insert(agents).values({ companyId: t.companyId, name: "Peer", role: "engineer", adapterType: "paperclip_runner" }).returning();
+    const written = async (author: Partial<typeof issueComments.$inferInsert>) => t.wake((await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: "For your information.", ...author }).returning())[0]!.id);
+    for (const opens of [() => written({ authorType: "agent", authorAgentId: peer!.id }), () => written({ authorType: "system" }), () => t.continueTask(), () => t.other("Check April.")]) {
+      const before = (await t.turns()).length;
+      await opens();
+      await t.drain();
+      expect((await t.turns()).length).toBeGreaterThan(before);
+    }
     await t.sweep();
-    await t.message();
-    await t.drain();
-    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
-  }, 120_000);
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toEqual([]);
+    expect((await t.runs()).filter(run => run.contextSnapshot?.interactionId === cardId)).toHaveLength(starts);
+  }
 
-  it("her yes gets its start back once; if that falls, too, no sweep starts it in another name, and her own message brings it", async () => {
+  it.each(["a card", "a Plan"])("%s whose start fell: another member's message, an agent's, the server's own and an automatic turn leave the yes alone; her message brings it, once", async kind => {
     const t = await scenario(false, 1, true);
-    const card = await t.decide();
+    const card = kind === "a Plan" ? await approvedPlan(t) : await t.decide();
     await t.settle("listed");
     await t.fall();
-    const blair = await t.other("Check April.");
-    t.hooks.beforeSelection = async run => {
-      if ((await t.runs()).find(one => one.id === run)?.contextSnapshot?.interactionId === card.id) throw new Error("The sandbox didn't come up");
-    };
-    await t.drain();
-    t.hooks.beforeSelection = async () => {};
-    await t.say("Check May, too.");
-    await t.other("Check July.");
-    await t.drain();
-    await t.age(card.id);
-    await t.sweep();
-    expect((await t.runs()).filter(run => run.responsibleUserId !== t.person && (run.contextSnapshot?.interactionId === card.id || (run.contextSnapshot?.interactionIds as string[] | undefined)?.includes(card.id)))).toEqual([]);
-    expect(blair).toBeTruthy();
+    await nobodyButHer(t, card.id);
     await t.message();
     await t.drain();
-    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
-  }, 120_000);
-
-  it("a start that is given back before it ever had an identity works under hers, not under the turn's in front of it", async () => {
-    const t = await scenario();
-    const card = await t.decide();
-    for (const status of ["done", "todo"]) await issueService(t.db).updateForCompany(t.issueId, t.companyId, { status, actorUserId: t.person });
-    await t.settle("listed");
-    const blair = await t.other("Check April.");
-    await t.drain();
-    const [theirs, hers, ...more] = (await t.runs()).slice(2);
-    expect(more.filter(run => run.contextSnapshot?.interactionId === card.id)).toEqual([]);
-    const identity = async (run: typeof hers) => (await t.db.select({ id: runIdentityContexts.responsibleUserId }).from(runIdentityContexts).where(eq(runIdentityContexts.id, run!.activeIdentityContextId!)))[0]?.id;
-    expect([theirs?.responsibleUserId, await identity(theirs)]).toEqual([blair, blair]);
-    expect([hers?.contextSnapshot?.interactionId, hers?.responsibleUserId, await identity(hers)]).toEqual([card.id, t.person, t.person]);
-  }, 120_000);
-
-  it("her Cancelled that is saved while another turn waits for the task's lock keeps the start from coming back", async () => {
-    const t = await scenario();
-    const card = await t.decide();
-    await t.settle("listed");
-    await t.fall();
-    const [row] = await t.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id));
-    let given!: Promise<string>;
-    await t.db.transaction(async tx => {
-      await issueService(t.db).updateForCompany(t.issueId, t.companyId, { status: "cancelled", actorUserId: t.person }, tx);
-      given = giveBackConfirmationStart(t.db, { companyId: t.companyId, issueId: t.issueId, card: row! });
-      await expect.poll(async () => (await t.db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).length, { timeout: 20_000 }).toBeGreaterThan(0);
-    });
-    expect(await given).toBe("past");
-    expect((await card.wake()).status).toBe("failed");
-  }, 120_000);
-
-  it("a card whose one reopening is spent promises no later turn: it waits for her, and then comes as her order", async () => {
-    const t = await scenario(false, 1, true);
-    const card = await t.decide();
-    await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "system", clientRequestId: `confirmation-reopen:${card.id}`, body: reopened });
-    await t.settle("listed");
-    await t.fall();
-    await t.other("Check April.");
-    await t.drain();
-    expect((await t.turns()).at(-1)?.text).toContain(waits);
     await t.message();
     await t.drain();
-    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
-  }, 120_000);
+    const brought = (await t.turns()).filter(turn => turn.text.includes(check));
+    expect(brought).toHaveLength(1);
+    expect(brought[0]?.text).toContain("And check June.");
+    expect(brought[0]?.text).toContain(lastWord);
+    expect((await t.runs()).filter(run => run.status === "succeeded" && (run.contextSnapshot?.interactionIds as string[] | undefined)?.includes(card.id)).map(run => run.responsibleUserId)).toEqual([t.person]);
+  }, 180_000);
 
-  it.each(["in_progress", "in_review"])("a card asked in another member's turn that she accepts survives lost starts with nobody writing (%s)", async status => {
+  it.each(["in_progress", "in_review"])("a card asked in another member's turn that she accepts survives lost starts with nobody writing, and that member's message doesn't set it off (%s)", async status => {
     const t = await scenario(false, 1, true);
     const asker = randomUUID();
     await t.db.insert(authUsers).values({ id: asker, name: "Casey", email: `casey-${asker.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: asker, principalType: "user", status: "active", membershipRole: "owner" });
     const [identity] = await t.db.insert(runIdentityContexts).values({ companyId: t.companyId, runId: t.earlierRuns[0]!, responsibleUserId: asker, cause: "instruction", correlationId: "dispatch", revision: 1, status: "accepted" }).returning();
     const card = await t.decide("request_confirmation", true, { sourceIdentityContextId: identity!.id });
+    // The one who was asked writes while her yes waits: that turn leaves it alone.
+    const [said] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: "Check July.", authorType: "user", authorUserId: asker }).returning();
+    await t.db.update(agentWakeupRequests).set({ requestedAt: sql`now() + interval '1 minute'` }).where(eq(agentWakeupRequests.id, (await card.wake()).id));
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: asker,
+      payload: { issueId: t.issueId, commentId: said!.id, mutation: "comment" }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, commentId: said!.id, wakeCommentId: said!.id, source: "issue.comment", wakeReason: "issue_commented" } });
     await t.settle("listed");
-    await t.fall();
+    t.hooks.beforeSelection = async run => { if ((await t.runs()).find(one => one.id === run)?.contextSnapshot?.interactionId === card.id) throw new Error("The sandbox didn't come up"); };
+    await t.drain();
+    t.hooks.beforeSelection = async () => {};
+    expect((await t.turns()).find(turn => turn.text.includes("Check July."))?.text).not.toContain(check);
     await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
     await t.age(card.id);
     for (let n = 0; n < 3; n++) {
@@ -460,86 +445,344 @@ describe("a confirmation has one executing turn", () => {
     return { ...card, revision: document.latestRevisionId };
   }
 
-  it("an approved Plan whose own start fell gets that start back, in a new conversation and with its revision, and her message stays a message", async () => {
-    const t = await scenario(false, 1, true);
-    const plan = await approvedPlan(t);
-    await t.settle("listed");
-    await t.fall();
-    const before = (await t.turns()).length;
-    await t.message();
+  for (const chat of [false, true]) it.each([["waits", "a card"], ["fell", "a card"], ["waits", "a Plan"], ["fell", "a Plan"]])(`${chat ? "chat" : "task"}: her yes's own start %s (%s), and she writes "forget it": one turn has both, her word is the last, and nothing comes after it`, async (state, kind) => {
+    const t = await scenario(chat, 1, true);
+    const card = kind === "a Plan" ? await approvedPlan(t) : await t.decide();
+    const words = "Forget it, I don't need it any more. Please close this.";
+    if (state === "fell") { await t.settle("listed"); await t.fall(); }
+    const before = (await t.turns()).length, runs = (await t.runs()).length;
+    const said = await t.say(words);
+    await t.wake(said.id);
+    if (state === "waits") await t.settle("listed");
     await t.drain();
-    const [hers, own, ...more] = (await t.turns()).slice(before);
-    expect(more).toEqual([]);
-    expect(hers?.text).toContain("And check June.");
-    expect(hers?.text).toContain(leave);
-    expect(hers?.text).not.toContain(check);
-    expect(own?.text).toContain(check);
-    expect(own?.thread).not.toBe(hers?.thread);
-    const run = (await t.runs()).at(-1)!;
-    expect([run.status, run.responsibleUserId]).toEqual(["succeeded", t.person]);
-    expect(run.contextSnapshot).toMatchObject({ interactionId: plan.id, forceFreshSession: true, workspaceRefreshReason: "accepted_plan_confirmation",
-      planReviewInteraction: { acceptedTargetRevision: { revisionId: plan.revision } } });
-    await t.message();
-    await t.drain();
-    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
-  }, 120_000);
-
-  it("an approved Plan isn't lost when the start that came back falls as well: her next message brings it", async () => {
-    const t = await scenario(false, 1, true);
-    const plan = await approvedPlan(t);
-    await t.settle("listed");
-    await t.fall();
-    t.hooks.beforeSelection = async run => {
-      if ((await t.runs()).find(one => one.id === run)?.contextSnapshot?.interactionId === plan.id) throw new Error("The sandbox didn't come up");
-    };
-    await t.message();
-    await t.drain();
-    t.hooks.beforeSelection = async () => {};
-    await t.message();
-    await t.drain();
-    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
-  }, 120_000);
-
-  it.each([["ended by itself", "in_progress", true], ["ended by itself", "in_review", true], ["was stopped by a person", "in_progress", false],
-    ["was stopped by a person", "in_review", false], ["ended a moment after her yes", "in_progress", false]] as const)(
-  "another member's turn carried nothing and %s, the task is %s: the sweep gives her start back: %s", async (how, status, back) => {
-    const t = await scenario(false, 1, true);
-    const card = await t.decide();
-    await t.settle("listed");
-    await t.fall();
-    if (how !== "ended a moment after her yes") await t.age(card.id);
-    const blair = randomUUID();
-    await t.db.insert(authUsers).values({ id: blair, name: "Blair", email: `blair-${blair.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
-    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: blair, principalType: "user", status: "active", membershipRole: "owner" });
-    // A turn that only kept the session in order says "held" and gives nothing back.
-    const [theirs] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, nativeIssueId: t.issueId, status: "succeeded", runtimeMode: "native", invocationSource: "automation",
-      responsibleUserId: blair, startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: t.issueId, taskId: t.issueId, confirmationTurns: { own: [], bring: [], later: [], held: [card.id], past: [] } },
-      resultJson: how === "was stopped by a person" ? { personStop: { userId: blair, requestedAt: new Date().toISOString(), interrupt: { state: "acknowledged" } } } : {} }).returning();
-    await t.db.insert(nativeRunFinalizations).values({ companyId: t.companyId, issueId: t.issueId, runId: theirs!.id, phase: "committed", controllerBootId: randomUUID() });
-    await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
-    await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
     await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
     await t.drain();
-    const own = (await t.runs()).filter(run => run.contextSnapshot?.interactionId === card.id && run.status === "succeeded");
-    expect(own.map(run => run.responsibleUserId)).toEqual(back ? [t.person] : []);
-    expect((await card.wake()).status).toBe(back ? "completed" : "failed");
+    await t.age(card.id);
+    await t.sweep();
+    const [hers, ...more] = (await t.turns()).slice(before);
+    // The fixture takes a finished task up again, so the server can add a turn of its own. It has nothing of the yes.
+    expect(more.filter(turn => turn.text.includes(check) || turn.text.includes(leave))).toEqual([]);
+    for (const part of [words, check, card.id, lastWord]) expect(hers?.text).toContain(part);
+    expect(hers?.text).not.toContain("This turn owns these accepted confirmations");
+    expect(hers?.text).not.toContain(leave);
+    expect((await t.runs()).slice(runs).filter(run => run.contextSnapshot?.interactionId === card.id)).toEqual([]);
+    expect(await t.notes()).toHaveLength(0);
   }, 120_000);
 
-  it("another member's message doesn't set off a yes from more than a week ago; hers does", async () => {
+  it("her later message went into the turn that worked, and that turn finishes the task: it isn't opened again, one line says so, and her next message brings the yes", async () => {
     const t = await scenario(false, 1, true);
     const card = await t.decide();
+    await t.joins("Forget it. Please close this.");
+    await t.settle("closed");
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+    expect(await t.status()).toBe("done");
+    expect(await t.notes()).toHaveLength(0);
+    expect(await t.lines()).toEqual([expect.stringContaining("you have written something since")]);
+    const before = (await t.turns()).length;
+    await t.db.update(issues).set({ status: "todo", completedAt: null }).where(eq(issues.id, t.issueId));
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).slice(before).map(turn => turn.text.includes(check))).toEqual([true]);
+    expect((await card.wake()).status).toBe("cancelled");
+  }, 120_000);
+
+  it("her later message went into the turn that worked, and the task stays open: the yes's own start doesn't come after it, one line says so, and her next message or her Retry brings the yes", async () => {
+    for (const next of ["message", "Retry"]) {
+      const t = await scenario(false, 1, true);
+      const card = await t.decide();
+      await t.joins("I'd rather have something else: only March, please.");
+      await t.settle("listed");
+      const before = (await t.turns()).length;
+      await t.drain();
+      await t.age(card.id);
+      await t.sweep();
+      expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toEqual([]);
+      expect(await t.lines()).toEqual([expect.stringContaining("you have written something since")]);
+      if (next === "message") await t.message();
+      else await t.db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, source: "on_demand", triggerDetail: "manual", reason: "task_retry", requestedByActorType: "user", requestedByActorId: t.person,
+        status: "completed", payload: { issueId: t.issueId } }).returning().then(async ([pressed]) => {
+          const [run] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status: "queued", invocationSource: "on_demand", responsibleUserId: t.person, wakeupRequestId: pressed!.id, contextSnapshot: { issueId: t.issueId } }).returning();
+          expect(await confirmationTurns(t.db, { companyId: t.companyId, issueId: t.issueId, runId: run!.id, personId: t.person, mode: "standard", ownIds: [] })).toMatchObject({ bring: [card.id] });
+        });
+      if (next === "message") { await t.drain(); expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1); }
+    }
+  }, 180_000);
+
+  it.each(["task", "chat"])("%s: her yes and a later message wait, and that message's turn gets no computer: both come once, without a new word from her", async surface => {
+    const t = await scenario(surface === "chat", 1, true);
+    const card = await t.decide();
+    const before = (await t.turns()).length;
+    await t.message();
+    let falls = 1;
+    t.hooks.beforeSelection = async () => { if (falls-- > 0) throw new Error("The sandbox didn't come up"); };
+    await t.settle("listed");
+    await t.drain();
+    for (let n = 0; n < 3; n++) {
+      await t.db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 1_000) }).where(and(eq(heartbeatRuns.agentId, t.agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+      await t.heartbeat.promoteDueScheduledRetries();
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+      await t.drain();
+      await t.age(card.id);
+      await t.sweep();
+    }
+    const turns = (await t.turns()).slice(before);
+    expect(turns.filter(turn => turn.text.includes("And check June.") && turn.text.includes(check))).toHaveLength(1);
+    expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it("the turn in front saves a new revision of the Plan and finishes the task: the older yes opens nothing, and one line says so", async () => {
+    const t = await scenario(false, 1, true);
+    const plan = await approvedPlan(t);
+    await documentService(t.db).upsertIssueDocument({ issueId: t.issueId, key: "plan", format: "markdown", body: "File only March.", baseRevisionId: plan.revision, createdByAgentId: t.agentId });
+    await t.settle("closed");
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+    expect([await t.status(), await t.notes()]).toEqual(["done", []]);
+    expect(await t.lines()).toEqual([expect.stringContaining("The new version needs a new yes.")]);
+  }, 120_000);
+
+  it("her yes's start fell, another member writes, that turn gets no computer either, and the task is in review: the server repeats that turn, without her yes, and her next message brings the yes", async () => {
+    const status = "in_review";
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    const blair = await t.other("Check April.");
+    await t.fall();
+    await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
+    await t.age(card.id);
+    for (let n = 0; n < 2; n++) {
+      await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      await t.db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 1_000) }).where(and(eq(heartbeatRuns.agentId, t.agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+      await t.heartbeat.promoteDueScheduledRetries();
+      await t.drain();
+      await t.db.update(issues).set({ status }).where(eq(issues.id, t.issueId));
+    }
+    expect((await t.turns()).filter(turn => turn.text.includes("Check April."))).not.toHaveLength(0);
+    expect((await t.runs()).filter(run => run.status === "succeeded" && run.responsibleUserId === blair)).not.toHaveLength(0);
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toEqual([]);
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it.each(["the Plan has changed", "eight days have passed"])("a repeat that copied the yes from a failed repeat is due when %s: it has nothing of the yes", async since => {
+    const t = await scenario(false, 1, true);
+    const plan = await approvedPlan(t);
+    await t.settle("listed");
+    await t.fall();
+    if (since === "the Plan has changed") await documentService(t.db).upsertIssueDocument({ issueId: t.issueId, key: "plan", format: "markdown", body: "File only March.", baseRevisionId: plan.revision, createdByUserId: t.person });
+    else await t.db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '9 days'`, resolvedAt: sql`now() - interval '8 days'` }).where(eq(issueThreadInteractions.id, plan.id));
+    const before = (await t.turns()).length, retryOfRunId = (await t.runs()).at(-1)!.id;
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed", requestedByActorType: "system", payload: { issueId: t.issueId },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_continuation_needed", source: "issue.continuation_recovery", retryOfRunId, interactionIds: [plan.id] } });
+    await t.drain();
+    const turns = (await t.turns()).slice(before);
+    expect(turns.length).toBeGreaterThan(0);
+    expect(turns.filter(turn => turn.text.includes(check))).toEqual([]);
+    expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toHaveLength(since === "the Plan has changed" ? 1 : 0);
+  }, 120_000);
+
+  it.each([["she", "a newer Plan"], ["she", "the same Plan"], ["another member", "the same Plan"]])("the yes's own turn is stopped, and %s presses Retry with %s: only her own Retry brings the yes, and only for the Plan she saw", async (who, which) => {
+    const t = await scenario(false, 1, true);
+    const plan = await approvedPlan(t);
+    await t.settle("listed");
+    await t.drain();
+    const stopped = (await t.runs()).find(run => run.contextSnapshot?.interactionId === plan.id)!;
+    await t.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ personStop: { userId: t.person, requestedAt: new Date().toISOString(), interrupt: { state: "acknowledged" } } })}::jsonb` }).where(eq(heartbeatRuns.id, stopped.id));
+    await t.db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, t.issueId));
+    if (which === "a newer Plan") await documentService(t.db).upsertIssueDocument({ issueId: t.issueId, key: "plan", format: "markdown", body: "File only March.", baseRevisionId: plan.revision, createdByUserId: t.person });
+    const before = (await t.turns()).length, actorId = who === "she" ? t.person : await t.member();
+    await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId, actorSource: "session", observedRunId: stopped.id, idempotencyKey: randomUUID() });
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await t.drain();
+    const turns = (await t.turns()).slice(before), brings = who === "she" && which === "the same Plan";
+    expect(turns).toHaveLength(1);
+    expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(brings ? 1 : 0);
+    expect((await t.runs()).at(-1)?.contextSnapshot?.interactionId).toBe(brings ? plan.id : undefined);
+    expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toEqual(which === "a newer Plan" ? ["Your yes was to an older version of the Plan. The new version needs a new yes."]
+      : brings ? [] : ["Your yes didn't go along with another person's Retry. Write here what should still be done."]);
+    expect(turns[0]?.text.includes(`no longer count: ${plan.id}`)).toBe(!brings);
+  }, 120_000);
+
+  it.each([["a raised budget", "nobody"], ["a raised budget", "another member"], ["a restart", "nobody"], ["a restart", "another member"]])("the server goes on by itself after %s, and %s has written since: her yes goes along only if nobody has", async (after, writer) => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    // The start ended before its turn began: the budget was used up at admission, or the server went down.
+    // Another member raises the budget. After a restart the server asks in the name of the turn's own person.
+    const own = await card.wake(), status = after === "a raised budget" ? "cancelled" : "failed", raiser = await t.member();
+    const [stopped] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status, errorCode: status === "cancelled" ? "cancelled" : "process_lost", invocationSource: "automation",
+      responsibleUserId: t.person, wakeupRequestId: own.id, contextSnapshot: own.payload?._paperclipWakeContext as Record<string, unknown>, finishedAt: new Date() }).returning();
+    await t.db.update(agentWakeupRequests).set({ status, runId: stopped!.id, finishedAt: new Date() }).where(eq(agentWakeupRequests.id, own.id));
+    if (writer === "another member") await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: "Leave the ledger alone.", authorType: "user", authorUserId: raiser });
+    const before = (await t.turns()).length;
+    if (after === "a raised budget") {
+      const scope = { companyId: t.companyId, scopeType: "agent", scopeId: randomUUID() };
+      const [policy] = await t.db.insert(budgetPolicies).values({ ...scope, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 500, isActive: false }).returning();
+      const [incident] = await t.db.insert(budgetIncidents).values({ ...scope, policyId: policy!.id, metric: "billed_cents", windowKind: "calendar_month_utc", windowStart: new Date(Date.now() - 86_400_000),
+        windowEnd: new Date(Date.now() + 86_400_000), thresholdType: "hard", amountLimit: 100, amountObserved: 100, status: "resolved" }).returning();
+      await t.db.insert(budgetResumeClaims).values({ runId: stopped!.id, companyId: t.companyId, incidentId: incident!.id, actorUserId: raiser, actorSource: "session" });
+      await deliverBudgetResumeContinuations(t.db);
+    } else await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.person, actorSource: "session", observedRunId: stopped!.id, idempotencyKey: `restart:${stopped!.id}`, initiatedBy: "restart_recovery" });
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await t.drain();
+    const turns = (await t.turns()).slice(before);
+    expect(turns).toHaveLength(1);
+    expect(turns.filter(turn => turn.text.includes(check))).toHaveLength(writer === "nobody" ? 1 : 0);
+    expect((await t.lines()).filter(line => line.startsWith("Your yes"))).toEqual(writer === "nobody" || after === "a restart" ? [] : ["Your yes waits: someone has written or pressed Stop since. Write here if it should still be done."]);
+    if (writer === "nobody") return;
+    expect(turns[0]?.text).toContain(waits);
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it.each([1, 2])("her yes and her message wait behind another member's long answered one, and %s starts get no computer: hers come once, in her name, and nothing old comes back", async count => {
+    const t = await scenario(false, 1, true);
+    await t.other("Check April.");
+    await t.settle("listed");
+    await t.drain();
+    const before = (await t.runs()).length;
+    const [busy] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, nativeIssueId: t.issueId, runtimeMode: "native", status: "running", invocationSource: "automation",
+      responsibleUserId: t.person, startedAt: new Date(), contextSnapshot: { issueId: t.issueId, taskId: t.issueId } }).returning();
+    await t.db.insert(nativeRunFinalizations).values({ companyId: t.companyId, issueId: t.issueId, runId: busy!.id, phase: "observed", controllerBootId: randomUUID(), leaseOwner: randomUUID(), leaseExpiresAt: sql`now() + interval '5 minutes'` });
+    await t.db.update(issues).set({ executionRunId: busy!.id, executionLockedAt: new Date() }).where(eq(issues.id, t.issueId));
+    await t.decide();
+    await t.message();
+    let falls: number = count;
+    t.hooks.beforeSelection = async () => { if (falls-- > 0) throw new Error("The sandbox didn't come up"); };
+    await t.db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, busy!.id));
+    await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+    await t.db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, t.issueId));
+    await t.drain();
+    const brought = (await t.turns()).filter(turn => turn.text.includes(check));
+    expect(brought).toHaveLength(1);
+    expect(brought[0]?.text).toContain("And check June.");
+    expect((await t.runs()).slice(before).every(run => run.responsibleUserId === t.person)).toBe(true);
+  }, 120_000);
+
+  it.each(["its start waits", "its start fell", "its start fell and she writes", "its next try is due"])("a newer revision of the Plan needs a new yes: %s, and the older one starts nothing", async when => {
+    const t = await scenario(false, 1, true);
+    const plan = await approvedPlan(t);
+    if (when !== "its start waits") await t.settle("listed");
+    if (when === "its next try is due") {
+      // The provider was full: the same start comes again later.
+      t.hooks.beforeSelection = async () => { throw new Error("The sandbox didn't come up"); };
+      await t.heartbeat.resumeQueuedRuns();
+      await t.heartbeat.drainActiveRunExecutions();
+      t.hooks.beforeSelection = async () => {};
+    } else if (when !== "its start waits") await t.fall();
+    const before = (await t.turns()).length, runs = (await t.runs()).length;
+    await documentService(t.db).upsertIssueDocument({ issueId: t.issueId, key: "plan", format: "markdown", body: "File only March.", baseRevisionId: plan.revision, createdByAgentId: t.agentId });
+    if (when === "its start waits") await t.settle("listed");
+    if (when.includes("she writes")) await t.message();
+    await t.drain();
+    await t.db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 1_000) }).where(and(eq(heartbeatRuns.agentId, t.agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+    await t.heartbeat.promoteDueScheduledRetries();
+    await t.drain();
+    await t.age(plan.id);
+    await t.sweep();
+    expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toEqual([]);
+    if (when === "its start waits") expect(await t.lines()).toEqual([expect.stringContaining("The new version needs a new yes.")]);
+    expect((await t.runs()).slice(runs).filter(run => run.contextSnapshot?.interactionId === plan.id && run.status !== "cancelled")).toEqual([]);
+  }, 120_000);
+
+  it.each(["she", "another member"])("%s presses Stop on the turn in front while her yes waits: her own Stop holds it until her next message, and one line says so; another member's doesn't", async who => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    const before = (await t.turns()).length;
+    await t.settle("stopped", who === "she" ? t.person : randomUUID());
+    await t.drain();
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await t.age(card.id);
+    await t.sweep();
+    if (who === "she") {
+      expect(await t.turns()).toHaveLength(before);
+      expect(await t.lines()).toEqual([expect.stringContaining("you pressed Stop after it")]);
+      await t.message();
+      await t.drain();
+    } else expect(await t.lines()).toEqual([]);
+    expect((await t.turns()).slice(before).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it.each(["a card", "a Plan"])("the computer doesn't come up for %s's own turn and nobody writes: the sweep of assigned work starts it again, and that turn carries the yes out, once", async kind => {
+    const t = await scenario(false, 1, true);
+    const card = kind === "a Plan" ? await approvedPlan(t) : await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    // As assigned-work-sweep.ts sends it after one failure: it names the failed turn as the previous one, not as a retried one.
+    const sweepStarts = async () => t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed", requestedByActorType: "system",
+      payload: { issueId: t.issueId, mutation: "assigned_work_invariant" }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_continuation_needed", source: ASSIGNED_WORK_CONTINUATION_SOURCE,
+        assignedWorkViolation: "no_pending_path", previousRunId: (await t.runs()).at(-1)!.id } });
+    await sweepStarts();
+    await t.drain();
+    expect((await t.runs()).find(run => run.contextSnapshot?.source === ASSIGNED_WORK_CONTINUATION_SOURCE)).toMatchObject({ status: "succeeded", responsibleUserId: t.person, contextSnapshot: { confirmationTurns: { bring: [card.id] } } });
+    await sweepStarts();
+    await t.drain();
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
+  }, 120_000);
+
+  it.each(["nobody has said anything", "another member wrote", "a person pressed Stop"])("the server repeats the start that fell only while nobody has spoken: %s", async since => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    t.hooks.beforeSelection = async () => { throw new Error("The sandbox didn't come up"); };
+    await t.heartbeat.resumeQueuedRuns();
+    await t.heartbeat.drainActiveRunExecutions();
+    t.hooks.beforeSelection = async () => {};
+    expect((await t.runs()).some(run => run.contextSnapshot?.interactionId === card.id && run.status === "failed")).toBe(true);
+    if (since === "another member wrote") await t.other("Please leave the ledger alone.");
+    if (since === "a person pressed Stop") await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, nativeIssueId: t.issueId, status: "cancelled", runtimeMode: "native", invocationSource: "automation",
+      responsibleUserId: t.person, startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: t.issueId, taskId: t.issueId }, resultJson: { cancelledByActorType: "user", cancelledByUserId: t.person } });
+    for (let n = 0; n < 3; n++) {
+      await t.db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 1_000) }).where(and(eq(heartbeatRuns.agentId, t.agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+      await t.heartbeat.promoteDueScheduledRetries();
+      await t.age(card.id);
+      await t.sweep();
+    }
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(since === "nobody has said anything" ? 1 : 0);
+  }, 120_000);
+
+  it("her message that joined a turn for another member doesn't carry her yes in that member's name: the yes waits for a turn of hers", async () => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.settle("listed");
+    await t.fall();
+    const blair = await t.other("Check April.");
+    await t.drain();
+    const said = await t.say("And check June.");
+    const told = (personId: string) => confirmationTurns(t.db, { companyId: t.companyId, issueId: t.issueId, runId: randomUUID(), personId, mode: "standard", commentIds: [said.id], ownIds: [] });
+    expect(await told(blair)).toMatchObject({ bring: [], held: [card.id] });
+    expect(await told(t.person)).toMatchObject({ bring: [card.id], held: [], after: expect.arrayContaining([said.id]) });
+  }, 120_000);
+
+  it("a yes from more than a week ago whose own start still waits: her message doesn't take it along, and once that turn has finished the task, one line says that it wasn't done", async () => {
+    const t = await scenario(false, 1, true);
+    const card = await t.decide();
+    await t.db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '9 days'`, resolvedAt: sql`now() - interval '8 days'` }).where(eq(issueThreadInteractions.id, card.id));
+    await t.message();
+    await t.settle("listed");
+    await t.drain();
+    const brought = (await t.runs()).filter(run => run.status === "succeeded" && ((run.contextSnapshot?.confirmationTurns as { bring?: string[] } | undefined)?.bring ?? []).includes(card.id));
+    expect(brought).toEqual([]);
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toEqual([]);
+    expect(await t.lines()).toEqual([expect.stringContaining("you have written something since")]);
+  }, 120_000);
+
+  it.each(["a card", "a Plan"])("%s from more than a week ago: no turn takes the yes along, not with her own message either", async kind => {
+    const t = await scenario(false, 1, true);
+    const card = kind === "a Plan" ? await approvedPlan(t) : await t.decide();
     await t.settle("listed");
     await t.fall();
     await t.db.update(issueThreadInteractions).set({ createdAt: sql`now() - interval '9 days'`, resolvedAt: sql`now() - interval '8 days'` }).where(eq(issueThreadInteractions.id, card.id));
-    await t.other("Check April.");
-    await t.drain();
-    await t.sweep();
-    expect((await t.turns()).some(turn => turn.text.includes(check))).toBe(false);
-    expect((await t.turns()).at(-1)?.text).toContain(waits);
+    await nobodyButHer(t, card.id);
     await t.message();
     await t.drain();
-    expect((await t.turns()).filter(turn => turn.text.includes(check))).toHaveLength(1);
-  }, 120_000);
+    expect((await t.turns()).at(-1)?.text).toContain("And check June.");
+    expect((await t.turns()).filter(turn => turn.text.includes(check))).toEqual([]);
+  }, 180_000);
 
   it("a yes that has been carried out is history for the agent who takes the task over", async () => {
     const t = await scenario();
@@ -686,6 +929,7 @@ describe("a confirmation has one executing turn", () => {
 
   it("5: reopens once into work, explains why without a message wake and checks the previous result", async () => {
     const t = await scenario();
+    const earlier = await t.say("Check April too.");
     const card = await t.decide();
     await t.settle("lost");
     const states: string[] = [];
@@ -693,7 +937,7 @@ describe("a confirmation has one executing turn", () => {
       states.push(await t.status());
       if (states.length === 1) await t.list(run, card.id);
     };
-    await t.message();
+    await t.wake(earlier.id);
     await t.drain();
     const turns = await t.turns();
     expect(turns[0]?.text).toContain(leave);
@@ -752,8 +996,11 @@ describe("a confirmation has one executing turn", () => {
     await t.drain();
     const turns = await t.turns();
     expect(turns[0]?.text).toContain(leave);
-    expect(turns[1]?.text).toContain(check);
-    expect(turns).toHaveLength(2);
+    expect(turns).toHaveLength(1);
+    // She has pressed Stop after her yes. So its own start doesn't go either, until she writes.
+    await t.message();
+    await t.drain();
+    expect((await t.turns()).slice(1).map(turn => turn.text.includes(check))).toEqual([true]);
   }, 120_000);
 
   it("5: a failed first reopening cannot reopen the same completed task a second time", async () => {

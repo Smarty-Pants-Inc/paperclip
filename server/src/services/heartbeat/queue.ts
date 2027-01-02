@@ -108,7 +108,7 @@ import {
   isCompletedOnboardingHandoffWake,
 } from "../chat-completion-delivery.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { confirmationsAfterLostStop, isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
+import { isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import {
   isConversation,
   isWaitingConversation,
@@ -8519,12 +8519,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Fork: messages stay saved until a turn takes them, so none is lost when this start falls too.
           const leavesWaitingMessages = Boolean(keptCrash && reconciledSourceRunId) && opts.requestedByActorType !== "user";
           if (leavesWaitingMessages) Object.assign(runContext, { leavesWaitingMessages });
-          if (wakeCommentId && isUuidLike(wakeCommentId) && (reason === "issue_commented" || reason === "issue_reopened_via_comment") &&
-              opts.requestedByActorType === "user" && opts.requestedByActorId && issue.assigneeAgentId === agentId &&
-              !runContext.interactionId && !runContext.interactionIds) {
-            const ids = await confirmationsAfterLostStop(tx, issue.companyId, issue.id, agentId, opts.requestedByActorId, wakeCommentId);
-            if (ids.length) runContext.interactionIds = ids;
-          }
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
