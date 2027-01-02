@@ -1,4 +1,5 @@
 import type { Db } from "@paperclipai/db";
+import { publishDatabaseWorkHint } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -17,6 +18,7 @@ import type { createInstanceScanLease } from "./instance-scan-lease.js";
 import { readCostAccountingWork } from "./run-cost-accounting.js";
 import { indexPendingUsageReceipts, replayUsageReceipts } from "./usage-receipts.js";
 import { subscribeAllCompanyLiveEvents } from "./live-events.js";
+import { watchSharedWork } from "./shared-work.fork.js";
 
 type Coordinator = Pick<ReturnType<typeof createDeliveryWorkCoordinator>, "register">;
 type InstanceScanLease = ReturnType<typeof createInstanceScanLease>;
@@ -38,10 +40,12 @@ export function registerBudgetEnforcementWork(db: Db, coordinator: Coordinator, 
   let reconciliationFailed = false;
   let nextDeadline: number | null = null;
   let resumeClaimDeadline: number | null = null;
+  let resting = false;
   const worker = coordinator.register(DELIVERY_QUEUES.budgetEnforcement, {
     retryMs: 1_000,
     coalesceMs: 1_000,
     runDuringDrain: true,
+    watchCarrier: change => watchSharedWork(DELIVERY_QUEUES.budgetEnforcement, active => { resting = !active; change(active); }),
     async run(signal) {
       if (signal.aborted) return;
       if (startup || reconciling || (nextDeadline !== null && nextDeadline <= Date.now())) {
@@ -90,7 +94,12 @@ export function registerBudgetEnforcementWork(db: Db, coordinator: Coordinator, 
     if (event.type !== "heartbeat.run.status" || String(event.payload.status) !== "cancelled") return;
     const runId = event.payload.runId;
     if (typeof runId !== "string") return;
-    void hasPendingBudgetResumeForRun(db, runId).then(pending => { if (pending) worker.wake(); })
+    void hasPendingBudgetResumeForRun(db, runId).then(async pending => {
+      if (!pending) return;
+      worker.wake();
+      // Fork: a resting server hears of the Stop that ended here. Who carries the budget work has to hear of it, too.
+      if (resting) await publishDatabaseWorkHint(db, DELIVERY_QUEUES.budgetEnforcement);
+    })
       .catch(error => logger.warn({ err: error, runId }, "Budget resume wake check failed"));
   });
   return { ...worker, stop: async () => { unsubscribe(); await worker.stop(); } };

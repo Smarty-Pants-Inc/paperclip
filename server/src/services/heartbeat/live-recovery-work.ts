@@ -442,6 +442,7 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
     }
     return registerScopedDeadlineWork<Entry, Scope>(coordinator, {
       queue,
+      resetScan: () => cursors.clear(),
       reconstructionIntervalMs: 30_000,
       beforePass: async () => { enabled = await owner.enabled(); },
       decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint),

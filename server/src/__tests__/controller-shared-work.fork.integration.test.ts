@@ -3,7 +3,7 @@ import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, projects } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, budgetEvaluationWork, budgetIncidents, budgetPolicies, budgetResumeClaims, companies, companyMemberships, completionContracts, costEvents, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, projects } from "@paperclipai/db";
 import { DELIVERY_QUEUES as q, type DeliveryQueue } from "../services/delivery-work-notifications.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -107,6 +107,8 @@ async function controller(value?: string, crossProcess = true) {
     JSON.stringify({ companyId: randomUUID(), issueId: randomUUID() })));
   const leases = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: e => errors.push(e) });
   async function admit() {
+    const { registerControllerInstanceDb } = await import("../services/controller-instance-lease.js");
+    registerControllerInstanceDb(db);
     const starts = createRunStartHandover({ db, coordinator: leases, canDispatch: () => !readTaskDrain(new Date()), crossProcessWork: true });
     registerRunStartHandover(starts);
     stops.push(async () => { await starts.stop(); registerRunStartHandover(null); await leases.stop(); stopTaskDrain(); });
@@ -143,7 +145,16 @@ async function controller(value?: string, crossProcess = true) {
       load: async scope => { reads.push(scope ?? "*"); return []; }, check: async () => null,
     }, () => !readTaskDrain(new Date()));
   }
-  return { db, heartbeat, start, hint, admit, reader, schedule, coordinator, counts, collected, idleWorkSnapshot,
+  async function budget() {
+    const { registerBudgetEnforcementWork } = await import("../services/budget-enforcement-worker.js");
+    const { deliverBudgetResumeContinuations } = await import("../services/budget-resume-continuation.js");
+    const work = registerBudgetEnforcementWork(db, coordinator, { cancelWorkForScope: heartbeat.cancelBudgetScopeWork,
+      deliverResumeContinuations: () => deliverBudgetResumeContinuations(db, { resumeTaskRetry: heartbeat.resumeTaskRetry }) });
+    cleanup.push(() => { void work.stop(); });
+    await work.ready;
+  }
+  const { publishLiveEvent } = await import("../services/live-events.js");
+  return { db, heartbeat, start, hint, admit, reader, schedule, coordinator, counts, collected, idleWorkSnapshot, budget, publishLiveEvent,
     probe, crash: async () => { await leases.stop(); await coordinator.stop(); }, startTaskDrain, stopTaskDrain,
     databaseWorkPending, publishDatabaseWorkSettled, warnings };
 }
@@ -240,6 +251,79 @@ describe("controllers sharing a database", () => {
       expect(next.collected.size).toBe(0);
     }
   }, 90_000);
+
+  it("goes on stopping work over budget while it is emptied, unless another server is ready", async () => {
+    const first = await controller("1");
+    await first.admit();
+    await first.budget();
+    const next = await controller("1");
+    await next.admit();
+    await next.budget();
+    const companyId = randomUUID();
+    await next.db.insert(companies).values({ id: companyId, name: "Budgets", issuePrefix: "BUD" });
+    // A charge over its budget that this server has saved.
+    async function charge(from: typeof first) {
+      const agentId = randomUUID();
+      await from.db.insert(agents).values({ id: agentId, companyId, name: `Spender ${agentId}`, adapterType: "process" });
+      await from.db.insert(budgetPolicies).values({ companyId, scopeType: "agent", scopeId: agentId, windowKind: "lifetime", amount: 100 });
+      await from.db.insert(costEvents).values({ companyId, agentId, provider: "made-up", biller: "made-up", billingType: "metered_api",
+        model: "made-up", costCents: 150, occurredAt: new Date() });
+      await from.db.insert(budgetEvaluationWork).values({ companyId, agentId });
+      await from.hint(q.budgetEnforcement);
+      return agentId;
+    }
+    const stopped = (agentId: string) => vi.waitFor(async () => {
+      const [policy] = await next.db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, agentId));
+      expect([policy!.enforcementVersion, policy!.enforcementDeliveredVersion]).toEqual([1, 1]);
+      expect(await next.db.select().from(budgetIncidents).where(eq(budgetIncidents.scopeId, agentId))).toHaveLength(1);
+    }, { timeout: 15_000 });
+    const asks = (server: typeof first) => server.counts.get(q.budgetEnforcement) ?? 0;
+
+    await new Promise(resolve => setTimeout(resolve, 2_000));
+    for (const server of [first, next]) server.counts.clear();
+    await stopped(await charge(next));
+    expect([asks(first) > 0, asks(next)], "both are ready").toEqual([true, 0]);
+
+    first.startTaskDrain();
+    await vi.waitFor(() => expect(asks(next)).toBeGreaterThan(0), { timeout: 10_000 });
+    await new Promise(resolve => setTimeout(resolve, 2_000));
+    for (const server of [first, next]) server.counts.clear();
+    await stopped(await charge(first));
+    expect([asks(first), asks(next) > 0], "the older one is being emptied").toEqual([0, true]);
+
+    next.startTaskDrain();
+    await vi.waitFor(() => expect(asks(first)).toBeGreaterThan(0), { timeout: 25_000 });
+    for (const server of [first, next]) server.counts.clear();
+    await stopped(await charge(next));
+    expect([asks(first) > 0, asks(next) > 0], "both are being emptied").toEqual([true, true]);
+  }, 120_000);
+
+  it("tells the carrying server of a Stop over budget that ended on a resting one", async () => {
+    const carrier = await controller("1");
+    await carrier.admit();
+    await carrier.budget();
+    const resting = await controller("1");
+    await resting.admit();
+    await resting.budget();
+    const { db } = resting, companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), issueId = randomUUID();
+    const policyId = randomUUID(), incidentId = randomUUID(), ago = new Date(Date.now() - 60_000);
+    await db.insert(companies).values({ id: companyId, name: "Resume", issuePrefix: "RES" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Work", status: "done", assigneeAgentId: agentId });
+    await db.insert(budgetPolicies).values({ id: policyId, companyId, scopeType: "agent", scopeId: agentId, windowKind: "lifetime", amount: 1_000 });
+    await db.insert(budgetIncidents).values({ id: incidentId, companyId, policyId, scopeType: "agent", scopeId: agentId, metric: "billed_cents",
+      windowKind: "lifetime", windowStart: ago, windowEnd: new Date(), thresholdType: "hard", amountLimit: 100, amountObserved: 150, status: "resolved" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", contextSnapshot: { issueId }, startedAt: ago });
+    await new Promise(resolve => setTimeout(resolve, 2_000));
+    await db.insert(budgetResumeClaims).values({ runId, companyId, incidentId, actorUserId: "someone" });
+    for (const server of [carrier, resting]) server.counts.clear();
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    resting.publishLiveEvent({ companyId, type: "heartbeat.run.status", payload: { runId, status: "cancelled" } });
+    await vi.waitFor(async () => expect((await db.select().from(budgetResumeClaims).where(eq(budgetResumeClaims.runId, runId)))[0]!.state)
+      .not.toBe("pending"), { timeout: 15_000 });
+    expect(carrier.counts.get(q.budgetEnforcement)).toBeGreaterThan(0);
+    expect(resting.counts.has(q.budgetEnforcement)).toBe(false);
+  }, 60_000);
 
   it("starts with its ordinary first look and reads everything only as a carrier", async () => {
     const servers: { server: Awaited<ReturnType<typeof controller>>; reads: string[] }[] = [];

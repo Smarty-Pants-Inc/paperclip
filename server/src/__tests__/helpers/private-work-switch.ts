@@ -108,6 +108,11 @@ export async function startServerProcess(databaseUrl: string, home: string, port
       child.kill("SIGTERM");
       await exit;
     },
+    /** Ends at once, with nothing said to anyone. */
+    async kill() {
+      child.kill("SIGKILL");
+      await exit;
+    },
   };
 }
 export type ServerProcess = Awaited<ReturnType<typeof startServerProcess>>;

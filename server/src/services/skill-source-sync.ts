@@ -1,6 +1,7 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from './delivery-work-notifications.js';
 import type { createDeliveryWorkCoordinator } from './delivery-work-coordinator.js';
 import type { DeadlineReconciliationSnapshot } from './deadline-reconciliation.js';
+import { watchSharedWork } from './shared-work.fork.js';
 import { lockProjectRootMutation } from './projects.js';
 import { reserveInitialSkillWork, settleInitialSkillWork } from './skill-source-import-budget.js';
 import { admitDeferredSkillImports, lockSkillImportQueue, SKILL_IMPORT_CAPACITY_WAIT } from './skill-source-import-queue.js';
@@ -335,6 +336,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
     const registration = coordinator.register(DELIVERY_QUEUES.skillSourceSync, {
       retryMs: 5_000,
       pausePassiveMaintenance: true,
+      watchCarrier: change => watchSharedWork(DELIVERY_QUEUES.skillSourceSync, change),
       onSettled: () => { requested++; revision++; },
       onStop: () => { started = false; revision++; requestReconciliation = undefined; },
       async run() {

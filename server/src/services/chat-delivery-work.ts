@@ -1,5 +1,6 @@
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notifications.js";
+import { watchSharedWork } from "./shared-work.fork.js";
 
 type ChatDeliveryService = {
   processQueuedDeliveries(): Promise<unknown>;
@@ -46,6 +47,7 @@ export function registerChatQueueWork(
   let next: number | null = null;
   const worker = coordinator.register(task.queue, {
     retryMs: 1000,
+    watchCarrier: change => watchSharedWork(task.queue, change),
     run: () => task.run(),
     hasPending: async () => {
       next = canRun() ? await task.next() : Date.now() + 1000;
