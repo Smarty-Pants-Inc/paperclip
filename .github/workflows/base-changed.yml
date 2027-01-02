@@ -1,0 +1,46 @@
+name: Base changed
+
+# Paperclip Review and the other marks belong to a commit. They stay when a pull request gets another base, and the
+# reviewer starts nothing new. But the change can now be a different one: a pull request that was read on top of another
+# one brings that one's commits along. This compares the change on the old base with the change on the new one. If they
+# differ, the head gets the failed status `base-changed`, and no queue rule takes it. The next push has no such status,
+# and every mark starts again. If the change is the same, nothing happens.
+#
+# pull_request_target: one file on the default branch serves every line. It checks out nothing and runs no code of the PR.
+on:
+  pull_request_target:
+    types: [edited]
+
+permissions: {}
+
+jobs:
+  compare:
+    name: Same change on the new base
+    # `edited` also comes for a title or a description.
+    if: github.event.changes.base && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_BASE: ${{ github.event.changes.base.sha.from }}
+          NEW_BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # The change from the merge base to the head, without line numbers. Three dots: GitHub finds the merge base.
+          change() {
+            gh api -H 'Accept: application/vnd.github.diff' "repos/$GITHUB_REPOSITORY/compare/$1...$HEAD_SHA" |
+              git patch-id --verbatim | cut -d' ' -f1
+          }
+          # A diff that GitHub can't give (too large, for example) counts as different.
+          if old="$(change "$OLD_BASE")" && new="$(change "$NEW_BASE")" && [[ -n "$old" && "$old" == "$new" ]]; then
+            echo "The same change on both bases: $new"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" --silent -f state=failure -f context=base-changed \
+            -f description='The change is another one on the new base. Merge that base in and push: every review starts again.'
+          echo "::warning::The change differs between $OLD_BASE and $NEW_BASE. The head has the failed status base-changed."
