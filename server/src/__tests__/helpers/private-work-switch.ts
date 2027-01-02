@@ -23,7 +23,8 @@ export async function freePort() {
 }
 
 /** The real server, started as a child process on a loopback port, signed in to by cookie. */
-export async function startServerProcess(databaseUrl: string, home: string, port: number, hiddenSettings?: string, extra: Record<string, string> = {}) {
+export async function startServerProcess(databaseUrl: string, home: string, port: number, hiddenSettings?: string, extra: Record<string, string> = {},
+  launch: (command: string[], env: Record<string, string | undefined>) => string[] = (command) => command) {
   const origin = `http://127.0.0.1:${port}`;
   const configPath = join(home, "config.json");
   await writeFile(configPath, JSON.stringify({
@@ -36,23 +37,21 @@ export async function startServerProcess(databaseUrl: string, home: string, port
     secrets: { provider: "local_encrypted", strictMode: false, localEncrypted: { keyFilePath: join(home, "master.key") } },
     telemetry: { enabled: false }, updates: { checkEnabled: false },
   }), { mode: 0o600 });
-  const child: ChildProcess = spawn(process.execPath, ["--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"), join(serverRoot, "src/index.ts")], {
-    cwd: serverRoot,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      ...extra,
-      PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: home, NODE_ENV: "production",
-      PAPERCLIP_HOME: home, PAPERCLIP_CONFIG: configPath, PAPERCLIP_INSTANCE_ID: "private-work-switch",
-      PAPERCLIP_RUNNER_STATE_DIR: join(home, "durable-sessions"), CODEX_HOME: join(home, "codex"),
-      DATABASE_URL: databaseUrl, PAPERCLIP_PUBLIC_URL: origin, PAPERCLIP_API_URL: origin, PAPERCLIP_ALLOWED_HOSTNAMES: "127.0.0.1",
-      PAPERCLIP_AGENT_JWT_SECRET: "private-work-switch-agent-jwt", BETTER_AUTH_SECRET: "private-work-switch-better-auth-secret",
-      PAPERCLIP_DECISION_SIGNING_SECRET: "private-work-switch-decision-signing-secret-0000",
-      PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "private-work-switch-tool-action", PAPERCLIP_AUTH_RATE_LIMIT_ENABLED: "false",
-      PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false", PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
-      PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_LOG_LEVEL: "info",
-      ...(hiddenSettings === undefined ? {} : { PAPERCLIP_HIDDEN_SETTINGS: hiddenSettings }),
-    },
-  });
+  const env: Record<string, string | undefined> = {
+    ...extra,
+    PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: home, NODE_ENV: "production",
+    PAPERCLIP_HOME: home, PAPERCLIP_CONFIG: configPath, PAPERCLIP_INSTANCE_ID: "private-work-switch",
+    PAPERCLIP_RUNNER_STATE_DIR: join(home, "durable-sessions"), CODEX_HOME: join(home, "codex"),
+    DATABASE_URL: databaseUrl, PAPERCLIP_PUBLIC_URL: origin, PAPERCLIP_API_URL: origin, PAPERCLIP_ALLOWED_HOSTNAMES: "127.0.0.1",
+    PAPERCLIP_AGENT_JWT_SECRET: "private-work-switch-agent-jwt", BETTER_AUTH_SECRET: "private-work-switch-better-auth-secret",
+    PAPERCLIP_DECISION_SIGNING_SECRET: "private-work-switch-decision-signing-secret-0000",
+    PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "private-work-switch-tool-action", PAPERCLIP_AUTH_RATE_LIMIT_ENABLED: "false",
+    PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false", PAPERCLIP_DB_BACKUP_ENABLED: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false",
+    PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_LOG_LEVEL: "info",
+    ...(hiddenSettings === undefined ? {} : { PAPERCLIP_HIDDEN_SETTINGS: hiddenSettings }),
+  };
+  const [program, ...args] = launch([process.execPath, "--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"), join(serverRoot, "src/index.ts")], env);
+  const child: ChildProcess = spawn(program!, args, { cwd: serverRoot, stdio: ["ignore", "pipe", "pipe"], env: env as NodeJS.ProcessEnv });
   const output: string[] = [];
   // Every line the server process writes, as written: its HTTP log is part of it.
   const log: string[] = [];
@@ -76,6 +75,8 @@ export async function startServerProcess(databaseUrl: string, home: string, port
   });
   return {
     log,
+    child,
+    exit,
     /** The first line from `from` on that `matches`, once the server has written it; one deadline. */
     readLog(from: number, matches: (line: string) => boolean, deadlineMs = 30_000) {
       return new Promise<string>((resolve, reject) => {

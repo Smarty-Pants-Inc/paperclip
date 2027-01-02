@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import {
   currentControllerBootId,
   currentControllerProcessStamp,
+  endsProcessSpace,
   readControllerProcess,
 } from "./controller-process-identity.js";
 import { proveOwnerGone, type LocalOwnerStamp, type OwnerProof } from "./owner-proof.js";
@@ -43,7 +44,8 @@ export function legacyControllerClaim(runtimeMode: string) {
     controllerBootId: legacyControllerBootId,
     // This process, so a hard-killed controller is proven gone on the shared
     // ownership path (no I/O: the claim is on the dispatch path).
-    controllerProcess: currentControllerProcessStamp(),
+    // Fork: and whether its child ends with it (run-ended-with-container.fork.ts).
+    controllerProcess: { ...currentControllerProcessStamp(), ...(endsProcessSpace ? { endsProcessSpace } : {}) },
     controllerLeaseExpiresAt: sql`clock_timestamp() + interval '60 seconds'`,
     executionStage: "preparing",
   };

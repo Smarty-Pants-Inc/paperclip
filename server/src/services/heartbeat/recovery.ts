@@ -121,6 +121,7 @@ import { performance } from "node:perf_hooks";
 import { buildProcessLossDiagnostic } from "../process-loss-diagnostics.js";
 import { logActivity, persistActivity } from "../activity-log.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
+import { runEndedWithContainer } from "../run-ended-with-container.fork.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { runAsRunAttemptOwner } from "../run-attempt-owner.js";
@@ -3032,8 +3033,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // Any recorded child is proven, whatever the adapter: a run handed over
       // by the orphan sweep (for example the `process` adapter) must never be
       // released while its child may still work.
-      const legacyProcessProof = !nativeRun && (checksPersistedChildLiveness || run.processPid != null || run.processGroupId != null)
+      const childProof = !nativeRun && (checksPersistedChildLiveness || run.processPid != null || run.processGroupId != null)
         ? await proveRunProcessGone(run, "legacy_run_process") : null;
+      // Fork: unless it ran in a container that has ended with its server.
+      const endedWithContainer = childProof?.verdict === "unprovable" ? await runEndedWithContainer(db, run) : null;
+      if (endedWithContainer === "ending") {
+        scope.onDeferredDeadline?.(Date.now() + 30_000);
+        continue;
+      }
+      const legacyProcessProof = endedWithContainer ?? childProof;
       // Apply staleness threshold to avoid false positives
       if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
         // updated_at trails the run's output by up to RUN_ACTIVITY_TOUCH_INTERVAL_MS (run-activity-clock.ts).

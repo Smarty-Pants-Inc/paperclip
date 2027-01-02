@@ -51,6 +51,10 @@ function readDeployment(value: unknown): ControllerDeployment | null {
  * from any earlier boot never did.
  */
 const bootId = randomUUID();
+/** Fork: every process of its PID space ends with this one. It is PID 1 there, or the one child of an init that ends with it
+ * (scripts/docker-entrypoint.sh). */
+export const endsProcessSpace = process.platform === "linux"
+  && (process.pid === 1 || (process.ppid === 1 && process.env.PAPERCLIP_CONTAINER_MAIN_PID === String(process.pid)));
 export const UNKNOWN_PROCESS_SPACE = "unknown";
 
 /**
