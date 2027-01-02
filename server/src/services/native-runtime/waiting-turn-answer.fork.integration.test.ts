@@ -1,21 +1,37 @@
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { asc, eq, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRuns, issueComments, issueRelations, issueThreadInteractions, issues } from "@paperclipai/db";
+import express from "express";
+import request from "supertest";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, type Db, heartbeatRuns, issueComments, issueRelations, issueThreadInteractions, issues } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, PrpEvent } from "@paperclipai/paperclip-runner";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getRecoveryPostgresSupport } from "../../__tests__/helpers/recovery-postgres-fixture.js";
 import { nativeRestartFixture, waitForCondition } from "../../__tests__/helpers/native-restart-fixture.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+import { errorHandler } from "../../middleware/index.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { createAgentLifecycle } from "../agent-lifecycle.js";
 import { attentionService } from "../attention.js";
 import { heartbeatService, type HeartbeatServiceOptions } from "../heartbeat.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueService } from "../issues.js";
 import { closeIdleWarmNativeSessionsForRestart } from "./native-session-executor.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
 import { readCurrentWakeComments, resolveCurrentWakeCommentsBinding } from "./current-wake-comments.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+
+// The routes start runs with a service of their own. It speaks to the same scripted model.
+const stand = vi.hoisted(() => ({ model: null as unknown }));
+vi.mock("../heartbeat.js", async load => {
+  const real = await load<typeof import("../heartbeat.js")>();
+  return { ...real, heartbeatService: (db: Db, options: HeartbeatServiceOptions = {}) => real.heartbeatService(db, { ...options,
+    nativeSessionBackendFactory: (...input) => (stand.model as NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]>)(...input) }) };
+});
 
 /**
  * A task's turn that ends waiting (for a card, a message or another task) leaves its agent's closing message on the task: once, whole,
@@ -30,7 +46,9 @@ const deferred = () => { let resolve!: (value: string) => void; const promise = 
 const saved = "**The order is agreed.** The page is [/NRR/issues/NRR-1](/NRR/issues/NRR-1) and the list comes next.";
 
 type Turn = {
-  by?: "a person" | "an assignment";
+  by?: "a person" | "an assignment" | "a yes to a card" | "an answer to a question";
+  /** Another turn of the task was at work when the person wrote or answered, so this one had to wait for it. */
+  behind?: boolean;
   /** What the turn says it waits for. It has ended for good without it. */
   waits?: "a message" | "a check" | "a task";
   /** "answered": its own card, and the person said yes while the turn was still ending. The answer then starts a second turn. */
@@ -123,6 +141,18 @@ const cases: Array<[string, Turn, Left]> = [
   ["a person asked, no card, the answer stands there by itself, the summary in a note", { waits: "a message", by: "a person", posted: ANSWER, another: around(SUMMARY) },
     { onTask: [ANSWER, around(SUMMARY)], comment: "not_applicable" }],
   ["a person asked, no card, only a summary", { waits: "a message", by: "a person", closing: null }, { onTask: [SUMMARY], comment: "satisfied" }],
+  // A person's yes to a card, or their answer to a question, starts a turn as a message does, but it is no message: nobody else posts this text.
+  ...(["a yes to a card", "an answer to a question"] as const).flatMap(by => [false, true].flatMap((behind): Array<[string, Turn, Left]> => {
+    const name = `${by} starts the turn${behind ? " after another one" : ""}`;
+    return [[`${name}, beside a card from before`, { waits: "a message", card: "earlier", by, behind }, { onTask: [ANSWER], comment: "satisfied" }],
+      [`${name}, beside a card from before, the answer stands in a longer note`, { waits: "a message", card: "earlier", by, behind, posted: around(ANSWER) },
+        { onTask: [around(ANSWER)], comment: "not_applicable" }],
+      [`${name}, no other card`, { waits: "a message", by, behind }, { onTask: [ANSWER], comment: "satisfied" }]];
+  })),
+  ["a person's message waits for another turn, beside a card from before", { waits: "a message", card: "earlier", by: "a person", behind: true }, { onTask: [ANSWER], comment: "satisfied" }],
+  // On this version a turn that had to wait doesn't post its summary, as before.
+  ["a person's message waits for another turn, no card, the answer stands in a longer note", { waits: "a message", by: "a person", behind: true, posted: around(ANSWER) },
+    { onTask: [around(ANSWER)], comment: "not_applicable" }],
   ["only the summary, no closing message", { waits: "a message", card: "earlier", closing: null }, { onTask: [], comment: "not_applicable" }],
   ["a finished turn", { by: "an assignment" }, { onTask: [ANSWER], comment: "satisfied" }],
   ["a finished turn beside a card, refused once, still counts as missing its comment", { card: "earlier", by: "an assignment", refused: 1 },
@@ -137,10 +167,13 @@ describe.skipIf(!support.supported)("the closing message of a turn that ends wai
   const userId = randomUUID(), peerId = randomUUID();
   let number = 9000;
   let db: ReturnType<typeof createDb>, heartbeat: ReturnType<typeof heartbeatService>;
+  /** A turn that waits for the one at work (`busy`). */
+  let next: { busy?: string; turn: Turn } | null = null;
   let turn: Turn, during: (identity: NativeRunIdentity) => Promise<void>;
 
   /** The model's side of one turn: it works (`during`), writes its closing message and says how it ended. */
   const model: NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = execution => {
+    if (next?.busy && next.busy !== execution.binding.runId) { turn = next.turn; next = null; }
     const capabilities = { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true };
     const contract = execution.completionContract.contract, waits = Boolean(turn.waits), summary = turn.summary ?? SUMMARY, silent = Boolean(turn.serverWaits);
     let identity: NativeRunIdentity, endedTurnId = "", source = "", turnId: string | null = null, started = deferred();
@@ -207,7 +240,8 @@ describe.skipIf(!support.supported)("the closing message of a turn that ends wai
   // The fixture closes every client after each case.
   beforeEach(() => {
     db = createDb(fixture.current.temporary.connectionString, { maxConnections: 4 });
-    heartbeat = heartbeatService(db, { nativeSessionBackendFactory: model });
+    stand.model = model;
+    heartbeat = heartbeatService(db);
   });
   afterEach(async () => {
     await heartbeat.drainActiveRunExecutions();
@@ -225,15 +259,28 @@ describe.skipIf(!support.supported)("the closing message of a turn that ends wai
       kind: "request_confirmation", status: "pending", effectiveResolverPolicy: "human_only", continuationPolicy: "wake_assignee", title: "Shall it go in?",
       payload: { version: 1, prompt: "Shall it go in?", supersedeOnUserComment: !given.review } });
     const inInbox = async () => (await attentionService(db).list(companyId, { userId, view: "mine" } as never)).items.filter(item => JSON.stringify(item).includes(issueId)).length;
-    if (given.card === "earlier") { await card(null); expect(await inInbox()).toBe(1); }
+    const question = { version: 1 as const, questions: [{ id: "format", prompt: "Which format?", selectionMode: "single" as const, required: true, options: [{ id: "pdf", label: "PDF" }] }] };
+    if (given.card === "earlier") {
+      await card(null);
+      // A newer card takes the place of an older one of its kind, so a question is what still waits beside a card.
+      if (given.by === "a yes to a card") await db.update(issueThreadInteractions).set({ kind: "ask_user_questions", effectiveResolverPolicy: "anyone", payload: question })
+        .where(eq(issueThreadInteractions.issueId, issueId));
+      expect(await inInbox()).toBe(1);
+    }
     await db.execute(sql.raw(`drop trigger if exists refuse_answer on issue_comments; drop sequence if exists refuse_answer_count;
       create sequence refuse_answer_count; create or replace function refuse_answer() returns trigger language plpgsql as $f$ begin
         if new.created_by_run_id is not null and new.body like '**Yes to your order%' and nextval('refuse_answer_count') <= ${given.refused ?? 0} then raise exception 'refused by the test'; end if;
         return new; end $f$; create trigger refuse_answer before insert on issue_comments for each row execute function refuse_answer();`));
     await db.execute(sql.raw("drop trigger if exists answer_card on native_run_results; drop trigger if exists answer_card on native_run_finalizations;"));
     let pause: Promise<unknown> | undefined;
-    let first: string | undefined;
+    let first: string | undefined, busy: string | undefined;
+    const working = deferred(), released = deferred();
     during = async ({ runId }) => {
+      if (given.behind && !busy) {
+        busy = runId; if (next) next.busy = runId;
+        working.resolve(runId); await released.promise;
+        return;
+      }
       // The turn that the yes starts: it finishes the task and says so in its summary alone.
       if (first) { turn = { closing: null }; return; }
       first = runId;
@@ -287,13 +334,32 @@ describe.skipIf(!support.supported)("the closing message of a turn that ends wai
         await waitForCondition("the stop to reach the turn", async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.resultJson?.pauseTurnStop !== undefined);
       }
     };
-    const assigned = given.by === "an assignment", person = given.by === "a person";
-    const [message] = assigned ? [] : await db.insert(issueComments).values({ companyId, issueId, body: "Is the order right?",
+    const assigned = given.by === "an assignment", person = given.by === "a person", resolves = given.by === "a yes to a card" || given.by === "an answer to a question";
+    if (given.behind) {
+      turn = { waits: "a message", closing: null }; next = { turn: given };
+      await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", requestedByActorType: "agent", requestedByActorId: peerId,
+        payload: { issueId, mutation: "create" }, contextSnapshot: { issueId, taskKey: issueId, wakeReason: "issue_assigned" } });
+      await working.promise;
+    }
+    const [message] = assigned || resolves ? [] : await db.insert(issueComments).values({ companyId, issueId, body: "Is the order right?",
       ...(person ? { authorType: "user" as const, authorUserId: userId } : { authorType: "agent" as const, authorAgentId: peerId }) }).returning();
-    const run = await heartbeat.wakeup(agentId, { source: assigned ? "assignment" : "automation", triggerDetail: "system", reason: assigned ? "issue_assigned" : "issue_commented",
+    // The agent's card, and the person's answer to it through the page's own route.
+    if (resolves) {
+      const answers = given.by === "an answer to a question";
+      const asked = await issueThreadInteractionService(db).create(issue!, (answers
+        ? { kind: "ask_user_questions", continuationPolicy: "wake_assignee", payload: question }
+        : { kind: "request_confirmation", continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Shall the old list go?" } }) as never, { agentId });
+      const page = express().use(express.json(), (req, _res, next) => {
+        Object.assign(req, { actor: { type: "board", userId, companyIds: [companyId], source: "local_implicit", isInstanceAdmin: true } }); next();
+      }).use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))), errorHandler);
+      const answered = await request(page).post(`/api/issues/${issueId}/interactions/${asked.id}/${answers ? "respond" : "accept"}`)
+        .send(answers ? { answers: [{ questionId: "format", optionIds: ["pdf"] }] } : {});
+      expect(answered.status, JSON.stringify(answered.body)).toBe(200);
+    } else await heartbeat.wakeup(agentId, { source: assigned ? "assignment" : "automation", triggerDetail: "system", reason: assigned ? "issue_assigned" : "issue_commented",
       requestedByActorType: person ? "user" : "agent", requestedByActorId: person ? userId : peerId, payload: { issueId, ...(message ? { commentId: message.id, ...(given.review ? { mutation: "comment" } : {}) } : { mutation: "create" }) },
       contextSnapshot: { issueId, taskKey: issueId, wakeReason: assigned ? "issue_assigned" : "issue_commented", ...(message ? { wakeCommentId: message.id, ...(given.review ? { source: "issue.comment" } : {}) } : {}) } });
-    const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId)).orderBy(asc(heartbeatRuns.createdAt));
+    released.resolve("");
+    const runs = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId)).orderBy(asc(heartbeatRuns.createdAt))).filter(row => row.id !== busy);
     await waitForCondition(`the run of "${name}" to be settled`, async () => (await runs()).filter(row => row.finishedAt && row.issueCommentStatus).length === (answeredEarly ? 2 : 1)
       && (await heartbeat.getTaskDrainStatus()).quiescent, 60_000);
 
@@ -314,7 +380,8 @@ describe.skipIf(!support.supported)("the closing message of a turn that ends wai
       finalizationReasonCode: given.serverWaits === "answered before the state" ? "governance_response_continuation_queued" : "governed_response_waiting" });
     if (given.card && given.card !== "answered") {
       expect(await inInbox()).toBe(1);
-      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId))).map(row => row.status)).toEqual(["pending"]);
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId))).map(row => row.status).sort())
+        .toEqual([...(resolves ? [given.by === "a yes to a card" ? "accepted" : "answered"] : []), "pending"]);
     }
     // The server stops after it has saved the task's state and before it posts, and two servers then take the posting up again. The same
     // texts stand there as without the stop, each once.
